@@ -1,5 +1,6 @@
 mod activation;
 mod elementwise;
+mod linalg;
 mod reduce;
 mod view;
 
