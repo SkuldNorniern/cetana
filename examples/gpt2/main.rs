@@ -1,116 +1,150 @@
-mod config;
-mod dataloader;
+//! Train a small GPT-2 on byte-level text.
+//!
+//! ```text
+//! cargo run --release --example gpt2 --features gpu -- --device gpu --dtype bf16
+//! ```
+//!
+//! Flags: `--device cpu|gpu|gpu:N`, `--dtype f32|bf16`, `--data FILE` (default: generated
+//! sentences), `--steps`, `--batch`, `--block`, `--layers`, `--heads`, `--embd`, `--lr`,
+//! `--log-every`, `--seed`.
+
+mod data;
 mod model;
 
-use cetana::host::optimizer::{Adam, Optimizer};
-use cetana::{MlResult, backend::DeviceManager, tensor::HostTensor};
-use config::GPTConfig;
-use dataloader::DataLoader;
-use model::GPT;
+use std::error::Error;
+use std::str::FromStr;
 use std::time::Instant;
 
-fn create_position_ids(seq_length: usize) -> MlResult<HostTensor> {
-    let positions: Vec<f32> = (0..seq_length).map(|x| x as f32).collect();
-    HostTensor::new_from_vec(positions, &[1, seq_length])
+use cetana::DType;
+use cetana::autodiff::no_grad;
+use cetana::device::Device;
+use cetana::optim::{AdamConfig, AdamW, Cosine, LrSchedule, Optimizer, clip_grad_norm};
+
+use data::Corpus;
+use model::{Config, Gpt};
+
+pub struct Failure(pub String);
+
+impl<E: Error> From<E> for Failure {
+    fn from(error: E) -> Self {
+        Failure(error.to_string())
+    }
 }
 
-fn estimate_mfu(config: &GPTConfig, iter_num: usize, elapsed: f32) -> f32 {
-    let n_params = (config.n_layer as f32) * (12.0 * config.n_embd as f32 * config.n_embd as f32)
-        + (config.n_embd as f32 * config.vocab_size as f32);
-    let flops_per_token = 6.0 * n_params;
-    let flops_per_iter = flops_per_token * (config.batch_size * config.block_size) as f32;
-    let actual_flops = (iter_num as f32 * flops_per_iter) / elapsed;
-    let theoretical_flops = 1e12; // 1 TFLOPs - adjust based on your GPU
-    actual_flops / theoretical_flops
+fn flag(name: &str) -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    let at = args.iter().position(|a| a == name)?;
+    args.get(at + 1).cloned()
 }
 
-fn main() -> MlResult<()> {
-    // Training hyperparameters
-    let max_iters = 5000;
-    let eval_interval = 500;
-    let eval_iters = 200;
-    let learning_rate = 6e-4;
-    let min_lr = 6e-5;
-    let warmup_iters = 100;
-    let lr_decay_iters = 5000;
-    let weight_decay = 1e-1;
-    let grad_clip = 1.0;
-    let decay_lr = true;
+fn number<T: FromStr>(name: &str, default: T) -> Result<T, Failure> {
+    match flag(name) {
+        None => Ok(default),
+        Some(text) => text
+            .parse()
+            .map_err(|_| Failure(format!("bad value for {name}: {text}"))),
+    }
+}
 
-    // Initialize device and logging
-    cetana::log::init(log::LevelFilter::Info).expect("Failed to initialize logger");
-    let device_manager = DeviceManager::new();
-    let device = device_manager.select_device(None)?;
-    DeviceManager::set_default_device(device)?;
-
-    // Initialize model and optimizer
-    let mut config = GPTConfig::default();
-    let mut model = GPT::new(&config)?;
-    let mut optimizer = Adam::new(learning_rate, None, None, Some(weight_decay));
-
-    // Initialize data loader
-    let mut data_loader =
-        DataLoader::new("data/shakespeare.txt", config.batch_size, config.block_size)?;
-
-    println!("Starting training...");
-    let start_time = Instant::now();
-    let mut iter_num = 0;
-    let mut best_val_loss = f32::MAX;
-
-    while iter_num < max_iters {
-        println!("iter {}", iter_num);
-        // Get batch
-        let (input_ids, targets) = data_loader.get_batch(iter_num % data_loader.num_batches())?;
-
-        // Determine learning rate
-        let lr = if decay_lr {
-            if iter_num < warmup_iters {
-                learning_rate * (iter_num as f32 / warmup_iters as f32)
-            } else if iter_num > lr_decay_iters {
-                min_lr
-            } else {
-                let decay_ratio =
-                    (iter_num - warmup_iters) as f32 / (lr_decay_iters - warmup_iters) as f32;
-                min_lr
-                    + 0.5
-                        * (learning_rate - min_lr)
-                        * (1.0 + (std::f32::consts::PI * decay_ratio).cos())
-            }
-        } else {
-            learning_rate
-        };
-        optimizer.set_lr(lr);
-
-        // Forward and backward pass
-        let loss = model.train_step(&input_ids, &targets, &mut optimizer, grad_clip)?;
-
-        // Logging
-        if iter_num % 10 == 0 {
-            println!("iter {} | loss {:.4} | lr {:.4e}", iter_num, loss, lr);
+fn pick_device() -> Result<Device, Failure> {
+    let name = flag("--device").unwrap_or_else(|| "cpu".into());
+    match name.as_str() {
+        "cpu" => Ok(Device::cpu()),
+        #[cfg(feature = "gpu")]
+        gpu if gpu.starts_with("gpu") => {
+            let ordinal = gpu.strip_prefix("gpu:").map_or(Ok(0), str::parse::<usize>);
+            let ordinal = ordinal.map_err(|_| Failure(format!("bad device {gpu}")))?;
+            Ok(Device::gpu(ordinal)?)
         }
+        other => Err(Failure(format!("unknown device {other}"))),
+    }
+}
 
-        // Validation
-        if iter_num > 0 && iter_num % eval_interval == 0 {
-            let mut val_loss = 0.0;
-            for _ in 0..eval_iters {
-                let (val_input, val_target) = data_loader.get_eval_batch()?;
-                let (_, loss) = model.forward(&val_input, Some(&val_target))?;
-                val_loss += loss.unwrap_or(0.0);
-            }
-            val_loss /= eval_iters as f32;
+fn main() {
+    if let Err(Failure(message)) = run() {
+        eprintln!("error: {message}");
+        std::process::exit(1);
+    }
+}
 
-            println!("\nValidation loss: {:.4}", val_loss);
-            if val_loss < best_val_loss {
-                best_val_loss = val_loss;
-            }
-        }
-
-        iter_num += 1;
+fn run() -> Result<(), Failure> {
+    let device = pick_device()?;
+    let dtype = match flag("--dtype").as_deref() {
+        None | Some("f32") => DType::F32,
+        Some("bf16") => DType::BF16,
+        Some(other) => return Err(Failure(format!("unknown dtype {other}"))),
+    };
+    let steps: usize = number("--steps", 300)?;
+    let batch: usize = number("--batch", 16)?;
+    let log_every: usize = number("--log-every", 20)?;
+    let lr: f64 = number("--lr", 3e-3)?;
+    let seed: u64 = number("--seed", 1)?;
+    let config = Config {
+        vocab: 256,
+        block: number("--block", 64)?,
+        layers: number("--layers", 4)?,
+        heads: number("--heads", 4)?,
+        embd: number("--embd", 128)?,
+    };
+    if config.embd % config.heads != 0 {
+        return Err(Failure("embd must be divisible by heads".into()));
     }
 
-    println!("\nTraining completed!");
-    println!("Total time: {:.1}s", start_time.elapsed().as_secs_f32());
-    println!("Best validation loss: {:.4}", best_val_loss);
+    let mut corpus = Corpus::load(flag("--data").as_deref(), seed)?;
+    let model = Gpt::new(config, dtype, &device)?;
+    println!(
+        "{} bytes, {} parameters, {dtype:?} on {device:?}",
+        corpus.len(),
+        model.param_count()
+    );
 
+    let params = model.parameters();
+    let mut optimizer = AdamW::new(
+        params.clone(),
+        AdamConfig {
+            lr,
+            weight_decay: 0.01,
+            beta2: 0.99,
+            ..AdamConfig::default()
+        },
+    )?;
+    let schedule = Cosine {
+        base: lr,
+        min: lr / 10.0,
+        warmup_steps: steps / 20,
+        total_steps: steps,
+    };
+
+    let tokens_per_step = batch * config.block;
+    let mut window = Instant::now();
+    for step in 0..steps {
+        schedule.apply(&mut optimizer, step);
+        let (ids, targets) = corpus.batch(batch, config.block, false, &device)?;
+        optimizer.zero_grad();
+        let loss = model.loss(&ids, &targets)?;
+        loss.backward()?;
+        clip_grad_norm(&params, 1.0)?;
+        optimizer.step()?;
+
+        if (step + 1) % log_every == 0 || step == 0 {
+            let value = loss.value().item::<f32>()?;
+            let done = if step == 0 { 1 } else { log_every };
+            let rate = (done * tokens_per_step) as f64 / window.elapsed().as_secs_f64();
+            println!(
+                "step {:5}  loss {value:.4}  lr {:.2e}  {rate:.0} tokens/s",
+                step + 1,
+                optimizer.lr()
+            );
+            window = Instant::now();
+        }
+    }
+
+    let _guard = no_grad();
+    let mut total = 0.0;
+    for _ in 0..10 {
+        let (ids, targets) = corpus.batch(batch, config.block, true, &device)?;
+        total += model.loss(&ids, &targets)?.value().item::<f32>()?;
+    }
+    println!("validation loss {:.4}", total / 10.0);
     Ok(())
 }
