@@ -1,3 +1,5 @@
+use std::fs;
+
 use cetana::device::Device;
 use cetana::tensor::Tensor;
 
@@ -13,7 +15,7 @@ impl Corpus {
     /// Byte-level tokens from `path`, or from generated sentences when there is no file.
     pub fn load(path: Option<&str>, seed: u64) -> Result<Corpus, Failure> {
         let bytes = match path {
-            Some(path) => std::fs::read(path).map_err(|e| Failure(format!("{path}: {e}")))?,
+            Some(path) => fs::read(path).map_err(|e| Failure(format!("{path}: {e}")))?,
             None => generated(200_000, seed).into_bytes(),
         };
         let tokens: Vec<i32> = bytes.iter().map(|&b| i32::from(b)).collect();

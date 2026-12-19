@@ -11,7 +11,9 @@
 mod data;
 mod model;
 
+use std::env;
 use std::error::Error;
+use std::process;
 use std::str::FromStr;
 use std::time::Instant;
 
@@ -32,7 +34,7 @@ impl<E: Error> From<E> for Failure {
 }
 
 fn flag(name: &str) -> Option<String> {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = env::args().collect();
     let at = args.iter().position(|a| a == name)?;
     args.get(at + 1).cloned()
 }
@@ -63,7 +65,7 @@ fn pick_device() -> Result<Device, Failure> {
 fn main() {
     if let Err(Failure(message)) = run() {
         eprintln!("error: {message}");
-        std::process::exit(1);
+        process::exit(1);
     }
 }
 

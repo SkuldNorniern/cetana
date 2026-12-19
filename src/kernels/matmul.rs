@@ -328,11 +328,7 @@ impl Gpu {
             ],
         };
         let tile = if self.raw_hip_enabled() { 64 } else { 16 };
-        let grid = [
-            (n as u32 + tile - 1) / tile,
-            (m as u32 + tile - 1) / tile,
-            1,
-        ];
+        let grid = [(n as u32).div_ceil(tile), (m as u32).div_ceil(tile), 1];
         self.device.dispatch(pipeline, bindings, grid)?;
 
         Ok(c)
@@ -372,7 +368,7 @@ impl Gpu {
         self.dispatch_profiled(
             pipeline,
             bindings,
-            [(n as u32 + 15) / 16, (m as u32 + 15) / 16, 1],
+            [(n as u32).div_ceil(16), (m as u32).div_ceil(16), 1],
         )?;
         Ok(c)
     }
@@ -407,8 +403,8 @@ impl Gpu {
         };
         let tile = if self.raw_hip_enabled() { 64 } else { 16 };
         let grid = [
-            (n as u32 + tile - 1) / tile,
-            (m as u32 + tile - 1) / tile,
+            (n as u32).div_ceil(tile),
+            (m as u32).div_ceil(tile),
             batch as u32,
         ];
         self.device.dispatch(pipeline, bindings, grid)?;
@@ -452,7 +448,11 @@ impl Gpu {
         self.dispatch_profiled(
             pipeline,
             bindings,
-            [(n as u32 + 15) / 16, (m as u32 + 15) / 16, batch as u32],
+            [
+                (n as u32).div_ceil(16),
+                (m as u32).div_ceil(16),
+                batch as u32,
+            ],
         )?;
         Ok(c)
     }
@@ -524,7 +524,7 @@ mod tests {
             return Ok(());
         }
 
-        let roundtrip_input = [-3.1415927, -0.1251, 0.0, 0.33333334, 1.001, 127.75];
+        let roundtrip_input = [-3.3125, -0.1251, 0.0, 0.33333334, 1.001, 127.75];
         let roundtrip_dev = engine.upload_dev_bf16(&roundtrip_input)?;
         assert_eq!(roundtrip_dev.dtype(), DType::BF16);
         let roundtrip = engine.download_dev_f32(&roundtrip_dev)?;

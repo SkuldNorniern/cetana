@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::result;
 
 use numina::DType;
 use zengpu::{BackendPreference, GpuError};
@@ -93,7 +94,7 @@ impl From<GpuError> for DeviceError {
     }
 }
 
-pub type Result<T> = std::result::Result<T, DeviceError>;
+pub type Result<T> = result::Result<T, DeviceError>;
 
 pub(crate) fn expect_len(op: &'static str, got: usize, expected: usize) -> Result<()> {
     if got == expected {

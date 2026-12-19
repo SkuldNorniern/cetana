@@ -254,7 +254,7 @@ pub(super) fn softmax(a: &Tensor, axis: usize, log: bool) -> TensorResult<Tensor
     let perm: Vec<usize> = (0..rank).filter(|&i| i != axis).chain([axis]).collect();
     let moved = a.permute(&perm)?.contiguous()?;
     let n = a.dims()[axis];
-    let rows = if n == 0 { 0 } else { a.numel() / n };
+    let rows = a.numel().checked_div(n).unwrap_or(0);
     let base = if a.numel() == 0 {
         0
     } else {
@@ -367,6 +367,9 @@ pub(super) fn scatter_slice(
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Debug;
+
+    use numina::Element;
     use numina::cpu::{BinaryOp, CompareOp, UnaryOp};
     use numina::{Layout, Shape};
 
@@ -528,7 +531,7 @@ mod tests {
         ]
     }
 
-    fn assert_same<T: numina::Element + PartialEq + std::fmt::Debug>(gpu: &Tensor, cpu: &Tensor) {
+    fn assert_same<T: Element + PartialEq + Debug>(gpu: &Tensor, cpu: &Tensor) {
         assert_eq!(gpu.dims(), cpu.dims());
         assert_eq!(gpu.to_vec::<T>().unwrap(), cpu.to_vec::<T>().unwrap());
     }

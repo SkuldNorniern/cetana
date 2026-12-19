@@ -1,4 +1,5 @@
 use numina::cpu::UnaryOp;
+use std::slice;
 
 use super::walk::{Operand, Walk, float_buffer, walk_source};
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
@@ -32,7 +33,7 @@ impl Gpu {
         let dtype = a.buf.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         let expr = expression(op);
-        let walk = Walk::new(name, shape, &[a.clone()])?;
+        let walk = Walk::new(name, shape, slice::from_ref(&a))?;
         let out = self.alloc_dev_dtype(walk.numel, dtype)?;
         if walk.numel != 0 {
             let source = format!(

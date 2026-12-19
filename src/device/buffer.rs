@@ -1,3 +1,4 @@
+use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -9,11 +10,11 @@ use super::error::{DeviceError, Result};
 use super::profile::{DOWNLOAD_NS, UPLOAD_NS, prof};
 
 pub(crate) fn cast_f32(v: &[f32]) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+    unsafe { slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
 }
 
 pub(crate) fn cast_u8(v: &[u8]) -> &[f32] {
-    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const f32, v.len() / 4) }
+    unsafe { slice::from_raw_parts(v.as_ptr() as *const f32, v.len() / 4) }
 }
 
 pub(crate) fn elem_bytes(dtype: DType) -> Result<usize> {
@@ -39,6 +40,10 @@ pub struct DeviceBuffer {
 impl DeviceBuffer {
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     pub fn dtype(&self) -> DType {
@@ -91,9 +96,8 @@ impl Gpu {
 
     pub fn upload_dev_bf16(&self, data: &[f32]) -> Result<DeviceBuffer> {
         let converted: Vec<BFloat16> = data.iter().copied().map(BFloat16::from_f32).collect();
-        let payload = unsafe {
-            std::slice::from_raw_parts(converted.as_ptr() as *const u8, converted.len() * 2)
-        };
+        let payload =
+            unsafe { slice::from_raw_parts(converted.as_ptr() as *const u8, converted.len() * 2) };
         let tensor = self.alloc_dev_dtype(data.len(), DType::BF16)?;
         let start = prof().then(Instant::now);
         let result = self.device.write_buffer(tensor.buf, 0, payload);

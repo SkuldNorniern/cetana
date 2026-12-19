@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use numina::DeviceApi;
 use zengpu::{BackendPreference, Instance};
@@ -56,14 +56,24 @@ impl Gpu {
 impl Drop for Gpu {
     fn drop(&mut self) {
         let mut destroyed = HashSet::new();
-        for bucket in self.pool.lock().unwrap().drain() {
+        for bucket in self
+            .pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+        {
             for buf in bucket.1 {
                 if destroyed.insert(buf) {
                     self.device.destroy_buffer(buf);
                 }
             }
         }
-        for (_, cached) in self.pipelines.lock().unwrap().drain() {
+        for (_, cached) in self
+            .pipelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+        {
             self.device.destroy_pipeline(cached.pipeline);
             self.device.destroy_shader(cached.shader);
         }

@@ -1,3 +1,4 @@
+use std::env;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -9,7 +10,7 @@ pub(crate) static N_DISPATCH: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn prof() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("ZEN_PROF").is_ok())
+    *ENABLED.get_or_init(|| env::var("ZEN_PROF").is_ok())
 }
 
 pub fn prof_report() -> String {

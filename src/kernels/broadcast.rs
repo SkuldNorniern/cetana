@@ -1,5 +1,6 @@
 use numina::DType;
 use numina::cpu::BinaryOp;
+use std::slice;
 use zengpu::Scalar;
 
 use super::walk::{Operand, Walk, float_buffer, walk_source};
@@ -76,7 +77,7 @@ impl Gpu {
         let name = "binary_scalar";
         let dtype: DType = a.buf.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
-        let walk = Walk::new(name, shape, &[a.clone()])?;
+        let walk = Walk::new(name, shape, slice::from_ref(&a))?;
         let out = self.alloc_dev_dtype(walk.numel, dtype)?;
         if walk.numel != 0 {
             let key = format!("binary_scalar_{op:?}_{ty}");

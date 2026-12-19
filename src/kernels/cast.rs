@@ -60,7 +60,7 @@ impl Gpu {
                 images: &[],
                 scalars: &[Scalar::U32(x.len as u32)],
             };
-            self.dispatch_profiled(pipeline, bindings, [(x.len as u32 + 255) / 256, 1, 1])?;
+            self.dispatch_profiled(pipeline, bindings, [(x.len as u32).div_ceil(256), 1, 1])?;
             return Ok(out);
         }
         if self.backend != BackendPreference::Hip {
@@ -84,7 +84,7 @@ impl Gpu {
             images: &[],
             scalars: &[Scalar::U32(x.len as u32)],
         };
-        self.dispatch_profiled(pipeline, bindings, [(x.len as u32 + 255) / 256, 1, 1])?;
+        self.dispatch_profiled(pipeline, bindings, [(x.len as u32).div_ceil(256), 1, 1])?;
         Ok(out)
     }
 }

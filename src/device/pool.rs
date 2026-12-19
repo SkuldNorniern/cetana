@@ -37,9 +37,7 @@ impl Gpu {
 
     pub(crate) fn recycle(&self, buf: zengpu::BufferHandle, byte_size: usize) {
         let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
-        let already_pooled = pool
-            .values()
-            .any(|bucket| bucket.iter().any(|&pooled| pooled == buf));
+        let already_pooled = pool.values().any(|bucket| bucket.contains(&buf));
         debug_assert!(
             !already_pooled,
             "device buffer recycled twice: index={}, generation={}",

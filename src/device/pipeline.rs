@@ -1,7 +1,9 @@
+use std::env;
+use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use zengpu::shader::ZslShader;
+use zengpu::shader::{ZslShader, create_zsl};
 use zengpu::{BackendPreference, Bindings, ComputePipelineDesc, PipelineHandle, ShaderDesc};
 
 use super::Gpu;
@@ -26,7 +28,12 @@ impl Gpu {
         name: &str,
         block: [u32; 3],
     ) -> Result<PipelineHandle> {
-        if let Some(cached) = self.pipelines.lock().unwrap().get(name) {
+        if let Some(cached) = self
+            .pipelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+        {
             return Ok(cached.pipeline);
         }
         let (desc, entry) = self.pick(shader)?;
@@ -36,13 +43,16 @@ impl Gpu {
             entry,
             block,
         })?;
-        self.pipelines.lock().unwrap().insert(
-            name.to_owned(),
-            CachedPipeline {
-                shader: sh,
-                pipeline,
-            },
-        );
+        self.pipelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                name.to_owned(),
+                CachedPipeline {
+                    shader: sh,
+                    pipeline,
+                },
+            );
         Ok(pipeline)
     }
 
@@ -53,22 +63,30 @@ impl Gpu {
         source: &str,
         block: [u32; 3],
     ) -> Result<PipelineHandle> {
-        if let Some(cached) = self.pipelines.lock().unwrap().get(name) {
+        if let Some(cached) = self
+            .pipelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+        {
             return Ok(cached.pipeline);
         }
-        let (sh, entry) = zengpu::shader::create_zsl(self.device.as_dyn(), source)?;
+        let (sh, entry) = create_zsl(self.device.as_dyn(), source)?;
         let pipeline = self.device.create_compute_pipeline(ComputePipelineDesc {
             shader: sh,
             entry: &entry,
             block,
         })?;
-        self.pipelines.lock().unwrap().insert(
-            name.to_owned(),
-            CachedPipeline {
-                shader: sh,
-                pipeline,
-            },
-        );
+        self.pipelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                name.to_owned(),
+                CachedPipeline {
+                    shader: sh,
+                    pipeline,
+                },
+            );
         Ok(pipeline)
     }
 
@@ -79,7 +97,12 @@ impl Gpu {
         src: &'static str,
         block: [u32; 3],
     ) -> Result<PipelineHandle> {
-        if let Some(cached) = self.pipelines.lock().unwrap().get(name) {
+        if let Some(cached) = self
+            .pipelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+        {
             return Ok(cached.pipeline);
         }
         let desc = zengpu::ShaderDesc::hip(src);
@@ -90,13 +113,16 @@ impl Gpu {
             entry,
             block,
         })?;
-        self.pipelines.lock().unwrap().insert(
-            name.to_owned(),
-            CachedPipeline {
-                shader: sh,
-                pipeline,
-            },
-        );
+        self.pipelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                name.to_owned(),
+                CachedPipeline {
+                    shader: sh,
+                    pipeline,
+                },
+            );
         Ok(pipeline)
     }
 
@@ -110,16 +136,17 @@ impl Gpu {
         raw_hip: Option<&'static str>,
         block: [u32; 3],
     ) -> Result<PipelineHandle> {
-        if self.raw_hip_enabled() && raw_hip.is_some() {
-            self.pipeline_hip(name, raw_hip.unwrap(), block)
-        } else {
-            let name_zsl = format!("{name}_zsl");
-            self.pipeline_for(zsl, &name_zsl, block)
+        match raw_hip {
+            Some(source) if self.raw_hip_enabled() => self.pipeline_hip(name, source, block),
+            _ => {
+                let name_zsl = format!("{name}_zsl");
+                self.pipeline_for(zsl, &name_zsl, block)
+            }
         }
     }
 
     pub(crate) fn raw_hip_enabled(&self) -> bool {
-        self.backend == BackendPreference::Hip && std::env::var("ZEN_FORCE_ZSL").is_err()
+        self.backend == BackendPreference::Hip && env::var("ZEN_FORCE_ZSL").is_err()
     }
 
     pub(crate) fn dispatch_profiled(

@@ -50,7 +50,7 @@ impl Gpu {
             images: &[],
             scalars: &[Scalar::U32(x.len as u32)],
         };
-        self.dispatch_profiled(pipeline, bindings, [(x.len as u32 + 255) / 256, 1, 1])?;
+        self.dispatch_profiled(pipeline, bindings, [(x.len as u32).div_ceil(256), 1, 1])?;
         Ok(out)
     }
 
@@ -62,7 +62,7 @@ impl Gpu {
             images: &[],
             scalars: &[Scalar::U32(out.len as u32)],
         };
-        self.dispatch_profiled(pipeline, bindings, [(out.len as u32 + 255) / 256, 1, 1])
+        self.dispatch_profiled(pipeline, bindings, [(out.len as u32).div_ceil(256), 1, 1])
     }
 
     pub(crate) fn zeros_dev(&self, len: usize) -> Result<DeviceBuffer> {
