@@ -1,4 +1,4 @@
-use cetana::nn::ReLU;
+use cetana::host::nn::ReLU;
 use cetana::prelude::*;
 use cetana::tensor::HostTensor;
 use std::env;

@@ -1,4 +1,4 @@
-use crate::{MlResult, nn::Layer, tensor::HostTensor};
+use crate::{MlResult, host::nn::Layer, tensor::HostTensor};
 
 /// Represents different types of pooling operations
 #[derive(Clone, Copy)]

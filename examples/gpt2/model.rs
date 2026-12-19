@@ -1,10 +1,10 @@
 use super::config::GPTConfig;
 use cetana::{
     MlResult,
-    loss::calculate_cross_entropy_loss,
-    nn::embedding::Embedding,
-    nn::{Dropout, Layer, LayerNorm, Linear, Swish, activation::Softmax},
-    optimizer::Optimizer,
+    host::loss::calculate_cross_entropy_loss,
+    host::nn::embedding::Embedding,
+    host::nn::{Dropout, Layer, LayerNorm, Linear, Swish, activation::Softmax},
+    host::optimizer::Optimizer,
     tensor::HostTensor,
 };
 use log::{debug, info, trace};

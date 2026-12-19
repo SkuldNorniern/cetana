@@ -1,7 +1,7 @@
 use crate::HostTensorError;
 use crate::MlError;
 use crate::MlResult;
-use crate::nn::Layer;
+use crate::host::nn::Layer;
 use crate::tensor::HostTensor;
 
 #[derive(Debug)]

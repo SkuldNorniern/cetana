@@ -1,4 +1,4 @@
-use crate::{MlResult, nn::Activation, nn::Sigmoid, tensor::HostTensor};
+use crate::{MlResult, host::nn::Activation, host::nn::Sigmoid, tensor::HostTensor};
 
 /// Sigmoid Linear Unit(Silu) activation function module.
 ///

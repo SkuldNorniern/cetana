@@ -1,4 +1,4 @@
-use cetana::nn::{Layer, Linear};
+use cetana::host::nn::{Layer, Linear};
 use cetana::serialize::{
     Deserialize, DeserializeComponents, Model, Serialize, SerializeComponents,
 };

@@ -1,4 +1,4 @@
-use crate::{MlResult, nn::Activation, tensor::HostTensor};
+use crate::{MlResult, host::nn::Activation, tensor::HostTensor};
 
 /// Rectified Linear Unit (ReLU) activation function module.
 ///

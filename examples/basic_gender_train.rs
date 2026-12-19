@@ -6,8 +6,8 @@ use aporia::{Rng as AporiaRng, backend::Xoshiro256StarStar as AporiaRngBackend};
 use cetana::{
     MlError, MlResult,
     backend::DeviceManager,
-    loss::calculate_binary_cross_entropy_loss,
-    nn::{
+    host::loss::calculate_binary_cross_entropy_loss,
+    host::nn::{
         Activation, Layer, Linear,
         activation::{Sigmoid, Swish},
     },
@@ -102,7 +102,7 @@ impl GenderClassifier {
         }
 
         let accuracy = (correct as Float) / (n_samples as Float) * 100.0;
-        let loss = cetana::loss::calculate_binary_cross_entropy_loss(&predictions, y)?;
+        let loss = cetana::host::loss::calculate_binary_cross_entropy_loss(&predictions, y)?;
 
         Ok((accuracy, loss))
     }

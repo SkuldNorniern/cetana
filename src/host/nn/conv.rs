@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{MlResult, nn::Layer, tensor::HostTensor};
+use crate::{MlResult, host::nn::Layer, tensor::HostTensor};
 use aporia::backend::Xoshiro256StarStar;
 
 /// Represents different padding modes for the convolutional layer

@@ -1,7 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::serialize::{Deserialize, Model, Serialize};
-use crate::{MlResult, nn::Layer, tensor::HostTensor};
+use crate::{MlResult, host::nn::Layer, tensor::HostTensor};
 
 use aporia::{Rng, backend::Xoshiro256StarStar};
 use log::{debug, trace};

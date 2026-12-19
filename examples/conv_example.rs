@@ -1,6 +1,6 @@
 use cetana::{
     MlResult,
-    nn::{
+    host::nn::{
         Layer,
         conv::{Conv2d, PaddingMode},
     },

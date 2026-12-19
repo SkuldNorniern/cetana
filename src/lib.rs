@@ -5,12 +5,10 @@ pub mod autodiff;
 pub mod autograd;
 pub mod backend;
 pub mod device;
+pub mod host;
 #[cfg(feature = "gpu")]
 pub mod kernels;
 pub mod log;
-pub mod loss;
-pub mod nn;
-pub mod optimizer;
 pub mod prelude;
 pub mod serialize;
 pub mod storage;
@@ -19,8 +17,8 @@ pub mod tensor;
 pub use numina::{BFloat16, DType, DTypeInfo, Float16};
 
 use backend::BackendError;
-use loss::LossError;
-use optimizer::OptimError;
+use host::loss::LossError;
+use host::optimizer::OptimError;
 use tensor::HostTensorError;
 #[derive(Debug)]
 pub enum MlError {

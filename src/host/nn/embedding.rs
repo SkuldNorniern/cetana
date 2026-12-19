@@ -2,7 +2,7 @@ use std::f32::consts::PI;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::serialize::{Deserialize, Model, Serialize};
-use crate::{MlResult, nn::Layer, tensor::HostTensor};
+use crate::{MlResult, host::nn::Layer, tensor::HostTensor};
 use aporia::{Rng, backend::Xoshiro256StarStar};
 
 /// A simple lookup table that stores embeddings of a fixed dictionary and size.

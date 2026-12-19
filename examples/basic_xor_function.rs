@@ -1,7 +1,7 @@
 use cetana::{
     MlResult,
     backend::DeviceManager,
-    nn::{
+    host::nn::{
         Layer, Linear,
         activation::{ReLU, Sigmoid},
     },
@@ -98,7 +98,7 @@ impl SimpleNN {
         }
 
         let accuracy = (correct as Float) / 4.0 * 100.0;
-        let loss = cetana::loss::calculate_mse_loss(&predictions, y)?;
+        let loss = cetana::host::loss::calculate_mse_loss(&predictions, y)?;
 
         Ok((accuracy, loss))
     }

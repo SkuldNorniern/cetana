@@ -13,7 +13,7 @@ pub use dropout::Dropout;
 pub use layernorm::LayerNorm;
 pub use linear::Linear;
 pub use pooling::{Pooling, PoolingType};
-// use crate::optimizer::Parameter;
+// use crate::host::optimizer::Parameter;
 
 /// A trait representing a neural network module/layer.
 ///

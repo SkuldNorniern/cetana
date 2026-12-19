@@ -2,7 +2,7 @@ mod config;
 mod dataloader;
 mod model;
 
-use cetana::optimizer::{Adam, Optimizer};
+use cetana::host::optimizer::{Adam, Optimizer};
 use cetana::{MlResult, backend::DeviceManager, tensor::HostTensor};
 use config::GPTConfig;
 use dataloader::DataLoader;

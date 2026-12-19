@@ -1,5 +1,5 @@
 use super::Sigmoid;
-use crate::{MlResult, nn::Activation, nn::Layer, tensor::HostTensor};
+use crate::{MlResult, host::nn::Activation, host::nn::Layer, tensor::HostTensor};
 
 /// Swish activation function module.
 ///

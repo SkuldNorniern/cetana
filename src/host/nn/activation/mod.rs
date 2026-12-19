@@ -12,7 +12,7 @@ pub use swish::Swish;
 pub use tanh::Tanh;
 
 use crate::MlResult;
-use crate::nn::Layer;
+use crate::host::nn::Layer;
 use crate::tensor::HostTensor;
 
 pub trait Activation: Layer {
@@ -40,7 +40,7 @@ mod tests {
     use super::*;
 
     use crate::MlResult;
-    use crate::nn::Layer;
+    use crate::host::nn::Layer;
     use crate::tensor::HostTensor;
 
     #[test]

@@ -1,6 +1,6 @@
 use cetana::{
     MlResult,
-    nn::{
+    host::nn::{
         Layer,
         pooling::{Pooling, PoolingType},
     },
