@@ -198,8 +198,8 @@ impl Gpu {
         buffers: &[&DeviceBuffer],
         scalars: &[Scalar],
     ) -> Result<()> {
-        let meta = self.upload_meta(&walk.meta(op)?)?;
-        let mut indices = vec![meta.buf.index()];
+        let (meta, _keep) = self.meta_buffer(&walk.meta(op)?)?;
+        let mut indices = vec![meta.index()];
         indices.extend(buffers.iter().map(|b| b.buf.index()));
         let mut push = vec![Scalar::U32(walk.numel as u32), Scalar::U32(walk.rank())];
         push.extend_from_slice(scalars);

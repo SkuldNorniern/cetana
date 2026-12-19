@@ -1,6 +1,6 @@
 use std::slice;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use numina::{BFloat16, DType, as_bytes};
@@ -8,6 +8,8 @@ use numina::{BFloat16, DType, as_bytes};
 use super::Gpu;
 use super::error::{DeviceError, Result};
 use super::profile::{DOWNLOAD_NS, UPLOAD_NS, prof};
+
+const META_CAP: usize = 4096;
 
 pub(crate) fn cast_f32(v: &[f32]) -> &[u8] {
     unsafe { slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
@@ -137,9 +139,33 @@ impl Gpu {
         Ok(result?)
     }
 
-    /// Upload `values` as an `i32` buffer of kernel parameters.
-    pub(crate) fn upload_meta(&self, values: &[i32]) -> Result<DeviceBuffer> {
-        self.upload_dev_bytes(DType::I32, as_bytes(values))
+    /// Device buffer holding `values`, uploaded once per distinct content while the cache
+    /// has room. The second item keeps an uncached buffer alive for the dispatch.
+    pub(crate) fn meta_buffer(
+        &self,
+        values: &[i32],
+    ) -> Result<(zengpu::BufferHandle, Option<DeviceBuffer>)> {
+        let mut metas = self.metas.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&buf) = metas.get(values) {
+            return Ok((buf, None));
+        }
+        if metas.len() >= META_CAP {
+            drop(metas);
+            let owned = self.upload_dev_bytes(DType::I32, as_bytes(values))?;
+            return Ok((owned.buf, Some(owned)));
+        }
+        let buf = self.alloc(values.len() * 4)?;
+        let start = prof().then(Instant::now);
+        let result = self.device.write_buffer(buf, 0, as_bytes(values));
+        if let Some(start) = start {
+            UPLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        if let Err(error) = result {
+            self.recycle(buf, values.len() * 4);
+            return Err(error.into());
+        }
+        metas.insert(values.to_vec(), buf);
+        Ok((buf, None))
     }
 
     pub fn alloc_dev(&self, len: usize) -> Result<DeviceBuffer> {

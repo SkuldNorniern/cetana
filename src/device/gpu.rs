@@ -25,6 +25,9 @@ pub struct Gpu {
     /// Free-list of device buffers keyed by byte size; avoids alloc/free per op and keeps
     /// differently-sized dtype allocations separate.
     pub(super) pool: Mutex<HashMap<usize, Vec<zengpu::BufferHandle>>>,
+    /// Kernel-parameter buffers keyed by content. Training repeats the same shapes every
+    /// step, so each distinct walk uploads once.
+    pub(super) metas: Mutex<HashMap<Vec<i32>, zengpu::BufferHandle>>,
 }
 
 impl Gpu {
@@ -56,6 +59,16 @@ impl Gpu {
 impl Drop for Gpu {
     fn drop(&mut self) {
         let mut destroyed = HashSet::new();
+        for (_, buf) in self
+            .metas
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+        {
+            if destroyed.insert(buf) {
+                self.device.destroy_buffer(buf);
+            }
+        }
         for bucket in self
             .pool
             .lock()
