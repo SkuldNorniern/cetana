@@ -3,25 +3,6 @@ use crate::autodiff::error::AutodiffResult;
 use crate::autodiff::var::Var;
 use crate::tensor::{Tensor, TensorResult};
 
-const GELU_SCALE: f64 = 0.797_884_560_802_865_4;
-const GELU_CUBIC: f64 = 0.044_715;
-
-fn gelu_slope(x: &Tensor) -> TensorResult<Tensor> {
-    let x2 = x.mul(x)?;
-    let inner = x
-        .add(&x2.mul(x)?.mul_scalar(GELU_CUBIC)?)?
-        .mul_scalar(GELU_SCALE)?;
-    let t = inner.tanh()?;
-    let left = t.add_scalar(1.0)?.mul_scalar(0.5)?;
-    let sech2 = t.mul(&t)?.neg()?.add_scalar(1.0)?;
-    let poly = x2
-        .mul_scalar(3.0 * GELU_CUBIC)?
-        .add_scalar(1.0)?
-        .mul_scalar(GELU_SCALE)?;
-    let right = x.mul(&sech2)?.mul(&poly)?.mul_scalar(0.5)?;
-    left.add(&right)
-}
-
 fn silu_slope(x: &Tensor) -> TensorResult<Tensor> {
     let s = x.sigmoid()?;
     let tail = x.mul(&s.neg()?.add_scalar(1.0)?)?.add_scalar(1.0)?;
@@ -109,7 +90,7 @@ impl Var {
         let x = self.value();
         let value = x.gelu()?;
         Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(g.mul(&gelu_slope(&x)?)?)])
+            Ok(vec![Some(x.gelu_backward(g)?)])
         }))
     }
 

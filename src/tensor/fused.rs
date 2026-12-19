@@ -119,6 +119,147 @@ impl Tensor {
     }
 }
 
+const GELU_SCALE: f64 = 0.797_884_560_802_865_4;
+const GELU_CUBIC: f64 = 0.044_715;
+
+fn gelu_slope(x: &Tensor) -> TensorResult<Tensor> {
+    let x2 = x.mul(x)?;
+    let inner = x
+        .add(&x2.mul(x)?.mul_scalar(GELU_CUBIC)?)?
+        .mul_scalar(GELU_SCALE)?;
+    let t = inner.tanh()?;
+    let left = t.add_scalar(1.0)?.mul_scalar(0.5)?;
+    let sech2 = t.mul(&t)?.neg()?.add_scalar(1.0)?;
+    let poly = x2
+        .mul_scalar(3.0 * GELU_CUBIC)?
+        .add_scalar(1.0)?
+        .mul_scalar(GELU_SCALE)?;
+    let right = x.mul(&sech2)?.mul(&poly)?.mul_scalar(0.5)?;
+    left.add(&right)
+}
+
+impl Tensor {
+    /// Gradient of [`gelu`](Tensor::gelu) at `self`, given the output gradient `dy`.
+    pub fn gelu_backward(&self, dy: &Tensor) -> TensorResult<Tensor> {
+        self.same_device(dy)?;
+        self.same_dtype("gelu_backward", dy)?;
+        if dy.dims() != self.dims() {
+            return Err(TensorError::Numina(NuminaError::InvalidOperand {
+                op: "gelu_backward",
+            }));
+        }
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            let (x, dy) = (dense(self)?, dense(dy)?);
+            let xb = buffer(&x)?;
+            let out = xb.gpu().gelu_backward_dev(xb, buffer(&dy)?)?;
+            return wrap(out, self.dims());
+        }
+        dy.mul(&gelu_slope(self)?)
+    }
+
+    /// Gradient of [`softmax`](Tensor::softmax), or of [`log_softmax`](Tensor::log_softmax)
+    /// when `log`, along `axis`, with `self` the forward output and `dy` its gradient.
+    pub fn softmax_backward(&self, dy: &Tensor, axis: usize, log: bool) -> TensorResult<Tensor> {
+        self.same_device(dy)?;
+        self.same_dtype("softmax_backward", dy)?;
+        if dy.dims() != self.dims() || axis >= self.rank() {
+            return Err(TensorError::Numina(NuminaError::InvalidOperand {
+                op: "softmax_backward",
+            }));
+        }
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() && axis + 1 == self.rank() {
+            let (rows, n) = rows_of("softmax_backward", self)?;
+            let (y, dy) = (dense(self)?, dense(dy)?);
+            let yb = buffer(&y)?;
+            let out = yb
+                .gpu()
+                .softmax_backward_dev(yb, buffer(&dy)?, rows, n, log)?;
+            return wrap(out, self.dims());
+        }
+        if log {
+            let total = dy.sum(&[axis], true)?;
+            dy.sub(&self.exp()?.mul(&total)?)
+        } else {
+            let dot = dy.mul(self)?.sum(&[axis], true)?;
+            self.mul(&dy.sub(&dot)?)
+        }
+    }
+
+    /// Negative log-likelihood of integer `targets` under the softmax of each row of this
+    /// `[rows, classes]` tensor, plus each row's log-sum-exp in `f32` for the backward pass.
+    pub fn cross_entropy_rows(&self, targets: &Tensor) -> TensorResult<(Tensor, Tensor)> {
+        let op = "cross_entropy";
+        let invalid = || TensorError::Numina(NuminaError::InvalidOperand { op });
+        let &[rows, _] = self.dims() else {
+            return Err(invalid());
+        };
+        if targets.dims() != [rows] {
+            return Err(invalid());
+        }
+        self.same_device(targets)?;
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            let (x, targets) = (dense(self)?, dense(targets)?);
+            let xb = buffer(&x)?;
+            let (loss, lse) =
+                xb.gpu()
+                    .cross_entropy_dev(xb, buffer(&targets)?, rows, self.dims()[1])?;
+            return Ok((wrap(loss, &[rows])?, wrap(lse, &[rows])?));
+        }
+        let log_probs = self.log_softmax(1)?;
+        let picked = log_probs.gather(1, &targets.reshape(&[rows, 1])?)?;
+        let lse = self.sub(&log_probs)?.narrow(1, 0, 1)?.reshape(&[rows])?;
+        Ok((picked.neg()?.reshape(&[rows])?, lse.to_dtype(DType::F32)?))
+    }
+
+    /// Gradient of [`cross_entropy_rows`](Tensor::cross_entropy_rows) with respect to the
+    /// logits `self`, given the gradient `g` of each row's loss and the saved `lse`.
+    pub fn cross_entropy_backward(
+        &self,
+        targets: &Tensor,
+        lse: &Tensor,
+        g: &Tensor,
+    ) -> TensorResult<Tensor> {
+        let op = "cross_entropy_backward";
+        let invalid = || TensorError::Numina(NuminaError::InvalidOperand { op });
+        let &[rows, classes] = self.dims() else {
+            return Err(invalid());
+        };
+        if targets.dims() != [rows] || lse.dims() != [rows] || g.dims() != [rows] {
+            return Err(invalid());
+        }
+        self.same_device(targets)?;
+        self.same_device(lse)?;
+        self.same_device(g)?;
+        self.same_dtype(op, g)?;
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            let (x, targets) = (dense(self)?, dense(targets)?);
+            let (lse, g) = (dense(lse)?, dense(g)?);
+            let xb = buffer(&x)?;
+            let out = xb.gpu().cross_entropy_backward_dev(
+                xb,
+                buffer(&targets)?,
+                buffer(&lse)?,
+                buffer(&g)?,
+                classes,
+            )?;
+            return wrap(out, self.dims());
+        }
+        let probs = self
+            .sub(&lse.to_dtype(self.dtype())?.reshape(&[rows, 1])?)?
+            .exp()?;
+        let hits = Tensor::ones(&[rows, 1], self.dtype(), &self.device())?.scatter_add(
+            1,
+            &targets.reshape(&[rows, 1])?,
+            &[rows, classes],
+        )?;
+        probs.sub(&hits)?.mul(&g.reshape(&[rows, 1])?)
+    }
+}
+
 #[cfg(test)]
 #[cfg(feature = "gpu")]
 mod tests {
@@ -190,5 +331,52 @@ mod tests {
                 close(&got.2, &want.2, tol * 4.0);
             }
         }
+    }
+
+    #[test]
+    fn backward_kernels_match_cpu_reference() {
+        let Some(dev) = gpu() else { return };
+        for (dtype, tol) in [(DType::F32, 1e-4), (DType::BF16, 5e-2)] {
+            for (rows, n) in [(7usize, 5usize), (4, 300), (1, 1)] {
+                let total = rows * n;
+                let (cx, gx) = pair(&data(total, 11), &[rows, n], dtype, &dev);
+                let (cd, gd) = pair(&data(total, 12), &[rows, n], dtype, &dev);
+                close(
+                    &gx.gelu_backward(&gd).unwrap(),
+                    &cx.gelu_backward(&cd).unwrap(),
+                    tol,
+                );
+                for log in [false, true] {
+                    let (cy, gy) = if log {
+                        (cx.log_softmax(1).unwrap(), gx.log_softmax(1).unwrap())
+                    } else {
+                        (cx.softmax(1).unwrap(), gx.softmax(1).unwrap())
+                    };
+                    close(
+                        &gy.softmax_backward(&gd, 1, log).unwrap(),
+                        &cy.softmax_backward(&cd, 1, log).unwrap(),
+                        tol,
+                    );
+                }
+                let ids: Vec<i32> = (0..rows).map(|r| ((r * 7 + 3) % n) as i32).collect();
+                let cpu = Device::cpu();
+                let ct = Tensor::from_slice(&ids, &[rows], &cpu).unwrap();
+                let gt = ct.to(&dev).unwrap();
+                let (cl, clse) = cx.cross_entropy_rows(&ct).unwrap();
+                let (gl, glse) = gx.cross_entropy_rows(&gt).unwrap();
+                close(&gl, &cl, tol);
+                close(&glse, &clse, tol);
+                let (cg, gg) = pair(&data(rows, 13), &[rows], dtype, &dev);
+                close(
+                    &gx.cross_entropy_backward(&gt, &glse, &gg).unwrap(),
+                    &cx.cross_entropy_backward(&ct, &clse, &cg).unwrap(),
+                    tol,
+                );
+            }
+        }
+        let (_, gx) = pair(&data(6, 14), &[2, 3], DType::F32, &dev);
+        let bad = Tensor::from_slice(&[1i32, 9], &[2], &dev).unwrap();
+        let (loss, _) = gx.cross_entropy_rows(&bad).unwrap();
+        assert_eq!(loss.to_vec::<f32>().unwrap()[1], 0.0);
     }
 }

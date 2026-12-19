@@ -38,14 +38,19 @@ pub fn embedding(weight: &Var, ids: &Tensor) -> AutodiffResult<Var> {
 }
 
 /// Mean negative log-likelihood of integer `targets` under the softmax of `logits`
-/// over its last axis, computed through a stable log-softmax.
+/// over its last axis, computed in one pass over each row.
 pub fn cross_entropy(logits: &Var, targets: &Tensor) -> AutodiffResult<Var> {
     let dims = logits.dims();
     let classes = dims.last().copied().unwrap_or(1);
     let rows = targets.numel();
     let flat = logits.reshape(&[rows, classes])?;
-    let index = targets.reshape(&[rows, 1])?;
-    flat.log_softmax(1)?.gather(1, &index)?.mean_all()?.neg()
+    let ids = targets.reshape(&[rows])?;
+    let input = flat.value();
+    let (loss, lse) = input.cross_entropy_rows(&ids)?;
+    let per_row = Var::from_op(loss, &[&flat], move |g| {
+        Ok(vec![Some(input.cross_entropy_backward(&ids, &lse, g)?)])
+    });
+    per_row.mean_all()
 }
 
 /// Mean of squared differences.

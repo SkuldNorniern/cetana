@@ -88,8 +88,7 @@ impl Var {
         let value = self.value().softmax(axis)?;
         let y = value.clone();
         Ok(Var::from_op(value, &[self], move |g| {
-            let dot = g.mul(&y)?.sum(&[axis], true)?;
-            Ok(vec![Some(y.mul(&g.sub(&dot)?)?)])
+            Ok(vec![Some(y.softmax_backward(g, axis, false)?)])
         }))
     }
 
@@ -98,8 +97,7 @@ impl Var {
         let value = self.value().log_softmax(axis)?;
         let y = value.clone();
         Ok(Var::from_op(value, &[self], move |g| {
-            let total = g.sum(&[axis], true)?;
-            Ok(vec![Some(g.sub(&y.exp()?.mul(&total)?)?)])
+            Ok(vec![Some(y.softmax_backward(g, axis, true)?)])
         }))
     }
 
