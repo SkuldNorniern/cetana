@@ -1,14 +1,4 @@
-//! Tensor types, operations, and the op DAG for scheduling.
-//!
-//! This module provides:
-//! - **[`Tensor`]**: Eager multi-dimensional array with a backend (CPU/CUDA/Vulkan/MPS),
-//!   optional autodiff via `grad` and `grad_fn`, and element type generic over [`TensorElement`].
-//! - **[`TensorGraph`]**: A directed acyclic graph of tensor ops used by backends to schedule work
-//!   in parallel; build with [`TensorGraph::add_input`] and [`TensorGraph::add_node`], then use
-//!   [`TensorGraph::parallel_levels`] for execution waves.
-//!
-//! Creation, element-wise ops, reductions, shape/manipulation, and serialization are split into
-//! submodules; the main API is on `Tensor` and the DAG types are re-exported here.
+//! Eager tensors: creation, element-wise ops, reductions, shape manipulation and serialization.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -21,7 +11,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 // mod builder;
 mod creation;
-mod dag;
 mod display;
 mod manipulation;
 mod ops;
@@ -31,11 +20,6 @@ mod serialization;
 mod shape;
 
 // pub use builder::*;
-
-pub use dag::{
-    CompiledGraph, ExecutableGraph, Graph as TensorGraph, Node, NodeId, Op, TensorDesc, TensorRef,
-    compile_for_execution,
-};
 
 use numina::dtype::{DTypeElement, DTypeValue};
 pub use numina::{
@@ -91,10 +75,6 @@ pub enum TensorError {
     EmptyTensor,
     /// Requested backend is not available or failed to initialize.
     InvalidBackend { backend: DeviceType },
-    /// A cycle was detected in a [`TensorGraph`] (invalid).
-    DagCycle,
-    /// A node in a [`TensorGraph`] referenced a non-existent input or node.
-    DagInvalidRef { node_id: usize, input_index: usize },
 }
 
 impl Error for TensorError {}
@@ -129,17 +109,6 @@ impl Display for TensorError {
             }
             TensorError::EmptyTensor => {
                 write!(f, "Empty tensor")
-            }
-            TensorError::DagCycle => write!(f, "DAG cycle detected"),
-            TensorError::DagInvalidRef {
-                node_id,
-                input_index,
-            } => {
-                write!(
-                    f,
-                    "DAG invalid tensor ref at node {} input {}",
-                    node_id, input_index
-                )
             }
         }
     }
@@ -454,9 +423,7 @@ impl<T: TensorElement> Debug for GradFn<T> {
 /// Eager multi-dimensional array with backend placement and optional autodiff.
 ///
 /// Data is stored as a flat `Arc<[T]>` with a `shape`; the backend (CPU, CUDA, etc.) is chosen
-/// at creation and shared by tensors created from this one. For a DAG of ops used for parallel
-/// scheduling, use [`TensorGraph`] instead; this type is for immediate execution and gradient
-/// tracking via `grad` and `grad_fn`.
+/// at creation and shared by tensors created from this one.
 #[derive(Debug, Clone)]
 pub struct Tensor<T: TensorElement = f32> {
     data: Arc<[T]>,
@@ -611,7 +578,7 @@ impl<T: TensorElement> Tensor<T> {
             }
             #[cfg(feature = "rocm")]
             DeviceType::Zen => {
-                debug!("Attempting to create RocmBackend (ZenGPU/laminax)...");
+                debug!("Attempting to create RocmBackend (ZenGPU)...");
                 match RocmBackend::new() {
                     Ok(backend) => {
                         info!(
@@ -737,8 +704,7 @@ impl<T: TensorElement> Tensor<T> {
     }
 
     /// Computes gradients of this tensor w.r.t. leaves of the autodiff graph (the chain of
-    /// tensors linked by `grad_fn`). For a DAG of ops used for parallel scheduling, use
-    /// [`TensorGraph`] instead.
+    /// tensors linked by `grad_fn`).
     ///
     /// # Arguments
     /// * `gradient` - Optional gradient to start backpropagation with; if `None`, uses ones.

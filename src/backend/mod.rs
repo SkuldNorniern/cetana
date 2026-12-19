@@ -1,11 +1,4 @@
-//! Device backends and execution of the tensor op graph.
-//!
-//! Each backend implements [`Backend`] (add, multiply, matmul, etc.). Use
-//! [`execute_graph`] to run a validated graph ([`crate::tensor::CompiledGraph`]) on any backend:
-//! it schedules nodes by the graph's parallel levels and dispatches to the backend's primitives.
-//!
-//! **Replacement plan:** This backend will be replaced by Laminax. See `src/backend/plan.md`
-//! and `laminax/plan.md` for the roadmap.
+//! Device backends.
 
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 
@@ -27,11 +20,9 @@ mod vulkan;
 mod buffer;
 mod device;
 mod feature;
-mod graph;
 
 pub use device::{Device, DeviceManager, DeviceType};
 pub use feature::DeviceFeatures;
-pub use graph::{execute_graph, execute_graph_parallel};
 
 #[cfg(feature = "cpu")]
 pub use cpu::CpuBackend;
