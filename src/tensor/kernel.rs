@@ -13,14 +13,14 @@ pub(super) fn unsupported(op: &'static str, dtype: DType) -> TensorError {
     TensorError::UnsupportedOnDevice { op, dtype }
 }
 
-fn buffer(t: &Tensor) -> TensorResult<&DeviceBuffer> {
+pub(super) fn buffer(t: &Tensor) -> TensorResult<&DeviceBuffer> {
     match &*t.storage {
         Storage::Device { buf, .. } => Ok(buf),
         Storage::Host(_) => Err(TensorError::NotDeviceResident),
     }
 }
 
-fn wrap(buf: DeviceBuffer, dims: &[usize]) -> TensorResult<Tensor> {
+pub(super) fn wrap(buf: DeviceBuffer, dims: &[usize]) -> TensorResult<Tensor> {
     let layout = numina::Layout::contiguous(numina::Shape::try_from(dims)?)?;
     let dtype = buf.dtype();
     Ok(Tensor::from_storage(Storage::Device { buf, layout, dtype }))
@@ -30,7 +30,7 @@ fn is_dense(t: &Tensor, buf: &DeviceBuffer) -> bool {
     t.layout.is_contiguous() && t.layout.offset() == 0 && t.numel() == buf.len()
 }
 
-fn dense(t: &Tensor) -> TensorResult<Tensor> {
+pub(super) fn dense(t: &Tensor) -> TensorResult<Tensor> {
     if is_dense(t, buffer(t)?) {
         Ok(t.clone())
     } else {

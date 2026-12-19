@@ -3,7 +3,7 @@ use numina::DType;
 use super::Optimizer;
 use super::error::{OptimResult, require};
 use crate::autodiff::Var;
-use crate::tensor::Tensor;
+use crate::tensor::{SgdUpdate, Tensor};
 
 /// Hyperparameters for [`Sgd`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -79,12 +79,41 @@ impl Sgd {
     }
 }
 
+impl Sgd {
+    fn update_in_place(&mut self, index: usize, w: &Tensor, grad: &Tensor) -> OptimResult<()> {
+        let config = self.config;
+        let first = self.buffers[index].is_none();
+        let buffer = match self.buffers[index].take() {
+            Some(buffer) => buffer,
+            None => Tensor::zeros(w.dims(), DType::F32, &w.device())?,
+        };
+        let update = SgdUpdate {
+            lr: config.lr,
+            momentum: config.momentum,
+            nesterov: config.nesterov,
+            weight_decay: config.weight_decay,
+            first,
+        };
+        let result = w.sgd_update_(grad, &buffer, &update);
+        self.buffers[index] = Some(buffer);
+        Ok(result?)
+    }
+}
+
 impl Optimizer for Sgd {
     fn step(&mut self) -> OptimResult<()> {
         for index in 0..self.params.len() {
             let param = self.params[index].clone();
             let Some(grad) = param.grad() else { continue };
             let w = param.value();
+            if self.config.momentum != 0.0
+                && w.updates_in_place()
+                && grad.device() == w.device()
+                && grad.dims() == w.dims()
+            {
+                self.update_in_place(index, &w, &grad)?;
+                continue;
+            }
             let next = self.update(index, &w.to_dtype(DType::F32)?, &grad.to_dtype(DType::F32)?)?;
             param.set_value(next.to_dtype(w.dtype())?)?;
         }
@@ -108,6 +137,7 @@ impl Optimizer for Sgd {
 mod tests {
     use super::*;
     use crate::device::Device;
+    use crate::nn::gpu_device;
 
     fn param(values: &[f32], grad: &[f32], dtype: DType) -> Var {
         let cpu = Device::cpu();
@@ -196,5 +226,53 @@ mod tests {
         assert_eq!(read(&idle), vec![1.0]);
         sgd.zero_grad();
         assert!(w.grad().is_none());
+    }
+
+    #[test]
+    fn fused_update_matches_cpu_reference() {
+        let Some(gpu) = gpu_device() else {
+            return;
+        };
+        let values: Vec<f32> = (0..37).map(|i| (i as f32 * 0.37).sin()).collect();
+        for dtype in [DType::F32, DType::BF16] {
+            for nesterov in [false, true] {
+                let config = SgdConfig {
+                    lr: 0.05,
+                    momentum: 0.9,
+                    nesterov,
+                    weight_decay: 0.1,
+                };
+                let make = |device: &Device| {
+                    let w = Tensor::from_slice(&values, &[37], &Device::cpu())
+                        .unwrap()
+                        .to_dtype(dtype)
+                        .unwrap()
+                        .to(device)
+                        .unwrap();
+                    let var = Var::parameter(w);
+                    (var.clone(), Sgd::new(vec![var], config).unwrap())
+                };
+                let (on_cpu, mut cpu_sgd) = make(&Device::cpu());
+                let (on_gpu, mut gpu_sgd) = make(&gpu);
+                for step in 0..6 {
+                    let g: Vec<f32> = (0..37)
+                        .map(|i| ((i + step) as f32 * 0.91).cos() * 0.5)
+                        .collect();
+                    for (var, device) in [(&on_cpu, Device::cpu()), (&on_gpu, gpu.clone())] {
+                        let grad = Tensor::from_slice(&g, &[37], &Device::cpu())
+                            .unwrap()
+                            .to_dtype(dtype)
+                            .unwrap()
+                            .to(&device)
+                            .unwrap();
+                        var.set_grad(Some(grad));
+                    }
+                    cpu_sgd.step().unwrap();
+                    gpu_sgd.step().unwrap();
+                }
+                let tol = if dtype == DType::F32 { 1e-5 } else { 2e-2 };
+                close(&read(&on_gpu), &read(&on_cpu), tol);
+            }
+        }
     }
 }

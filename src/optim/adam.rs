@@ -3,7 +3,7 @@ use numina::DType;
 use super::Optimizer;
 use super::error::{OptimResult, require};
 use crate::autodiff::Var;
-use crate::tensor::Tensor;
+use crate::tensor::{AdamUpdate, Tensor};
 
 /// Hyperparameters for [`Adam`] and [`AdamW`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,11 +96,40 @@ impl AdamCore {
         Ok(w.sub(&step)?)
     }
 
+    fn update_in_place(&mut self, index: usize, w: &Tensor, grad: &Tensor) -> OptimResult<()> {
+        let c = self.config;
+        let (m, v, steps) = match self.state[index].take() {
+            Some(s) => (s.m, s.v, s.steps),
+            None => {
+                let zeros = Tensor::zeros(w.dims(), DType::F32, &w.device())?;
+                let v = Tensor::zeros(w.dims(), DType::F32, &w.device())?;
+                (zeros, v, 0)
+            }
+        };
+        let steps = steps + 1;
+        let update = AdamUpdate {
+            lr: c.lr,
+            beta1: c.beta1,
+            beta2: c.beta2,
+            eps: c.eps,
+            weight_decay: c.weight_decay,
+            decoupled: self.decoupled,
+            step: steps,
+        };
+        let result = w.adam_update_(grad, &m, &v, &update);
+        self.state[index] = Some(Moments { m, v, steps });
+        Ok(result?)
+    }
+
     fn step(&mut self) -> OptimResult<()> {
         for index in 0..self.params.len() {
             let param = self.params[index].clone();
             let Some(grad) = param.grad() else { continue };
             let w = param.value();
+            if w.updates_in_place() && grad.device() == w.device() && grad.dims() == w.dims() {
+                self.update_in_place(index, &w, &grad)?;
+                continue;
+            }
             let next = self.update(index, &w.to_dtype(DType::F32)?, &grad.to_dtype(DType::F32)?)?;
             param.set_value(next.to_dtype(w.dtype())?)?;
         }
@@ -170,6 +199,7 @@ impl Optimizer for AdamW {
 mod tests {
     use super::*;
     use crate::device::Device;
+    use crate::nn::gpu_device;
 
     fn param(values: &[f32]) -> Var {
         let w = Tensor::from_slice(values, &[values.len()], &Device::cpu()).unwrap();
@@ -262,5 +292,59 @@ mod tests {
             ..AdamConfig::default()
         };
         assert!(Adam::new(Vec::new(), config).is_err());
+    }
+
+    #[test]
+    fn fused_update_matches_cpu_reference() {
+        let Some(gpu) = gpu_device() else {
+            return;
+        };
+        let values: Vec<f32> = (0..37).map(|i| (i as f32 * 0.37).sin()).collect();
+        for (dtype, tol) in [(DType::F32, 1e-5), (DType::BF16, 2e-2)] {
+            for decoupled in [false, true] {
+                let config = AdamConfig {
+                    lr: 0.05,
+                    weight_decay: 0.1,
+                    ..AdamConfig::default()
+                };
+                let make = |device: &Device| {
+                    let w = Tensor::from_slice(&values, &[37], &Device::cpu())
+                        .unwrap()
+                        .to_dtype(dtype)
+                        .unwrap()
+                        .to(device)
+                        .unwrap();
+                    let var = Var::parameter(w);
+                    let core = AdamCore::new(vec![var.clone()], config, decoupled).unwrap();
+                    (var, core)
+                };
+                let (on_cpu, mut cpu_core) = make(&Device::cpu());
+                let (on_gpu, mut gpu_core) = make(&gpu);
+                for step in 0..6 {
+                    let g: Vec<f32> = (0..37)
+                        .map(|i| ((i + step) as f32 * 0.91).cos() * 0.5)
+                        .collect();
+                    for (var, device) in [(&on_cpu, Device::cpu()), (&on_gpu, gpu.clone())] {
+                        let grad = Tensor::from_slice(&g, &[37], &Device::cpu())
+                            .unwrap()
+                            .to_dtype(dtype)
+                            .unwrap()
+                            .to(&device)
+                            .unwrap();
+                        var.set_grad(Some(grad));
+                    }
+                    cpu_core.step().unwrap();
+                    gpu_core.step().unwrap();
+                }
+                let widen =
+                    |var: &Var| read(&Var::parameter(var.value().to_dtype(DType::F32).unwrap()));
+                let want = widen(&on_cpu);
+                let got = widen(&on_gpu);
+                assert!(
+                    got.iter().zip(&want).all(|(a, b)| (a - b).abs() <= tol),
+                    "{dtype:?} decoupled={decoupled}: {got:?} vs {want:?}"
+                );
+            }
+        }
     }
 }

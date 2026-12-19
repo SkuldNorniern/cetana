@@ -7,7 +7,9 @@ mod kernel;
 mod linalg;
 mod ops;
 mod reduce;
+mod update;
 mod view;
 
 pub use dense::Tensor;
 pub use error::{TensorError, TensorResult};
+pub use update::{AdamUpdate, SgdUpdate};
