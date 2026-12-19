@@ -7,15 +7,26 @@ fn swap_last(t: &Tensor) -> TensorResult<Tensor> {
     t.transpose(t.rank() - 2, t.rank() - 1)
 }
 
+fn is_transposed_matrix(b: &Tensor) -> bool {
+    b.rank() == 2 && !b.is_contiguous() && b.transpose(0, 1).is_ok_and(|t| t.is_contiguous())
+}
+
 fn weight_grad(a: &Tensor, b: &Tensor, g: &Tensor) -> TensorResult<Tensor> {
-    if b.rank() == 2 && a.rank() > 2 {
+    let folded = b.rank() == 2 && a.rank() > 2;
+    let (rows, grows) = if folded {
         let k = a.dims()[a.rank() - 1];
         let n = g.dims()[g.rank() - 1];
-        let rows = a.reshape(&[a.numel() / k, k])?;
-        let grows = g.reshape(&[g.numel() / n, n])?;
-        return swap_last(&rows)?.matmul(&grows);
+        (
+            a.reshape(&[a.numel() / k, k])?,
+            g.reshape(&[g.numel() / n, n])?,
+        )
+    } else {
+        (a.clone(), g.clone())
+    };
+    if is_transposed_matrix(b) && rows.rank() == 2 {
+        return swap_last(&grows)?.matmul(&rows)?.transpose(0, 1);
     }
-    swap_last(a)?.matmul(g)
+    swap_last(&rows)?.matmul(&grows)
 }
 
 /// Gradients of `a.matmul(b)` with respect to both operands.
@@ -76,6 +87,11 @@ mod tests {
         ];
         check_numeric(&|v| v[0].matmul(&v[1]), &broadcast, 1e-6);
         check_numeric(&|v| v[0].transpose(0, 1)?.matmul(&v[0]), &plain[..1], 1e-6);
+        let linear = [
+            input(&[2, 3, 4], 53, -1.0, 1.0),
+            input(&[5, 4], 54, -1.0, 1.0),
+        ];
+        check_numeric(&|v| v[0].matmul(&v[1].transpose(0, 1)?), &linear, 1e-6);
     }
 
     #[test]
@@ -91,6 +107,22 @@ mod tests {
         ];
         check_device(&|v| v[0].matmul(&v[1]), &shared, DType::F32, 1e-3);
         check_device(&|v| v[0].matmul(&v[1]), &shared, DType::BF16, 5e-2);
+        let linear = [
+            input(&[2, 5, 7], 55, -1.0, 1.0),
+            input(&[3, 7], 56, -1.0, 1.0),
+        ];
+        check_device(
+            &|v| v[0].matmul(&v[1].transpose(0, 1)?),
+            &linear,
+            DType::F32,
+            1e-3,
+        );
+        check_device(
+            &|v| v[0].matmul(&v[1].transpose(0, 1)?),
+            &linear,
+            DType::BF16,
+            5e-2,
+        );
         check_device(
             &|v| v[0].transpose(1, 2)?.matmul(&v[0]),
             &shared[..1],
