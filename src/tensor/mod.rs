@@ -1,4 +1,5 @@
 mod bytes;
+mod class_target;
 mod concat;
 mod conv;
 mod creation;

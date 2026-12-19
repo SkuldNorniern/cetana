@@ -447,7 +447,7 @@ mod tests {
         let (_, gx) = pair(&data(6, 14), &[2, 3], DType::F32, &dev);
         let bad = Tensor::from_slice(&[1i32, 9], &[2], &dev).unwrap();
         let (loss, _) = gx.cross_entropy_rows(&bad).unwrap();
-        assert_eq!(loss.to_vec::<f32>().unwrap()[1], 0.0);
+        assert!(loss.to_vec::<f32>().unwrap()[1].is_nan());
     }
 
     #[test]

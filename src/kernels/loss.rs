@@ -1,11 +1,12 @@
 use numina::DType;
 use zengpu::Scalar;
 
-use super::launch::count;
+use super::launch::{count, groups_for};
 use super::walk::float_buffer;
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, expect_dtype, expect_len};
 
 const NEG_INF: &str = "bitcast_f32(4286578688u32)";
+const NAN: &str = "bitcast_f32(2143289344u32)";
 
 fn forward_source(ty: &str) -> String {
     format!(
@@ -36,7 +37,7 @@ if lane == 0u32 {{
 let tgt = t[r]
 let ok = tgt >= 0 && tgt < i32(p.n)
 let at = select(ok, tgt, tgt - tgt)
-loss[r] = select(ok, lse - x[row + u32(at)], 0.0)
+loss[r] = select(ok, lse - x[row + u32(at)], {NAN})
 lse_out[r] = lse
 }}
 }}
@@ -54,7 +55,7 @@ let lane = local_id().x
 let row = r * p.n
 let tgt = t[r]
 let ok = tgt >= 0 && tgt < i32(p.n)
-let scale = select(ok, g[r], 0.0)
+let scale = select(ok, g[r], {NAN})
 let l = lse[r]
 let chunks = (p.n + 255u32) / 256u32
 for c in 0..chunks {{
@@ -69,10 +70,68 @@ out[row + j] = (exp(x[row + j] - l) - hit) * scale
     )
 }
 
+fn weights_source() -> String {
+    format!(
+        "push P {{ rows: u32, n: u32, ign: f32, use_ign: f32, use_w: f32 }}
+@workgroup_size(256)
+kernel target_weights(t: device buffer<i32>, w: device buffer<f32>, safe: device mut buffer<i32>, out: device mut buffer<f32>, p: P, id: global_id) {{
+let i = id.x
+if i < p.rows {{
+let tgt = t[i]
+let ig = p.use_ign > 0.5 && f32(tgt) == p.ign
+let ok = tgt >= 0 && tgt < i32(p.n)
+let at = select(ok, tgt, tgt - tgt)
+safe[i] = select(ig, tgt - tgt, at)
+let slot = select(p.use_w > 0.5, u32(at), 0u32)
+let wt = select(p.use_w > 0.5, w[slot], 1.0)
+out[i] = select(ig, 0.0, select(ok, wt, {NAN}))
+}}
+}}
+"
+    )
+}
+
 impl Gpu {
+    /// Per-target `(ids, weights)` for a loss over `n` classes: an ignored target reads
+    /// class 0 with weight 0, a target outside `0..n` gets a NaN weight, and the rest
+    /// carry their entry of `weight` (`f32`, `n` long) when `use_weight`, else 1.
+    pub(crate) fn target_weights_dev(
+        &self,
+        targets: &DeviceBuffer,
+        weight: &DeviceBuffer,
+        n: usize,
+        ignore: Option<i32>,
+        use_weight: bool,
+    ) -> Result<(DeviceBuffer, DeviceBuffer)> {
+        let op = "target_weights";
+        expect_dtype(op, targets.dtype(), DType::I32)?;
+        expect_dtype(op, weight.dtype(), DType::F32)?;
+        let rows = targets.len();
+        let safe = self.alloc_dev_dtype(rows, DType::I32)?;
+        let out = self.alloc_dev_dtype(rows, DType::F32)?;
+        if rows == 0 {
+            return Ok((safe, out));
+        }
+        let flag = |on: bool| Scalar::F32(if on { 1.0 } else { 0.0 });
+        self.launch_groups(
+            "target_weights",
+            &weights_source(),
+            &[targets, weight, &safe, &out],
+            &[
+                count(op, rows)?,
+                count(op, n)?,
+                Scalar::F32(ignore.unwrap_or(0) as f32),
+                flag(ignore.is_some()),
+                flag(use_weight),
+            ],
+            groups_for(op, rows)?,
+        )?;
+        Ok((safe, out))
+    }
+
     /// Negative log-likelihood of integer `targets` under the softmax of each of `rows`
     /// rows of `n` logits, with each row's log-sum-exp in `f32`. Targets outside `0..n`
-    /// give zero loss.
+    /// give a NaN loss and gradient.
     pub(crate) fn cross_entropy_dev(
         &self,
         x: &DeviceBuffer,

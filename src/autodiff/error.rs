@@ -24,6 +24,11 @@ pub enum AutodiffError {
     InvalidBeta {
         beta: f64,
     },
+    TargetOutOfRange {
+        at: usize,
+        target: i32,
+        classes: usize,
+    },
 }
 
 impl Display for AutodiffError {
@@ -41,6 +46,11 @@ impl Display for AutodiffError {
             AutodiffError::InvalidProbability { p } => {
                 write!(f, "probability {p} is outside [0, 1)")
             }
+            AutodiffError::TargetOutOfRange {
+                at,
+                target,
+                classes,
+            } => write!(f, "target {target} at {at} is outside {classes} classes"),
             AutodiffError::InvalidBeta { beta } => {
                 write!(f, "smooth l1 beta {beta} is negative or not a number")
             }
