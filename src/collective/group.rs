@@ -1,3 +1,4 @@
+use std::io::Error as IoError;
 use std::mem::take;
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
@@ -15,7 +16,7 @@ use super::reduce::{
 use super::ring::{self, RingLink};
 use super::tcp::{self, Staging, TcpLink};
 use super::work::Work;
-use crate::tensor::{PendingRead, Tensor, TensorResult};
+use crate::tensor::{PendingRead, PendingTensor, Tensor, TensorResult};
 
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -26,6 +27,7 @@ enum Link {
 }
 
 type Job = Box<dyn FnOnce(&mut Link) + Send>;
+type Completion = Box<dyn FnOnce() + Send>;
 
 /// One rank's handle on a group of cooperating ranks.
 ///
@@ -38,11 +40,25 @@ pub struct ProcessGroup {
     rank: usize,
     world_size: usize,
     jobs: Sender<Job>,
+    completions: Sender<Completion>,
 }
 
 impl ProcessGroup {
     fn start(rank: usize, world_size: usize, mut link: Link) -> Result<Self> {
         let (jobs, queue) = channel::<Job>();
+        let (completions, finishing) = channel::<Completion>();
+        let configure = |error: IoError| CollectiveError::Io {
+            kind: error.kind(),
+            context: IoContext::Configure,
+        };
+        thread::Builder::new()
+            .name(format!("cetana-completion-{rank}"))
+            .spawn(move || {
+                for done in finishing {
+                    done();
+                }
+            })
+            .map_err(configure)?;
         thread::Builder::new()
             .name(format!("cetana-collective-{rank}"))
             .spawn(move || {
@@ -50,14 +66,12 @@ impl ProcessGroup {
                     job(&mut link);
                 }
             })
-            .map_err(|error| CollectiveError::Io {
-                kind: error.kind(),
-                context: IoContext::Configure,
-            })?;
+            .map_err(configure)?;
         Ok(Self {
             rank,
             world_size,
             jobs,
+            completions,
         })
     }
 
@@ -121,12 +135,24 @@ impl ProcessGroup {
 
     /// Reduce `t` across ranks; every rank receives the result. A tensor on a GPU starts
     /// copying to the host now, overlapping launches recorded after this call, and the result
-    /// is copied back from the group's worker.
+    /// is copied back by a second thread, so the next collective does not wait for the copy.
     pub fn all_reduce_async(&self, t: &Tensor, op: ReduceOp) -> Work<Tensor> {
         let t = t.clone();
         let read =
             (self.world_size > 1 && check_reduce(op, t.dtype()).is_ok()).then(|| t.begin_read());
-        self.submit(move |link| link.all_reduce(&t, read, op))
+        let (tx, rx) = channel();
+        let completions = self.completions.clone();
+        let job: Job = Box::new(move |link| {
+            let pending = link.all_reduce(&t, read, op);
+            let done: Completion = Box::new(move || {
+                let _ = tx.send(pending.and_then(|pending| Ok(pending.wait()?)));
+            });
+            let _ = completions.send(done);
+        });
+        if let Err(rejected) = self.jobs.send(job) {
+            drop(rejected);
+        }
+        Work::new(rx)
     }
 
     /// Blocking [`all_reduce_async`](Self::all_reduce_async).
@@ -217,7 +243,7 @@ fn stage(t: &Tensor, staging: &mut Staging) -> Result<(DType, bool)> {
     }
 }
 
-/// All-reduce `t`, whose bytes are arriving as `read`, over `link` and copy the result back.
+/// All-reduce `t`, whose bytes are arriving as `read`, over `link` and start copying the result back.
 /// bf16 is summed in f32 on the wire and rounded once at the end.
 fn reduce_staged(
     link: &mut impl RingLink,
@@ -225,7 +251,7 @@ fn reduce_staged(
     t: &Tensor,
     read: PendingRead,
     op: ReduceOp,
-) -> Result<Tensor> {
+) -> Result<PendingTensor> {
     let mut bytes = read.wait()?;
     let widened = t.dtype() == DType::BF16;
     let wire = wire_dtype(t.dtype());
@@ -251,7 +277,12 @@ fn reduce_staged(
     if widened {
         narrow_bf16(wire_buf, &mut bytes);
     }
-    Ok(Tensor::begin_from_staged(t.dtype(), t.dims(), bytes, &t.device())?.wait()?)
+    Ok(Tensor::begin_from_staged(
+        t.dtype(),
+        t.dims(),
+        bytes,
+        &t.device(),
+    )?)
 }
 
 fn buffer(staging: &mut Staging, widened: bool) -> &mut Vec<u8> {
@@ -268,17 +299,17 @@ impl Link {
         t: &Tensor,
         read: Option<TensorResult<PendingRead>>,
         op: ReduceOp,
-    ) -> Result<Tensor> {
+    ) -> Result<PendingTensor> {
         check_reduce(op, t.dtype())?;
         if matches!(self, Link::Solo) {
-            return Ok(t.clone());
+            return Ok(PendingTensor::Ready(t.clone()));
         }
         let read = match read {
             Some(read) => read,
             None => t.begin_read(),
         };
         match self {
-            Link::Solo => Ok(t.clone()),
+            Link::Solo => Ok(PendingTensor::Ready(t.clone())),
             Link::Local(link) => {
                 let mut wire = take(&mut link.wire);
                 let result = reduce_staged(link, &mut wire, t, read?, op);
