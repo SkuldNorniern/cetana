@@ -274,7 +274,7 @@ impl Gpu {
     pub fn zeros_dev(&self, len: usize) -> Result<DeviceBuffer> {
         let out = self.alloc_dev(len)?;
         if let Err(error) = self.zero_dev(&out) {
-            self.free_dev(out);
+            drop(out);
             return Err(error);
         }
         Ok(out)

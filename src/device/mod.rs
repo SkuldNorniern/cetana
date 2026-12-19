@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
+use numina::DeviceApi;
 use zengpu::{BackendPreference, Instance};
 
 mod adapter;
@@ -25,6 +26,9 @@ pub struct Gpu {
     #[allow(dead_code)]
     instance: Instance,
     pub(crate) backend: BackendPreference,
+    api: DeviceApi,
+    ordinal: usize,
+    me: Weak<Gpu>,
     device_name: String,
     /// Kernel cache keyed by a caller-supplied kernel name. The backend entry-point
     /// name cannot be the key: ZSL emits every HIP kernel as `zsl_kernel`, so keying
@@ -46,6 +50,18 @@ impl Gpu {
         self.backend
     }
 
+    pub fn api(&self) -> DeviceApi {
+        self.api
+    }
+
+    pub fn ordinal(&self) -> usize {
+        self.ordinal
+    }
+
+    pub(crate) fn handle(&self) -> Result<Arc<Gpu>> {
+        self.me.upgrade().ok_or(DeviceError::Released)
+    }
+
     pub fn device_ref(&self) -> &dyn zengpu::GpuDevice {
         self.device.as_dyn()
     }
@@ -65,5 +81,31 @@ impl Drop for Gpu {
             self.device.destroy_pipeline(cached.pipeline);
             self.device.destroy_shader(cached.shader);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn gpu_is_send_and_sync() {
+        assert_send_sync::<Gpu>();
+        assert_send_sync::<DeviceBuffer>();
+    }
+
+    #[test]
+    fn dropped_buffer_returns_to_pool() {
+        let Ok(gpu) = Gpu::new() else {
+            println!("skipping dropped_buffer_returns_to_pool: no adapter");
+            return;
+        };
+        let first = gpu.alloc_dev(64).unwrap();
+        let handle = first.buf;
+        drop(first);
+        let second = gpu.alloc_dev(64).unwrap();
+        assert_eq!(second.buf, handle);
     }
 }

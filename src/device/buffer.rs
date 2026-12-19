@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -23,12 +24,14 @@ pub(crate) fn elem_bytes(dtype: DType) -> Result<usize> {
     }
 }
 
-/// An owned device-resident buffer. Free it with [`Gpu::free_dev`] (returns it to the
-/// pool) — it does NOT free on Drop (no device handle here).
+/// An owned device-resident buffer. Dropping it returns the allocation to the pool of
+/// the [`Gpu`] it was allocated on.
 pub struct DeviceBuffer {
     pub(crate) buf: zengpu::BufferHandle,
     pub(crate) len: usize,
     pub(crate) dtype: DType,
+    pub(crate) byte_size: usize,
+    pub(crate) gpu: Arc<Gpu>,
 }
 
 impl DeviceBuffer {
@@ -38,6 +41,16 @@ impl DeviceBuffer {
 
     pub fn dtype(&self) -> DType {
         self.dtype
+    }
+
+    pub fn gpu(&self) -> &Arc<Gpu> {
+        &self.gpu
+    }
+}
+
+impl Drop for DeviceBuffer {
+    fn drop(&mut self) {
+        self.gpu.recycle(self.buf, self.byte_size);
     }
 }
 
@@ -69,6 +82,8 @@ impl Gpu {
             buf,
             len: data.len(),
             dtype: DType::F32,
+            byte_size: data.len() * 4,
+            gpu: self.handle()?,
         })
     }
 
@@ -83,10 +98,7 @@ impl Gpu {
         if let Some(start) = start {
             UPLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        if let Err(error) = result {
-            self.free_dev(tensor);
-            return Err(error.into());
-        }
+        result?;
         Ok(tensor)
     }
 
@@ -100,8 +112,15 @@ impl Gpu {
             .ok_or(DeviceError::SizeOverflow {
                 op: "alloc_dev_dtype",
             })?;
+        let gpu = self.handle()?;
         let buf = self.alloc(byte_size)?;
-        Ok(DeviceBuffer { buf, len, dtype })
+        Ok(DeviceBuffer {
+            buf,
+            len,
+            dtype,
+            byte_size,
+            gpu,
+        })
     }
 
     pub fn download_dev(&self, t: &DeviceBuffer) -> Result<Vec<f32>> {
@@ -125,10 +144,5 @@ impl Gpu {
             .chunks_exact(2)
             .map(|bytes| f32::from_bits((u16::from_le_bytes([bytes[0], bytes[1]]) as u32) << 16))
             .collect())
-    }
-
-    pub fn free_dev(&self, t: DeviceBuffer) {
-        let byte_size = t.len * elem_bytes(t.dtype).expect("DeviceBuffer has supported dtype");
-        self.recycle(t.buf, byte_size);
     }
 }

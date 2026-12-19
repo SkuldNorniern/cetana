@@ -221,8 +221,8 @@ mod tests {
             .fold(0.0_f32, f32::max);
         println!("softmax ZSL workgroup max err: {max_err}");
 
-        engine.free_dev(x_dev);
-        engine.free_dev(y_dev);
+        drop(x_dev);
+        drop(y_dev);
         assert!(max_err < 1e-4, "max error {max_err} exceeded tolerance");
         Ok(())
     }
@@ -292,9 +292,9 @@ mod tests {
             .fold(0.0_f32, f32::max);
         println!("softmax backward ZSL workgroup max err: {max_err}");
 
-        engine.free_dev(y_dev);
-        engine.free_dev(g_dev);
-        engine.free_dev(dx_dev);
+        drop(y_dev);
+        drop(g_dev);
+        drop(dx_dev);
         assert!(max_err < 1e-4, "max error {max_err} exceeded tolerance");
         Ok(())
     }

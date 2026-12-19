@@ -1,3 +1,4 @@
+use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -16,7 +17,7 @@ impl Gpu {
         if let Some(buf) = self
             .pool
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .get_mut(&byte_size)
             .and_then(Vec::pop)
         {
@@ -35,7 +36,7 @@ impl Gpu {
     }
 
     pub(crate) fn recycle(&self, buf: zengpu::BufferHandle, byte_size: usize) {
-        let mut pool = self.pool.lock().unwrap();
+        let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
         let already_pooled = pool
             .values()
             .any(|bucket| bucket.iter().any(|&pooled| pooled == buf));

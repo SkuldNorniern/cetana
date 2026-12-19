@@ -39,6 +39,10 @@ pub enum DeviceError {
     SizeOverflow {
         op: &'static str,
     },
+    UnsupportedBackend {
+        backend: BackendPreference,
+    },
+    Released,
 }
 
 impl Display for DeviceError {
@@ -66,6 +70,10 @@ impl Display for DeviceError {
             }
             DeviceError::InvalidShape { op } => write!(f, "{op} received an invalid shape"),
             DeviceError::SizeOverflow { op } => write!(f, "{op} size overflow"),
+            DeviceError::UnsupportedBackend { backend } => {
+                write!(f, "backend {backend:?} has no device api mapping")
+            }
+            DeviceError::Released => write!(f, "gpu handle is being released"),
         }
     }
 }

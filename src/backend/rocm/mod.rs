@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use numina::DType;
 
@@ -15,7 +15,7 @@ pub fn zen_prof_report() -> String {
 }
 
 pub struct RocmBackend {
-    engine: Gpu,
+    engine: Arc<Gpu>,
     residents: Mutex<HashMap<u64, DeviceBuffer>>,
     download_capture: Mutex<Option<Vec<u64>>>,
     next_id: AtomicU64,
@@ -209,7 +209,7 @@ impl Backend for RocmBackend {
         let tensor = self.residents.lock().unwrap().remove(&id);
         debug_assert!(tensor.is_some(), "resident id freed twice or invalid: {id}");
         let tensor = tensor.expect("resident id freed twice or invalid");
-        self.engine.free_dev(tensor);
+        drop(tensor);
     }
 
     fn dev_len(&self, id: u64) -> usize {
@@ -357,7 +357,7 @@ impl Backend for RocmBackend {
             .insert(local_id, scaled)
             .expect("invalid resident allreduce local id");
         drop(residents);
-        self.engine.free_dev(old);
+        drop(old);
     }
 
     fn dev_transpose2d(&self, x: u64, rows: usize, cols: usize) -> u64 {

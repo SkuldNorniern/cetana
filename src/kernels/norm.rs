@@ -355,12 +355,12 @@ mod tests {
             "layernorm ZSL workgroup max errs: out={out_max_err}, xhat={xhat_max_err}, invstd={invstd_max_err}"
         );
 
-        engine.free_dev(x_dev);
-        engine.free_dev(gamma_dev);
-        engine.free_dev(beta_dev);
-        engine.free_dev(out_dev);
-        engine.free_dev(xhat_dev);
-        engine.free_dev(invstd_dev);
+        drop(x_dev);
+        drop(gamma_dev);
+        drop(beta_dev);
+        drop(out_dev);
+        drop(xhat_dev);
+        drop(invstd_dev);
         assert!(
             out_max_err < 1e-4,
             "out max error {out_max_err} exceeded tolerance"
@@ -480,13 +480,13 @@ mod tests {
             "layernorm backward ZSL workgroup max errs: dx={dx_max_err}, dgamma={dgamma_max_err}, dbeta={dbeta_max_err}"
         );
 
-        engine.free_dev(g_dev);
-        engine.free_dev(xhat_dev);
-        engine.free_dev(invstd_dev);
-        engine.free_dev(gamma_dev);
-        engine.free_dev(dx_dev);
-        engine.free_dev(dgamma_dev);
-        engine.free_dev(dbeta_dev);
+        drop(g_dev);
+        drop(xhat_dev);
+        drop(invstd_dev);
+        drop(gamma_dev);
+        drop(dx_dev);
+        drop(dgamma_dev);
+        drop(dbeta_dev);
         assert!(
             dx_max_err < 1e-4,
             "dx max error {dx_max_err} exceeded tolerance"

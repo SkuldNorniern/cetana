@@ -762,9 +762,9 @@ mod tests {
             .fold(0.0_f32, f32::max);
         println!("dev_resident max err: {max_err}");
 
-        engine.free_dev(da);
-        engine.free_dev(db);
-        engine.free_dev(dc);
+        drop(da);
+        drop(db);
+        drop(dc);
 
         assert!(max_err < 1e-3, "max error {max_err} exceeded tolerance");
         Ok(())
@@ -800,7 +800,7 @@ mod tests {
             .map(|(actual, expected)| (actual - expected).abs() / expected.abs())
             .fold(0.0_f32, f32::max);
         println!("bf16 round-trip max abs err: {roundtrip_err}, max rel err: {roundtrip_rel_err}");
-        engine.free_dev(roundtrip_dev);
+        drop(roundtrip_dev);
         assert!(
             roundtrip_rel_err < 8e-3,
             "bf16 round-trip error {roundtrip_rel_err}"
@@ -817,9 +817,9 @@ mod tests {
             .map(|(actual, expected)| (actual - expected).abs() / expected.abs())
             .fold(0.0_f32, f32::max);
         println!("bf16 device cast round-trip max rel err: {cast_rel_err}");
-        engine.free_dev(cast_src);
-        engine.free_dev(cast_bf16);
-        engine.free_dev(cast_f32);
+        drop(cast_src);
+        drop(cast_bf16);
+        drop(cast_f32);
         assert!(cast_rel_err < 8e-3, "bf16 device cast error {cast_rel_err}");
 
         const M: usize = 37;
@@ -852,9 +852,9 @@ mod tests {
             .fold(0.0_f32, f32::max);
         println!("bf16 GEMM max rel err: {max_rel_err}");
 
-        engine.free_dev(da);
-        engine.free_dev(db);
-        engine.free_dev(dc);
+        drop(da);
+        drop(db);
+        drop(dc);
         assert!(max_rel_err < 2e-2, "bf16 GEMM relative error {max_rel_err}");
         Ok(())
     }

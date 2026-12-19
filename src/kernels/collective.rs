@@ -37,7 +37,7 @@ impl Gpu {
             };
             self.dispatch_profiled(pipeline, bindings, [(local.len as u32 + 255) / 256, 1, 1])
         })();
-        self.free_dev(temp);
+        drop(temp);
         result
     }
 }
@@ -81,9 +81,9 @@ mod tests {
         let actual = engine0.download_dev(&mean)?;
         let expected: Vec<f32> = a.iter().zip(b).map(|(x, y)| (x + y) * 0.5).collect();
 
-        engine0.free_dev(da);
-        engine0.free_dev(mean);
-        engine1.free_dev(db);
+        drop(da);
+        drop(mean);
+        drop(db);
         assert_eq!(actual, expected);
         Ok(())
     }
