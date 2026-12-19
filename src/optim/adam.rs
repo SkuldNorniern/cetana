@@ -130,6 +130,9 @@ impl AdamCore {
             let next = self.update(index, &w.to_dtype(DType::F32)?, &grad.to_dtype(DType::F32)?)?;
             param.set_value(next.to_dtype(w.dtype())?)?;
         }
+        if fused.is_empty() {
+            return Ok(());
+        }
         let update = AdamUpdate {
             lr: c.lr,
             beta1: c.beta1,
