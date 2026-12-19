@@ -1,9 +1,13 @@
 mod adam;
+mod clip;
 mod error;
+mod schedule;
 mod sgd;
 
 pub use adam::{Adam, AdamConfig, AdamW};
+pub use clip::{clip_grad_norm, clip_grad_value};
 pub use error::{OptimError, OptimResult};
+pub use schedule::{Constant, Cosine, LinearWarmup, LrSchedule, StepDecay};
 pub use sgd::{Sgd, SgdConfig};
 
 /// Updates parameters from their accumulated gradients.
@@ -23,4 +27,74 @@ pub trait Optimizer {
 
     /// Replace the learning rate.
     fn set_lr(&mut self, lr: f64);
+}
+
+#[cfg(test)]
+mod tests {
+    use numina::DType;
+
+    use super::*;
+    use crate::autodiff::{Var, functional};
+    use crate::device::Device;
+    use crate::nn::{Activation, Linear, Module, Sequential, gpu_device};
+    use crate::tensor::Tensor;
+
+    fn train_xor(device: &Device) -> (f64, f64) {
+        let mut net = Sequential::new()
+            .push(Linear::new(2, 16, true, 3, DType::F32, &Device::cpu()).unwrap())
+            .push(Activation::Tanh)
+            .push(Linear::new(16, 1, true, 4, DType::F32, &Device::cpu()).unwrap())
+            .push(Activation::Sigmoid);
+        net.to(device).unwrap();
+        let cpu = Device::cpu();
+        let x = Tensor::from_vec(
+            vec![0.0f32, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0],
+            &[4, 2],
+            &cpu,
+        )
+        .unwrap()
+        .to(device)
+        .unwrap();
+        let y = Tensor::from_vec(vec![0.0f32, 1.0, 1.0, 0.0], &[4, 1], &cpu)
+            .unwrap()
+            .to(device)
+            .unwrap();
+        let (x, y) = (Var::new(x), Var::new(y));
+        let params = net.parameter_vars();
+        let mut adam = AdamW::new(params.clone(), AdamConfig::default()).unwrap();
+        let schedule = Cosine {
+            base: 0.05,
+            min: 0.001,
+            warmup_steps: 10,
+            total_steps: 300,
+        };
+        let loss_of = |net: &Sequential| {
+            let out = net.forward(&x).unwrap();
+            functional::mse(&out, &y).unwrap()
+        };
+        let first = loss_of(&net).value().item::<f32>().unwrap();
+        for step in 0..300 {
+            schedule.apply(&mut adam, step);
+            adam.zero_grad();
+            loss_of(&net).backward().unwrap();
+            clip_grad_norm(&params, 5.0).unwrap();
+            adam.step().unwrap();
+        }
+        let last = loss_of(&net).value().item::<f32>().unwrap();
+        println!("xor on {device:?}: loss {first:.4} -> {last:.5}");
+        (f64::from(first), f64::from(last))
+    }
+
+    #[test]
+    fn mlp_learns_xor_on_cpu() {
+        let (first, last) = train_xor(&Device::cpu());
+        assert!(last < 0.01 && last < first);
+    }
+
+    #[test]
+    fn mlp_learns_xor_on_gpu() {
+        let Some(gpu) = gpu_device() else { return };
+        let (first, last) = train_xor(&gpu);
+        assert!(last < 0.01 && last < first);
+    }
 }
