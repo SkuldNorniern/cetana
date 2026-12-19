@@ -106,7 +106,7 @@ pub fn trace(
     f: impl Fn(&[Tensor]) -> TraceResult<Vec<Tensor>>,
     inputs: &[Tensor],
 ) -> TraceResult<(Graph, Vec<Tensor>)> {
-    let placeholders = begin(inputs)?;
+    let placeholders = begin(inputs);
     match f(&placeholders) {
         Ok(outputs) => {
             let graph = finish(&outputs);
@@ -259,13 +259,12 @@ mod tests {
             Err(TraceError::Tensor(TensorError::NotTraceable { .. }))
         ));
         let nested = |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
-            trace(|w| Ok(w.to_vec()), v)?;
-            Ok(v.to_vec())
+            let (inner, _) = trace(|w| Ok(vec![w[0].exp()?]), v)?;
+            assert_eq!(inner.compute_nodes(), 1);
+            Ok(vec![v[0].neg()?])
         };
-        assert!(matches!(
-            trace(nested, from_ref(&x)),
-            Err(TraceError::NestedTrace)
-        ));
+        let (outer, _) = trace(nested, from_ref(&x)).unwrap();
+        assert_eq!(outer.compute_nodes(), 1);
         let (graph, _) = trace(|v| Ok(vec![v[0].exp()?]), from_ref(&x)).unwrap();
         assert!(matches!(
             graph.run(&[rand(&[4], 2, &cpu)]),

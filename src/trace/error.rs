@@ -22,7 +22,6 @@ pub enum TraceError {
         got_dims: Vec<usize>,
         got_dtype: DType,
     },
-    NestedTrace,
     ArgNumOutOfRange {
         argnum: usize,
         inputs: usize,
@@ -67,7 +66,6 @@ impl Display for TraceError {
                 f,
                 "input {index} was traced as {expected_dtype:?}{expected_dims:?}, got {got_dtype:?}{got_dims:?}"
             ),
-            TraceError::NestedTrace => write!(f, "trace started inside another trace"),
             TraceError::ArgNumOutOfRange { argnum, inputs } => {
                 write!(f, "argnum {argnum} is outside {inputs} inputs")
             }

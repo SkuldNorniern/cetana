@@ -138,6 +138,7 @@ fn vjp(
     }
 }
 
+#[derive(Default)]
 struct Tape {
     nodes: Vec<Node>,
     ins: Vec<Vec<Tensor>>,
@@ -160,9 +161,7 @@ fn capture(start: usize) -> Option<Tape> {
 }
 
 fn backward(start: usize, root: &Tensor, wrt: &[Tensor]) -> TraceResult<Vec<Tensor>> {
-    let Some(tape) = capture(start) else {
-        return Err(TraceError::NestedTrace);
-    };
+    let tape = capture(start).unwrap_or_default();
     let ids = |ts: &[&Tensor]| -> Vec<Option<ValueId>> {
         with_session(|s| ts.iter().map(|t| s.value_of(t)).collect()).unwrap_or_default()
     };
@@ -230,7 +229,7 @@ where
     }
     let own = !tracing();
     let placeholders = if own {
-        begin(inputs)?
+        begin(inputs)
     } else {
         with_session(|s| inputs.iter().map(|t| s.adopt(t)).collect()).unwrap_or_default()
     };

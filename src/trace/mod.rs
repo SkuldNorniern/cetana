@@ -11,11 +11,13 @@ mod grad;
 mod graph;
 mod interpret;
 mod record;
+mod vmap;
 
 pub use error::{TraceError, TraceResult};
 pub use grad::{grad, value_and_grad};
 pub use graph::{Graph, Node, Op, ReduceOp, ValueId, ValueInfo};
 pub use interpret::trace;
+pub use vmap::vmap;
 
 #[cfg(feature = "gpu")]
 pub(crate) use record::forbid;

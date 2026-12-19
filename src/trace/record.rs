@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use numina::Layout;
 
-use super::error::{TraceError, TraceResult};
 use super::graph::{Graph, Op, ValueId, ValueInfo};
 use crate::tensor::{Tensor, TensorError, TensorResult};
 
@@ -27,8 +26,8 @@ pub(crate) struct Session {
 }
 
 thread_local! {
-    static CURRENT: RefCell<Option<Session>> = const { RefCell::new(None) };
-    static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static CURRENT: RefCell<Vec<Session>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE: Cell<usize> = const { Cell::new(0) };
     static SUSPENDED: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -49,12 +48,12 @@ impl Drop for Suspend {
 
 /// True while a session records the primitives called on this thread.
 pub(crate) fn recording() -> bool {
-    ACTIVE.with(Cell::get) && SUSPENDED.with(Cell::get) == 0
+    ACTIVE.with(Cell::get) > 0 && SUSPENDED.with(Cell::get) == 0
 }
 
 /// True while a session exists on this thread, even inside a primitive.
 pub(crate) fn tracing() -> bool {
-    ACTIVE.with(Cell::get)
+    ACTIVE.with(Cell::get) > 0
 }
 
 /// Fail when called from user code during tracing: `op` reads or writes tensor data
@@ -80,7 +79,7 @@ pub(crate) fn forbid_read(op: &'static str, t: &Tensor) -> TensorResult<()> {
 
 /// Run `f` on the active session.
 pub(crate) fn with_session<R>(f: impl FnOnce(&mut Session) -> R) -> Option<R> {
-    CURRENT.with(|cell| cell.borrow_mut().as_mut().map(f))
+    CURRENT.with(|cell| cell.borrow_mut().last_mut().map(f))
 }
 
 /// Run `f` with every primitive it calls unrecorded.
@@ -117,7 +116,7 @@ pub(crate) fn record_many(
 }
 
 fn push(op: Op, inputs: &[&Tensor], outs: Vec<Tensor>) -> Vec<Tensor> {
-    CURRENT.with(|cell| match cell.borrow_mut().as_mut() {
+    CURRENT.with(|cell| match cell.borrow_mut().last_mut() {
         Some(session) => session.record(op, inputs, outs),
         None => outs,
     })
@@ -196,10 +195,7 @@ impl Session {
 }
 
 /// Begin a session whose inputs are `examples`; returns them tagged.
-pub(crate) fn begin(examples: &[Tensor]) -> TraceResult<Vec<Tensor>> {
-    if tracing() {
-        return Err(TraceError::NestedTrace);
-    }
+pub(crate) fn begin(examples: &[Tensor]) -> Vec<Tensor> {
     let mut session = Session::new();
     let mut ids = Vec::with_capacity(examples.len());
     for (index, example) in examples.iter().enumerate() {
@@ -207,15 +203,15 @@ pub(crate) fn begin(examples: &[Tensor]) -> TraceResult<Vec<Tensor>> {
     }
     let inputs = ids.iter().map(|&id| session.tagged(id)).collect();
     session.graph.inputs = ids;
-    CURRENT.with(|cell| *cell.borrow_mut() = Some(session));
-    ACTIVE.with(|flag| flag.set(true));
-    Ok(inputs)
+    CURRENT.with(|cell| cell.borrow_mut().push(session));
+    ACTIVE.with(|depth| depth.set(depth.get() + 1));
+    inputs
 }
 
 /// End the session, marking `outputs` as the graph results.
 pub(crate) fn finish(outputs: &[Tensor]) -> Graph {
-    let session = CURRENT.with(|cell| cell.borrow_mut().take());
-    ACTIVE.with(|flag| flag.set(false));
+    let session = CURRENT.with(|cell| cell.borrow_mut().pop());
+    ACTIVE.with(|depth| depth.set(depth.get().saturating_sub(1)));
     let Some(mut session) = session else {
         return Graph::default();
     };
@@ -225,8 +221,8 @@ pub(crate) fn finish(outputs: &[Tensor]) -> Graph {
 
 /// End the session without a result.
 pub(crate) fn abort() {
-    CURRENT.with(|cell| cell.borrow_mut().take());
-    ACTIVE.with(|flag| flag.set(false));
+    CURRENT.with(|cell| cell.borrow_mut().pop());
+    ACTIVE.with(|depth| depth.set(depth.get().saturating_sub(1)));
 }
 
 /// The two results of a recorded primitive.
