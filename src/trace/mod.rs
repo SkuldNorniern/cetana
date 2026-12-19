@@ -10,6 +10,8 @@ mod error;
 mod grad;
 mod graph;
 mod interpret;
+mod jit;
+mod optimize;
 mod record;
 mod vmap;
 
@@ -17,6 +19,7 @@ pub use error::{TraceError, TraceResult};
 pub use grad::{grad, value_and_grad};
 pub use graph::{Graph, Node, Op, ReduceOp, ValueId, ValueInfo};
 pub use interpret::trace;
+pub use jit::{Jit, jit};
 pub use vmap::vmap;
 
 #[cfg(feature = "gpu")]
