@@ -1,6 +1,6 @@
 //! Train a 2-16-1 network on XOR.
 //!
-//! `cargo run --release --example xor -- [--device cpu|gpu] [--steps N]`
+//! `cargo run --release --example xor -- [--device cpu|gpu] [--steps N] [--load PATH] [--save PATH]`
 
 use std::env;
 use std::error::Error;
@@ -8,6 +8,7 @@ use std::process;
 
 use cetana::DType;
 use cetana::autodiff::{Var, functional};
+use cetana::checkpoint::{load_module, save_module};
 use cetana::device::Device;
 use cetana::nn::{Activation, Linear, Module, Sequential};
 use cetana::optim::{AdamConfig, AdamW, Optimizer};
@@ -54,6 +55,9 @@ fn run() -> Result<(), Failure> {
         .push(Linear::new(8, 1, true, 2, DType::F32, &cpu)?)
         .push(Activation::Sigmoid);
     net.to(&device)?;
+    if let Some(path) = flag("--load") {
+        load_module(&path, &net, &cpu)?;
+    }
 
     let x = Tensor::from_vec(
         vec![0.0f32, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0],
@@ -81,6 +85,10 @@ fn run() -> Result<(), Failure> {
             loss.backward()?;
             optimizer.step()?;
         }
+    }
+
+    if let Some(path) = flag("--save") {
+        save_module(&path, &net, None)?;
     }
 
     let out = net.forward(&x)?.value().to_vec::<f32>()?;
