@@ -1,6 +1,7 @@
 mod broadcast;
 mod cast;
 mod compare;
+mod conv;
 mod elementwise;
 mod gemm;
 mod gradient;
@@ -17,6 +18,7 @@ mod unary;
 mod update;
 mod walk;
 
+pub(crate) use conv::Window;
 pub(crate) use gemm::{Gemm, GemmOperand};
 pub(crate) use multi::{ADAM_SLOTS, AdamSlot, SCALE_SLOTS, SUM_SQ_SLOTS};
 pub(crate) use reduce::ReduceKind;

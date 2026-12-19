@@ -1,4 +1,5 @@
 mod bytes;
+mod conv;
 mod creation;
 mod dense;
 mod error;
@@ -11,7 +12,11 @@ mod ops;
 mod reduce;
 mod update;
 mod view;
+mod window;
+#[cfg(feature = "gpu")]
+mod window_kernel;
 
+pub use conv::Conv2dSpec;
 pub use dense::Tensor;
 pub use error::{TensorError, TensorResult};
 pub use fused::{scale_many, sum_of_squares};

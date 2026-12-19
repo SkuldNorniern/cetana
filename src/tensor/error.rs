@@ -45,6 +45,11 @@ pub enum TensorError {
         left: Vec<usize>,
         right: Vec<usize>,
     },
+    InvalidWindow {
+        op: &'static str,
+        input: Vec<usize>,
+        kernel: Vec<usize>,
+    },
 }
 
 impl Display for TensorError {
@@ -79,6 +84,9 @@ impl Display for TensorError {
             }
             TensorError::MatmulShape { left, right } => {
                 write!(f, "cannot multiply shapes {left:?} and {right:?}")
+            }
+            TensorError::InvalidWindow { op, input, kernel } => {
+                write!(f, "{op} cannot slide window {kernel:?} over {input:?}")
             }
         }
     }
