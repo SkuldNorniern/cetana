@@ -23,6 +23,7 @@ mod window;
 #[cfg(feature = "gpu")]
 mod window_kernel;
 
+pub use bytes::{PendingRead, PendingTensor, StagedBytes};
 pub use conv::Conv2dSpec;
 pub use dense::Tensor;
 pub use error::{TensorError, TensorResult};
