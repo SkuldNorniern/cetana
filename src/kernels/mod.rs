@@ -2,6 +2,7 @@ mod activation;
 mod broadcast;
 mod cast;
 mod collective;
+mod compare;
 mod elementwise;
 mod embedding;
 mod layout;

@@ -1,4 +1,4 @@
-use numina::cpu::{BinaryOp, UnaryOp};
+use numina::cpu::{BinaryOp, CompareOp, UnaryOp};
 use numina::{DType, Layout, broadcast_shapes};
 
 use super::dense::Tensor;
@@ -104,6 +104,47 @@ pub(super) fn binary_scalar(op: BinaryOp, a: &Tensor, s: f64) -> TensorResult<Te
     wrap(out, a.dims())
 }
 
+pub(super) fn compare(op: CompareOp, a: &Tensor, b: &Tensor) -> TensorResult<Tensor> {
+    float_dtype("compare", a.dtype)?;
+    let shape = broadcast_shapes(a.shape(), b.shape())?;
+    let (la, lb) = (
+        a.layout.broadcast_to(&shape)?,
+        b.layout.broadcast_to(&shape)?,
+    );
+    let (oa, ob) = (operand(a, &la)?, operand(b, &lb)?);
+    wrap(
+        oa.buf.gpu().compare_dev(op, shape.dims(), oa.clone(), ob)?,
+        shape.dims(),
+    )
+}
+
+pub(super) fn select(mask: &Tensor, on_true: &Tensor, on_false: &Tensor) -> TensorResult<Tensor> {
+    float_dtype("where", on_true.dtype)?;
+    if mask.dtype != DType::Bool {
+        return Err(TensorError::DTypeMismatch {
+            op: "where",
+            left: mask.dtype,
+            right: DType::Bool,
+        });
+    }
+    let shape = broadcast_shapes(
+        mask.shape(),
+        &broadcast_shapes(on_true.shape(), on_false.shape())?,
+    )?;
+    let lm = mask.layout.broadcast_to(&shape)?;
+    let lt = on_true.layout.broadcast_to(&shape)?;
+    let lf = on_false.layout.broadcast_to(&shape)?;
+    let (om, ot, of) = (
+        operand(mask, &lm)?,
+        operand(on_true, &lt)?,
+        operand(on_false, &lf)?,
+    );
+    wrap(
+        om.buf.gpu().where_dev(shape.dims(), om.clone(), ot, of)?,
+        shape.dims(),
+    )
+}
+
 pub(super) fn unary(op: UnaryOp, a: &Tensor) -> TensorResult<Tensor> {
     float_dtype("unary", a.dtype)?;
     let oa = operand(a, &a.layout)?;
@@ -168,7 +209,7 @@ pub(super) fn matmul(a: &Tensor, b: &Tensor) -> TensorResult<Tensor> {
 
 #[cfg(test)]
 mod tests {
-    use numina::cpu::{BinaryOp, UnaryOp};
+    use numina::cpu::{BinaryOp, CompareOp, UnaryOp};
     use numina::{Layout, Shape};
 
     use super::*;
@@ -528,6 +569,90 @@ mod tests {
         let empty = Tensor::from_slice(&Vec::<f32>::new(), &[0, 3], &dev).unwrap();
         assert_eq!(empty.exp().unwrap().dims(), [0, 3]);
         assert_eq!(empty.add_scalar(1.0).unwrap().numel(), 0);
+    }
+
+    #[test]
+    fn compare_and_where_match_cpu() {
+        let Some(dev) = gpu() else { return };
+        let ops = [
+            CompareOp::Eq,
+            CompareOp::Ne,
+            CompareOp::Lt,
+            CompareOp::Le,
+            CompareOp::Gt,
+            CompareOp::Ge,
+        ];
+        let coarse = |n: usize, seed: u64| -> Vec<f32> {
+            let mut v: Vec<f32> = data(n, seed).iter().map(|x| x.round()).collect();
+            if let Some(first) = v.first_mut() {
+                *first = f32::NAN;
+            }
+            v
+        };
+        let cases: [(&[usize], &[usize]); 5] = [
+            (&[4, 6], &[4, 6]),
+            (&[4, 6], &[6]),
+            (&[4, 1], &[1, 6]),
+            (&[2, 3, 4], &[3, 1]),
+            (&[0, 3], &[3]),
+        ];
+        for dtype in [DType::F32, DType::BF16] {
+            for (i, (da, db)) in cases.iter().enumerate() {
+                let (na, nb) = (da.iter().product(), db.iter().product());
+                let (ca, ga) = float_pair(&coarse(na, 80 + i as u64), da, dtype, &dev);
+                let (cb, gb) = float_pair(&coarse(nb, 90 + i as u64), db, dtype, &dev);
+                for op in ops {
+                    let out = ga.compare(op, &gb).unwrap();
+                    assert_eq!(out.dtype(), DType::Bool);
+                    assert_same::<bool>(&out, &ca.compare(op, &cb).unwrap());
+                }
+                let (cx, gx) = float_pair(&data(na, 100), da, dtype, &dev);
+                let (cy, gy) = float_pair(&data(nb, 101), db, dtype, &dev);
+                let cmask = ca.compare(CompareOp::Gt, &cb).unwrap();
+                let gmask = ga.compare(CompareOp::Gt, &gb).unwrap();
+                let (cm, gm) = (cx.add(&cy).unwrap(), gx.add(&gy).unwrap());
+                let (ct, gt) = (
+                    cm.broadcast_to(cmask.dims()).unwrap(),
+                    gm.broadcast_to(gmask.dims()).unwrap(),
+                );
+                assert_same::<bool>(&gmask, &cmask);
+                let picked = gmask.where_(&gt, &gx).unwrap();
+                close(&picked, &cmask.where_(&ct, &cx).unwrap(), tol(dtype, 1e-6));
+            }
+        }
+        let dims = [4usize, 5, 6];
+        let (ca, ga) = pair(&data(120, 110), &dims, &dev);
+        let (cb, gb) = pair(&data(120, 111), &dims, &dev);
+        for layout in view_layouts(&dims) {
+            let (va, vga) = (ca.view_of(layout.clone()), ga.view_of(layout.clone()));
+            let (vb, vgb) = (cb.view_of(layout.clone()), gb.view_of(layout));
+            let (cm, gm) = (va.lt(&vb).unwrap(), vga.lt(&vgb).unwrap());
+            assert_same::<bool>(&gm, &cm);
+            close(
+                &gm.where_(&vga, &vgb).unwrap(),
+                &cm.where_(&va, &vb).unwrap(),
+                0.0,
+            );
+        }
+        let flipped = ga.view_of(
+            Layout::from_parts(
+                Shape::try_from([4usize, 5, 6]).unwrap(),
+                vec![-30, -6, -1],
+                119,
+            )
+            .unwrap(),
+        );
+        let mask = flipped.gt(&gb).unwrap().transpose(0, 2).unwrap();
+        assert_same::<bool>(&mask.contiguous().unwrap(), &mask);
+        let ints = Tensor::from_slice(&[1i32, 2], &[2], &dev).unwrap();
+        assert!(matches!(
+            ints.eq(&ints),
+            Err(TensorError::UnsupportedOnDevice { op: "compare", .. })
+        ));
+        assert!(matches!(
+            ga.where_(&ga, &ga),
+            Err(TensorError::DTypeMismatch { .. })
+        ));
     }
 
     #[test]

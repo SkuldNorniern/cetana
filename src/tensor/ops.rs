@@ -40,7 +40,7 @@ impl Tensor {
         self.same_dtype("compare", rhs)?;
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return Err(super::kernel::unsupported("compare", self.dtype));
+            return super::kernel::compare(op, self, rhs);
         }
         Ok(Tensor::from_array(cpu::compare(op, self, rhs)?))
     }
@@ -52,7 +52,7 @@ impl Tensor {
         on_true.same_dtype("where", on_false)?;
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return Err(super::kernel::unsupported("where", on_true.dtype));
+            return super::kernel::select(self, on_true, on_false);
         }
         Ok(Tensor::from_array(cpu::select(self, on_true, on_false)?))
     }
