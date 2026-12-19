@@ -119,29 +119,18 @@ All GPU work goes through [ZenGPU](https://github.com/SkuldNorniern/ZenGPU). Ena
 
 ## Roadmap
 
-### Phase 1: Core Implementation (CPU)
-- [x] Basic tensor operations
-- [x] Neural network modules (Linear, Convolutional, Pooling layers)
-- [x] Activation functions (ReLU, Sigmoid, Tanh)
-- [x] Automatic differentiation and backpropagation
-- [x] Loss functions (MSE, Cross Entropy, Binary Cross Entropy)
-- [x] Model serialization (Save/Load)
-- [ ] Advanced training utilities (batch processing, data loaders)
+Done:
+- Tensor operations, nn layers, activations, losses, model save/load
+- Reverse-mode autodiff (`Var`)
+- HIP/ROCm through ZenGPU
 
-### Phase 2: GPU Acceleration
-- [x] HIP/ROCm through ZenGPU
-- [ ] CUDA and Vulkan through ZenGPU
-
-### Phase 3: Advanced Features
-- [ ] Distributed training (multi-GPU support)
-- [ ] Automatic mixed precision
-- [ ] Model quantization
-- [ ] Performance profiling and optimization
-
-### Phase 4: High-Level APIs
-- [ ] Model zoo and pre-trained models
-- [ ] Easy-to-use training APIs
-- [ ] Integration examples and comprehensive documentation
+Next:
+- Strided tensors with host or device storage, built on Numina arrays
+- One autodiff path for all layers and optimizers (SGD, Adam, AdamW, schedules)
+- CUDA and Vulkan through ZenGPU
+- Named state dicts and safetensors checkpoints
+- Function transforms: `grad`, `vmap`, `jit` with kernel fusion
+- Multi-GPU training and mixed precision
 
 ## Getting Started
 
