@@ -1,5 +1,6 @@
 pub mod autodiff;
 pub mod checkpoint;
+pub mod collective;
 pub mod device;
 #[cfg(feature = "gpu")]
 mod kernels;
