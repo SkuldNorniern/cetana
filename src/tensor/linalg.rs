@@ -1,7 +1,7 @@
 use numina::cpu;
 
 use super::dense::Tensor;
-use super::error::TensorResult;
+use super::error::{TensorError, TensorResult};
 use crate::trace::{Op, record};
 
 impl Tensor {
@@ -18,6 +18,34 @@ impl Tensor {
                     return super::kernel::matmul(self, rhs);
                 }
                 Ok(Tensor::from_array(cpu::matmul(self, rhs)?))
+            },
+        )
+    }
+
+    /// `self.matmul(rhs)` plus `bias`, shaped `[n]` for a product with `n` columns. On a
+    /// device the sum happens inside the gemm before the result is rounded to the dtype,
+    /// where `matmul` then `add` rounds twice.
+    pub fn matmul_bias(&self, rhs: &Tensor, bias: &Tensor) -> TensorResult<Tensor> {
+        record(
+            || Op::MatmulBias,
+            &[self, rhs, bias],
+            || {
+                self.same_device(rhs)?;
+                self.same_device(bias)?;
+                self.same_dtype("matmul_bias", rhs)?;
+                self.same_dtype("matmul_bias", bias)?;
+                let n = rhs.dims().last().copied().unwrap_or(0);
+                if bias.dims() != [n] {
+                    return Err(TensorError::MatmulShape {
+                        left: rhs.dims().to_vec(),
+                        right: bias.dims().to_vec(),
+                    });
+                }
+                #[cfg(feature = "gpu")]
+                if self.on_gpu() {
+                    return super::kernel::matmul_bias(self, rhs, Some(bias));
+                }
+                self.matmul(rhs)?.add(bias)
             },
         )
     }

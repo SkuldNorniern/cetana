@@ -381,6 +381,12 @@ pub(super) fn cast(a: &Tensor, to: DType) -> TensorResult<Tensor> {
 }
 
 pub(super) fn matmul(a: &Tensor, b: &Tensor) -> TensorResult<Tensor> {
+    matmul_bias(a, b, None)
+}
+
+/// `a @ b` plus `bias` per column, added in the gemm epilogue when the kernel reads the
+/// operands directly.
+pub(super) fn matmul_bias(a: &Tensor, b: &Tensor, bias: Option<&Tensor>) -> TensorResult<Tensor> {
     let dtype = a.dtype;
     let (ra, rb) = (a.rank(), b.rank());
     if !matches!(dtype, DType::F32 | DType::BF16) || ra < 2 || rb < 2 || a.numel() * b.numel() == 0
@@ -405,18 +411,26 @@ pub(super) fn matmul(a: &Tensor, b: &Tensor) -> TensorResult<Tensor> {
     let mut dims = batch_a.to_vec();
     dims.extend([m, n]);
     let gpu = buffer(a)?.gpu();
+    let finish = |out: Tensor, fused: bool| match bias {
+        Some(bias) if !fused => out.add(bias),
+        _ => Ok(out),
+    };
     if gpu.gemm_reads_transposed(dtype) {
+        let fused = match bias {
+            Some(t) if is_dense(t, buffer(t)?) => Some(buffer(t)?),
+            _ => None,
+        };
         let strided = gemm_plan(a, b);
         let out = match strided {
-            Some(shape) => gpu.gemm_dev(buffer(a)?, buffer(b)?, shape)?,
+            Some(shape) => gpu.gemm_bias_dev(buffer(a)?, buffer(b)?, shape, fused)?,
             None => {
                 let (a_dense, b_dense) = (dense(a)?, dense(b)?);
                 let entries = if folded { 1 } else { batch };
                 let shape = Gemm::dense(entries, [rows, n, k], false, false);
-                gpu.gemm_dev(buffer(&a_dense)?, buffer(&b_dense)?, shape)?
+                gpu.gemm_bias_dev(buffer(&a_dense)?, buffer(&b_dense)?, shape, fused)?
             }
         };
-        return wrap(out, &dims);
+        return finish(wrap(out, &dims)?, fused.is_some());
     }
     let (a_dense, b_dense) = (dense(a)?, dense(b)?);
     let (ba, bb) = (buffer(&a_dense)?, buffer(&b_dense)?);
@@ -426,7 +440,7 @@ pub(super) fn matmul(a: &Tensor, b: &Tensor) -> TensorResult<Tensor> {
         (false, DType::F32) => gpu.matmul_batched_dev(ba, bb, batch, m, n, k)?,
         (false, _) => gpu.matmul_batched_bf16_dev(ba, bb, batch, m, n, k)?,
     };
-    wrap(out, &dims)
+    finish(wrap(out, &dims)?, false)
 }
 
 /// Adjacent axes merged where every stride list walks them contiguously; unit axes drop.

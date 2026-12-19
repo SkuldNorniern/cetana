@@ -11,10 +11,10 @@ use crate::tensor::{Conv2dSpec, Tensor};
 
 /// `x @ w^T + bias` with `w` shaped `[out, in]` and `x` shaped `[.., in]`.
 pub fn linear(x: &Var, w: &Var, bias: Option<&Var>) -> AutodiffResult<Var> {
-    let y = x.matmul(&w.transpose(0, 1)?)?;
+    let wt = w.transpose(0, 1)?;
     match bias {
-        Some(bias) => y.add(bias),
-        None => Ok(y),
+        Some(bias) => x.matmul_bias(&wt, bias),
+        None => x.matmul(&wt),
     }
 }
 

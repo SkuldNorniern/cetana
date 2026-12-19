@@ -44,6 +44,7 @@ pub(crate) fn apply(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
             x?.softmax(*axis)
         }),
         Op::Matmul => one(x?.matmul(at(inputs, 1)?)),
+        Op::MatmulBias => one(x?.matmul_bias(at(inputs, 1)?, at(inputs, 2)?)),
         Op::Reshape(dims) => one(x?.reshape(dims)),
         Op::Permute(perm) => one(x?.permute(perm)),
         Op::Transpose(a, b) => one(x?.transpose(*a, *b)),

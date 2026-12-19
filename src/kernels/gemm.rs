@@ -82,7 +82,11 @@ const F32_PRELUDE: &str = r#"
 #define APAD 4
 extern "C" __global__ __launch_bounds__(256)
 void zsl_kernel(const float* __restrict__ A, const float* __restrict__ B,
-                float* __restrict__ C, unsigned int M, unsigned int N, unsigned int K,
+                float* __restrict__ C,
+#if BIAS
+                const float* __restrict__ bias,
+#endif
+                unsigned int M, unsigned int N, unsigned int K,
                 unsigned int n1, unsigned int aOff, unsigned int aS0, unsigned int aS1, unsigned int aLd,
                 unsigned int bOff, unsigned int bS0, unsigned int bS1, unsigned int bLd) {
     __shared__ __attribute__((aligned(16))) float As[BK][BM + APAD];
@@ -187,6 +191,15 @@ void zsl_kernel(const float* __restrict__ A, const float* __restrict__ B,
         }
         __syncthreads();
     }
+#if BIAS
+    #pragma unroll
+    for (unsigned int j = 0; j < TN; ++j) {
+        unsigned int col = blockCol + tx * TN + j;
+        float bv = col < N ? bias[col] : 0.0f;
+        #pragma unroll
+        for (unsigned int i = 0; i < TM; ++i) acc[i][j] += bv;
+    }
+#endif
     float* Cb = C + (size_t)batch * M * N;
     const bool vecC = (N & 3u) == 0;
     #pragma unroll
@@ -227,7 +240,11 @@ typedef float f8 __attribute__((ext_vector_type(8)));
 #endif
 extern "C" __global__ __launch_bounds__(THREADS)
 void zsl_kernel(const unsigned short* __restrict__ A, const unsigned short* __restrict__ B,
-                unsigned short* __restrict__ C, unsigned int M, unsigned int N, unsigned int K,
+                unsigned short* __restrict__ C,
+#if BIAS
+                const unsigned short* __restrict__ bias,
+#endif
+                unsigned int M, unsigned int N, unsigned int K,
                 unsigned int n1, unsigned int aOff, unsigned int aS0, unsigned int aS1, unsigned int aLd,
                 unsigned int bOff, unsigned int bS0, unsigned int bS1, unsigned int bLd) {
     __shared__ __attribute__((aligned(16))) unsigned short As[BM][BK + PAD];
@@ -365,20 +382,35 @@ void zsl_kernel(const unsigned short* __restrict__ A, const unsigned short* __re
             for (unsigned int e = 0; e < 8; ++e) {
                 unsigned int row = blockRow + wm * (MI * 16) + mi * 16 + 8u * (lane >> 4) + e;
                 unsigned int col = blockCol + wn * (NI * 16) + ni * 16 + (lane & 15u);
-                if (row < M && col < N) Cb[(size_t)row * N + col] = f32_to_bf16(acc[mi][ni][e]);
+                if (row < M && col < N) {
+                    float v = acc[mi][ni][e];
+#if BIAS
+                    v += bf16_to_f32(bias[col]);
+#endif
+                    Cb[(size_t)row * N + col] = f32_to_bf16(v);
+                }
             }
 #else
     for (unsigned int e = 0; e < (BM * BN) / THREADS; ++e) {
         unsigned int o = tid + e * THREADS;
         unsigned int row = blockRow + o / BN, col = blockCol + o % BN;
-        if (row < M && col < N) Cb[(size_t)row * N + col] = f32_to_bf16(acc[e]);
+        if (row < M && col < N) {
+            float v = acc[e];
+#if BIAS
+            v += bf16_to_f32(bias[col]);
+#endif
+            Cb[(size_t)row * N + col] = f32_to_bf16(v);
+        }
     }
 #endif
 }
 "#;
 
-fn source(dtype: DType, ta: bool, tb: bool, big: bool) -> String {
-    let defines = format!("#define TA {}\n#define TB {}\n", ta as u8, tb as u8);
+fn source(dtype: DType, ta: bool, tb: bool, big: bool, bias: bool) -> String {
+    let defines = format!(
+        "#define TA {}\n#define TB {}\n#define BIAS {}\n",
+        ta as u8, tb as u8, bias as u8
+    );
     if dtype != DType::BF16 {
         let edge = if big { 128 } else { 64 };
         return format!("{defines}#define BM {edge}\n#define BN {edge}\n{F32_PRELUDE}");
@@ -408,10 +440,28 @@ impl Gpu {
         b: &DeviceBuffer,
         shape: Gemm,
     ) -> Result<DeviceBuffer> {
+        self.gemm_bias_dev(a, b, shape, None)
+    }
+
+    /// [`Gpu::gemm_dev`] with `bias`, one value per column, added to each result in the
+    /// accumulator type before it is rounded to the output dtype.
+    pub(crate) fn gemm_bias_dev(
+        &self,
+        a: &DeviceBuffer,
+        b: &DeviceBuffer,
+        shape: Gemm,
+        bias: Option<&DeviceBuffer>,
+    ) -> Result<DeviceBuffer> {
         let op = "gemm";
         let Gemm { m, n, k, .. } = shape;
         let dtype = a.dtype();
         expect_dtype(op, b.dtype(), dtype)?;
+        if let Some(bias) = bias {
+            expect_dtype(op, bias.dtype(), dtype)?;
+            if bias.len() != n {
+                return Err(DeviceError::InvalidShape { op });
+            }
+        }
         if !self.gemm_reads_transposed(dtype) || !matches!(dtype, DType::F32 | DType::BF16) {
             return Err(DeviceError::Unsupported {
                 op,
@@ -432,6 +482,9 @@ impl Gpu {
         let c = self.alloc_dev_dtype(c_len, dtype)?;
         if c_len == 0 || k == 0 {
             if k == 0 && c_len != 0 {
+                if bias.is_some() {
+                    return Err(DeviceError::InvalidShape { op });
+                }
                 self.zero_dev(&c)?;
             }
             return Ok(c);
@@ -441,10 +494,11 @@ impl Gpu {
         let (ta, tb) = (shape.a.transposed, shape.b.transposed);
         let big = shape.batch[0] * shape.batch[1] * m.div_ceil(128) * n.div_ceil(128) >= 96;
         let name = format!(
-            "gemm_{tag}_{}{}{}",
+            "gemm_{tag}_{}{}{}{}",
             ta as u8,
             tb as u8,
-            if big { "_big" } else { "" }
+            if big { "_big" } else { "" },
+            if bias.is_some() { "_bias" } else { "" }
         );
         let block = match (dtype, big) {
             (DType::BF16, true) => [256, 1, 1],
@@ -454,7 +508,7 @@ impl Gpu {
         let tile = if big { 128 } else { 64 };
         let pipeline = match self.cached_pipeline(&name) {
             Some(pipeline) => pipeline,
-            None => self.pipeline_hip(&name, &source(dtype, ta, tb, big), block)?,
+            None => self.pipeline_hip(&name, &source(dtype, ta, tb, big, bias.is_some()), block)?,
         };
         let scalars = [
             word(m)?,
@@ -470,8 +524,10 @@ impl Gpu {
             word(shape.b.batch_strides[1])?,
             word(shape.b.ld)?,
         ];
+        let mut indices = vec![a.buf.index(), b.buf.index(), c.buf.index()];
+        indices.extend(bias.map(|bias| bias.buf.index()));
         let bindings = Bindings {
-            buffers: &[a.buf.index(), b.buf.index(), c.buf.index()],
+            buffers: &indices,
             textures: &[],
             images: &[],
             scalars: &scalars,

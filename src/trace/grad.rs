@@ -75,6 +75,11 @@ fn vjp(
         )),
         Op::Softmax { axis, log } => some(softmax_vjp(arg(outs, 0)?, g, *axis, *log)),
         Op::Matmul => matmul_vjp(arg(ins, 0)?, arg(ins, 1)?, g, need2(0)),
+        Op::MatmulBias => {
+            let mut grads = matmul_vjp(arg(ins, 0)?, arg(ins, 1)?, g, need2(0))?;
+            grads.push(Some(g.clone()));
+            Ok(grads)
+        }
         Op::Reshape(_) => some(reshape_vjp(g, arg(ins, 0)?.dims())),
         Op::Permute(perm) => some(permute_vjp(g, perm)),
         Op::Transpose(a, b) => some(g.transpose(*a, *b)),
