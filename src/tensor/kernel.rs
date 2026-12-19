@@ -242,15 +242,32 @@ pub(super) fn arg_reduce(
     wrap(out, &view.dims)
 }
 
-pub(super) fn softmax(a: &Tensor, axis: usize) -> TensorResult<Tensor> {
-    let last = a.rank().checked_sub(1);
-    if a.dtype != DType::F32 || Some(axis) != last || a.numel() == 0 {
-        return Err(unsupported("softmax", a.dtype));
+pub(super) fn softmax(a: &Tensor, axis: usize, log: bool) -> TensorResult<Tensor> {
+    let name = if log { "log_softmax" } else { "softmax" };
+    float_dtype(name, a.dtype)?;
+    let rank = a.rank();
+    if axis >= rank {
+        return Err(NuminaError::AxisOutOfRange { axis, rank }.into());
     }
-    let a_dense = dense(a)?;
-    let buf = buffer(&a_dense)?;
-    let d = a.dims()[axis];
-    wrap(buf.gpu().softmax_dev(buf, a.numel() / d, d)?, a.dims())
+    let perm: Vec<usize> = (0..rank).filter(|&i| i != axis).chain([axis]).collect();
+    let moved = a.permute(&perm)?.contiguous()?;
+    let n = a.dims()[axis];
+    let rows = if n == 0 { 0 } else { a.numel() / n };
+    let base = if a.numel() == 0 {
+        0
+    } else {
+        moved.layout.offset()
+    };
+    let buf = buffer(&moved)?;
+    let out = wrap(
+        buf.gpu().softmax_rows_dev(buf, base, rows, n, log)?,
+        moved.dims(),
+    )?;
+    let mut inverse = vec![0; rank];
+    for (at, &i) in perm.iter().enumerate() {
+        inverse[i] = at;
+    }
+    out.permute(&inverse)?.contiguous()
 }
 
 pub(super) fn cast(a: &Tensor, to: DType) -> TensorResult<Tensor> {
@@ -894,6 +911,52 @@ mod tests {
                 &vc.argmin(last, true).unwrap(),
             );
         }
+    }
+
+    #[test]
+    fn softmax_over_any_axis_matches_cpu() {
+        let Some(dev) = gpu() else { return };
+        let cases: [&[usize]; 5] = [&[4, 5, 6], &[3, 1, 2], &[2, 5000], &[300, 3], &[7]];
+        for dtype in [DType::F32, DType::BF16] {
+            for dims in cases {
+                let n: usize = dims.iter().product();
+                let values: Vec<f32> = data(n, 140).iter().map(|v| v * 6.0).collect();
+                let (c, g) = float_pair(&values, dims, dtype, &dev);
+                for axis in 0..dims.len() {
+                    let t = tol(dtype, 1e-5);
+                    close(&g.softmax(axis).unwrap(), &c.softmax(axis).unwrap(), t);
+                    close(
+                        &g.log_softmax(axis).unwrap(),
+                        &c.log_softmax(axis).unwrap(),
+                        t,
+                    );
+                }
+            }
+        }
+        let dims = [4usize, 5, 6];
+        let (c, g) = pair(&data(120, 141), &dims, &dev);
+        for layout in view_layouts(&dims) {
+            let (vc, vg) = (c.view_of(layout.clone()), g.view_of(layout));
+            for axis in 0..vc.rank() {
+                let out = vg.softmax(axis).unwrap();
+                assert!(out.is_contiguous());
+                close(&out, &vc.softmax(axis).unwrap(), 1e-5);
+                close(
+                    &vg.log_softmax(axis).unwrap(),
+                    &vc.log_softmax(axis).unwrap(),
+                    1e-5,
+                );
+            }
+        }
+        let (c, g) = pair(&[1000.0, 1001.0, 1002.0, f32::NAN, 1.0, 2.0], &[2, 3], &dev);
+        close(&g.softmax(1).unwrap(), &c.softmax(1).unwrap(), 1e-5);
+        close(&g.log_softmax(1).unwrap(), &c.log_softmax(1).unwrap(), 1e-5);
+        let empty = Tensor::from_slice(&Vec::<f32>::new(), &[0, 3], &dev).unwrap();
+        assert_eq!(empty.softmax(1).unwrap().dims(), [0, 3]);
+        assert!(matches!(
+            g.softmax(2),
+            Err(TensorError::Numina(NuminaError::AxisOutOfRange { .. }))
+        ));
     }
 
     #[test]

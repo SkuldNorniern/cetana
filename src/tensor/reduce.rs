@@ -64,7 +64,7 @@ impl Tensor {
     pub fn softmax(&self, axis: usize) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::kernel::softmax(self, axis);
+            return super::kernel::softmax(self, axis, false);
         }
         Ok(Tensor::from_array(cpu::softmax(self, axis)?))
     }
@@ -73,7 +73,7 @@ impl Tensor {
     pub fn log_softmax(&self, axis: usize) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return Err(super::kernel::unsupported("log_softmax", self.dtype));
+            return super::kernel::softmax(self, axis, true);
         }
         Ok(Tensor::from_array(cpu::log_softmax(self, axis)?))
     }
