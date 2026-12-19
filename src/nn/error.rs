@@ -1,6 +1,8 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
+use numina::DType;
+
 use crate::autodiff::AutodiffError;
 use crate::tensor::TensorError;
 
@@ -9,8 +11,22 @@ use crate::tensor::TensorError;
 pub enum NnError {
     Autodiff(AutodiffError),
     Tensor(TensorError),
-    MissingParameter { name: String },
-    UnexpectedParameter { name: String },
+    MissingParameter {
+        name: String,
+    },
+    UnexpectedParameter {
+        name: String,
+    },
+    ShapeMismatch {
+        name: String,
+        expected: Vec<usize>,
+        got: Vec<usize>,
+    },
+    DTypeMismatch {
+        name: String,
+        expected: DType,
+        got: DType,
+    },
 }
 
 impl Display for NnError {
@@ -22,6 +38,16 @@ impl Display for NnError {
             NnError::UnexpectedParameter { name } => {
                 write!(f, "state has no parameter named {name}")
             }
+            NnError::ShapeMismatch {
+                name,
+                expected,
+                got,
+            } => write!(f, "{name} has shape {got:?}, expected {expected:?}"),
+            NnError::DTypeMismatch {
+                name,
+                expected,
+                got,
+            } => write!(f, "{name} has dtype {got:?}, expected {expected:?}"),
         }
     }
 }

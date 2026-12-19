@@ -2,7 +2,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use numina::DType;
 
-use super::error::NnResult;
+use super::error::{NnError, NnResult};
 use super::init::Init;
 use super::module::{Module, moved};
 use crate::autodiff::{Var, functional, with_no_grad};
@@ -149,6 +149,28 @@ impl Module for BatchNorm2d {
         ]
     }
 
+    fn buffers(&self) -> Vec<(String, Tensor)> {
+        let stats = self.stats();
+        vec![
+            ("running_mean".to_string(), stats.mean.clone()),
+            ("running_var".to_string(), stats.var.clone()),
+        ]
+    }
+
+    fn set_buffer(&self, name: &str, value: Tensor) -> NnResult<()> {
+        let mut stats = self.stats();
+        match name {
+            "running_mean" => stats.mean = value,
+            "running_var" => stats.var = value,
+            _ => {
+                return Err(NnError::UnexpectedParameter {
+                    name: name.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn train(&mut self, training: bool) {
         self.training = training;
     }
@@ -252,6 +274,74 @@ mod tests {
             let c = (i / 9) % 2;
             let want = (input[i] - rm[c]) / (rv[c] + 1e-5).sqrt();
             assert!((got - want).abs() < 1e-4, "{got} vs {want}");
+        }
+    }
+
+    fn trained(seed: f32, device: &Device) -> BatchNorm2d {
+        let mut layer = BatchNorm2d::new(2, 1e-5, 0.1, DType::F32, &Device::cpu()).unwrap();
+        layer.to(device).unwrap();
+        for step in 0..3 {
+            let data: Vec<f32> = (0..36)
+                .map(|i| ((i * 7) % 13) as f32 * seed + step as f32)
+                .collect();
+            let x = Var::new(Tensor::from_vec(data, &[2, 2, 3, 3], device).unwrap());
+            layer.forward(&x).unwrap();
+        }
+        layer.train(false);
+        layer
+    }
+
+    fn eval_output(layer: &BatchNorm2d, device: &Device) -> Vec<f32> {
+        layer
+            .forward(&batch(device))
+            .unwrap()
+            .value()
+            .to(&Device::cpu())
+            .unwrap()
+            .to_vec()
+            .unwrap()
+    }
+
+    fn check_state_round_trip(device: &Device) {
+        let source = trained(0.5, device);
+        let mut target = trained(2.0, device);
+        target.train(false);
+        assert_ne!(eval_output(&source, device), eval_output(&target, device));
+        let state = source.state_dict();
+        assert!(state.contains_key("running_mean") && state.contains_key("running_var"));
+        assert!(
+            source
+                .parameters()
+                .iter()
+                .all(|(name, _)| !name.starts_with("running"))
+        );
+        target.load_state_dict(&state).unwrap();
+        assert_eq!(eval_output(&source, device), eval_output(&target, device));
+
+        let before = eval_output(&target, device);
+        let mut missing = state.clone();
+        missing.remove("running_var");
+        assert!(matches!(
+            target.load_state_dict(&missing),
+            Err(NnError::MissingParameter { .. })
+        ));
+        let mut bad = state;
+        bad.insert(
+            "running_mean".to_string(),
+            Tensor::zeros(&[3], DType::F32, device).unwrap(),
+        );
+        assert!(matches!(
+            target.load_state_dict(&bad),
+            Err(NnError::ShapeMismatch { .. })
+        ));
+        assert_eq!(eval_output(&target, device), before);
+    }
+
+    #[test]
+    fn buffers_travel_with_state_dict() {
+        check_state_round_trip(&Device::cpu());
+        if let Some(gpu) = gpu_device() {
+            check_state_round_trip(&gpu);
         }
     }
 

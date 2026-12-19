@@ -1,7 +1,8 @@
-use super::error::NnResult;
-use super::module::{Module, prefixed};
+use super::error::{NnError, NnResult};
+use super::module::{Module, prefixed, prefixed_buffers};
 use crate::autodiff::Var;
 use crate::device::Device;
+use crate::tensor::Tensor;
 
 /// Modules applied in order; parameters are named by position, such as `0.weight`.
 #[derive(Default)]
@@ -53,6 +54,27 @@ impl Module for Sequential {
             .collect()
     }
 
+    fn buffers(&self) -> Vec<(String, Tensor)> {
+        self.layers
+            .iter()
+            .enumerate()
+            .flat_map(|(index, layer)| prefixed_buffers(&index.to_string(), layer.buffers()))
+            .collect()
+    }
+
+    fn set_buffer(&self, name: &str, value: Tensor) -> NnResult<()> {
+        let unexpected = || NnError::UnexpectedParameter {
+            name: name.to_string(),
+        };
+        let (index, rest) = name.split_once('.').ok_or_else(unexpected)?;
+        let layer = index
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| self.layers.get(index))
+            .ok_or_else(unexpected)?;
+        layer.set_buffer(rest, value)
+    }
+
     fn train(&mut self, training: bool) {
         self.training = training;
         for layer in &mut self.layers {
@@ -77,7 +99,7 @@ mod tests {
     use numina::DType;
 
     use super::*;
-    use crate::nn::{Activation, Dropout, Embedding, LayerNorm, Linear, NnError};
+    use crate::nn::{Activation, BatchNorm2d, Dropout, Embedding, LayerNorm, Linear, NnError};
     use crate::tensor::Tensor;
 
     fn mlp(seed: u64) -> Sequential {
@@ -139,6 +161,18 @@ mod tests {
             target.load_state_dict(&extra),
             Err(NnError::UnexpectedParameter { .. })
         ));
+    }
+
+    #[test]
+    fn buffer_names_are_prefixed() {
+        let cpu = Device::cpu();
+        let net = Sequential::new()
+            .push(Linear::new(2, 2, true, 1, DType::F32, &cpu).unwrap())
+            .push(BatchNorm2d::new(2, 1e-5, 0.1, DType::F32, &cpu).unwrap());
+        let names: Vec<String> = net.buffers().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["1.running_mean", "1.running_var"]);
+        assert_eq!(net.state_dict().len(), 6);
+        assert_eq!(net.parameters().len(), 4);
     }
 
     #[test]
