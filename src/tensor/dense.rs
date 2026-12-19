@@ -1,0 +1,186 @@
+use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::sync::Arc;
+
+use numina::cpu;
+use numina::{Array, ArrayView, DType, Element, Layout, Location, NdArray, Shape};
+
+use super::error::{TensorError, TensorResult};
+use crate::device::Device;
+use crate::storage::Storage;
+
+/// Dtype-erased strided tensor over shared host or device storage.
+///
+/// Clones and views share storage; data is only copied by explicit movement or by
+/// operations that produce new values.
+#[derive(Clone)]
+pub struct Tensor {
+    pub(super) storage: Arc<Storage>,
+    pub(super) layout: Layout,
+    pub(super) dtype: DType,
+}
+
+impl Debug for Tensor {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.debug_struct("Tensor")
+            .field("shape", &self.layout.shape().dims())
+            .field("dtype", &self.dtype)
+            .field("location", &self.storage.location())
+            .finish()
+    }
+}
+
+impl NdArray for Tensor {
+    fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    fn location(&self) -> Location {
+        self.storage.location()
+    }
+
+    fn host_bytes(&self) -> Option<&[u8]> {
+        self.storage.host_bytes()
+    }
+}
+
+impl Tensor {
+    pub(super) fn from_storage(storage: Storage) -> Self {
+        Self {
+            layout: storage.layout().clone(),
+            dtype: storage.dtype(),
+            storage: Arc::new(storage),
+        }
+    }
+
+    pub(super) fn from_array(array: Array) -> Self {
+        Self::from_storage(Storage::Host(array))
+    }
+
+    pub(super) fn view_of(&self, layout: Layout) -> Self {
+        Self {
+            storage: Arc::clone(&self.storage),
+            layout,
+            dtype: self.dtype,
+        }
+    }
+
+    pub(super) fn same_device(&self, other: &Tensor) -> TensorResult<()> {
+        let (left, right) = (self.storage.location(), other.storage.location());
+        if left == right {
+            Ok(())
+        } else {
+            Err(TensorError::DeviceMismatch { left, right })
+        }
+    }
+
+    pub(super) fn same_dtype(&self, op: &'static str, other: &Tensor) -> TensorResult<()> {
+        if self.dtype == other.dtype {
+            Ok(())
+        } else {
+            Err(TensorError::DTypeMismatch {
+                op,
+                left: self.dtype,
+                right: other.dtype,
+            })
+        }
+    }
+
+    /// Shape of this view.
+    pub fn shape(&self) -> &Shape {
+        self.layout.shape()
+    }
+
+    /// Dimension extents.
+    pub fn dims(&self) -> &[usize] {
+        self.layout.shape().dims()
+    }
+
+    /// Number of dimensions.
+    pub fn rank(&self) -> usize {
+        self.layout.rank()
+    }
+
+    /// Number of elements.
+    pub fn numel(&self) -> usize {
+        self.layout.numel()
+    }
+
+    /// Element type.
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    /// Strides and offset of this view.
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// Device that holds the data.
+    pub fn device(&self) -> Device {
+        match &*self.storage {
+            Storage::Host(_) => Device::Cpu,
+            #[cfg(feature = "gpu")]
+            Storage::Device { buf, .. } => Device::Gpu(Arc::clone(buf.gpu())),
+        }
+    }
+
+    /// True when elements are row-major without gaps.
+    pub fn is_contiguous(&self) -> bool {
+        self.layout.is_contiguous()
+    }
+
+    /// True when both tensors view the same storage.
+    pub fn shares_storage(&self, other: &Tensor) -> bool {
+        Arc::ptr_eq(&self.storage, &other.storage)
+    }
+
+    fn read<R>(&self, f: impl FnOnce(ArrayView<'_>) -> numina::Result<R>) -> TensorResult<R> {
+        if let Some(bytes) = self.storage.host_bytes() {
+            return Ok(f(ArrayView::new(self.dtype, self.layout.clone(), bytes)?)?);
+        }
+        let base = self.storage.to_host()?;
+        let bytes = base.host_bytes().ok_or(TensorError::NotHostAccessible)?;
+        Ok(f(ArrayView::new(self.dtype, self.layout.clone(), bytes)?)?)
+    }
+
+    pub(super) fn to_host_array(&self) -> TensorResult<Array> {
+        self.read(|view| view.to_owned())
+    }
+
+    /// Copy to `device`, or share storage when already there.
+    pub fn to(&self, device: &Device) -> TensorResult<Tensor> {
+        if self.device() == *device {
+            return Ok(self.clone());
+        }
+        let host = Storage::Host(self.to_host_array()?);
+        Ok(Tensor::from_storage(host.to_device(device)?))
+    }
+
+    /// Elements in row-major order.
+    pub fn to_vec<T: Element>(&self) -> TensorResult<Vec<T>> {
+        self.read(|view| view.to_vec::<T>())
+    }
+
+    /// The only element of a one-element tensor.
+    pub fn item<T: Element>(&self) -> TensorResult<T> {
+        if self.numel() != 1 {
+            return Err(TensorError::ItemNotScalar {
+                numel: self.numel(),
+            });
+        }
+        let index = vec![0; self.rank()];
+        self.read(|view| view.get::<T>(&index))
+    }
+
+    /// Copy converted to `dtype`.
+    pub fn to_dtype(&self, dtype: DType) -> TensorResult<Tensor> {
+        if dtype == self.dtype {
+            return Ok(self.clone());
+        }
+        Ok(Tensor::from_array(cpu::cast(self, dtype)?))
+    }
+}
