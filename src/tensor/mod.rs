@@ -1,3 +1,4 @@
+mod bytes;
 mod creation;
 mod dense;
 mod error;
