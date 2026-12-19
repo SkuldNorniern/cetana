@@ -1,4 +1,3 @@
-use cetana::MlResult;
 
 #[derive(Debug, Clone)]
 pub struct GPTConfig {

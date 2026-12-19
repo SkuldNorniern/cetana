@@ -2,7 +2,6 @@ use std::error::Error;
 use std::fs::File;
 use std::time::Instant;
 
-use aporia::backend::Xoshiro256StarStar;
 use aporia::{Rng as AporiaRng, backend::Xoshiro256StarStar as AporiaRngBackend};
 use cetana::{
     MlError, MlResult,
