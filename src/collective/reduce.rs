@@ -69,9 +69,9 @@ fn fmin(a: f32, b: f32) -> f32 {
 fn fold<const N: usize, T: Copy>(
     dst: &mut [u8],
     src: &[u8],
-    decode: fn([u8; N]) -> T,
-    encode: fn(T) -> [u8; N],
-    combine: fn(T, T) -> T,
+    decode: impl Fn([u8; N]) -> T,
+    encode: impl Fn(T) -> [u8; N],
+    combine: impl Fn(T, T) -> T,
 ) {
     for (d, s) in dst.chunks_exact_mut(N).zip(src.chunks_exact(N)) {
         let mut a = [0u8; N];
