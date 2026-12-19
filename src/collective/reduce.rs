@@ -1,4 +1,4 @@
-use numina::{BFloat16, DType};
+use numina::DType;
 
 use super::error::{CollectiveError, Result};
 
@@ -40,13 +40,25 @@ pub(super) fn wire_dtype(dtype: DType) -> DType {
     }
 }
 
+fn bf16_to_f32(pair: &[u8]) -> f32 {
+    f32::from_bits(u32::from(u16::from_le_bytes([pair[0], pair[1]])) << 16)
+}
+
+/// Round to nearest even like `BFloat16::from_f32`, without branching so loops vectorize.
+fn f32_to_bf16(value: f32) -> [u8; 2] {
+    let bits = value.to_bits();
+    let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) >> 16;
+    let quiet = (bits >> 16) | 0x0040;
+    let out = if value.is_nan() { quiet } else { rounded };
+    (out as u16).to_le_bytes()
+}
+
 /// Replace `out` with the f32 widening of the bf16 `bytes`.
 pub(super) fn widen_bf16(bytes: &[u8], out: &mut Vec<u8>) {
     out.clear();
-    out.reserve(bytes.len() * 2);
-    for pair in bytes.chunks_exact(2) {
-        let value = BFloat16::from_bits(u16::from_le_bytes([pair[0], pair[1]])).to_f32();
-        out.extend_from_slice(&value.to_le_bytes());
+    out.resize(bytes.len() * 2, 0);
+    for (pair, quad) in bytes.chunks_exact(2).zip(out.chunks_exact_mut(4)) {
+        quad.copy_from_slice(&bf16_to_f32(pair).to_le_bytes());
     }
 }
 
@@ -54,7 +66,7 @@ pub(super) fn widen_bf16(bytes: &[u8], out: &mut Vec<u8>) {
 pub(super) fn narrow_bf16(bytes: &[u8], out: &mut [u8]) {
     for (quad, pair) in bytes.chunks_exact(4).zip(out.chunks_exact_mut(2)) {
         let value = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
-        pair.copy_from_slice(&BFloat16::from_f32(value).to_bits().to_le_bytes());
+        pair.copy_from_slice(&f32_to_bf16(value));
     }
 }
 
@@ -82,7 +94,25 @@ fn fold<const N: usize, T: Copy>(
     }
 }
 
-/// `dst = dst op src` over equal-length little-endian buffers of a wire dtype.
+/// `dst = dst op src` over bf16 buffers, computed in f32 and rounded once. `Mean` is the
+/// mean of two ranks, so it halves the sum before rounding.
+fn fold_bf16(dst: &mut [u8], src: &[u8], op: ReduceOp) {
+    match op {
+        ReduceOp::Sum => fold_bf16_with(dst, src, |a, b| a + b),
+        ReduceOp::Mean => fold_bf16_with(dst, src, |a, b| (a + b) * 0.5),
+        ReduceOp::Max => fold_bf16_with(dst, src, fmax),
+        ReduceOp::Min => fold_bf16_with(dst, src, fmin),
+    }
+}
+
+fn fold_bf16_with(dst: &mut [u8], src: &[u8], combine: impl Fn(f32, f32) -> f32) {
+    for (d, s) in dst.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
+        d.copy_from_slice(&f32_to_bf16(combine(bf16_to_f32(d), bf16_to_f32(s))));
+    }
+}
+
+/// `dst = dst op src` over equal-length little-endian buffers of a wire dtype. A bf16 wire
+/// only exists between two ranks.
 pub(super) fn combine_bytes(dst: &mut [u8], src: &[u8], dtype: DType, op: ReduceOp) -> Result<()> {
     if dst.len() != src.len() {
         return Err(CollectiveError::LengthMismatch {
@@ -91,6 +121,7 @@ pub(super) fn combine_bytes(dst: &mut [u8], src: &[u8], dtype: DType, op: Reduce
         });
     }
     match (dtype, op) {
+        (DType::BF16, op) => fold_bf16(dst, src, op),
         (DType::F32, ReduceOp::Sum | ReduceOp::Mean) => {
             fold(dst, src, f32::from_le_bytes, f32::to_le_bytes, |a, b| a + b)
         }
@@ -140,4 +171,51 @@ pub(super) fn scale_mean_f32(bytes: &mut [u8], world_size: usize) {
 pub(super) fn chunk_bounds(len: usize, parts: usize, index: usize) -> (usize, usize) {
     let at = |i: usize| (len as u128 * i as u128 / parts as u128) as usize;
     (at(index), at(index + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use numina::BFloat16;
+
+    use super::*;
+
+    #[test]
+    fn bf16_rounding_matches_numina() {
+        let mut state = 0x9e37_79b9_u32;
+        let mut samples = vec![
+            0,
+            0x8000_0000,
+            0x7f80_0000,
+            0xff80_0000,
+            0x7fc0_0000,
+            0x7f80_0001,
+        ];
+        for tie in 0..64u32 {
+            samples.push(0x3f80_8000 + (tie << 16));
+            samples.push(0x3f80_7fff + (tie << 16));
+            samples.push(0x3f80_8001 + (tie << 16));
+            samples.push(0x7f7f_8000 + (tie << 12));
+        }
+        for _ in 0..100_000 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            samples.push(state);
+        }
+        for bits in samples {
+            let value = f32::from_bits(bits);
+            let want = BFloat16::from_f32(value).to_bits().to_le_bytes();
+            assert_eq!(f32_to_bf16(value), want, "bits {bits:#010x}");
+        }
+    }
+
+    #[test]
+    fn two_rank_bf16_sum_rounds_once() {
+        let pack =
+            |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|&v| f32_to_bf16(v)).collect() };
+        let mut dst = pack(&[1.0, 3.0, -2.0, 1.0]);
+        let src = pack(&[1.0 / 128.0, 5.0, 1.0, f32::NAN]);
+        combine_bytes(&mut dst, &src, DType::BF16, ReduceOp::Mean).unwrap();
+        let got: Vec<f32> = dst.chunks_exact(2).map(bf16_to_f32).collect();
+        assert_eq!(&got[..3], &[0.503_906_25, 4.0, -0.5]);
+        assert!(got[3].is_nan());
+    }
 }

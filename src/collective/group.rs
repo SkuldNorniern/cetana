@@ -244,7 +244,8 @@ fn stage(t: &Tensor, staging: &mut Staging) -> Result<(DType, bool)> {
 }
 
 /// All-reduce `t`, whose bytes are arriving as `read`, over `link` and start copying the result back.
-/// bf16 is summed in f32 on the wire and rounded once at the end.
+/// bf16 is summed in f32 and rounded once: between two ranks it travels as bf16 and is combined in
+/// f32 on arrival, with more ranks the partial sums travel as f32.
 fn reduce_staged(
     link: &mut impl RingLink,
     wire_buf: &mut Vec<u8>,
@@ -253,10 +254,15 @@ fn reduce_staged(
     op: ReduceOp,
 ) -> Result<PendingTensor> {
     let mut bytes = read.wait()?;
-    let widened = t.dtype() == DType::BF16;
-    let wire = wire_dtype(t.dtype());
-    let es = width(wire)?;
     let world = link.world_size();
+    let pair = t.dtype() == DType::BF16 && world == 2;
+    let widened = t.dtype() == DType::BF16 && !pair;
+    let wire = if pair {
+        DType::BF16
+    } else {
+        wire_dtype(t.dtype())
+    };
+    let es = width(wire)?;
     if widened {
         widen_bf16(&bytes, wire_buf);
     }
@@ -268,7 +274,7 @@ fn reduce_staged(
             (a * es, b * es)
         };
         ring::reduce_scatter(link, buf, wire, op, &bounds)?;
-        if op == ReduceOp::Mean {
+        if op == ReduceOp::Mean && !pair {
             let (a, b) = bounds(link.rank());
             scale_mean_f32(&mut buf[a..b], world);
         }
