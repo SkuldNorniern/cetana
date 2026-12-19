@@ -147,7 +147,7 @@ cargo run --release --example gpt2 --features gpu -- --device gpu --dtype bf16
 
 ## Status and limits
 
-- Data-parallel scaling is poor so far. On two GPUs without peer to peer access, gradients go through host memory, and the last measurement was about 1.3x for two local ranks and 1.1x over TCP. Transfers do not overlap compute yet.
+- Data-parallel scaling is about 1.5x on two RX 9060 XT without peer to peer access (gpt2 6 layers 384 wide bf16: 103k tokens/s on one GPU, about 150k with two local ranks or two processes over TCP). Gradients go through pinned host memory on a separate copy stream. In-process ranks on ROCm need `AMD_DIRECT_DISPATCH=0`; the gpt2 example sets it.
 - The CPU path is a reference. It is correct and tested against the GPU kernels, and slow.
 - Every operator has a CPU version; GPU kernels are checked against it at a stated tolerance. Mixed precision is opt-in (`--dtype bf16`).
 - The `gpu` feature enables only the HIP and Vulkan backends. CUDA and Metal are not built or tested here.
