@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
+pub mod autodiff;
 pub mod autograd;
 pub mod backend;
 pub mod device;
