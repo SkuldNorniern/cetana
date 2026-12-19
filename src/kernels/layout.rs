@@ -1,7 +1,7 @@
-use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
+use zengpu::{Bindings, Scalar};
 
-use crate::device::{DeviceBuffer, DeviceError, Result, Gpu, expect_len};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, expect_len};
 
 const TRANSPOSE2D_ZSL: ZslShader = zsl!(
     push P { rows: u32, cols: u32 }
@@ -168,7 +168,12 @@ void zsl_kernel(const float* __restrict__ g, float* __restrict__ dx,
 "#;
 
 impl Gpu {
-    pub fn transpose2d_dev(&self, x: &DeviceBuffer, rows: usize, cols: usize) -> Result<DeviceBuffer> {
+    pub fn transpose2d_dev(
+        &self,
+        x: &DeviceBuffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<DeviceBuffer> {
         expect_len("transpose2d_dev", x.len, rows * cols)?;
         let out = self.alloc_dev(x.len)?;
         let pipeline = self.kernel_pipeline(
@@ -216,18 +221,19 @@ impl Gpu {
         Ok(out)
     }
 
-    pub fn bias_add_dev(&self, x: &DeviceBuffer, bias: &DeviceBuffer, c: usize) -> Result<DeviceBuffer> {
+    pub fn bias_add_dev(
+        &self,
+        x: &DeviceBuffer,
+        bias: &DeviceBuffer,
+        c: usize,
+    ) -> Result<DeviceBuffer> {
         if c == 0 || x.len % c != 0 {
             return Err(DeviceError::InvalidShape { op: "bias_add_dev" });
         }
         expect_len("bias_add_dev", bias.len, c)?;
         let out = self.alloc_dev(x.len)?;
-        let pipeline = self.kernel_pipeline(
-            "bias_add",
-            &BIAS_ADD_ZSL,
-            Some(BIAS_ADD_HIP),
-            [256, 1, 1],
-        )?;
+        let pipeline =
+            self.kernel_pipeline("bias_add", &BIAS_ADD_ZSL, Some(BIAS_ADD_HIP), [256, 1, 1])?;
         let bindings = Bindings {
             buffers: &[x.buf.index(), bias.buf.index(), out.buf.index()],
             textures: &[],
@@ -267,7 +273,9 @@ impl Gpu {
     ) -> Result<DeviceBuffer> {
         expect_len("slice_cols_dev", x.len, r * c)?;
         if start + len > c {
-            return Err(DeviceError::InvalidShape { op: "slice_cols_dev" });
+            return Err(DeviceError::InvalidShape {
+                op: "slice_cols_dev",
+            });
         }
         let out = self.alloc_dev(r * len)?;
         let pipeline = self.kernel_pipeline(
@@ -301,7 +309,9 @@ impl Gpu {
     ) -> Result<DeviceBuffer> {
         expect_len("slice_cols_bwd_dev", g.len, r * len)?;
         if start + len > c {
-            return Err(DeviceError::InvalidShape { op: "slice_cols_bwd_dev" });
+            return Err(DeviceError::InvalidShape {
+                op: "slice_cols_bwd_dev",
+            });
         }
         let dx = self.alloc_dev(r * c)?;
         self.zero_dev(&dx)?;

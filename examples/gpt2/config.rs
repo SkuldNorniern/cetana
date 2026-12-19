@@ -1,4 +1,3 @@
-
 #[derive(Debug, Clone)]
 pub struct GPTConfig {
     pub block_size: usize,

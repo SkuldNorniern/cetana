@@ -1,7 +1,7 @@
-use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
+use zengpu::{Bindings, Scalar};
 
-use crate::device::{DeviceBuffer, Result, Gpu, expect_len};
+use crate::device::{DeviceBuffer, Gpu, Result, expect_len};
 
 const LAYERNORM_FWD_ZSL: ZslShader = zsl!(
     push P { rows: u32, d: u32, eps: f32 }
@@ -270,7 +270,7 @@ impl Gpu {
 
 #[cfg(test)]
 mod tests {
-    use zengpu::{BackendPreference};
+    use zengpu::BackendPreference;
 
     use crate::device::{Gpu, Result};
 

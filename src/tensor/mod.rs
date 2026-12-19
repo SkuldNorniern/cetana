@@ -36,9 +36,9 @@ use crate::serialize::{Deserialize, Serialize};
 use crate::{MlError, MlResult};
 
 use aporia::{RandomBackend, backend::XorShift};
-use log::{debug, info};
 #[cfg(feature = "rocm")]
 use log::warn;
+use log::{debug, info};
 
 /// Errors produced by tensor operations and the tensor op DAG.
 #[derive(Debug, Clone)]

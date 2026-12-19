@@ -16,9 +16,7 @@ pub(super) struct CachedPipeline {
 
 impl Gpu {
     fn pick<'a>(&self, shader: &'a ZslShader) -> Result<(ShaderDesc<'a>, &'static str)> {
-        shader
-            .for_backend(self.backend)
-            .map_err(DeviceError::from)
+        shader.for_backend(self.backend).map_err(DeviceError::from)
     }
 
     /// Compiled pipeline for `shader`, building and caching it under `name` on first use.
@@ -32,18 +30,12 @@ impl Gpu {
             return Ok(cached.pipeline);
         }
         let (desc, entry) = self.pick(shader)?;
-        let sh = self
-            .device
-            .create_shader(desc)
-            ?;
-        let pipeline = self
-            .device
-            .create_compute_pipeline(ComputePipelineDesc {
-                shader: sh,
-                entry,
-                block,
-            })
-            ?;
+        let sh = self.device.create_shader(desc)?;
+        let pipeline = self.device.create_compute_pipeline(ComputePipelineDesc {
+            shader: sh,
+            entry,
+            block,
+        })?;
         self.pipelines.lock().unwrap().insert(
             name.to_owned(),
             CachedPipeline {
@@ -66,18 +58,12 @@ impl Gpu {
         }
         let desc = zengpu::ShaderDesc::hip(src);
         let entry = "zsl_kernel";
-        let sh = self
-            .device
-            .create_shader(desc)
-            ?;
-        let pipeline = self
-            .device
-            .create_compute_pipeline(ComputePipelineDesc {
-                shader: sh,
-                entry,
-                block,
-            })
-            ?;
+        let sh = self.device.create_shader(desc)?;
+        let pipeline = self.device.create_compute_pipeline(ComputePipelineDesc {
+            shader: sh,
+            entry,
+            block,
+        })?;
         self.pipelines.lock().unwrap().insert(
             name.to_owned(),
             CachedPipeline {

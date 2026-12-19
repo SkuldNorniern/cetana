@@ -1,10 +1,10 @@
-use std::sync::{Arc, Mutex};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use zengpu::{BackendPreference, Instance};
 
-use super::error::{DeviceError, Result};
 use super::Gpu;
+use super::error::{DeviceError, Result};
 
 impl Gpu {
     pub fn new() -> Result<Self> {
@@ -24,9 +24,7 @@ impl Gpu {
             found: adapters.len(),
         })?;
         let device_name = adapter.info().name.clone();
-        let device = Arc::new(
-            adapter.open(zengpu::DeviceRequest::default())?,
-        );
+        let device = Arc::new(adapter.open(zengpu::DeviceRequest::default())?);
         Ok(Self {
             device,
             instance,

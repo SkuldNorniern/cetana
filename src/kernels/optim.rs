@@ -1,7 +1,7 @@
-use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
+use zengpu::{Bindings, Scalar};
 
-use crate::device::{DeviceBuffer, Result, Gpu, expect_len};
+use crate::device::{DeviceBuffer, Gpu, Result, expect_len};
 
 const ADAM_STEP_ZSL: ZslShader = zsl!(
     push P { lr: f32, b1: f32, b2: f32, eps: f32, wd: f32, bc1: f32, bc2: f32, n: u32 }

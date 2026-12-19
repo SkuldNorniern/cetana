@@ -1,10 +1,12 @@
-use std::time::Instant;
+use numina::DType;
 use std::sync::atomic::Ordering;
-use zengpu::{BackendPreference, Bindings, Scalar};
+use std::time::Instant;
 use zengpu::shader::{ZslShader, zsl};
-use numina::{DType};
+use zengpu::{BackendPreference, Bindings, Scalar};
 
-use crate::device::{DISPATCH_NS, DeviceBuffer, DeviceError, N_DISPATCH, Result, Gpu, expect_dtype, expect_len, prof};
+use crate::device::{
+    DISPATCH_NS, DeviceBuffer, DeviceError, Gpu, N_DISPATCH, Result, expect_dtype, expect_len, prof,
+};
 
 const TILED_SGEMM_ZSL: ZslShader = zsl!(
     push P { m: u32, n: u32, k: u32 }
@@ -440,10 +442,12 @@ impl Gpu {
             ],
         };
         let tile = if self.raw_hip_enabled() { 64 } else { 16 };
-        let grid = [(n as u32 + tile - 1) / tile, (m as u32 + tile - 1) / tile, 1];
-        self.device
-            .dispatch(pipeline, bindings, grid)
-            ?;
+        let grid = [
+            (n as u32 + tile - 1) / tile,
+            (m as u32 + tile - 1) / tile,
+            1,
+        ];
+        self.device.dispatch(pipeline, bindings, grid)?;
 
         Ok(c)
     }
@@ -471,7 +475,12 @@ impl Gpu {
             [16, 16, 1],
         )?;
         let bindings = Bindings {
-            buffers: &[a.buf.index(), b.buf.index(), bias.buf.index(), c.buf.index()],
+            buffers: &[
+                a.buf.index(),
+                b.buf.index(),
+                bias.buf.index(),
+                c.buf.index(),
+            ],
             textures: &[],
             images: &[],
             scalars: &[
@@ -481,10 +490,12 @@ impl Gpu {
             ],
         };
         let tile = if self.raw_hip_enabled() { 64 } else { 16 };
-        let grid = [(n as u32 + tile - 1) / tile, (m as u32 + tile - 1) / tile, 1];
-        self.device
-            .dispatch(pipeline, bindings, grid)
-            ?;
+        let grid = [
+            (n as u32 + tile - 1) / tile,
+            (m as u32 + tile - 1) / tile,
+            1,
+        ];
+        self.device.dispatch(pipeline, bindings, grid)?;
         Ok(c)
     }
 
@@ -509,11 +520,7 @@ impl Gpu {
         expect_len("matmul_bf16_dev", a.len, m * k)?;
         expect_len("matmul_bf16_dev", b.len, k * n)?;
         let c = self.alloc_dev_dtype(m * n, DType::BF16)?;
-        let pipeline = self.pipeline_hip(
-            "sgemm_bf16_tiled",
-            TILED_SGEMM_BF16_HIP,
-            [16, 16, 1],
-        )?;
+        let pipeline = self.pipeline_hip("sgemm_bf16_tiled", TILED_SGEMM_BF16_HIP, [16, 16, 1])?;
         let bindings = Bindings {
             buffers: &[a.buf.index(), b.buf.index(), c.buf.index()],
             textures: &[],
@@ -566,9 +573,7 @@ impl Gpu {
             (m as u32 + tile - 1) / tile,
             batch as u32,
         ];
-        self.device
-            .dispatch(pipeline, bindings, grid)
-            ?;
+        self.device.dispatch(pipeline, bindings, grid)?;
 
         Ok(c)
     }
@@ -595,11 +600,7 @@ impl Gpu {
         expect_len("matmul_batched_bf16_dev", a.len, batch * m * k)?;
         expect_len("matmul_batched_bf16_dev", b.len, batch * k * n)?;
         let c = self.alloc_dev_dtype(batch * m * n, DType::BF16)?;
-        let pipeline = self.pipeline_hip(
-            "bgemm_bf16_tiled",
-            TILED_BGEMM_BF16_HIP,
-            [16, 16, 1],
-        )?;
+        let pipeline = self.pipeline_hip("bgemm_bf16_tiled", TILED_BGEMM_BF16_HIP, [16, 16, 1])?;
         let bindings = Bindings {
             buffers: &[a.buf.index(), b.buf.index(), c.buf.index()],
             textures: &[],
@@ -641,7 +642,11 @@ impl Gpu {
             ],
         };
         let tile = if self.raw_hip_enabled() { 64 } else { 16 };
-        let grid = [(n as u32 + tile - 1) / tile, (m as u32 + tile - 1) / tile, 1];
+        let grid = [
+            (n as u32 + tile - 1) / tile,
+            (m as u32 + tile - 1) / tile,
+            1,
+        ];
         let start = prof().then(Instant::now);
         let result = self.device.dispatch(pipeline, bindings, grid);
         if let Some(start) = start {
@@ -704,9 +709,7 @@ impl Gpu {
         }
         result?;
 
-        let out = self
-            .download(bc, batch * m * n)
-            ?;
+        let out = self.download(bc, batch * m * n)?;
 
         self.recycle(ba, a.len() * 4);
         self.recycle(bb, b.len() * 4);
@@ -717,10 +720,10 @@ impl Gpu {
 
 #[cfg(test)]
 mod tests {
-    use zengpu::{BackendPreference};
-    use numina::{DType};
+    use numina::DType;
+    use zengpu::BackendPreference;
 
-    use crate::device::{Result, Gpu};
+    use crate::device::{Gpu, Result};
 
     #[test]
     fn dev_resident_matmul() -> Result<()> {
@@ -796,11 +799,12 @@ mod tests {
             .filter(|(_, expected)| *expected != 0.0)
             .map(|(actual, expected)| (actual - expected).abs() / expected.abs())
             .fold(0.0_f32, f32::max);
-        println!(
-            "bf16 round-trip max abs err: {roundtrip_err}, max rel err: {roundtrip_rel_err}"
-        );
+        println!("bf16 round-trip max abs err: {roundtrip_err}, max rel err: {roundtrip_rel_err}");
         engine.free_dev(roundtrip_dev);
-        assert!(roundtrip_rel_err < 8e-3, "bf16 round-trip error {roundtrip_rel_err}");
+        assert!(
+            roundtrip_rel_err < 8e-3,
+            "bf16 round-trip error {roundtrip_rel_err}"
+        );
 
         let cast_src = engine.upload_dev(&roundtrip_input)?;
         let cast_bf16 = engine.cast_dev(&cast_src, DType::BF16)?;

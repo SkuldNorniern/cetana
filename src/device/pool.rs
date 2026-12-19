@@ -13,7 +13,13 @@ impl Gpu {
     /// Take a pooled `byte_size` buffer or create one. Callers must return it
     /// with [`Self::recycle`] instead of destroying it.
     pub(crate) fn alloc(&self, byte_size: usize) -> zengpu::Result<zengpu::BufferHandle> {
-        if let Some(buf) = self.pool.lock().unwrap().get_mut(&byte_size).and_then(Vec::pop) {
+        if let Some(buf) = self
+            .pool
+            .lock()
+            .unwrap()
+            .get_mut(&byte_size)
+            .and_then(Vec::pop)
+        {
             return Ok(buf);
         }
         let start = prof().then(Instant::now);

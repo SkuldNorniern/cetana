@@ -291,11 +291,9 @@ impl Var {
         };
         if let Some(tensor) = host {
             let id = backend.dev_upload(tensor.data());
-            self.0.value.replace(resident_val(
-                id,
-                tensor.shape().to_vec(),
-                backend,
-            ));
+            self.0
+                .value
+                .replace(resident_val(id, tensor.shape().to_vec(), backend));
         }
     }
 
@@ -618,8 +616,7 @@ fn dev_matmul_batched_selected(
     }
     let (a_bf16, free_a) = bf16_operand(a, backend);
     let (b_bf16, free_b) = bf16_operand(b, backend);
-    let out_bf16 =
-        backend.dev_matmul_batched_bf16(a_bf16, b_bf16, batch, m, n, k);
+    let out_bf16 = backend.dev_matmul_batched_bf16(a_bf16, b_bf16, batch, m, n, k);
     if free_a {
         backend.dev_free(a_bf16);
     }
@@ -1279,8 +1276,7 @@ impl Var {
                 let (m, k) = (as_[ar - 2], as_[ar - 1]);
                 let n = bs[br - 1];
                 assert_eq!(bs[br - 2], k, "bmm inner dim mismatch");
-                let id =
-                    dev_matmul_batched_selected(&backend, a.id(), b.id(), batch, m, n, k);
+                let id = dev_matmul_batched_selected(&backend, a.id(), b.id(), batch, m, n, k);
                 a.free_temp(&backend);
                 b.free_temp(&backend);
                 let mut shape = as_[..ar - 2].to_vec();
@@ -1767,9 +1763,7 @@ impl Adam {
             .iter()
             .map(|p| vec![0.0; numel(&p.shape())])
             .collect();
-        let device_state = std::iter::repeat_with(|| None)
-            .take(params.len())
-            .collect();
+        let device_state = std::iter::repeat_with(|| None).take(params.len()).collect();
         Adam {
             params,
             lr,

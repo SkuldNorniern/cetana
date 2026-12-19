@@ -269,8 +269,8 @@ mod tests {
         let single_tensor = Tensor::new_from_vec(vec![42.0], &[1, 1])
             .expect("Failed to create single element tensor");
         let serialized = single_tensor.serialize();
-        let deserialized =
-            Tensor::<f32>::deserialize(&serialized).expect("Failed to deserialize single element tensor");
+        let deserialized = Tensor::<f32>::deserialize(&serialized)
+            .expect("Failed to deserialize single element tensor");
         assert_eq!(single_tensor.shape(), deserialized.shape());
         assert_eq!(single_tensor.data(), deserialized.data());
     }

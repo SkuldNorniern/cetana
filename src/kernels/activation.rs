@@ -1,7 +1,7 @@
-use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
+use zengpu::{Bindings, Scalar};
 
-use crate::device::{DeviceBuffer, Result, Gpu, expect_len};
+use crate::device::{DeviceBuffer, Gpu, Result, expect_len};
 
 const GELU_FWD_ZSL: ZslShader = zsl!(
     push P { n: u32 }
@@ -67,12 +67,8 @@ impl Gpu {
     pub fn gelu_dev(&self, x: &DeviceBuffer, n: usize) -> Result<DeviceBuffer> {
         expect_len("gelu_dev", x.len, n)?;
         let y = self.alloc_dev(n)?;
-        let pipeline = self.kernel_pipeline(
-            "gelu_fwd",
-            &GELU_FWD_ZSL,
-            Some(GELU_FWD_HIP),
-            [256, 1, 1],
-        )?;
+        let pipeline =
+            self.kernel_pipeline("gelu_fwd", &GELU_FWD_ZSL, Some(GELU_FWD_HIP), [256, 1, 1])?;
         let bindings = Bindings {
             buffers: &[x.buf.index(), y.buf.index()],
             textures: &[],
@@ -83,16 +79,17 @@ impl Gpu {
         Ok(y)
     }
 
-    pub fn gelu_bwd_dev(&self, x: &DeviceBuffer, g: &DeviceBuffer, n: usize) -> Result<DeviceBuffer> {
+    pub fn gelu_bwd_dev(
+        &self,
+        x: &DeviceBuffer,
+        g: &DeviceBuffer,
+        n: usize,
+    ) -> Result<DeviceBuffer> {
         expect_len("gelu_bwd_dev", x.len, n)?;
         expect_len("gelu_bwd_dev", g.len, n)?;
         let dx = self.alloc_dev(n)?;
-        let pipeline = self.kernel_pipeline(
-            "gelu_bwd",
-            &GELU_BWD_ZSL,
-            Some(GELU_BWD_HIP),
-            [256, 1, 1],
-        )?;
+        let pipeline =
+            self.kernel_pipeline("gelu_bwd", &GELU_BWD_ZSL, Some(GELU_BWD_HIP), [256, 1, 1])?;
         let bindings = Bindings {
             buffers: &[x.buf.index(), g.buf.index(), dx.buf.index()],
             textures: &[],

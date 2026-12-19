@@ -1,8 +1,8 @@
 use super::elementwise::ADD;
+use numina::DType;
 use zengpu::{Bindings, Scalar};
-use numina::{DType};
 
-use crate::device::{DeviceBuffer, DeviceError, Result, Gpu, elem_bytes, expect_dtype, expect_len};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, elem_bytes, expect_dtype, expect_len};
 
 impl Gpu {
     /// Add a device-resident tensor owned by another engine into `local`.
@@ -18,16 +18,16 @@ impl Gpu {
         expect_dtype("reduce_add_peer", local.dtype, DType::F32)?;
 
         let temp = self.alloc_dev_dtype(local.len, local.dtype)?;
-        let bytes = local
-            .len
-            .checked_mul(elem_bytes(local.dtype)?)
-            .ok_or(DeviceError::SizeOverflow {
-                op: "reduce_add_peer",
-            })? as u64;
+        let bytes =
+            local
+                .len
+                .checked_mul(elem_bytes(local.dtype)?)
+                .ok_or(DeviceError::SizeOverflow {
+                    op: "reduce_add_peer",
+                })? as u64;
         let result = (|| {
             self.device_ref()
-                .copy_from_peer(temp.buf, peer.device_ref(), peer_buf.buf, bytes)
-                ?;
+                .copy_from_peer(temp.buf, peer.device_ref(), peer_buf.buf, bytes)?;
             let pipeline = self.kernel_pipeline("add", &ADD, None, [256, 1, 1])?;
             let bindings = Bindings {
                 buffers: &[local.buf.index(), temp.buf.index(), local.buf.index()],
@@ -35,11 +35,7 @@ impl Gpu {
                 images: &[],
                 scalars: &[Scalar::U32(local.len as u32)],
             };
-            self.dispatch_profiled(
-                pipeline,
-                bindings,
-                [(local.len as u32 + 255) / 256, 1, 1],
-            )
+            self.dispatch_profiled(pipeline, bindings, [(local.len as u32 + 255) / 256, 1, 1])
         })();
         self.free_dev(temp);
         result
@@ -48,7 +44,7 @@ impl Gpu {
 
 #[cfg(test)]
 mod tests {
-    use zengpu::{BackendPreference};
+    use zengpu::BackendPreference;
 
     use crate::device::{Gpu, Result};
 

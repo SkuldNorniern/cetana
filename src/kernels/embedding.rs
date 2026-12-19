@@ -1,7 +1,7 @@
-use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
+use zengpu::{Bindings, Scalar};
 
-use crate::device::{DeviceBuffer, Result, Gpu, expect_len};
+use crate::device::{DeviceBuffer, Gpu, Result, expect_len};
 
 const EMB_GATHER_ZSL: ZslShader = zsl!(
     push P { n: u32, c: u32 }

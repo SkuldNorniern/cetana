@@ -7,15 +7,38 @@ use zengpu::{BackendPreference, GpuError};
 #[derive(Debug)]
 pub enum DeviceError {
     NoAdapter,
-    AdapterOutOfRange { index: usize, found: usize },
+    AdapterOutOfRange {
+        index: usize,
+        found: usize,
+    },
     Gpu(GpuError),
-    Unsupported { op: &'static str, backend: BackendPreference },
-    UnsupportedDType { dtype: DType },
-    UnsupportedCast { from: DType, to: DType },
-    DTypeMismatch { op: &'static str, expected: DType, got: DType },
-    LengthMismatch { op: &'static str, expected: usize, got: usize },
-    InvalidShape { op: &'static str },
-    SizeOverflow { op: &'static str },
+    Unsupported {
+        op: &'static str,
+        backend: BackendPreference,
+    },
+    UnsupportedDType {
+        dtype: DType,
+    },
+    UnsupportedCast {
+        from: DType,
+        to: DType,
+    },
+    DTypeMismatch {
+        op: &'static str,
+        expected: DType,
+        got: DType,
+    },
+    LengthMismatch {
+        op: &'static str,
+        expected: usize,
+        got: usize,
+    },
+    InvalidShape {
+        op: &'static str,
+    },
+    SizeOverflow {
+        op: &'static str,
+    },
 }
 
 impl Display for DeviceError {

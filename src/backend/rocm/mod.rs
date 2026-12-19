@@ -95,9 +95,7 @@ impl Backend for RocmBackend {
     }
 
     fn matmul(&self, a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
-        self.engine
-            .matmul(a, b, m, n, k)
-            .expect("Gpu::matmul")
+        self.engine.matmul(a, b, m, n, k).expect("Gpu::matmul")
     }
 
     fn matmul_batched(
@@ -228,15 +226,7 @@ impl Backend for RocmBackend {
         self.store(tensor)
     }
 
-    fn dev_matmul_bias(
-        &self,
-        a: u64,
-        b: u64,
-        bias: u64,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> u64 {
+    fn dev_matmul_bias(&self, a: u64, b: u64, bias: u64, m: usize, n: usize, k: usize) -> u64 {
         let tensor = {
             let residents = self.residents.lock().unwrap();
             self.engine
@@ -325,9 +315,7 @@ impl Backend for RocmBackend {
     fn dev_copy(&self, x: u64) -> u64 {
         let tensor = {
             let residents = self.residents.lock().unwrap();
-            self.engine
-                .copy_dev(&residents[&x])
-                .expect("Gpu::copy_dev")
+            self.engine.copy_dev(&residents[&x]).expect("Gpu::copy_dev")
         };
         self.store(tensor)
     }

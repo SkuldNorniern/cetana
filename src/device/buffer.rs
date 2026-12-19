@@ -1,5 +1,5 @@
-use std::time::Instant;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use numina::{BFloat16, DType};
 

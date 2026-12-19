@@ -1,9 +1,9 @@
-use std::time::Instant;
 use std::sync::atomic::Ordering;
-use zengpu::{Bindings, Scalar};
+use std::time::Instant;
 use zengpu::shader::{ZslShader, zsl};
+use zengpu::{Bindings, Scalar};
 
-use crate::device::{DISPATCH_NS, DeviceBuffer, N_DISPATCH, Result, Gpu, expect_len, prof};
+use crate::device::{DISPATCH_NS, DeviceBuffer, Gpu, N_DISPATCH, Result, expect_len, prof};
 
 const COPY_ZSL: ZslShader = zsl!(
     push P { n: u32 }
@@ -213,9 +213,7 @@ impl Gpu {
             scalars: &[Scalar::U32(a.len as u32)],
         };
         let grid = [(a.len as u32 + 255) / 256, 1, 1];
-        self.device
-            .dispatch(pipeline, bindings, grid)
-            ?;
+        self.device.dispatch(pipeline, bindings, grid)?;
 
         Ok(c)
     }

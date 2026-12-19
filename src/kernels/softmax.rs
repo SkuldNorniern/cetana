@@ -1,7 +1,7 @@
-use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
+use zengpu::{Bindings, Scalar};
 
-use crate::device::{DeviceBuffer, Result, Gpu, expect_len};
+use crate::device::{DeviceBuffer, Gpu, Result, expect_len};
 
 const SOFTMAX_FWD_ZSL: ZslShader = zsl!(
     push P { rows: u32, d: u32 }
@@ -165,9 +165,9 @@ impl Gpu {
 
 #[cfg(test)]
 mod tests {
-    use zengpu::{BackendPreference};
+    use zengpu::BackendPreference;
 
-    use crate::device::{Result, Gpu};
+    use crate::device::{Gpu, Result};
 
     #[test]
     fn softmax_zsl_workgroup_reduce_matches_cpu_reference() -> Result<()> {
