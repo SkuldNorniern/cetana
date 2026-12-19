@@ -172,6 +172,13 @@ fn run() -> Result<(), Failure> {
                 .filter(|&n| n >= 1)
                 .ok_or_else(|| Failure(format!("bad --ddp value {local}")))?;
             let on_gpu = flag("--device").is_none_or(|name| name != "cpu");
+            if on_gpu && world > 1 && env::var_os("AMD_DIRECT_DISPATCH").is_none() {
+                // Launches from several threads of one process contend on a lock in direct
+                // dispatch and starve all but one thread; queued dispatch avoids it. Set before
+                // any thread or device exists.
+                // SAFETY: no other thread is running yet and the runtime is not loaded.
+                unsafe { env::set_var("AMD_DIRECT_DISPATCH", "0") };
+            }
             let groups = ProcessGroup::local(world)?;
             let outcomes: Vec<Result<(), Failure>> = thread::scope(|scope| {
                 let handles: Vec<_> = groups
