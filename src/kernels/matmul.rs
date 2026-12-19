@@ -329,7 +329,7 @@ impl Gpu {
         };
         let tile = if self.raw_hip_enabled() { 64 } else { 16 };
         let grid = [(n as u32).div_ceil(tile), (m as u32).div_ceil(tile), 1];
-        self.device.dispatch(pipeline, bindings, grid)?;
+        self.dispatch_profiled(pipeline, bindings, grid)?;
 
         Ok(c)
     }
@@ -407,7 +407,7 @@ impl Gpu {
             (m as u32).div_ceil(tile),
             batch as u32,
         ];
-        self.device.dispatch(pipeline, bindings, grid)?;
+        self.dispatch_profiled(pipeline, bindings, grid)?;
 
         Ok(c)
     }

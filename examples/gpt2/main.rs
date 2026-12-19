@@ -20,6 +20,8 @@ use std::time::Instant;
 use cetana::DType;
 use cetana::autodiff::no_grad;
 use cetana::device::Device;
+#[cfg(feature = "gpu")]
+use cetana::device::prof_report;
 use cetana::optim::{AdamConfig, AdamW, Cosine, LrSchedule, Optimizer, clip_grad_norm};
 
 use data::Corpus;
@@ -61,6 +63,17 @@ fn pick_device() -> Result<Device, Failure> {
         other => Err(Failure(format!("unknown device {other}"))),
     }
 }
+
+#[cfg(feature = "gpu")]
+fn report_profile(step: usize) {
+    let report = prof_report();
+    if (1..3).contains(&step) {
+        println!("step {} profile: {report}", step + 1);
+    }
+}
+
+#[cfg(not(feature = "gpu"))]
+fn report_profile(_step: usize) {}
 
 fn main() {
     if let Err(Failure(message)) = run() {
@@ -118,6 +131,7 @@ fn run() -> Result<(), Failure> {
     };
 
     let tokens_per_step = batch * config.block;
+    let profile = env::var("ZEN_PROF").is_ok();
     let mut window = Instant::now();
     for step in 0..steps {
         schedule.apply(&mut optimizer, step);
@@ -127,6 +141,10 @@ fn run() -> Result<(), Failure> {
         loss.backward()?;
         clip_grad_norm(&params, 1.0)?;
         optimizer.step()?;
+
+        if profile {
+            report_profile(step);
+        }
 
         if (step + 1) % log_every == 0 || step == 0 {
             let value = loss.value().item::<f32>()?;

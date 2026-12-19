@@ -8,7 +8,7 @@ use zengpu::{BackendPreference, Bindings, ComputePipelineDesc, PipelineHandle, S
 
 use super::Gpu;
 use super::error::{DeviceError, Result};
-use super::profile::{DISPATCH_NS, N_DISPATCH, prof};
+use super::profile::{DISPATCH_NS, N_DISPATCH, prof, record_kernel};
 
 /// A compiled kernel kept alive for the device's lifetime.
 pub(super) struct CachedPipeline {
@@ -149,6 +149,15 @@ impl Gpu {
         self.backend == BackendPreference::Hip && env::var("ZEN_FORCE_ZSL").is_err()
     }
 
+    fn pipeline_name(&self, pipeline: PipelineHandle) -> String {
+        self.pipelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(_, cached)| cached.pipeline == pipeline)
+            .map_or_else(|| String::from("unknown"), |(name, _)| name.clone())
+    }
+
     pub(crate) fn dispatch_profiled(
         &self,
         pipeline: zengpu::PipelineHandle,
@@ -160,6 +169,10 @@ impl Gpu {
         if let Some(start) = start {
             DISPATCH_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
             N_DISPATCH.fetch_add(1, Ordering::Relaxed);
+            record_kernel(
+                self.pipeline_name(pipeline),
+                start.elapsed().as_nanos() as u64,
+            );
         }
         result.map_err(DeviceError::from)
     }
