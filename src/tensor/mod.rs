@@ -1,4 +1,5 @@
 mod bytes;
+mod concat;
 mod conv;
 mod creation;
 mod dense;

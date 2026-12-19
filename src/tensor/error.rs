@@ -37,6 +37,11 @@ pub enum TensorError {
         expected: usize,
         got: usize,
     },
+    ConcatShape {
+        first: Vec<usize>,
+        other: Vec<usize>,
+    },
+    EmptyConcat,
     ItemNotScalar {
         numel: usize,
     },
@@ -83,6 +88,10 @@ impl Display for TensorError {
             TensorError::ByteLength { expected, got } => {
                 write!(f, "expected {expected} bytes, got {got}")
             }
+            TensorError::ConcatShape { first, other } => {
+                write!(f, "cannot concatenate {other:?} after {first:?}")
+            }
+            TensorError::EmptyConcat => write!(f, "nothing to concatenate"),
             TensorError::ItemNotScalar { numel } => {
                 write!(f, "item needs one element, tensor has {numel}")
             }

@@ -57,7 +57,50 @@ out[i] = p.v
     )
 }
 
+fn place_source(ty: &str) -> String {
+    format!(
+        "push P {{ n: u32, at: u32 }}
+@workgroup_size(256)
+kernel place(src: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{
+let i = id.x
+if i < p.n {{
+out[p.at + i] = src[i]
+}}
+}}
+"
+    )
+}
+
 impl Gpu {
+    /// Write `src` into `dst` starting at element `at`.
+    pub(crate) fn place_dev(
+        &self,
+        dst: &DeviceBuffer,
+        at: usize,
+        src: &DeviceBuffer,
+    ) -> Result<()> {
+        let ty =
+            float_buffer(dst.dtype).ok_or(DeviceError::UnsupportedDType { dtype: dst.dtype })?;
+        if src.dtype != dst.dtype || at.checked_add(src.len).is_none_or(|end| end > dst.len) {
+            return Err(DeviceError::LengthMismatch {
+                op: "place",
+                expected: dst.len.saturating_sub(at),
+                got: src.len,
+            });
+        }
+        if src.len == 0 {
+            return Ok(());
+        }
+        let op = "place";
+        self.launch_groups(
+            &format!("place_{ty}"),
+            &place_source(ty),
+            &[src, dst],
+            &[count(op, src.len)?, count(op, at)?],
+            groups_for(op, src.len)?,
+        )
+    }
+
     /// A buffer of `len` elements of `dtype` holding `value`, written by a kernel so the
     /// host never touches the device.
     pub(crate) fn fill_dev(&self, len: usize, value: f32, dtype: DType) -> Result<DeviceBuffer> {

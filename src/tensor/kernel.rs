@@ -76,6 +76,23 @@ fn materialize(t: &Tensor) -> TensorResult<Tensor> {
     wrap(out, t.dims())
 }
 
+pub(super) fn cat0(parts: &[Tensor], dims: &[usize]) -> TensorResult<Tensor> {
+    let first = parts.first().ok_or(TensorError::EmptyConcat)?;
+    let gpu = buffer(first)?.gpu().clone();
+    let total: usize = dims.iter().product();
+    let out = gpu.alloc_dev_dtype(total, first.dtype)?;
+    let mut at = 0;
+    for part in parts {
+        if part.numel() == 0 {
+            continue;
+        }
+        let part = dense(part)?;
+        gpu.place_dev(&out, at, buffer(&part)?)?;
+        at += part.numel();
+    }
+    wrap(out, dims)
+}
+
 fn binary_name(op: BinaryOp) -> &'static str {
     match op {
         BinaryOp::Add => "add",
