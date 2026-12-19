@@ -40,13 +40,19 @@ impl Corpus {
 
     /// Random windows of `block + 1` tokens from the train or validation part, split into
     /// inputs and next-token targets.
+    ///
+    /// Every rank draws the windows of the whole global batch (`batch * world` of them) from
+    /// the same generator and keeps its own `batch`, so `world` ranks see exactly the rows
+    /// one rank sees with a batch of `batch * world`.
     pub fn batch(
         &mut self,
         batch: usize,
         block: usize,
         validation: bool,
+        shard: (usize, usize),
         device: &Device,
     ) -> Result<(Tensor, Tensor), Failure> {
+        let (rank, world) = shard;
         let (lo, hi) = if validation {
             (self.split, self.tokens.len())
         } else {
@@ -57,8 +63,11 @@ impl Corpus {
         }
         let mut ids = Vec::with_capacity(batch * block);
         let mut targets = Vec::with_capacity(batch * block);
-        for _ in 0..batch {
+        for row in 0..batch * world {
             let start = lo + (self.next_u64() as usize) % (hi - lo - block - 1);
+            if row / batch != rank {
+                continue;
+            }
             ids.extend_from_slice(&self.tokens[start..start + block]);
             targets.extend_from_slice(&self.tokens[start + 1..start + block + 1]);
         }

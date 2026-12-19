@@ -6,7 +6,15 @@
 //!
 //! Flags: `--device cpu|gpu|gpu:N`, `--dtype f32|bf16`, `--data FILE` (default: generated
 //! sentences), `--steps`, `--batch`, `--block`, `--layers`, `--heads`, `--embd`, `--lr`,
-//! `--log-every`, `--seed`.
+//! `--log-every`, `--seed`, `--bucket-mb` (gradient bucket size for `--ddp`).
+//!
+//! Data-parallel training: `--ddp local:N` runs N ranks as threads of this process, rank `r` on
+//! `gpu:r` (or all on cpu), and `--ddp tcp` joins a group over TCP from `CETANA_MASTER_ADDR`,
+//! `CETANA_RANK`, `CETANA_WORLD_SIZE` and `CETANA_JOIN_TOKEN` (64 hex digits), one process per
+//! rank on the device given by `--device`. `--batch` is per rank; the global batch is
+//! `batch * ranks`, so the loss curve matches one rank run with the global batch. The TCP
+//! transport is authenticated at join time only and neither encrypted nor integrity protected:
+//! trusted networks only.
 
 mod data;
 mod model;
@@ -15,14 +23,17 @@ use std::env;
 use std::error::Error;
 use std::process;
 use std::str::FromStr;
+use std::thread;
 use std::time::Instant;
 
 use cetana::DType;
 use cetana::autodiff::no_grad;
+use cetana::collective::{DEFAULT_BUCKET_BYTES, Ddp, ProcessGroup, ReduceOp, TcpConfig};
 use cetana::device::Device;
 #[cfg(feature = "gpu")]
 use cetana::device::prof_report;
 use cetana::optim::{AdamConfig, AdamW, Cosine, LrSchedule, Optimizer, clip_grad_norm};
+use cetana::tensor::Tensor;
 
 use data::Corpus;
 use model::{Config, Gpt};
@@ -75,6 +86,49 @@ fn report_profile(step: usize) {
 #[cfg(not(feature = "gpu"))]
 fn report_profile(_step: usize) {}
 
+struct Options {
+    dtype: DType,
+    steps: usize,
+    batch: usize,
+    log_every: usize,
+    lr: f64,
+    seed: u64,
+    config: Config,
+    data: Option<String>,
+    bucket_bytes: usize,
+}
+
+impl Options {
+    fn from_flags() -> Result<Options, Failure> {
+        let dtype = match flag("--dtype").as_deref() {
+            None | Some("f32") => DType::F32,
+            Some("bf16") => DType::BF16,
+            Some(other) => return Err(Failure(format!("unknown dtype {other}"))),
+        };
+        let config = Config {
+            vocab: 256,
+            block: number("--block", 64)?,
+            layers: number("--layers", 4)?,
+            heads: number("--heads", 4)?,
+            embd: number("--embd", 128)?,
+        };
+        if config.embd % config.heads != 0 {
+            return Err(Failure("embd must be divisible by heads".into()));
+        }
+        Ok(Options {
+            dtype,
+            steps: number("--steps", 300)?,
+            batch: number("--batch", 16)?,
+            log_every: number("--log-every", 20)?,
+            lr: number("--lr", 3e-3)?,
+            seed: number("--seed", 1)?,
+            config,
+            data: flag("--data"),
+            bucket_bytes: number("--bucket-mb", DEFAULT_BUCKET_BYTES >> 20)? << 20,
+        })
+    }
+}
+
 fn main() {
     if let Err(Failure(message)) = run() {
         eprintln!("error: {message}");
@@ -83,37 +137,103 @@ fn main() {
 }
 
 fn run() -> Result<(), Failure> {
-    let device = pick_device()?;
-    let dtype = match flag("--dtype").as_deref() {
-        None | Some("f32") => DType::F32,
-        Some("bf16") => DType::BF16,
-        Some(other) => return Err(Failure(format!("unknown dtype {other}"))),
-    };
-    let steps: usize = number("--steps", 300)?;
-    let batch: usize = number("--batch", 16)?;
-    let log_every: usize = number("--log-every", 20)?;
-    let lr: f64 = number("--lr", 3e-3)?;
-    let seed: u64 = number("--seed", 1)?;
-    let config = Config {
-        vocab: 256,
-        block: number("--block", 64)?,
-        layers: number("--layers", 4)?,
-        heads: number("--heads", 4)?,
-        embd: number("--embd", 128)?,
-    };
-    if config.embd % config.heads != 0 {
-        return Err(Failure("embd must be divisible by heads".into()));
+    let options = Options::from_flags()?;
+    match flag("--ddp").as_deref() {
+        None => train(&options, None, &pick_device()?),
+        Some("tcp") => {
+            let group = ProcessGroup::tcp(&TcpConfig::from_env()?)?;
+            train(&options, Some(group), &pick_device()?)
+        }
+        Some(local) => {
+            let world = local
+                .strip_prefix("local:")
+                .and_then(|n| n.parse::<usize>().ok())
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| Failure(format!("bad --ddp value {local}")))?;
+            let on_gpu = flag("--device").is_none_or(|name| name != "cpu");
+            let groups = ProcessGroup::local(world)?;
+            let outcomes: Vec<Result<(), Failure>> = thread::scope(|scope| {
+                let handles: Vec<_> = groups
+                    .into_iter()
+                    .map(|group| {
+                        let options = &options;
+                        scope.spawn(move || {
+                            let device = rank_device(on_gpu, group.rank())?;
+                            train(options, Some(group), &device)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err(Failure("rank panicked".into())))
+                    })
+                    .collect()
+            });
+            outcomes.into_iter().collect()
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn rank_device(on_gpu: bool, rank: usize) -> Result<Device, Failure> {
+    if on_gpu {
+        Ok(Device::gpu(rank)?)
+    } else {
+        Ok(Device::cpu())
+    }
+}
+
+#[cfg(not(feature = "gpu"))]
+fn rank_device(_on_gpu: bool, _rank: usize) -> Result<Device, Failure> {
+    Ok(Device::cpu())
+}
+
+fn mean_across_ranks(group: Option<&ProcessGroup>, value: &Tensor) -> Result<f32, Failure> {
+    match group {
+        Some(group) => Ok(group.all_reduce(value, ReduceOp::Mean)?.item::<f32>()?),
+        None => Ok(value.item::<f32>()?),
+    }
+}
+
+fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Result<(), Failure> {
+    let Options {
+        dtype,
+        steps,
+        batch,
+        log_every,
+        lr,
+        seed,
+        config,
+        ..
+    } = *options;
+    let (rank, world) = group
+        .as_ref()
+        .map_or((0, 1), |g| (g.rank(), g.world_size()));
+    let lead = rank == 0;
+
+    let mut corpus = Corpus::load(options.data.as_deref(), seed)?;
+    let model = Gpt::new(config, dtype, device)?;
+    if lead {
+        println!(
+            "{} bytes, {} parameters, {dtype:?} on {device:?}, {world} rank(s), global batch {}",
+            corpus.len(),
+            model.param_count(),
+            batch * world
+        );
     }
 
-    let mut corpus = Corpus::load(flag("--data").as_deref(), seed)?;
-    let model = Gpt::new(config, dtype, &device)?;
-    println!(
-        "{} bytes, {} parameters, {dtype:?} on {device:?}",
-        corpus.len(),
-        model.param_count()
-    );
-
     let params = model.parameters();
+    let ddp = match &group {
+        Some(group) if world > 1 => Some(Ddp::from_params(
+            group,
+            params.clone(),
+            options.bucket_bytes,
+        )?),
+        _ => None,
+    };
     let mut optimizer = AdamW::new(
         params.clone(),
         AdamConfig {
@@ -130,15 +250,23 @@ fn run() -> Result<(), Failure> {
         total_steps: steps,
     };
 
-    let tokens_per_step = batch * config.block;
+    let tokens_per_step = batch * world * config.block;
     let profile = env::var("ZEN_PROF").is_ok();
+    let warm = (steps / 4).min(10);
     let mut window = Instant::now();
+    let mut timed = Instant::now();
     for step in 0..steps {
         schedule.apply(&mut optimizer, step);
-        let (ids, targets) = corpus.batch(batch, config.block, false, &device)?;
+        let (ids, targets) = corpus.batch(batch, config.block, false, (rank, world), device)?;
         optimizer.zero_grad();
+        if let Some(ddp) = &ddp {
+            ddp.prepare();
+        }
         let loss = model.loss(&ids, &targets)?;
         loss.backward()?;
+        if let Some(ddp) = &ddp {
+            ddp.finish()?;
+        }
         clip_grad_norm(&params, 1.0)?;
         optimizer.step()?;
 
@@ -146,25 +274,43 @@ fn run() -> Result<(), Failure> {
             report_profile(step);
         }
 
-        if (step + 1) % log_every == 0 || step == 0 {
-            let value = loss.value().item::<f32>()?;
-            let done = if step == 0 { 1 } else { log_every };
-            let rate = (done * tokens_per_step) as f64 / window.elapsed().as_secs_f64();
-            println!(
-                "step {:5}  loss {value:.4}  lr {:.2e}  {rate:.0} tokens/s",
-                step + 1,
-                optimizer.lr()
-            );
-            window = Instant::now();
+        let logging = (step + 1) % log_every == 0 || step == 0;
+        if logging || step + 1 == warm || step + 1 == steps {
+            let value = mean_across_ranks(group.as_ref(), &loss.value())?;
+            if step + 1 == warm {
+                timed = Instant::now();
+            }
+            if logging && lead {
+                let done = if step == 0 { 1 } else { log_every };
+                let rate = (done * tokens_per_step) as f64 / window.elapsed().as_secs_f64();
+                println!(
+                    "step {:5}  loss {value:.4}  lr {:.2e}  {rate:.0} tokens/s",
+                    step + 1,
+                    optimizer.lr()
+                );
+            }
+            if logging {
+                window = Instant::now();
+            }
         }
+    }
+    if lead && steps > warm {
+        let rate = ((steps - warm) * tokens_per_step) as f64 / timed.elapsed().as_secs_f64();
+        println!(
+            "mean {rate:.0} tokens/s over the last {} steps",
+            steps - warm
+        );
     }
 
     let _guard = no_grad();
     let mut total = 0.0;
     for _ in 0..10 {
-        let (ids, targets) = corpus.batch(batch, config.block, true, &device)?;
-        total += model.loss(&ids, &targets)?.value().item::<f32>()?;
+        let (ids, targets) = corpus.batch(batch, config.block, true, (rank, world), device)?;
+        let loss = model.loss(&ids, &targets)?.value();
+        total += mean_across_ranks(group.as_ref(), &loss)?;
     }
-    println!("validation loss {:.4}", total / 10.0);
+    if lead {
+        println!("validation loss {:.4}", total / 10.0);
+    }
     Ok(())
 }
