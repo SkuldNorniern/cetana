@@ -34,9 +34,9 @@ Cetana is a Rust-based machine learning library designed to provide efficient an
 | **Core Features** | **Neural Networks** | **Compute Backends** |
 |:-----------------:|:-------------------:|:-------------------:|
 | Type-safe Tensor Operations | Linear & Convolutional Layers | CPU (Current) |
-| Automatic Differentiation | Activation Functions | CUDA (Planned) |
-| Model Serialization | Pooling Layers | MPS (Planned) |
-| Loss Functions | Backpropagation | Vulkan (Planned) |
+| Automatic Differentiation | Activation Functions | ZenGPU (HIP/ROCm) |
+| Model Serialization | Pooling Layers | CUDA, Vulkan via ZenGPU (Planned) |
+| Loss Functions | Backpropagation |  |
 
 </div>
 
@@ -48,7 +48,7 @@ Cetana is a Rust-based machine learning library designed to provide efficient an
 - **Model Serialization** - Save and load trained models with ease
 - **Multiple Activation Functions** - ReLU, Sigmoid, Tanh, and more
 - **Optimizers & Loss Functions** - MSE, Cross Entropy, Binary Cross Entropy
-- **Multi-Platform Support** - CPU backend with GPU acceleration planned
+- **Multi-Platform Support** - CPU backend, with GPU acceleration through ZenGPU
 
 ## Example Usage
 
@@ -112,9 +112,10 @@ let loaded_model = load_model("my_model.cetana")?;
 | Backend | Status | Platform | Features |
 |---------|--------|----------|----------|
 | **CPU** | Active | All | Full feature set |
-| **CUDA** | Planned | NVIDIA GPUs | GPU acceleration |
-| **MPS** | Planned | Apple Silicon | Metal Performance Shaders |
-| **Vulkan** | Planned | Cross-platform | Vulkan compute |
+| **ZenGPU (HIP/ROCm)** | Active, `rocm` feature | AMD GPUs | Resident tensors, bf16 matmul, training ops |
+| **ZenGPU (CUDA, Vulkan)** | Planned | NVIDIA, cross-platform | Through ZenGPU, no separate native backends |
+
+All GPU work goes through [ZenGPU](https://github.com/SkuldNorniern/ZenGPU). Enable it with `--features rocm`.
 
 ## Roadmap
 
@@ -128,9 +129,8 @@ let loaded_model = load_model("my_model.cetana")?;
 - [ ] Advanced training utilities (batch processing, data loaders)
 
 ### Phase 2: GPU Acceleration
-- [ ] CUDA backend for NVIDIA GPUs
-- [ ] MPS backend for Apple Silicon
-- [ ] Vulkan backend for cross-platform GPU compute
+- [x] HIP/ROCm through ZenGPU
+- [ ] CUDA and Vulkan through ZenGPU
 
 ### Phase 3: Advanced Features
 - [ ] Distributed training (multi-GPU support)
