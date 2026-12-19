@@ -97,10 +97,10 @@ impl DeviceManager {
             }
         }
 
-        #[cfg(feature = "gpu")]
+        #[cfg(feature = "rocm")]
         {
-            if laminax_runtime::ZenEngine::new().is_ok() {
-                info!("ZenEngine GPU support confirmed");
+            if crate::backend::RocmBackend::new().is_ok() {
+                info!("ZenGPU support confirmed");
                 available_devices.insert(DeviceType::Zen);
             }
         }

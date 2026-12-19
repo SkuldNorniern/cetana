@@ -4,7 +4,9 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use laminax_runtime::{ZenEngine, zen};
+mod zen;
+
+use zen::ZenEngine;
 use numina::DTypeId;
 use zen::DevTensor;
 
