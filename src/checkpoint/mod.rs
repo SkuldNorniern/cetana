@@ -2,10 +2,12 @@
 
 mod error;
 mod header;
+mod module;
 mod read;
 mod write;
 
 pub use error::{CheckpointError, CheckpointResult, Field, JsonError, JsonErrorKind};
+pub use module::{load_module, save_module};
 pub use read::{Loaded, load};
 pub use write::save;
 
