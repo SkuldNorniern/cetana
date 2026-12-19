@@ -21,6 +21,14 @@ impl Gpu {
         shader.for_backend(self.backend).map_err(DeviceError::from)
     }
 
+    pub(crate) fn cached_pipeline(&self, name: &str) -> Option<PipelineHandle> {
+        self.pipelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .map(|cached| cached.pipeline)
+    }
+
     /// Compiled pipeline for `shader`, building and caching it under `name` on first use.
     pub(crate) fn pipeline_for(
         &self,
@@ -94,7 +102,7 @@ impl Gpu {
     pub(crate) fn pipeline_hip(
         &self,
         name: &str,
-        src: &'static str,
+        src: &str,
         block: [u32; 3],
     ) -> Result<PipelineHandle> {
         if let Some(cached) = self

@@ -2,6 +2,7 @@ mod broadcast;
 mod cast;
 mod compare;
 mod elementwise;
+mod gemm;
 mod gradient;
 mod index;
 mod launch;
@@ -15,6 +16,7 @@ mod unary;
 mod update;
 mod walk;
 
+pub(crate) use gemm::Gemm;
 pub(crate) use reduce::ReduceKind;
 pub(crate) use update::{AdamScalars, SgdScalars};
 pub(crate) use walk::Operand;

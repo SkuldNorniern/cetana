@@ -6,7 +6,7 @@ use numina::{DType, Layout, NuminaError, Shape, broadcast_shapes};
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
 use crate::device::DeviceBuffer;
-use crate::kernels::{Operand, ReduceKind};
+use crate::kernels::{Gemm, Operand, ReduceKind};
 use crate::storage::Storage;
 
 pub(super) fn unsupported(op: &'static str, dtype: DType) -> TensorError {
@@ -338,18 +338,46 @@ pub(super) fn matmul(a: &Tensor, b: &Tensor) -> TensorResult<Tensor> {
         return Err(unsupported("matmul", dtype));
     }
     let batch: usize = batch_a.iter().product();
+    let rows = if folded { batch * m } else { m };
+    let mut dims = batch_a.to_vec();
+    dims.extend([m, n]);
+    let gpu = buffer(a)?.gpu();
+    if gpu.gemm_reads_transposed(dtype) {
+        let (ta, a_op) = gemm_operand(a, folded)?;
+        let (tb, b_op) = gemm_operand(b, false)?;
+        let shape = Gemm {
+            batch: if folded { 1 } else { batch },
+            m: rows,
+            n,
+            k,
+            ta,
+            tb,
+        };
+        let out = gpu.gemm_dev(buffer(&a_op)?, buffer(&b_op)?, shape)?;
+        return wrap(out, &dims);
+    }
     let (a_dense, b_dense) = (dense(a)?, dense(b)?);
     let (ba, bb) = (buffer(&a_dense)?, buffer(&b_dense)?);
-    let gpu = ba.gpu();
     let out = match (folded, dtype) {
-        (true, DType::F32) => gpu.matmul_dev(ba, bb, batch * m, n, k)?,
-        (true, _) => gpu.matmul_bf16_dev(ba, bb, batch * m, n, k)?,
+        (true, DType::F32) => gpu.matmul_dev(ba, bb, rows, n, k)?,
+        (true, _) => gpu.matmul_bf16_dev(ba, bb, rows, n, k)?,
         (false, DType::F32) => gpu.matmul_batched_dev(ba, bb, batch, m, n, k)?,
         (false, _) => gpu.matmul_batched_bf16_dev(ba, bb, batch, m, n, k)?,
     };
-    let mut dims = batch_a.to_vec();
-    dims.extend([m, n]);
     wrap(out, &dims)
+}
+
+/// A matmul operand as `(stored_transposed, tensor)`: dense as is, dense after swapping
+/// its last two axes without a copy, or else copied dense. `flat` forbids the swap.
+fn gemm_operand(t: &Tensor, flat: bool) -> TensorResult<(bool, Tensor)> {
+    if !flat && t.rank() >= 2 && !is_dense(t, buffer(t)?) {
+        let rank = t.rank();
+        let swapped = t.transpose(rank - 2, rank - 1)?;
+        if is_dense(&swapped, buffer(&swapped)?) {
+            return Ok((true, t.clone()));
+        }
+    }
+    Ok((false, dense(t)?))
 }
 
 pub(super) fn gather(src: &Tensor, axis: usize, index: &Tensor) -> TensorResult<Tensor> {
@@ -519,6 +547,46 @@ mod tests {
             &rows.neg().unwrap(),
             &ca.narrow(0, 1, 2).unwrap().neg().unwrap(),
             0.0,
+        );
+    }
+
+    #[test]
+    fn transposed_gemm_reads_match_cpu() {
+        let Some(dev) = gpu() else { return };
+        for dtype in [DType::F32, DType::BF16] {
+            for (batch, m, n, k) in [
+                (1usize, 37usize, 29usize, 41usize),
+                (3, 70, 65, 33),
+                (2, 5, 3, 1),
+            ] {
+                let (a_dims, b_dims) = (vec![batch, m, k], vec![batch, k, n]);
+                let (a_store, b_store) = (vec![batch, k, m], vec![batch, n, k]);
+                for ta in [false, true] {
+                    for tb in [false, true] {
+                        let ad = if ta { &a_store } else { &a_dims };
+                        let bd = if tb { &b_store } else { &b_dims };
+                        let (ca, ga) = float_pair(&data(ad.iter().product(), 70), ad, dtype, &dev);
+                        let (cb, gb) = float_pair(&data(bd.iter().product(), 71), bd, dtype, &dev);
+                        let view = |t: &Tensor, flip: bool| {
+                            if flip {
+                                t.transpose(1, 2).unwrap()
+                            } else {
+                                t.clone()
+                            }
+                        };
+                        let want = view(&ca, ta).matmul(&view(&cb, tb)).unwrap();
+                        let got = view(&ga, ta).matmul(&view(&gb, tb)).unwrap();
+                        close(&got, &want, tol(dtype, 1e-4) * 5.0);
+                    }
+                }
+            }
+        }
+        let (cw, gw) = float_pair(&data(12 * 7, 72), &[12, 7], DType::BF16, &dev);
+        let (cx, gx) = float_pair(&data(2 * 9 * 7, 73), &[2, 9, 7], DType::BF16, &dev);
+        close(
+            &gx.matmul(&gw.transpose(0, 1).unwrap()).unwrap(),
+            &cx.matmul(&cw.transpose(0, 1).unwrap()).unwrap(),
+            5e-2,
         );
     }
 
