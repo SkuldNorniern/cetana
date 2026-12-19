@@ -51,13 +51,12 @@ impl Block {
         let dims = x.dims();
         let (b, t, c) = (dims[0], dims[1], dims[2]);
         let head_dim = c / self.heads;
-        let qkv = self.qkv.forward(x)?;
-        let split = |i: usize| -> Result<Var, Failure> {
-            Ok(qkv
-                .narrow(2, i * c, c)?
-                .reshape(&[b, t, self.heads, head_dim])?
-                .permute(&[0, 2, 1, 3])?)
-        };
+        let qkv = self
+            .qkv
+            .forward(x)?
+            .reshape(&[b, t, 3, self.heads, head_dim])?
+            .permute(&[2, 0, 3, 1, 4])?;
+        let split = |i: usize| -> Result<Var, Failure> { Ok(qkv.narrow(0, i, 1)?.squeeze(0)?) };
         let (q, k, v) = (split(0)?, split(1)?, split(2)?);
         let scores = q
             .matmul(&k.transpose(2, 3)?)?
