@@ -33,6 +33,7 @@ type Job = Box<dyn FnOnce(&mut Link) + Send>;
 /// every rank must issue the same collectives in the same order. The tensor
 /// arguments are read when the collective runs; do not update them in place
 /// before [`Work::wait`] returns.
+#[derive(Clone)]
 pub struct ProcessGroup {
     rank: usize,
     world_size: usize,

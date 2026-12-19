@@ -1,3 +1,4 @@
+mod ddp;
 mod error;
 mod group;
 mod handshake;
@@ -9,6 +10,7 @@ mod tcp;
 mod wire;
 mod work;
 
+pub use ddp::{DEFAULT_BUCKET_BYTES, Ddp, DdpError};
 pub use error::{CollectiveError, IoContext, Result};
 pub use group::ProcessGroup;
 pub use handshake::TcpConfig;
