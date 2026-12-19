@@ -1,4 +1,4 @@
-use numina::{DType, cpu};
+use numina::cpu;
 
 use super::dense::Tensor;
 use super::error::TensorResult;
@@ -8,6 +8,10 @@ impl Tensor {
     pub fn matmul(&self, rhs: &Tensor) -> TensorResult<Tensor> {
         self.same_device(rhs)?;
         self.same_dtype("matmul", rhs)?;
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return super::kernel::matmul(self, rhs);
+        }
         Ok(Tensor::from_array(cpu::matmul(self, rhs)?))
     }
 }
@@ -16,6 +20,7 @@ impl Tensor {
 mod tests {
     use super::*;
     use crate::device::Device;
+    use numina::DType;
 
     #[test]
     fn matmul_broadcasts_batches() {

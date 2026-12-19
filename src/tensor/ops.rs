@@ -9,16 +9,28 @@ impl Tensor {
     pub fn binary(&self, op: BinaryOp, rhs: &Tensor) -> TensorResult<Tensor> {
         self.same_device(rhs)?;
         self.same_dtype("binary", rhs)?;
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return super::kernel::binary(op, self, rhs);
+        }
         Ok(Tensor::from_array(cpu::binary(op, self, rhs)?))
     }
 
     /// Elementwise `op` with `scalar` converted to this dtype.
     pub fn binary_scalar(&self, op: BinaryOp, scalar: f64) -> TensorResult<Tensor> {
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return super::kernel::binary_scalar(op, self, scalar);
+        }
         Ok(Tensor::from_array(cpu::binary_scalar(op, self, scalar)?))
     }
 
     /// Elementwise `op`.
     pub fn unary(&self, op: UnaryOp) -> TensorResult<Tensor> {
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return super::kernel::unary(op, self);
+        }
         Ok(Tensor::from_array(cpu::unary(op, self)?))
     }
 
@@ -26,6 +38,10 @@ impl Tensor {
     pub fn compare(&self, op: CompareOp, rhs: &Tensor) -> TensorResult<Tensor> {
         self.same_device(rhs)?;
         self.same_dtype("compare", rhs)?;
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return Err(super::kernel::unsupported("compare", self.dtype));
+        }
         Ok(Tensor::from_array(cpu::compare(op, self, rhs)?))
     }
 
@@ -34,6 +50,10 @@ impl Tensor {
         self.same_device(on_true)?;
         self.same_device(on_false)?;
         on_true.same_dtype("where", on_false)?;
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return Err(super::kernel::unsupported("where", on_true.dtype));
+        }
         Ok(Tensor::from_array(cpu::select(self, on_true, on_false)?))
     }
 

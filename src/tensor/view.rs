@@ -62,6 +62,10 @@ impl Tensor {
         if self.is_contiguous() && self.numel() != 0 {
             return Ok(self.clone());
         }
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return super::kernel::contiguous(self);
+        }
         Ok(Tensor::from_array(self.to_host_array()?))
     }
 }

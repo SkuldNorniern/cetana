@@ -181,6 +181,15 @@ impl Tensor {
         if dtype == self.dtype {
             return Ok(self.clone());
         }
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return super::kernel::cast(self, dtype);
+        }
         Ok(Tensor::from_array(cpu::cast(self, dtype)?))
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(super) fn on_gpu(&self) -> bool {
+        matches!(&*self.storage, Storage::Device { .. })
     }
 }

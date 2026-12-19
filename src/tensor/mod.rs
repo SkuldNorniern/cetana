@@ -2,6 +2,8 @@ mod creation;
 mod dense;
 mod error;
 mod host;
+#[cfg(feature = "gpu")]
+mod kernel;
 mod linalg;
 mod ops;
 mod reduce;

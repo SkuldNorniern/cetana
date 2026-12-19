@@ -5,6 +5,10 @@ use super::error::TensorResult;
 
 impl Tensor {
     fn reject_on_gpu(&self, op: &'static str) -> TensorResult<()> {
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return Err(super::kernel::unsupported(op, self.dtype));
+        }
         let _ = op;
         Ok(())
     }
@@ -47,6 +51,10 @@ impl Tensor {
 
     /// Softmax along `axis`.
     pub fn softmax(&self, axis: usize) -> TensorResult<Tensor> {
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return super::kernel::softmax(self, axis);
+        }
         Ok(Tensor::from_array(cpu::softmax(self, axis)?))
     }
 
