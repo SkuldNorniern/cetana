@@ -1,55 +1,33 @@
-<div align="center">
-  <img src="assets/cetana_logo.png" alt="Cetana Logo" width="200"/>
-  <h1>Cetana</h1>
-  <p><strong>Tensors, autodiff, layers and optimizers in Rust, on CPU and GPU.</strong></p>
-  
-  <p>
-    <a href="#quick-start">Quick Start</a> •
-    <a href="#examples">Examples</a>
-  </p>
-  
-  <p>
-    <a href="https://crates.io/crates/cetana">
-      <img src="https://img.shields.io/crates/v/cetana.svg" alt="Crates.io"/>
-    </a>
-    <a href="https://docs.rs/cetana">
-      <img src="https://docs.rs/cetana/badge.svg" alt="Documentation"/>
-    </a>
-  </p>
-</div>
+# Cetana
 
----
+Cetana is a Rust library for training and running neural networks. Tensors are strided views over numina arrays, on the CPU or on a GPU through ZenGPU. Autodiff, `nn` layers, optimizers, safetensors checkpoints and data-parallel training are built on them. `grad`, `vmap` and `jit` work on traced pure functions, in the style of JAX.
 
-> **Cetana** (चेतन) is Sanskrit for "consciousness" or "intelligence".
+## Build
 
-## Overview
+```sh
+cargo build --release                  # cpu only
+cargo build --release --features gpu   # ZenGPU: HIP and Vulkan
+```
 
-Cetana is a Rust tensor and training library. Tensors are strided views over numina arrays, stored on the CPU or on a GPU through [ZenGPU](https://github.com/SkuldNorniern/ZenGPU). Reverse-mode autodiff, `nn` layers and optimizers are built on them.
-
-- `tensor::Tensor`: dtype-erased tensor with views, broadcasting, reductions and matmul on CPU and GPU
-- `autodiff::Var`: tape-free reverse-mode graph nodes, `backward()`, `no_grad`
-- `nn`: `Linear`, `Embedding`, `LayerNorm`, `Dropout`, `Activation`, `Sequential`
-- `optim`: `Sgd`, `Adam`, `AdamW`, learning-rate schedules, gradient clipping
-
-Enable the GPU path with `--features gpu`. Without it everything runs on the CPU.
-
-## Quick Start
+The default feature is `cpu`. The `gpu` feature pulls in ZenGPU from its `dev` branch. For HIP you need ROCm installed (7.x is what it is tested on) and `/opt/rocm` visible to the build; Vulkan needs a working driver. Without `gpu` every `Device::gpu(..)` call returns an error and everything runs on the CPU.
 
 ```toml
 [dependencies]
-cetana = "0.1.0"
+cetana = { git = "https://github.com/SkuldNorniern/Cetana", features = ["gpu"] }
 ```
+
+## Quick start
 
 ```rust
 use cetana::DType;
 use cetana::autodiff::{Var, functional};
 use cetana::device::Device;
 use cetana::nn::{Activation, Linear, Module, Sequential};
-use cetana::optim::{AdamConfig, AdamW, Optimizer};
+use cetana::optim::{AdamConfig, AdamW, Optimizer, clip_grad_norm};
 use cetana::tensor::Tensor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let device = Device::cpu();
+    let device = Device::cpu(); // or Device::default_gpu()? with --features gpu
 
     let mut net = Sequential::new()
         .push(Linear::new(2, 8, true, 1, DType::F32, &device)?)
@@ -65,14 +43,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?);
     let y = Var::new(Tensor::from_vec(vec![0.0f32, 1.0, 1.0, 0.0], &[4, 1], &device)?);
 
-    let mut optimizer = AdamW::new(
-        net.parameter_vars(),
-        AdamConfig { lr: 0.05, ..AdamConfig::default() },
-    )?;
+    let params = net.parameter_vars();
+    let config = AdamConfig { lr: 0.05, ..AdamConfig::default() };
+    let mut optimizer = AdamW::new(params.clone(), config)?;
     for _ in 0..300 {
         optimizer.zero_grad();
         let loss = functional::mse(&net.forward(&x)?, &y)?;
         loss.backward()?;
+        clip_grad_norm(&params, 5.0)?;
         optimizer.step()?;
     }
     println!("{:?}", net.forward(&x)?.value().to_vec::<f32>()?);
@@ -80,21 +58,98 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-To train on a GPU, build the device with `Device::default_gpu()?` (or `Device::gpu(n)?`) and run with `--features gpu`. Parameters are moved with `Module::to` before the optimizer is built.
+Move a module to its device with `Module::to` before building the optimizer. `clip_grad_norm` runs on the device and returns the norm as a tensor; it never reads anything back to the host. Call `.item::<f32>()` on it when you want the number, and expect a sync at that point.
+
+## Transforms
+
+`grad`, `vmap` and `jit` take a function from `&[Tensor]` to `Vec<Tensor>`. The function is traced once per input signature and the graph is replayed. On a device, `jit` fuses chains of elementwise ops into single kernels.
+
+```rust
+use cetana::device::Device;
+use cetana::tensor::Tensor;
+use cetana::trace::{TraceResult, grad, jit, vmap};
+
+fn square_sum(v: &[Tensor]) -> TraceResult<Vec<Tensor>> {
+    Ok(vec![v[0].mul(&v[0])?.sum(&[0], false)?])
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let device = Device::cpu();
+    let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], &[3], &device)?;
+
+    let dx = grad(square_sum, &[0])(&[x.clone()])?;
+    assert_eq!(dx[0].to_vec::<f32>()?, vec![2.0, 4.0, 6.0]);
+
+    let fast = jit(square_sum);
+    assert_eq!(fast.call(&[x])?[0].item::<f32>()?, 14.0);
+
+    let rows = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], &[2, 2], &device)?;
+    let per_row = vmap(square_sum, &[Some(0)], &[0]);
+    assert_eq!(per_row(&[rows])?[0].to_vec::<f32>()?, vec![5.0, 25.0]);
+    Ok(())
+}
+```
+
+## Checkpoints
+
+Safetensors files, with optional string metadata. `save_module` and `load_module` use the dotted parameter names; loading checks every name, shape and dtype and leaves the module untouched on error. Checkpoint files are treated as untrusted input.
+
+```rust
+use cetana::checkpoint::{load_module, save_module};
+use cetana::device::Device;
+use cetana::nn::Linear;
+use cetana::DType;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let device = Device::cpu();
+    let layer = Linear::new(4, 4, true, 1, DType::F32, &device)?;
+    let path = std::env::temp_dir().join("cetana-readme.safetensors");
+    save_module(&path, &layer, None)?;
+    load_module(&path, &layer, &device)?;
+    Ok(())
+}
+```
+
+`checkpoint::save` and `checkpoint::load` work on plain name to tensor maps.
+
+## Distributed training
+
+`collective::ProcessGroup` has all-reduce, broadcast, all-gather, reduce-scatter and barrier, with async variants that return a `Work` handle. `collective::Ddp` wraps a module: it broadcasts the parameters from rank 0, then all-reduces gradients in buckets while backward is still running. A step is `prepare`, forward, `backward`, `finish`, optimizer step.
+
+Groups come from `ProcessGroup::local(n)` (n threads in one process, ring over memory), `ProcessGroup::tcp(&TcpConfig)` (one process per rank, over the network) or `ProcessGroup::solo()`.
+
+The gpt2 example runs both:
+
+```sh
+# two ranks as threads, gpu:0 and gpu:1
+cargo run --release --example gpt2 --features gpu -- --ddp local:2 --dtype bf16
+
+# one process per node
+export CETANA_MASTER_ADDR=192.168.0.10:29500   # rank 0 listens here
+export CETANA_WORLD_SIZE=2
+export CETANA_JOIN_TOKEN=$(head -c 32 /dev/urandom | xxd -p -c 64)   # same on every node
+CETANA_RANK=0 cargo run --release --example gpt2 --features gpu -- --ddp tcp --device gpu:0
+CETANA_RANK=1 cargo run --release --example gpt2 --features gpu -- --ddp tcp --device gpu:0   # on the other node
+```
+
+`--batch` is per rank. The TCP transport checks the join token when a rank connects and nothing after that: no encryption and no integrity check on the traffic. Use it on a network you trust.
 
 ## Examples
 
 ```sh
-cargo run --release --example xor
-cargo run --release --example mlp_classify
+cargo run --release --example xor -- [--device cpu|gpu] [--steps N] [--load PATH] [--save PATH]
+cargo run --release --example mlp_classify -- [--device cpu|gpu] [--steps N]
+cargo run --release --example cnn_classify -- [--device cpu|gpu] [--epochs N] [--batch N] [--train N]
 cargo run --release --example gpt2 --features gpu -- --device gpu --dtype bf16
 ```
 
-`gpt2` trains a small byte-level GPT-2 on generated text, or on any file given with `--data`, and prints loss and tokens per second.
+`gpt2` trains a byte-level GPT-2 on generated sentences or on any file given with `--data`. Flags: `--device cpu|gpu|gpu:N`, `--dtype f32|bf16`, `--steps`, `--batch`, `--block`, `--layers`, `--heads`, `--embd`, `--lr`, `--log-every`, `--seed`, `--jit` (trace forward and backward once, replay each step), `--ddp local:N|tcp`, `--bucket-mb`.
 
-## Not yet there
+## Status and limits
 
-- Convolution and pooling layers
-- Model checkpoints
-- CUDA and Vulkan paths through ZenGPU
-- Multi-GPU training
+- Data-parallel scaling is poor so far. On two GPUs without peer to peer access, gradients go through host memory, and the last measurement was about 1.3x for two local ranks and 1.1x over TCP. Transfers do not overlap compute yet.
+- The CPU path is a reference. It is correct and tested against the GPU kernels, and slow.
+- Every operator has a CPU version; GPU kernels are checked against it at a stated tolerance. Mixed precision is opt-in (`--dtype bf16`).
+- The `gpu` feature enables only the HIP and Vulkan backends. CUDA and Metal are not built or tested here.
+- `--jit` in the gpt2 example does not combine with `--ddp`.
+- The TCP group has no encryption, no reconnect, and a lost rank ends the run.
