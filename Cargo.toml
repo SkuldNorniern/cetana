@@ -23,6 +23,7 @@ gpu = ["dep:zengpu", "zengpu/compute", "zengpu/hip", "zengpu/vulkan", "zengpu/zs
 
 [dependencies]
 aporia = "0.2.0"
+log = "0.4"
 numina = { git = "https://github.com/SkuldNorniern/numina", branch = "main" }
 zengpu = { git = "https://github.com/SkuldNorniern/ZenGPU", branch = "dev", default-features = false, optional = true }
 
