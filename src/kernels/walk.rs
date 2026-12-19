@@ -25,6 +25,16 @@ pub(crate) struct Operand<'a> {
     pub offset: isize,
 }
 
+/// See [`Walk::tiled`].
+pub(crate) struct Tiled {
+    pub batch: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub offset: isize,
+    pub batch_stride: isize,
+    pub col_stride: isize,
+}
+
 /// Row-major traversal of `shape` that reads each operand through its own strides.
 pub(crate) struct Walk {
     shape: Vec<usize>,
@@ -108,6 +118,31 @@ impl Walk {
             strides,
             offsets: operands.iter().map(|o| o.offset).collect(),
             numel,
+        })
+    }
+
+    /// Shape of a copy that reads unit-stride along the second-to-last axis and strided
+    /// along the last, which a shared-memory tile turns into coalesced reads and writes.
+    pub(crate) fn tiled(&self) -> Option<Tiled> {
+        let [strides] = self.strides.as_slice() else {
+            return None;
+        };
+        let rank = self.shape.len();
+        if !(2..=3).contains(&rank) || strides[rank - 2] != 1 || strides[rank - 1] == 1 {
+            return None;
+        }
+        let (batch, batch_stride) = if rank == 3 {
+            (self.shape[0], strides[0])
+        } else {
+            (1, 0)
+        };
+        Some(Tiled {
+            batch,
+            rows: self.shape[rank - 2],
+            cols: self.shape[rank - 1],
+            offset: self.offsets[0],
+            batch_stride,
+            col_stride: strides[rank - 1],
         })
     }
 
