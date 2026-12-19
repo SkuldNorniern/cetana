@@ -1,3 +1,4 @@
+use super::when;
 use crate::autodiff::error::AutodiffResult;
 use crate::autodiff::var::Var;
 use crate::tensor::{Tensor, TensorError, TensorResult};
@@ -17,6 +18,19 @@ fn weight_grad(a: &Tensor, b: &Tensor, g: &Tensor) -> TensorResult<Tensor> {
     swap_last(a)?.matmul(g)
 }
 
+/// Gradients of `a.matmul(b)` with respect to both operands.
+pub(crate) fn matmul_vjp(
+    a: &Tensor,
+    b: &Tensor,
+    g: &Tensor,
+    need: [bool; 2],
+) -> TensorResult<Vec<Option<Tensor>>> {
+    Ok(vec![
+        when(need[0], || g.matmul(&swap_last(b)?))?,
+        when(need[1], || weight_grad(a, b, g))?,
+    ])
+}
+
 impl Var {
     /// Matrix product over the last two dimensions with batch broadcasting.
     pub fn matmul(&self, rhs: &Var) -> AutodiffResult<Var> {
@@ -29,19 +43,9 @@ impl Var {
             .into());
         }
         let value = a.matmul(&b)?;
-        let (need_a, need_b) = (self.requires_grad(), rhs.requires_grad());
+        let need = [self.requires_grad(), rhs.requires_grad()];
         Ok(Var::from_op(value, &[self, rhs], move |g| {
-            let grad_a = if need_a {
-                Some(g.matmul(&swap_last(&b)?)?)
-            } else {
-                None
-            };
-            let grad_b = if need_b {
-                Some(weight_grad(&a, &b, g)?)
-            } else {
-                None
-            };
-            Ok(vec![grad_a, grad_b])
+            Ok(matmul_vjp(&a, &b, g, need)?)
         }))
     }
 }

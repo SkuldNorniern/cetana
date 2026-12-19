@@ -2,9 +2,10 @@ use super::scalar_like;
 use crate::autodiff::error::AutodiffResult;
 use crate::autodiff::var::Var;
 use crate::tensor::{Tensor, TensorResult};
+use crate::trace::ReduceOp;
 
 /// Gradient of a reduction over `axes` spread back to the input shape.
-pub(super) fn expand_reduced(
+pub(crate) fn expand_reduced(
     grad: &Tensor,
     dims: &[usize],
     axes: &[usize],
@@ -39,48 +40,67 @@ fn extremum_grad(
     share.mul(&spread.div(&count)?)
 }
 
+/// Gradient of reducing `x` to `out` over `axes` with `kind`, given the output gradient `g`.
+pub(crate) fn reduce_vjp(
+    kind: ReduceOp,
+    x: &Tensor,
+    out: &Tensor,
+    g: &Tensor,
+    axes: &[usize],
+    keepdim: bool,
+) -> TensorResult<Tensor> {
+    match kind {
+        ReduceOp::Sum => expand_reduced(g, x.dims(), axes, keepdim),
+        ReduceOp::Mean => {
+            let count: usize = axes
+                .iter()
+                .map(|&a| x.dims().get(a).copied().unwrap_or(1))
+                .product();
+            expand_reduced(g, x.dims(), axes, keepdim)?.div_scalar(count as f64)
+        }
+        ReduceOp::Max | ReduceOp::Min => extremum_grad(g, x, out, axes, keepdim),
+    }
+}
+
+/// Gradient of softmax, or of log-softmax when `log`, along `axis` given the forward
+/// output `y`.
+pub(crate) fn softmax_vjp(y: &Tensor, g: &Tensor, axis: usize, log: bool) -> TensorResult<Tensor> {
+    y.softmax_backward(g, axis, log)
+}
+
 impl Var {
+    fn reduce(&self, kind: ReduceOp, axes: &[usize], keepdim: bool) -> AutodiffResult<Var> {
+        let x = self.value();
+        let value = match kind {
+            ReduceOp::Sum => x.sum(axes, keepdim)?,
+            ReduceOp::Mean => x.mean(axes, keepdim)?,
+            ReduceOp::Max => x.max(axes, keepdim)?,
+            ReduceOp::Min => x.min(axes, keepdim)?,
+        };
+        let (saved, axes) = (value.clone(), axes.to_vec());
+        Ok(Var::from_op(value, &[self], move |g| {
+            Ok(vec![Some(reduce_vjp(kind, &x, &saved, g, &axes, keepdim)?)])
+        }))
+    }
+
     /// Sum over `axes`.
     pub fn sum(&self, axes: &[usize], keepdim: bool) -> AutodiffResult<Var> {
-        let value = self.value().sum(axes, keepdim)?;
-        let (dims, axes) = (self.dims(), axes.to_vec());
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(expand_reduced(g, &dims, &axes, keepdim)?)])
-        }))
+        self.reduce(ReduceOp::Sum, axes, keepdim)
     }
 
     /// Mean over `axes`.
     pub fn mean(&self, axes: &[usize], keepdim: bool) -> AutodiffResult<Var> {
-        let value = self.value().mean(axes, keepdim)?;
-        let (dims, axes) = (self.dims(), axes.to_vec());
-        let count: usize = axes
-            .iter()
-            .map(|&a| dims.get(a).copied().unwrap_or(1))
-            .product();
-        Ok(Var::from_op(value, &[self], move |g| {
-            let spread = expand_reduced(g, &dims, &axes, keepdim)?;
-            Ok(vec![Some(spread.div_scalar(count as f64)?)])
-        }))
+        self.reduce(ReduceOp::Mean, axes, keepdim)
     }
 
     /// Maximum over `axes`; ties share the gradient.
     pub fn max(&self, axes: &[usize], keepdim: bool) -> AutodiffResult<Var> {
-        let x = self.value();
-        let value = x.max(axes, keepdim)?;
-        let (saved, axes) = (value.clone(), axes.to_vec());
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(extremum_grad(g, &x, &saved, &axes, keepdim)?)])
-        }))
+        self.reduce(ReduceOp::Max, axes, keepdim)
     }
 
     /// Minimum over `axes`; ties share the gradient.
     pub fn min(&self, axes: &[usize], keepdim: bool) -> AutodiffResult<Var> {
-        let x = self.value();
-        let value = x.min(axes, keepdim)?;
-        let (saved, axes) = (value.clone(), axes.to_vec());
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(extremum_grad(g, &x, &saved, &axes, keepdim)?)])
-        }))
+        self.reduce(ReduceOp::Min, axes, keepdim)
     }
 
     /// Softmax along `axis`.
@@ -88,7 +108,7 @@ impl Var {
         let value = self.value().softmax(axis)?;
         let y = value.clone();
         Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(y.softmax_backward(g, axis, false)?)])
+            Ok(vec![Some(softmax_vjp(&y, g, axis, false)?)])
         }))
     }
 
@@ -97,7 +117,7 @@ impl Var {
         let value = self.value().log_softmax(axis)?;
         let y = value.clone();
         Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(y.softmax_backward(g, axis, true)?)])
+            Ok(vec![Some(softmax_vjp(&y, g, axis, true)?)])
         }))
     }
 

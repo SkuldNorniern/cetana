@@ -2,7 +2,43 @@ use numina::DType;
 
 use crate::autodiff::error::{AutodiffError, AutodiffResult};
 use crate::autodiff::var::Var;
-use crate::tensor::Tensor;
+use crate::tensor::{Tensor, TensorResult};
+
+/// Gradient of `reshape` for an input of `dims`.
+pub(crate) fn reshape_vjp(g: &Tensor, dims: &[usize]) -> TensorResult<Tensor> {
+    g.reshape(dims)
+}
+
+/// Gradient of `permute(perm)`.
+pub(crate) fn permute_vjp(g: &Tensor, perm: &[usize]) -> TensorResult<Tensor> {
+    let mut inverse = vec![0; perm.len()];
+    for (at, &axis) in perm.iter().enumerate() {
+        inverse[axis] = at;
+    }
+    g.permute(&inverse)
+}
+
+/// Gradient of `slice` for an input of `dims`.
+pub(crate) fn slice_vjp(
+    g: &Tensor,
+    dims: &[usize],
+    axis: usize,
+    start: usize,
+    end: usize,
+    step: usize,
+) -> TensorResult<Tensor> {
+    g.scatter_slice(dims, axis, start, end, step)
+}
+
+/// Gradient of `gather` for a source of `dims`.
+pub(crate) fn gather_vjp(
+    g: &Tensor,
+    axis: usize,
+    index: &Tensor,
+    dims: &[usize],
+) -> TensorResult<Tensor> {
+    g.scatter_add(axis, index, dims)
+}
 
 impl Var {
     /// View with another shape.
@@ -10,19 +46,16 @@ impl Var {
         let value = self.value().reshape(shape)?;
         let dims = self.dims();
         Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(g.reshape(&dims)?)])
+            Ok(vec![Some(reshape_vjp(g, &dims)?)])
         }))
     }
 
     /// View with dimensions reordered.
     pub fn permute(&self, perm: &[usize]) -> AutodiffResult<Var> {
         let value = self.value().permute(perm)?;
-        let mut inverse = vec![0; perm.len()];
-        for (at, &axis) in perm.iter().enumerate() {
-            inverse[axis] = at;
-        }
+        let perm = perm.to_vec();
         Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(g.permute(&inverse)?)])
+            Ok(vec![Some(permute_vjp(g, &perm)?)])
         }))
     }
 
@@ -39,7 +72,7 @@ impl Var {
         let value = self.value().slice(axis, start, end, step)?;
         let dims = self.dims();
         Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(g.scatter_slice(&dims, axis, start, end, step)?)])
+            Ok(vec![Some(slice_vjp(g, &dims, axis, start, end, step)?)])
         }))
     }
 
@@ -97,7 +130,7 @@ impl Var {
         let value = self.value().gather(axis, index)?;
         let (dims, index) = (self.dims(), index.clone());
         Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(g.scatter_add(axis, &index, &dims)?)])
+            Ok(vec![Some(gather_vjp(g, axis, &index, &dims)?)])
         }))
     }
 }

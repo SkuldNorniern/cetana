@@ -1,7 +1,9 @@
+use numina::cpu::UnaryOp;
+
 use super::scalar_like;
 use crate::autodiff::error::AutodiffResult;
 use crate::autodiff::var::Var;
-use crate::tensor::{Tensor, TensorResult};
+use crate::tensor::{Tensor, TensorError, TensorResult};
 
 fn silu_slope(x: &Tensor) -> TensorResult<Tensor> {
     let s = x.sigmoid()?;
@@ -9,98 +11,90 @@ fn silu_slope(x: &Tensor) -> TensorResult<Tensor> {
     s.mul(&tail)
 }
 
+/// Gradient of `op(x)` with respect to `x` given the output gradient `g`; `out` is the
+/// forward result.
+pub(crate) fn unary_vjp(op: UnaryOp, x: &Tensor, out: &Tensor, g: &Tensor) -> TensorResult<Tensor> {
+    match op {
+        UnaryOp::Neg => g.neg(),
+        UnaryOp::Abs => {
+            let zero = scalar_like(x, 0.0)?;
+            let up = x.gt(&zero)?.where_(g, &zero)?;
+            let down = x.lt(&zero)?.where_(g, &zero)?;
+            up.sub(&down)
+        }
+        UnaryOp::Exp => g.mul(out),
+        UnaryOp::Log => g.div(x),
+        UnaryOp::Sqrt => g.div(&out.mul_scalar(2.0)?),
+        UnaryOp::Tanh => g.mul(&out.mul(out)?.neg()?.add_scalar(1.0)?),
+        UnaryOp::Sigmoid => g.mul(&out.mul(&out.neg()?.add_scalar(1.0)?)?),
+        UnaryOp::Relu => {
+            let zero = scalar_like(x, 0.0)?;
+            x.gt(&zero)?.where_(g, &zero)
+        }
+        UnaryOp::Gelu => x.gelu_backward(g),
+        UnaryOp::Silu => g.mul(&silu_slope(x)?),
+        _ => Err(TensorError::NotDifferentiable { op: "unary" }),
+    }
+}
+
 impl Var {
+    fn unary(&self, op: UnaryOp) -> AutodiffResult<Var> {
+        let x = self.value();
+        let value = x.unary(op)?;
+        let saved = value.clone();
+        Ok(Var::from_op(value, &[self], move |g| {
+            Ok(vec![Some(unary_vjp(op, &x, &saved, g)?)])
+        }))
+    }
+
     /// Negation.
     pub fn neg(&self) -> AutodiffResult<Var> {
-        let value = self.value().neg()?;
-        Ok(Var::from_op(value, &[self], |g| Ok(vec![Some(g.neg()?)])))
+        self.unary(UnaryOp::Neg)
     }
 
     /// Absolute value; the subgradient at zero is zero.
     pub fn abs(&self) -> AutodiffResult<Var> {
-        let x = self.value();
-        let value = x.abs()?;
-        Ok(Var::from_op(value, &[self], move |g| {
-            let zero = scalar_like(&x, 0.0)?;
-            let up = x.gt(&zero)?.where_(g, &zero)?;
-            let down = x.lt(&zero)?.where_(g, &zero)?;
-            Ok(vec![Some(up.sub(&down)?)])
-        }))
+        self.unary(UnaryOp::Abs)
     }
 
     /// `e^x`.
     pub fn exp(&self) -> AutodiffResult<Var> {
-        let value = self.value().exp()?;
-        let saved = value.clone();
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(g.mul(&saved)?)])
-        }))
+        self.unary(UnaryOp::Exp)
     }
 
     /// Natural logarithm.
     pub fn log(&self) -> AutodiffResult<Var> {
-        let x = self.value();
-        let value = x.log()?;
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(g.div(&x)?)])
-        }))
+        self.unary(UnaryOp::Log)
     }
 
     /// Square root.
     pub fn sqrt(&self) -> AutodiffResult<Var> {
-        let value = self.value().sqrt()?;
-        let saved = value.clone();
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(g.div(&saved.mul_scalar(2.0)?)?)])
-        }))
+        self.unary(UnaryOp::Sqrt)
     }
 
     /// Hyperbolic tangent.
     pub fn tanh(&self) -> AutodiffResult<Var> {
-        let value = self.value().tanh()?;
-        let saved = value.clone();
-        Ok(Var::from_op(value, &[self], move |g| {
-            let slope = saved.mul(&saved)?.neg()?.add_scalar(1.0)?;
-            Ok(vec![Some(g.mul(&slope)?)])
-        }))
+        self.unary(UnaryOp::Tanh)
     }
 
     /// Logistic sigmoid.
     pub fn sigmoid(&self) -> AutodiffResult<Var> {
-        let value = self.value().sigmoid()?;
-        let saved = value.clone();
-        Ok(Var::from_op(value, &[self], move |g| {
-            let slope = saved.mul(&saved.neg()?.add_scalar(1.0)?)?;
-            Ok(vec![Some(g.mul(&slope)?)])
-        }))
+        self.unary(UnaryOp::Sigmoid)
     }
 
     /// `max(x, 0)`; the subgradient at zero is zero.
     pub fn relu(&self) -> AutodiffResult<Var> {
-        let x = self.value();
-        let value = x.relu()?;
-        Ok(Var::from_op(value, &[self], move |g| {
-            let zero = scalar_like(&x, 0.0)?;
-            Ok(vec![Some(x.gt(&zero)?.where_(g, &zero)?)])
-        }))
+        self.unary(UnaryOp::Relu)
     }
 
     /// GELU with the tanh approximation.
     pub fn gelu(&self) -> AutodiffResult<Var> {
-        let x = self.value();
-        let value = x.gelu()?;
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(x.gelu_backward(g)?)])
-        }))
+        self.unary(UnaryOp::Gelu)
     }
 
     /// `x * sigmoid(x)`.
     pub fn silu(&self) -> AutodiffResult<Var> {
-        let x = self.value();
-        let value = x.silu()?;
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(g.mul(&silu_slope(&x)?)?)])
-        }))
+        self.unary(UnaryOp::Silu)
     }
 }
 

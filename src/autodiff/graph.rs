@@ -1,18 +1,20 @@
 use std::collections::{HashMap, HashSet};
 
+use numina::NuminaError;
+
 use super::error::{AutodiffError, AutodiffResult};
 use super::var::Var;
-use crate::tensor::Tensor;
+use crate::tensor::{Tensor, TensorResult};
 
 /// Sum `grad` over broadcast dimensions so it has shape `dims`.
-pub(super) fn sum_to_shape(grad: &Tensor, dims: &[usize]) -> AutodiffResult<Tensor> {
+pub(crate) fn sum_to_dims(grad: &Tensor, dims: &[usize]) -> TensorResult<Tensor> {
     if grad.dims() == dims {
         return Ok(grad.clone());
     }
     let lead = grad
         .rank()
         .checked_sub(dims.len())
-        .ok_or_else(|| AutodiffError::ShapeMismatch {
+        .ok_or_else(|| NuminaError::ShapeMismatch {
             expected: dims.to_vec(),
             got: grad.dims().to_vec(),
         })?;
@@ -23,7 +25,7 @@ pub(super) fn sum_to_shape(grad: &Tensor, dims: &[usize]) -> AutodiffResult<Tens
             .filter(|&(i, &extent)| extent == 1 && grad.dims()[lead + i] != 1)
             .map(|(i, _)| lead + i),
     );
-    Ok(grad.sum(&axes, true)?.reshape(dims)?)
+    grad.sum(&axes, true)?.reshape(dims)
 }
 
 fn topological_order(root: &Var) -> Vec<Var> {
@@ -95,7 +97,7 @@ impl Var {
                 let Some(grad) = grad.filter(|_| input.requires_grad()) else {
                     continue;
                 };
-                let grad = sum_to_shape(&grad, &input.dims())?;
+                let grad = sum_to_dims(&grad, &input.dims())?;
                 let next = match pending.remove(&input.0.id) {
                     Some(total) => total.add(&grad)?,
                     None => grad,

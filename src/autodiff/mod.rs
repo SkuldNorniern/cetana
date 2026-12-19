@@ -4,7 +4,7 @@ mod error;
 pub mod functional;
 mod graph;
 mod loss;
-mod rules;
+pub(crate) mod rules;
 mod var;
 
 pub use error::{AutodiffError, AutodiffResult};

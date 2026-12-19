@@ -1,7 +1,9 @@
+use numina::cpu::BinaryOp;
+
 use super::{scalar_like, when};
 use crate::autodiff::error::AutodiffResult;
 use crate::autodiff::var::Var;
-use crate::tensor::{Tensor, TensorResult};
+use crate::tensor::{Tensor, TensorError, TensorResult};
 
 /// Share of `grad` that goes to the left operand of a max-like pick: all where
 /// `wins`, half where the operands tie.
@@ -11,148 +13,173 @@ fn pick_share(grad: &Tensor, wins: &Tensor, ties: &Tensor) -> TensorResult<Tenso
     wins.where_(grad, &ties.where_(&half, &zero)?)
 }
 
+/// Gradients of `op(a, b)` with respect to `a` and `b` given the output gradient `g`;
+/// `out` is the forward result.
+pub(crate) fn binary_vjp(
+    op: BinaryOp,
+    a: &Tensor,
+    b: &Tensor,
+    out: &Tensor,
+    g: &Tensor,
+    need: [bool; 2],
+) -> TensorResult<Vec<Option<Tensor>>> {
+    let [need_a, need_b] = need;
+    Ok(match op {
+        BinaryOp::Add => vec![Some(g.clone()), Some(g.clone())],
+        BinaryOp::Sub => vec![Some(g.clone()), when(need_b, || g.neg())?],
+        BinaryOp::Mul => vec![when(need_a, || g.mul(b))?, when(need_b, || g.mul(a))?],
+        BinaryOp::Div => vec![
+            when(need_a, || g.div(b))?,
+            when(need_b, || g.mul(out)?.div(b)?.neg())?,
+        ],
+        BinaryOp::Pow => vec![
+            when(need_a, || g.mul(b)?.mul(&a.pow(&b.sub_scalar(1.0)?)?))?,
+            when(need_b, || g.mul(out)?.mul(&a.log()?))?,
+        ],
+        BinaryOp::Maximum => {
+            let ties = a.eq(b)?;
+            vec![
+                when(need_a, || pick_share(g, &a.gt(b)?, &ties))?,
+                when(need_b, || pick_share(g, &a.lt(b)?, &ties))?,
+            ]
+        }
+        BinaryOp::Minimum => {
+            let ties = a.eq(b)?;
+            vec![
+                when(need_a, || pick_share(g, &a.lt(b)?, &ties))?,
+                when(need_b, || pick_share(g, &a.gt(b)?, &ties))?,
+            ]
+        }
+        _ => return Err(TensorError::NotDifferentiable { op: "binary" }),
+    })
+}
+
+/// Gradient of `op(a, s)` with respect to `a`.
+pub(crate) fn binary_scalar_vjp(
+    op: BinaryOp,
+    a: &Tensor,
+    s: f64,
+    g: &Tensor,
+) -> TensorResult<Tensor> {
+    match op {
+        BinaryOp::Add | BinaryOp::Sub => Ok(g.clone()),
+        BinaryOp::Mul => g.mul_scalar(s),
+        BinaryOp::Div => g.div_scalar(s),
+        BinaryOp::Pow => g.mul(&a.pow_scalar(s - 1.0)?.mul_scalar(s)?),
+        BinaryOp::Maximum => {
+            let at = scalar_like(a, s)?;
+            pick_share(g, &a.gt(&at)?, &a.eq(&at)?)
+        }
+        BinaryOp::Minimum => {
+            let at = scalar_like(a, s)?;
+            pick_share(g, &a.lt(&at)?, &a.eq(&at)?)
+        }
+        _ => Err(TensorError::NotDifferentiable {
+            op: "binary_scalar",
+        }),
+    }
+}
+
+/// Gradients of `mask.where_(on_true, on_false)` with respect to the two branches.
+pub(crate) fn where_vjp(
+    mask: &Tensor,
+    g: &Tensor,
+    need: [bool; 2],
+) -> TensorResult<Vec<Option<Tensor>>> {
+    let zero = scalar_like(g, 0.0)?;
+    Ok(vec![
+        when(need[0], || mask.where_(g, &zero))?,
+        when(need[1], || mask.where_(&zero, g))?,
+    ])
+}
+
 impl Var {
+    fn binary(&self, op: BinaryOp, rhs: &Var) -> AutodiffResult<Var> {
+        let (a, b) = (self.value(), rhs.value());
+        let value = a.binary(op, &b)?;
+        let saved = value.clone();
+        let need = [self.requires_grad(), rhs.requires_grad()];
+        Ok(Var::from_op(value, &[self, rhs], move |g| {
+            Ok(binary_vjp(op, &a, &b, &saved, g, need)?)
+        }))
+    }
+
+    fn binary_scalar(&self, op: BinaryOp, s: f64) -> AutodiffResult<Var> {
+        let a = self.value();
+        let value = a.binary_scalar(op, s)?;
+        Ok(Var::from_op(value, &[self], move |g| {
+            Ok(vec![Some(binary_scalar_vjp(op, &a, s, g)?)])
+        }))
+    }
+
     /// Sum with broadcasting.
     pub fn add(&self, rhs: &Var) -> AutodiffResult<Var> {
-        let value = self.value().add(&rhs.value())?;
-        Ok(Var::from_op(value, &[self, rhs], |g| {
-            Ok(vec![Some(g.clone()), Some(g.clone())])
-        }))
+        self.binary(BinaryOp::Add, rhs)
     }
 
     /// Difference with broadcasting.
     pub fn sub(&self, rhs: &Var) -> AutodiffResult<Var> {
-        let value = self.value().sub(&rhs.value())?;
-        let need_rhs = rhs.requires_grad();
-        Ok(Var::from_op(value, &[self, rhs], move |g| {
-            Ok(vec![Some(g.clone()), when(need_rhs, || g.neg())?])
-        }))
+        self.binary(BinaryOp::Sub, rhs)
     }
 
     /// Product with broadcasting.
     pub fn mul(&self, rhs: &Var) -> AutodiffResult<Var> {
-        let (a, b) = (self.value(), rhs.value());
-        let value = a.mul(&b)?;
-        let (need_a, need_b) = (self.requires_grad(), rhs.requires_grad());
-        Ok(Var::from_op(value, &[self, rhs], move |g| {
-            Ok(vec![
-                when(need_a, || g.mul(&b))?,
-                when(need_b, || g.mul(&a))?,
-            ])
-        }))
+        self.binary(BinaryOp::Mul, rhs)
     }
 
     /// Quotient with broadcasting.
     pub fn div(&self, rhs: &Var) -> AutodiffResult<Var> {
-        let (a, b) = (self.value(), rhs.value());
-        let value = a.div(&b)?;
-        let saved = value.clone();
-        let (need_a, need_b) = (self.requires_grad(), rhs.requires_grad());
-        Ok(Var::from_op(value, &[self, rhs], move |g| {
-            Ok(vec![
-                when(need_a, || g.div(&b))?,
-                when(need_b, || g.mul(&saved)?.div(&b)?.neg())?,
-            ])
-        }))
+        self.binary(BinaryOp::Div, rhs)
     }
 
     /// Add a scalar.
     pub fn add_scalar(&self, s: f64) -> AutodiffResult<Var> {
-        let value = self.value().add_scalar(s)?;
-        Ok(Var::from_op(value, &[self], |g| Ok(vec![Some(g.clone())])))
+        self.binary_scalar(BinaryOp::Add, s)
     }
 
     /// Subtract a scalar.
     pub fn sub_scalar(&self, s: f64) -> AutodiffResult<Var> {
-        let value = self.value().sub_scalar(s)?;
-        Ok(Var::from_op(value, &[self], |g| Ok(vec![Some(g.clone())])))
+        self.binary_scalar(BinaryOp::Sub, s)
     }
 
     /// Multiply by a scalar.
     pub fn mul_scalar(&self, s: f64) -> AutodiffResult<Var> {
-        let value = self.value().mul_scalar(s)?;
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(g.mul_scalar(s)?)])
-        }))
+        self.binary_scalar(BinaryOp::Mul, s)
     }
 
     /// Divide by a scalar.
     pub fn div_scalar(&self, s: f64) -> AutodiffResult<Var> {
-        let value = self.value().div_scalar(s)?;
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(g.div_scalar(s)?)])
-        }))
+        self.binary_scalar(BinaryOp::Div, s)
     }
 
     /// Each element to the power of the matching element of `rhs`.
     pub fn pow(&self, rhs: &Var) -> AutodiffResult<Var> {
-        let (a, b) = (self.value(), rhs.value());
-        let value = a.pow(&b)?;
-        let saved = value.clone();
-        let (need_a, need_b) = (self.requires_grad(), rhs.requires_grad());
-        Ok(Var::from_op(value, &[self, rhs], move |g| {
-            Ok(vec![
-                when(need_a, || g.mul(&b)?.mul(&a.pow(&b.sub_scalar(1.0)?)?))?,
-                when(need_b, || g.mul(&saved)?.mul(&a.log()?))?,
-            ])
-        }))
+        self.binary(BinaryOp::Pow, rhs)
     }
 
     /// Each element to the power `s`.
     pub fn pow_scalar(&self, s: f64) -> AutodiffResult<Var> {
-        let a = self.value();
-        let value = a.pow_scalar(s)?;
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(g.mul(&a.pow_scalar(s - 1.0)?.mul_scalar(s)?)?)])
-        }))
+        self.binary_scalar(BinaryOp::Pow, s)
     }
 
     /// Larger of each pair; ties split the gradient evenly.
     pub fn maximum(&self, rhs: &Var) -> AutodiffResult<Var> {
-        let (a, b) = (self.value(), rhs.value());
-        let value = a.maximum(&b)?;
-        let (need_a, need_b) = (self.requires_grad(), rhs.requires_grad());
-        Ok(Var::from_op(value, &[self, rhs], move |g| {
-            let ties = a.eq(&b)?;
-            Ok(vec![
-                when(need_a, || pick_share(g, &a.gt(&b)?, &ties))?,
-                when(need_b, || pick_share(g, &a.lt(&b)?, &ties))?,
-            ])
-        }))
+        self.binary(BinaryOp::Maximum, rhs)
     }
 
     /// Smaller of each pair; ties split the gradient evenly.
     pub fn minimum(&self, rhs: &Var) -> AutodiffResult<Var> {
-        let (a, b) = (self.value(), rhs.value());
-        let value = a.minimum(&b)?;
-        let (need_a, need_b) = (self.requires_grad(), rhs.requires_grad());
-        Ok(Var::from_op(value, &[self, rhs], move |g| {
-            let ties = a.eq(&b)?;
-            Ok(vec![
-                when(need_a, || pick_share(g, &a.lt(&b)?, &ties))?,
-                when(need_b, || pick_share(g, &a.gt(&b)?, &ties))?,
-            ])
-        }))
+        self.binary(BinaryOp::Minimum, rhs)
     }
 
     /// Larger of each element and a scalar.
     pub fn maximum_scalar(&self, s: f64) -> AutodiffResult<Var> {
-        let a = self.value();
-        let value = a.maximum_scalar(s)?;
-        Ok(Var::from_op(value, &[self], move |g| {
-            let at = scalar_like(&a, s)?;
-            Ok(vec![Some(pick_share(g, &a.gt(&at)?, &a.eq(&at)?)?)])
-        }))
+        self.binary_scalar(BinaryOp::Maximum, s)
     }
 
     /// Smaller of each element and a scalar.
     pub fn minimum_scalar(&self, s: f64) -> AutodiffResult<Var> {
-        let a = self.value();
-        let value = a.minimum_scalar(s)?;
-        Ok(Var::from_op(value, &[self], move |g| {
-            let at = scalar_like(&a, s)?;
-            Ok(vec![Some(pick_share(g, &a.lt(&at)?, &a.eq(&at)?)?)])
-        }))
+        self.binary_scalar(BinaryOp::Minimum, s)
     }
 
     /// Elements of `on_true` where `mask` is set, else of `on_false`; the mask gets no
@@ -160,13 +187,9 @@ impl Var {
     pub fn where_(mask: &Tensor, on_true: &Var, on_false: &Var) -> AutodiffResult<Var> {
         let value = mask.where_(&on_true.value(), &on_false.value())?;
         let mask = mask.clone();
-        let (need_true, need_false) = (on_true.requires_grad(), on_false.requires_grad());
+        let need = [on_true.requires_grad(), on_false.requires_grad()];
         Ok(Var::from_op(value, &[on_true, on_false], move |g| {
-            let zero = scalar_like(g, 0.0)?;
-            Ok(vec![
-                when(need_true, || mask.where_(g, &zero))?,
-                when(need_false, || mask.where_(&zero, g))?,
-            ])
+            Ok(where_vjp(&mask, g, need)?)
         }))
     }
 }
