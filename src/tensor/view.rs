@@ -1,4 +1,4 @@
-use numina::{NuminaError, Shape};
+use numina::{Layout, NuminaError, Shape};
 
 use super::dense::Tensor;
 use super::error::TensorResult;
@@ -57,6 +57,36 @@ impl Tensor {
         Ok(self.view_of(self.layout.squeeze(axis)?))
     }
 
+    /// Zero tensor of `dims` with `self` written into the slice `start..end` with `step`
+    /// along `axis`: the adjoint of [`slice`](Tensor::slice).
+    pub fn scatter_slice(
+        &self,
+        dims: &[usize],
+        axis: usize,
+        start: usize,
+        end: usize,
+        step: usize,
+    ) -> TensorResult<Tensor> {
+        let target = Layout::contiguous(Shape::try_from(dims)?)?.slice(axis, start, end, step)?;
+        if target.shape().dims() != self.dims() {
+            return Err(NuminaError::ShapeMismatch {
+                expected: target.shape().dims().to_vec(),
+                got: self.dims().to_vec(),
+            }
+            .into());
+        }
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return super::kernel::scatter_slice(self, dims, &target);
+        }
+        let values = super::index::float_values("scatter_slice", self)?;
+        let mut out = vec![0.0; dims.iter().product()];
+        for (offset, value) in target.offsets().zip(values) {
+            out[offset] = value;
+        }
+        super::index::from_values(out, dims, self.dtype())
+    }
+
     /// This tensor when row-major without gaps, otherwise a row-major copy.
     pub fn contiguous(&self) -> TensorResult<Tensor> {
         if self.is_contiguous() && self.numel() != 0 {
@@ -105,5 +135,27 @@ mod tests {
         assert!(t.reshape(&[4]).is_err());
         let c = p.contiguous().unwrap();
         assert!(c.is_contiguous() && c.layout().offset() == 0);
+    }
+
+    #[test]
+    fn scatter_slice_is_the_adjoint_of_slice() {
+        let t = iota(&[2, 6]);
+        let part = t.slice(1, 1, 6, 2).unwrap();
+        let back = part.scatter_slice(&[2, 6], 1, 1, 6, 2).unwrap();
+        assert_eq!(
+            back.to_vec::<f32>().unwrap(),
+            [0.0, 1.0, 0.0, 3.0, 0.0, 5.0, 0.0, 7.0, 0.0, 9.0, 0.0, 11.0]
+        );
+        let flat = t
+            .narrow(0, 1, 1)
+            .unwrap()
+            .scatter_slice(&[3, 6], 0, 2, 3, 1)
+            .unwrap();
+        assert_eq!(flat.dims(), [3, 6]);
+        assert_eq!(
+            flat.to_vec::<f32>().unwrap()[12..],
+            [6.0, 7.0, 8.0, 9.0, 10.0, 11.0]
+        );
+        assert!(part.scatter_slice(&[2, 6], 1, 0, 6, 1).is_err());
     }
 }

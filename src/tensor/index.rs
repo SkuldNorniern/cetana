@@ -41,7 +41,7 @@ fn index_values(index: &Tensor) -> TensorResult<Vec<i64>> {
     })
 }
 
-fn float_values(op: &'static str, t: &Tensor) -> TensorResult<Vec<f64>> {
+pub(super) fn float_values(op: &'static str, t: &Tensor) -> TensorResult<Vec<f64>> {
     if !t.is_float() {
         return Err(TensorError::UnsupportedOnDevice {
             op,
@@ -51,7 +51,7 @@ fn float_values(op: &'static str, t: &Tensor) -> TensorResult<Vec<f64>> {
     Ok(cpu::cast(t, DType::F64)?.to_vec::<f64>()?)
 }
 
-fn from_values(values: Vec<f64>, dims: &[usize], dtype: DType) -> TensorResult<Tensor> {
+pub(super) fn from_values(values: Vec<f64>, dims: &[usize], dtype: DType) -> TensorResult<Tensor> {
     let array = Array::from_vec(Shape::try_from(dims)?, values)?.to_dtype(dtype)?;
     Ok(Tensor::from_array(array))
 }

@@ -348,6 +348,21 @@ pub(super) fn scatter_add(
     out.to_dtype(values.dtype)
 }
 
+pub(super) fn scatter_slice(
+    values: &Tensor,
+    dims: &[usize],
+    target: &Layout,
+) -> TensorResult<Tensor> {
+    float_dtype("scatter_slice", values.dtype)?;
+    let wide = values.to_dtype(DType::F32)?;
+    let ov = operand(&wide, &wide.layout)?;
+    let gpu = ov.buf.gpu();
+    let numel = dims.iter().product();
+    let out = wrap(gpu.zeros_dev(numel)?, dims)?;
+    gpu.copy_into_dev(values.dims(), ov.clone(), operand(&out, target)?)?;
+    out.to_dtype(values.dtype)
+}
+
 #[cfg(test)]
 mod tests {
     use numina::cpu::{BinaryOp, CompareOp, UnaryOp};
@@ -1089,6 +1104,41 @@ mod tests {
         close(
             &sum.to_dtype(DType::F32).unwrap(),
             &wide.scatter_add(0, &gi, &[4, 5]).unwrap(),
+            1e-2,
+        );
+    }
+
+    #[test]
+    fn scatter_slice_matches_cpu() {
+        let Some(dev) = gpu() else { return };
+        let (cv, gv) = pair(&data(2 * 3 * 4, 12), &[2, 3, 4], &dev);
+        close(
+            &gv.slice(2, 1, 4, 2)
+                .unwrap()
+                .scatter_slice(&[2, 3, 4], 2, 1, 4, 2)
+                .unwrap(),
+            &cv.slice(2, 1, 4, 2)
+                .unwrap()
+                .scatter_slice(&[2, 3, 4], 2, 1, 4, 2)
+                .unwrap(),
+            0.0,
+        );
+        let part = gv.narrow(1, 1, 2).unwrap();
+        let cpart = cv.narrow(1, 1, 2).unwrap();
+        close(
+            &part.scatter_slice(&[2, 5, 4], 1, 3, 5, 1).unwrap(),
+            &cpart.scatter_slice(&[2, 5, 4], 1, 3, 5, 1).unwrap(),
+            0.0,
+        );
+        let bf = part
+            .to_dtype(DType::BF16)
+            .unwrap()
+            .scatter_slice(&[2, 5, 4], 1, 0, 2, 1)
+            .unwrap();
+        assert_eq!(bf.dtype(), DType::BF16);
+        close(
+            &bf.to_dtype(DType::F32).unwrap(),
+            &cpart.scatter_slice(&[2, 5, 4], 1, 0, 2, 1).unwrap(),
             1e-2,
         );
     }
