@@ -1,10 +1,13 @@
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use numina::DType;
 
 use super::error::NnResult;
 use super::init::Init;
 use super::module::{Module, moved};
-use crate::autodiff::{Var, functional};
+use crate::autodiff::{Var, functional, with_no_grad};
 use crate::device::Device;
+use crate::tensor::Tensor;
 
 /// Normalisation over the last axis with learned scale and shift.
 #[derive(Debug)]
@@ -48,5 +51,215 @@ impl Module for LayerNorm {
         self.gamma = moved(&self.gamma, device)?;
         self.beta = moved(&self.beta, device)?;
         Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct RunningStats {
+    mean: Tensor,
+    var: Tensor,
+}
+
+/// Per-channel normalisation of `[n, c, ..]` over the batch and spatial axes, with
+/// running statistics that evaluation mode uses instead of the batch's own.
+#[derive(Debug)]
+pub struct BatchNorm2d {
+    gamma: Var,
+    beta: Var,
+    eps: f64,
+    momentum: f64,
+    running: Mutex<RunningStats>,
+    training: bool,
+}
+
+impl BatchNorm2d {
+    /// Scale one, shift zero, running mean zero and running variance one. Running
+    /// statistics move by `momentum` towards each training batch.
+    pub fn new(
+        channels: usize,
+        eps: f64,
+        momentum: f64,
+        dtype: DType,
+        device: &Device,
+    ) -> NnResult<BatchNorm2d> {
+        let make = |init: Init| init.tensor(&[channels], dtype, 0, device);
+        Ok(BatchNorm2d {
+            gamma: Var::parameter(make(Init::Ones)?),
+            beta: Var::parameter(make(Init::Zeros)?),
+            eps,
+            momentum,
+            running: Mutex::new(RunningStats {
+                mean: make(Init::Zeros)?,
+                var: make(Init::Ones)?,
+            }),
+            training: true,
+        })
+    }
+
+    /// Running mean per channel.
+    pub fn running_mean(&self) -> Tensor {
+        self.stats().mean.clone()
+    }
+
+    /// Running variance per channel.
+    pub fn running_var(&self) -> Tensor {
+        self.stats().var.clone()
+    }
+
+    fn stats(&self) -> MutexGuard<'_, RunningStats> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Module for BatchNorm2d {
+    fn forward(&self, x: &Var) -> NnResult<Var> {
+        if !self.training {
+            let stats = self.stats();
+            return Ok(functional::batch_norm_eval(
+                x,
+                &self.gamma,
+                &self.beta,
+                &stats.mean,
+                &stats.var,
+                self.eps,
+            )?);
+        }
+        let batch = functional::batch_norm_train(x, &self.gamma, &self.beta, self.eps)?;
+        let keep = 1.0 - self.momentum;
+        let mut stats = self.stats();
+        let (mean, var) = with_no_grad(|| -> NnResult<(Tensor, Tensor)> {
+            let mean = stats
+                .mean
+                .mul_scalar(keep)?
+                .add(&batch.mean.mul_scalar(self.momentum)?)?;
+            let var = stats
+                .var
+                .mul_scalar(keep)?
+                .add(&batch.var.mul_scalar(self.momentum)?)?;
+            Ok((mean, var))
+        })?;
+        *stats = RunningStats { mean, var };
+        Ok(batch.output)
+    }
+
+    fn parameters(&self) -> Vec<(String, Var)> {
+        vec![
+            ("weight".to_string(), self.gamma.clone()),
+            ("bias".to_string(), self.beta.clone()),
+        ]
+    }
+
+    fn train(&mut self, training: bool) {
+        self.training = training;
+    }
+
+    fn is_training(&self) -> bool {
+        self.training
+    }
+
+    fn to(&mut self, device: &Device) -> NnResult<()> {
+        self.gamma = moved(&self.gamma, device)?;
+        self.beta = moved(&self.beta, device)?;
+        let stats = self.stats();
+        let moved = RunningStats {
+            mean: stats.mean.to(device)?,
+            var: stats.var.to(device)?,
+        };
+        drop(stats);
+        *self.stats() = moved;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nn::gpu_device;
+
+    fn batch(device: &Device) -> Var {
+        let data: Vec<f32> = (0..2 * 2 * 3 * 3)
+            .map(|i| ((i * 5) % 11) as f32 - 4.0 + (i % 2) as f32 * 3.0)
+            .collect();
+        Var::new(Tensor::from_vec(data, &[2, 2, 3, 3], device).unwrap())
+    }
+
+    fn run(device: &Device) {
+        let mut layer = BatchNorm2d::new(2, 1e-5, 0.1, DType::F32, &Device::cpu()).unwrap();
+        layer.to(device).unwrap();
+        let x = batch(device);
+        let y = layer
+            .forward(&x)
+            .unwrap()
+            .value()
+            .to(&Device::cpu())
+            .unwrap();
+        let values = y.to_vec::<f32>().unwrap();
+        for c in 0..2 {
+            let channel: Vec<f32> = (0..2)
+                .flat_map(|n| values[(n * 2 + c) * 9..(n * 2 + c + 1) * 9].to_vec())
+                .collect();
+            let mean = channel.iter().sum::<f32>() / 18.0;
+            let var = channel.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / 18.0;
+            assert!(mean.abs() < 1e-5 && (var - 1.0).abs() < 1e-3);
+        }
+        let batch_mean = x
+            .value()
+            .mean(&[0, 2, 3], false)
+            .unwrap()
+            .to(&Device::cpu())
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        let running = layer
+            .running_mean()
+            .to(&Device::cpu())
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        for (r, b) in running.iter().zip(&batch_mean) {
+            assert!((r - 0.1 * b).abs() < 1e-5);
+        }
+        let var_before = layer
+            .running_var()
+            .to(&Device::cpu())
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        assert!(var_before.iter().all(|&v| v != 1.0));
+        layer.train(false);
+        assert!(!layer.is_training());
+        let eval = layer
+            .forward(&x)
+            .unwrap()
+            .value()
+            .to(&Device::cpu())
+            .unwrap();
+        let var_after = layer
+            .running_var()
+            .to(&Device::cpu())
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        assert_eq!(var_before, var_after);
+        let (rm, rv) = (running, var_after);
+        let input = x
+            .value()
+            .to(&Device::cpu())
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        for (i, got) in eval.to_vec::<f32>().unwrap().iter().enumerate() {
+            let c = (i / 9) % 2;
+            let want = (input[i] - rm[c]) / (rv[c] + 1e-5).sqrt();
+            assert!((got - want).abs() < 1e-4, "{got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn running_statistics_follow_training_and_drive_evaluation() {
+        run(&Device::cpu());
+        if let Some(gpu) = gpu_device() {
+            run(&gpu);
+        }
     }
 }
