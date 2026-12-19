@@ -205,6 +205,38 @@ fn row_base(rows: &Rows) -> usize {
     }
 }
 
+/// Reduction over a leading run of axes of a contiguous tensor, which needs no copy.
+fn reduce_outer(
+    kind: ReduceKind,
+    t: &Tensor,
+    axes: &[usize],
+    keepdim: bool,
+) -> TensorResult<Option<Tensor>> {
+    let mut sorted = axes.to_vec();
+    sorted.sort_unstable();
+    let lead = sorted.len();
+    if lead == 0
+        || lead >= t.rank()
+        || !t.is_contiguous()
+        || sorted.iter().enumerate().any(|(i, &a)| a != i)
+    {
+        return Ok(None);
+    }
+    let dims = t.dims();
+    let rows: usize = dims[..lead].iter().product();
+    let n: usize = dims[lead..].iter().product();
+    if rows * n == 0 {
+        return Ok(None);
+    }
+    let mut out_dims = if keepdim { vec![1; lead] } else { Vec::new() };
+    out_dims.extend_from_slice(&dims[lead..]);
+    let buf = buffer(t)?;
+    let out = buf
+        .gpu()
+        .reduce_outer_dev(kind, buf, t.layout.offset(), rows, n)?;
+    wrap(out, &out_dims).map(Some)
+}
+
 pub(super) fn reduce(
     kind: ReduceKind,
     t: &Tensor,
@@ -213,6 +245,9 @@ pub(super) fn reduce(
 ) -> TensorResult<Tensor> {
     let name = reduce_name(kind);
     float_dtype(name, t.dtype)?;
+    if let Some(out) = reduce_outer(kind, t, axes, keepdim)? {
+        return Ok(out);
+    }
     let view = rows_view(t, axes, keepdim)?;
     let extreme = matches!(kind, ReduceKind::Max | ReduceKind::Min);
     if extreme && view.n == 0 && view.rows != 0 {
@@ -819,7 +854,7 @@ mod tests {
     #[test]
     fn axis_reductions_match_cpu() {
         let Some(dev) = gpu() else { return };
-        let cases: [(&[usize], &[&[usize]]); 7] = [
+        let cases: [(&[usize], &[&[usize]]); 8] = [
             (
                 &[4, 5, 6],
                 &[&[2], &[0], &[1], &[0, 2], &[0, 1, 2], &[], &[2, 0]],
@@ -828,6 +863,7 @@ mod tests {
             (&[3, 5000], &[&[1], &[0]]),
             (&[70000], &[&[0]]),
             (&[100, 40], &[&[1], &[0, 1]]),
+            (&[1000, 37], &[&[0]]),
             (&[2, 3, 700], &[&[2], &[1, 2], &[0, 2]]),
             (&[], &[&[]]),
         ];
@@ -888,6 +924,11 @@ mod tests {
             close(
                 &op(&g, &[1], false).unwrap(),
                 &op(&c, &[1], false).unwrap(),
+                0.0,
+            );
+            close(
+                &op(&g, &[0], false).unwrap(),
+                &op(&c, &[0], false).unwrap(),
                 0.0,
             );
         }

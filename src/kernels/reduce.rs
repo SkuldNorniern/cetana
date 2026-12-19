@@ -119,7 +119,91 @@ fn arg_source(largest: bool, ty: &str) -> String {
     )
 }
 
+fn outer_source(kind: ReduceKind, ty: &str) -> String {
+    let f = fold(kind);
+    let result = match kind {
+        ReduceKind::Sum => "acc",
+        ReduceKind::Mean => "acc / p.denom",
+        ReduceKind::Max | ReduceKind::Min => "select(nan > 0.5, bitcast_f32(2143289344u32), acc)",
+    };
+    let extra_nan = if f.nan_flag {
+        ""
+    } else {
+        "let nan: f32 = 0.0\n"
+    };
+    format!(
+        "push P {{ rows: u32, n: u32, base: u32, denom: f32 }}
+@workgroup_size(256)
+kernel reduce_outer(x: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{
+shared sa: array<f32, 256>
+shared sn: array<f32, 256>
+let lane = local_id().x
+let tx = lane % 32u32
+let ty = lane / 32u32
+let col = group_id().x * 32u32 + tx
+{scan}{extra_nan}let steps = (p.rows + 7u32 - ty) / 8u32
+if col < p.n {{
+for k in 0..steps {{
+let idx = p.base + (ty + k * 8u32) * p.n + col
+{step}}}
+}}
+sa[lane] = acc
+sn[lane] = nan
+barrier()
+if ty == 0u32 && col < p.n {{
+acc = sa[tx]
+nan = sn[tx]
+for k in 1..8u32 {{
+let v = sa[tx + 32u32 * k]
+{update}
+nan = select(sn[tx + 32u32 * k] > 0.5, 1.0, nan)
+}}
+out[col] = {result}
+}}
+}}
+",
+        scan = scan(kind),
+        step = step(kind),
+        update = f.update,
+    )
+}
+
 impl Gpu {
+    /// Reduce over the leading axis of `rows` by `n` elements starting at `base` of `x`,
+    /// giving one value per column without moving the data.
+    pub(crate) fn reduce_outer_dev(
+        &self,
+        kind: ReduceKind,
+        x: &DeviceBuffer,
+        base: usize,
+        rows: usize,
+        n: usize,
+    ) -> Result<DeviceBuffer> {
+        let dtype = x.dtype();
+        let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        let needed = rows.checked_mul(n).and_then(|e| e.checked_add(base));
+        if needed.is_none_or(|end| end > x.len() || end > u32::MAX as usize)
+            || (rows == 0 && matches!(kind, ReduceKind::Max | ReduceKind::Min) && n != 0)
+        {
+            return Err(DeviceError::InvalidShape { op: "reduce" });
+        }
+        let out = self.alloc_dev_dtype(n, dtype)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        let key = format!("reduce_outer_{kind:?}_{ty}");
+        let scalars = [
+            Scalar::U32(rows as u32),
+            Scalar::U32(n as u32),
+            Scalar::U32(base as u32),
+            Scalar::F32(rows as f32),
+        ];
+        let groups = u32::try_from(n.div_ceil(32))
+            .map_err(|_| DeviceError::SizeOverflow { op: "reduce" })?;
+        self.launch_groups(&key, &outer_source(kind, ty), &[x, &out], &scalars, groups)?;
+        Ok(out)
+    }
+
     fn run_rows(
         &self,
         key: &str,
