@@ -55,6 +55,16 @@ pub type GradHook = Arc<dyn Fn(&Var) + Send + Sync>;
 pub(super) struct Edge {
     pub(super) inputs: Vec<Var>,
     pub(super) rule: Rule,
+    /// Set when the node is a unit-step slice of its single input along `axis`, so a
+    /// backward pass can write several such gradients into one buffer.
+    pub(super) window: Option<Window>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Window {
+    pub(super) axis: usize,
+    pub(super) start: usize,
+    pub(super) end: usize,
 }
 
 pub(super) struct Node {
@@ -135,6 +145,25 @@ impl Var {
         let edge = Edge {
             inputs: inputs.iter().map(|&input| input.clone()).collect(),
             rule: Box::new(rule),
+            window: None,
+        };
+        Var::build(value, true, Some(edge))
+    }
+
+    /// Like `from_op` for a unit-step slice of `input`.
+    pub(super) fn from_window(
+        value: Tensor,
+        input: &Var,
+        window: Window,
+        rule: impl Fn(&Tensor) -> AutodiffResult<Vec<Option<Tensor>>> + Send + Sync + 'static,
+    ) -> Var {
+        if !is_grad_enabled() || !input.requires_grad() {
+            return Var::new(value);
+        }
+        let edge = Edge {
+            inputs: vec![input.clone()],
+            rule: Box::new(rule),
+            window: Some(window),
         };
         Var::build(value, true, Some(edge))
     }

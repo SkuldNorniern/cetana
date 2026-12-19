@@ -101,6 +101,11 @@ fn shifted(op: &Op, size: usize) -> Option<Op> {
             end: *end,
             step: *step,
         },
+        Op::ScatterSlices { dims, axis, ranges } => Op::ScatterSlices {
+            dims: with_batch(size, dims),
+            axis: axis + 1,
+            ranges: ranges.clone(),
+        },
         Op::Gather(axis) => Op::Gather(axis + 1),
         Op::ScatterAdd { axis, dims } => Op::ScatterAdd {
             axis: axis + 1,

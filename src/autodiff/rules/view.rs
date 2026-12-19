@@ -1,7 +1,7 @@
 use numina::DType;
 
 use crate::autodiff::error::{AutodiffError, AutodiffResult};
-use crate::autodiff::var::Var;
+use crate::autodiff::var::{Var, Window};
 use crate::tensor::{Tensor, TensorResult};
 
 /// Gradient of `reshape` for an input of `dims`.
@@ -71,9 +71,12 @@ impl Var {
     pub fn slice(&self, axis: usize, start: usize, end: usize, step: usize) -> AutodiffResult<Var> {
         let value = self.value().slice(axis, start, end, step)?;
         let dims = self.dims();
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(slice_vjp(g, &dims, axis, start, end, step)?)])
-        }))
+        let rule = move |g: &Tensor| Ok(vec![Some(slice_vjp(g, &dims, axis, start, end, step)?)]);
+        if step == 1 {
+            let window = Window { axis, start, end };
+            return Ok(Var::from_window(value, self, window, rule));
+        }
+        Ok(Var::from_op(value, &[self], rule))
     }
 
     /// View of `len` elements from `start` along `axis`.
@@ -156,6 +159,14 @@ mod tests {
         );
         check_numeric(&|v| v[0].slice(2, 1, 4, 2)?.exp(), &x, 1e-6);
         check_numeric(&|v| v[0].narrow(1, 1, 2)?.sigmoid(), &x, 1e-6);
+        let split = |v: &[Var]| {
+            v[0].narrow(1, 0, 1)?
+                .exp()?
+                .add(&v[0].narrow(1, 1, 1)?.sigmoid()?)?
+                .add(&v[0].narrow(1, 2, 1)?.mul_scalar(3.0)?)?
+                .add(&v[0].narrow(1, 1, 1)?.exp()?)
+        };
+        check_numeric(&split, &x, 1e-6);
         check_numeric(&|v| v[0].unsqueeze(1)?.squeeze(1)?.unsqueeze(3), &x, 1e-6);
         check_numeric(
             &|v| {
@@ -200,6 +211,14 @@ mod tests {
                 .to_dtype(DType::F32)
         };
         check_device(&mixed, &x, DType::F32, 2e-2);
+        let split = |v: &[Var]| {
+            v[0].narrow(1, 0, 1)?
+                .exp()?
+                .add(&v[0].narrow(1, 2, 1)?.mul_scalar(3.0)?)?
+                .add(&v[0].narrow(1, 1, 1)?.sigmoid()?)
+        };
+        check_device(&split, &x, DType::F32, 1e-4);
+        check_device(&split, &x, DType::BF16, 5e-2);
         let picked = |v: &[Var]| {
             let index = Tensor::from_slice(&[2i32, 0, 0, 1, 1, 1], &[2, 3], &v[0].device())?;
             v[0].gather(1, &index)?.mul_scalar(2.0)

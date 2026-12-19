@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
+use numina::cpu::BinaryOp;
+
 use super::apply::apply;
 use super::error::TraceResult;
 use super::graph::{Graph, Node, Op, ValueId};
@@ -23,6 +25,66 @@ fn rebuild(graph: &Graph, nodes: Vec<Node>, remap: &[ValueId]) -> Graph {
             .map(|&id| remapped(remap, id))
             .collect(),
     }
+}
+
+type Scatter = (Vec<usize>, usize, Vec<(usize, usize)>, Vec<ValueId>);
+
+fn scattered(
+    nodes: &[Node],
+    at: &HashMap<ValueId, usize>,
+    uses: &[usize],
+    id: ValueId,
+) -> Option<Scatter> {
+    if uses[id.index()] != 1 {
+        return None;
+    }
+    let node = &nodes[*at.get(&id)?];
+    match &node.op {
+        Op::ScatterSlice {
+            dims,
+            axis,
+            start,
+            end,
+            step: 1,
+        } => Some((
+            dims.clone(),
+            *axis,
+            vec![(*start, *end)],
+            node.inputs.clone(),
+        )),
+        Op::ScatterSlices { dims, axis, ranges } => {
+            Some((dims.clone(), *axis, ranges.clone(), node.inputs.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn merge_pair(
+    nodes: &[Node],
+    at: &HashMap<ValueId, usize>,
+    uses: &[usize],
+    add: &Node,
+) -> Option<Node> {
+    let [left, right] = add.inputs[..] else {
+        return None;
+    };
+    let (dims, axis, mut ranges, mut inputs) = scattered(nodes, at, uses, left)?;
+    let (dims2, axis2, ranges2, inputs2) = scattered(nodes, at, uses, right)?;
+    if dims != dims2 || axis != axis2 {
+        return None;
+    }
+    ranges.extend(ranges2);
+    inputs.extend(inputs2);
+    let mut sorted = ranges.clone();
+    sorted.sort_unstable();
+    if sorted.windows(2).any(|w| w[0].1 > w[1].0) {
+        return None;
+    }
+    Some(Node {
+        op: Op::ScatterSlices { dims, axis, ranges },
+        inputs,
+        outputs: add.outputs.clone(),
+    })
 }
 
 impl Graph {
@@ -113,11 +175,40 @@ impl Graph {
         rebuild(self, nodes, &identity)
     }
 
-    /// Constant folding, then common subexpression elimination, then dead code removal.
+    /// Replace sums of `scatter_slice` results over disjoint ranges of one axis by a single
+    /// `scatter_slices`, which writes every part into one zeroed buffer.
+    pub fn merge_scatter_slices(&self) -> Graph {
+        let mut uses = vec![0usize; self.values.len()];
+        for id in self.nodes.iter().flat_map(|node| &node.inputs) {
+            uses[id.index()] += 1;
+        }
+        for id in &self.outputs {
+            uses[id.index()] += 1;
+        }
+        let mut nodes: Vec<Node> = Vec::with_capacity(self.nodes.len());
+        let mut at: HashMap<ValueId, usize> = HashMap::new();
+        for node in &self.nodes {
+            let merged = match node.op {
+                Op::Binary(BinaryOp::Add) => merge_pair(&nodes, &at, &uses, node),
+                _ => None,
+            };
+            let node = merged.unwrap_or_else(|| node.clone());
+            for &out in &node.outputs {
+                at.insert(out, nodes.len());
+            }
+            nodes.push(node);
+        }
+        let identity: Vec<ValueId> = (0..self.values.len() as u32).map(ValueId).collect();
+        rebuild(self, nodes, &identity)
+    }
+
+    /// Constant folding, then common subexpression elimination, scatter merging and dead
+    /// code removal.
     pub fn optimize(&self) -> TraceResult<Graph> {
         Ok(self
             .fold_constants()?
             .eliminate_common_subexpressions()
+            .merge_scatter_slices()
             .eliminate_dead_code())
     }
 }

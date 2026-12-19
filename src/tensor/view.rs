@@ -1,7 +1,7 @@
 use numina::{Layout, NuminaError, Shape};
 
 use super::dense::Tensor;
-use super::error::TensorResult;
+use super::error::{TensorError, TensorResult};
 use crate::trace::{Op, record};
 
 impl Tensor {
@@ -162,6 +162,74 @@ impl Tensor {
             out[offset] = value;
         }
         super::index::from_values(out, dims, self.dtype())
+    }
+
+    /// Zero tensor of `dims` with `parts[i]` written into `ranges[i]` along `axis` and the
+    /// results summed: the adjoint of several [`narrow`](Tensor::narrow) views of one
+    /// tensor. Disjoint ranges on a device take one zero fill and one copy per part.
+    pub fn scatter_slices(
+        parts: &[Tensor],
+        dims: &[usize],
+        axis: usize,
+        ranges: &[(usize, usize)],
+    ) -> TensorResult<Tensor> {
+        record(
+            || Op::ScatterSlices {
+                dims: dims.to_vec(),
+                axis,
+                ranges: ranges.to_vec(),
+            },
+            &parts.iter().collect::<Vec<&Tensor>>(),
+            || Self::scatter_slices_run(parts, dims, axis, ranges),
+        )
+    }
+
+    fn scatter_slices_run(
+        parts: &[Tensor],
+        dims: &[usize],
+        axis: usize,
+        ranges: &[(usize, usize)],
+    ) -> TensorResult<Tensor> {
+        let first = parts.first().ok_or(TensorError::EmptyConcat)?;
+        if parts.len() != ranges.len() {
+            return Err(NuminaError::ShapeMismatch {
+                expected: vec![ranges.len()],
+                got: vec![parts.len()],
+            }
+            .into());
+        }
+        let layout = Layout::contiguous(Shape::try_from(dims)?)?;
+        let mut targets = Vec::with_capacity(parts.len());
+        for (part, &(start, end)) in parts.iter().zip(ranges) {
+            first.same_device(part)?;
+            first.same_dtype("scatter_slices", part)?;
+            let target = layout.slice(axis, start, end, 1)?;
+            if target.shape().dims() != part.dims() {
+                return Err(NuminaError::ShapeMismatch {
+                    expected: target.shape().dims().to_vec(),
+                    got: part.dims().to_vec(),
+                }
+                .into());
+            }
+            targets.push(target);
+        }
+        #[cfg(feature = "gpu")]
+        if first.on_gpu() {
+            let mut order: Vec<usize> = (0..ranges.len()).collect();
+            order.sort_by_key(|&i| ranges[i].0);
+            if order.windows(2).all(|w| ranges[w[0]].1 <= ranges[w[1]].0) {
+                return super::kernel::scatter_slices(parts, dims, &targets);
+            }
+        }
+        let mut total: Option<Tensor> = None;
+        for (part, &(start, end)) in parts.iter().zip(ranges) {
+            let next = part.scatter_slice_run(dims, axis, start, end, 1)?;
+            total = Some(match total {
+                Some(total) => total.add(&next)?,
+                None => next,
+            });
+        }
+        total.ok_or(TensorError::EmptyConcat)
     }
 
     /// This tensor when row-major without gaps, otherwise a row-major copy.

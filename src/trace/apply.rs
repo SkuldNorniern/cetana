@@ -63,6 +63,10 @@ pub(crate) fn apply(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
             end,
             step,
         } => one(x?.scatter_slice(dims, *axis, *start, *end, *step)),
+        Op::ScatterSlices { dims, axis, ranges } => {
+            let parts: Vec<Tensor> = inputs.iter().map(|&t| t.clone()).collect();
+            one(Tensor::scatter_slices(&parts, dims, *axis, ranges))
+        }
         Op::Contiguous => one(x?.contiguous()),
         Op::Copy => one(x?.copy()),
         Op::ToDType(dtype) => one(x?.to_dtype(*dtype)),

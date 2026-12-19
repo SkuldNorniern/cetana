@@ -585,6 +585,26 @@ pub(super) fn scatter_slice(
     Ok(out)
 }
 
+pub(super) fn scatter_slices(
+    parts: &[Tensor],
+    dims: &[usize],
+    targets: &[Layout],
+) -> TensorResult<Tensor> {
+    let dtype = parts[0].dtype;
+    float_dtype("scatter_slices", dtype)?;
+    let first = operand(&parts[0], &parts[0].layout)?;
+    let gpu = first.buf.gpu();
+    let out = wrap(gpu.fill_dev(dims.iter().product(), 0.0, dtype)?, dims)?;
+    for (part, target) in parts.iter().zip(targets) {
+        gpu.copy_into_dev(
+            part.dims(),
+            operand(part, &part.layout)?,
+            operand(&out, target)?,
+        )?;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Debug;
@@ -1457,6 +1477,38 @@ mod tests {
             &wide.scatter_add(0, &gi, &[4, 5]).unwrap(),
             1e-2,
         );
+    }
+
+    #[test]
+    fn scatter_slices_match_cpu() {
+        let Some(dev) = gpu() else { return };
+        let (cv, gv) = pair(&data(2 * 3 * 4, 13), &[2, 3, 4], &dev);
+        for dtype in [DType::F32, DType::BF16] {
+            let join = |t: &Tensor| {
+                let t = t.to_dtype(dtype).unwrap();
+                let parts = [
+                    t.narrow(1, 0, 1).unwrap(),
+                    t.narrow(1, 1, 2).unwrap(),
+                    t.narrow(1, 0, 2).unwrap(),
+                ];
+                let wide = [parts[0].clone(), parts[1].clone()];
+                let disjoint =
+                    Tensor::scatter_slices(&wide, &[2, 4, 4], 1, &[(0, 1), (2, 4)]).unwrap();
+                let overlap = Tensor::scatter_slices(
+                    &[parts[1].clone(), parts[2].clone()],
+                    &[2, 4, 4],
+                    1,
+                    &[(1, 3), (2, 4)],
+                )
+                .unwrap();
+                (disjoint, overlap)
+            };
+            let (gd, go) = join(&gv);
+            let (cd, co) = join(&cv);
+            assert_eq!(gd.dtype(), dtype);
+            close(&gd, &cd, 0.0);
+            close(&go, &co, if dtype == DType::F32 { 0.0 } else { 1e-2 });
+        }
     }
 
     #[test]

@@ -28,6 +28,24 @@ pub(crate) fn sum_to_dims(grad: &Tensor, dims: &[usize]) -> TensorResult<Tensor>
     grad.sum(&axes, true)?.reshape(dims)
 }
 
+/// Gradients of unit-step slices of one input along one axis, held until the input's
+/// own gradient is needed so they are written into one buffer.
+struct Windows {
+    axis: usize,
+    parts: Vec<(usize, usize, Tensor)>,
+}
+
+impl Windows {
+    fn into_dense(self, dims: &[usize]) -> TensorResult<Tensor> {
+        if let [(start, end, grad)] = &self.parts[..] {
+            return grad.scatter_slice(dims, self.axis, *start, *end, 1);
+        }
+        let ranges: Vec<(usize, usize)> = self.parts.iter().map(|p| (p.0, p.1)).collect();
+        let grads: Vec<Tensor> = self.parts.into_iter().map(|p| p.2).collect();
+        Tensor::scatter_slices(&grads, dims, self.axis, &ranges)
+    }
+}
+
 fn topological_order(root: &Var) -> Vec<Var> {
     let mut seen = HashSet::new();
     let mut order = Vec::new();
@@ -82,8 +100,17 @@ impl Var {
             });
         }
         let mut pending: HashMap<u64, Tensor> = HashMap::new();
+        let mut windows: HashMap<u64, Windows> = HashMap::new();
         pending.insert(self.0.id, seed);
         for var in topological_order(self).into_iter().rev() {
+            if let Some(windows) = windows.remove(&var.0.id) {
+                let dense = windows.into_dense(&var.dims())?;
+                let next = match pending.remove(&var.0.id) {
+                    Some(total) => total.add(&dense)?,
+                    None => dense,
+                };
+                pending.insert(var.0.id, next);
+            }
             let Some(grad) = pending.remove(&var.0.id) else {
                 continue;
             };
@@ -92,6 +119,27 @@ impl Var {
                 var.notify_grad_ready();
                 continue;
             };
+            if let (Some(window), [input]) = (edge.window, &edge.inputs[..]) {
+                if input.requires_grad() {
+                    let entry = windows.entry(input.0.id).or_insert_with(|| Windows {
+                        axis: window.axis,
+                        parts: Vec::new(),
+                    });
+                    if entry.axis == window.axis {
+                        entry.parts.push((window.start, window.end, grad));
+                        continue;
+                    }
+                    let dims = input.dims();
+                    let dense =
+                        grad.scatter_slice(&dims, window.axis, window.start, window.end, 1)?;
+                    let next = match pending.remove(&input.0.id) {
+                        Some(total) => total.add(&dense)?,
+                        None => dense,
+                    };
+                    pending.insert(input.0.id, next);
+                }
+                continue;
+            }
             let grads = (edge.rule)(&grad)?;
             for (input, grad) in edge.inputs.iter().zip(grads) {
                 let Some(grad) = grad.filter(|_| input.requires_grad()) else {

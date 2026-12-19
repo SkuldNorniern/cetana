@@ -101,6 +101,10 @@ fn vjp(
             step,
             ..
         } => some(g.slice(*axis, *start, *end, *step)),
+        Op::ScatterSlices { axis, ranges, .. } => ranges
+            .iter()
+            .map(|&(start, end)| g.slice(*axis, start, end, 1).map(Some))
+            .collect(),
         Op::ToDType(_) => some(g.to_dtype(arg(ins, 0)?.dtype())),
         Op::ToDevice(_) => some(g.to(&arg(ins, 0)?.device())),
         Op::Gather(axis) => Ok(vec![
@@ -301,6 +305,7 @@ mod tests {
     use crate::autodiff::{AutodiffResult, Var, functional};
     use crate::device::Device;
     use crate::tensor::{Conv2dSpec, Pool2dSpec};
+    use crate::trace::Op as GraphOp;
     use crate::trace::check::assert_close;
     use crate::trace::trace;
 
@@ -411,6 +416,16 @@ mod tests {
             (
                 "softmax",
                 Box::new(|v| v[0].softmax(1)?.mul(&v[0].log_softmax(2)?)),
+                cube.clone(),
+            ),
+            (
+                "split",
+                Box::new(|v| {
+                    v[0].narrow(1, 0, 1)?
+                        .exp()?
+                        .add(&v[0].narrow(1, 1, 1)?.sigmoid()?)?
+                        .add(&v[0].narrow(1, 2, 1)?.mul_scalar(3.0)?.tanh()?)
+                }),
                 cube.clone(),
             ),
             ("matmul", Box::new(|v| v[0].matmul(&v[1])), mm),
@@ -572,7 +587,7 @@ mod tests {
             for (name, op, inputs) in cases().into_iter().filter(|c| {
                 matches!(
                     c.0,
-                    "composite" | "matmul" | "softmax" | "unary_any" | "reduce"
+                    "composite" | "matmul" | "softmax" | "unary_any" | "reduce" | "split"
                 ) && (device.is_cpu() || c.0 != "composite")
             }) {
                 let f = loss_fn(op.as_ref());
@@ -594,6 +609,20 @@ mod tests {
                 };
                 let (graph, _) = trace(vg, &make(0.0)).unwrap();
                 assert!(graph.nodes().len() > inputs.len() + 2, "{name}");
+                if name == "split" {
+                    let merged = graph.optimize().unwrap();
+                    let joined = merged
+                        .nodes()
+                        .iter()
+                        .any(|n| matches!(n.op, GraphOp::ScatterSlices { .. }));
+                    assert!(joined, "narrow gradients are written into one buffer");
+                    let fresh = make(0.05);
+                    assert_close(
+                        &merged.run(&fresh).unwrap(),
+                        &graph.run(&fresh).unwrap(),
+                        tol as f32,
+                    );
+                }
                 let fresh = make(0.05);
                 let replayed = graph.run(&fresh).unwrap();
                 let direct = vg(&fresh).unwrap();
