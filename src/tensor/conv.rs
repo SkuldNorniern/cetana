@@ -4,6 +4,7 @@ use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
 use super::window::{Geom, host_compute};
 use crate::device::Device;
+use crate::trace::{Op, record};
 
 /// Stride, zero padding, dilation and channel groups of a 2-D convolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +180,14 @@ impl Tensor {
     /// im2col and one matrix product per group over the whole batch, giving
     /// `[n, o, oh, ow]`.
     pub fn conv2d(&self, weight: &Tensor, spec: &Conv2dSpec) -> TensorResult<Tensor> {
+        record(
+            || Op::Conv2d(*spec),
+            &[self, weight],
+            || self.conv2d_run(weight, spec),
+        )
+    }
+
+    fn conv2d_run(&self, weight: &Tensor, spec: &Conv2dSpec) -> TensorResult<Tensor> {
         self.same_device(weight)?;
         self.same_dtype("conv2d", weight)?;
         if let Some(wide) = host_compute("conv2d", self)? {
@@ -208,6 +217,22 @@ impl Tensor {
     /// Gradient of [`conv2d`](Tensor::conv2d) with respect to its input, for the output
     /// gradient `self`: a product with the weights followed by col2im.
     pub fn conv2d_backward_input(
+        &self,
+        weight: &Tensor,
+        input_dims: &[usize],
+        spec: &Conv2dSpec,
+    ) -> TensorResult<Tensor> {
+        record(
+            || Op::Conv2dBackwardInput {
+                input_dims: input_dims.to_vec(),
+                spec: *spec,
+            },
+            &[self, weight],
+            || self.conv2d_backward_input_run(weight, input_dims, spec),
+        )
+    }
+
+    fn conv2d_backward_input_run(
         &self,
         weight: &Tensor,
         input_dims: &[usize],
@@ -244,6 +269,22 @@ impl Tensor {
     /// gradient `self` and the forward input `x`: one product of the gradient with the
     /// unfolded input over the whole batch.
     pub fn conv2d_backward_weight(
+        &self,
+        x: &Tensor,
+        weight_dims: &[usize],
+        spec: &Conv2dSpec,
+    ) -> TensorResult<Tensor> {
+        record(
+            || Op::Conv2dBackwardWeight {
+                weight_dims: weight_dims.to_vec(),
+                spec: *spec,
+            },
+            &[self, x],
+            || self.conv2d_backward_weight_run(x, weight_dims, spec),
+        )
+    }
+
+    fn conv2d_backward_weight_run(
         &self,
         x: &Tensor,
         weight_dims: &[usize],

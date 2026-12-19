@@ -4,6 +4,7 @@ use numina::{Array, DType, Layout, NuminaError, Shape, cpu};
 
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
+use crate::trace::{Op, record};
 
 fn check_index(op: &'static str, dims: &[usize], axis: usize, index: &Tensor) -> TensorResult<()> {
     let rank = dims.len();
@@ -100,6 +101,14 @@ impl Tensor {
     /// the host an index outside the axis is an error; on a device it reads zero. Device
     /// tensors need `I32` indices.
     pub fn gather(&self, axis: usize, index: &Tensor) -> TensorResult<Tensor> {
+        record(
+            || Op::Gather(axis),
+            &[self, index],
+            || self.gather_run(axis, index),
+        )
+    }
+
+    fn gather_run(&self, axis: usize, index: &Tensor) -> TensorResult<Tensor> {
         self.same_device(index)?;
         check_index("gather", self.dims(), axis, index)?;
         #[cfg(feature = "gpu")]
@@ -123,6 +132,17 @@ impl Tensor {
     /// Index handling and dtypes follow `gather`; on a device the sum is accumulated in
     /// `f32` with unspecified order.
     pub fn scatter_add(&self, axis: usize, index: &Tensor, dims: &[usize]) -> TensorResult<Tensor> {
+        record(
+            || Op::ScatterAdd {
+                axis,
+                dims: dims.to_vec(),
+            },
+            &[self, index],
+            || self.scatter_add_run(axis, index, dims),
+        )
+    }
+
+    fn scatter_add_run(&self, axis: usize, index: &Tensor, dims: &[usize]) -> TensorResult<Tensor> {
         self.same_device(index)?;
         check_index("scatter_add", dims, axis, index)?;
         if self.dims() != index.dims() {

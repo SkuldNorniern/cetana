@@ -2,17 +2,24 @@ use numina::cpu;
 
 use super::dense::Tensor;
 use super::error::TensorResult;
+use crate::trace::{Op, record};
 
 impl Tensor {
     /// Matrix product over the last two dimensions with batch broadcasting.
     pub fn matmul(&self, rhs: &Tensor) -> TensorResult<Tensor> {
-        self.same_device(rhs)?;
-        self.same_dtype("matmul", rhs)?;
-        #[cfg(feature = "gpu")]
-        if self.on_gpu() {
-            return super::kernel::matmul(self, rhs);
-        }
-        Ok(Tensor::from_array(cpu::matmul(self, rhs)?))
+        record(
+            || Op::Matmul,
+            &[self, rhs],
+            || {
+                self.same_device(rhs)?;
+                self.same_dtype("matmul", rhs)?;
+                #[cfg(feature = "gpu")]
+                if self.on_gpu() {
+                    return super::kernel::matmul(self, rhs);
+                }
+                Ok(Tensor::from_array(cpu::matmul(self, rhs)?))
+            },
+        )
     }
 }
 

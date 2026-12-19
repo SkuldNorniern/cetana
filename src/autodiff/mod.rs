@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod check;
+pub(crate) mod check;
 mod error;
 pub mod functional;
 mod graph;

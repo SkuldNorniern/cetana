@@ -2,10 +2,19 @@ use numina::{Layout, NuminaError, Shape};
 
 use super::dense::Tensor;
 use super::error::TensorResult;
+use crate::trace::{Op, record};
 
 impl Tensor {
     /// View with another shape; copies only when the strides cannot express it.
     pub fn reshape(&self, shape: &[usize]) -> TensorResult<Tensor> {
+        record(
+            || Op::Reshape(shape.to_vec()),
+            &[self],
+            || self.reshape_run(shape),
+        )
+    }
+
+    fn reshape_run(&self, shape: &[usize]) -> TensorResult<Tensor> {
         let shape = Shape::try_from(shape)?;
         match self.layout.reshape(shape.clone()) {
             Ok(layout) => Ok(self.view_of(layout)),
@@ -16,16 +25,47 @@ impl Tensor {
 
     /// View with dimensions reordered.
     pub fn permute(&self, perm: &[usize]) -> TensorResult<Tensor> {
+        record(
+            || Op::Permute(perm.to_vec()),
+            &[self],
+            || self.permute_run(perm),
+        )
+    }
+
+    fn permute_run(&self, perm: &[usize]) -> TensorResult<Tensor> {
         Ok(self.view_of(self.layout.permute(perm)?))
     }
 
     /// View with two dimensions swapped.
     pub fn transpose(&self, a: usize, b: usize) -> TensorResult<Tensor> {
+        record(|| Op::Transpose(a, b), &[self], || self.transpose_run(a, b))
+    }
+
+    fn transpose_run(&self, a: usize, b: usize) -> TensorResult<Tensor> {
         Ok(self.view_of(self.layout.transpose(a, b)?))
     }
 
     /// View of `start..end` with `step` along `axis`.
     pub fn slice(
+        &self,
+        axis: usize,
+        start: usize,
+        end: usize,
+        step: usize,
+    ) -> TensorResult<Tensor> {
+        record(
+            || Op::Slice {
+                axis,
+                start,
+                end,
+                step,
+            },
+            &[self],
+            || self.slice_run(axis, start, end, step),
+        )
+    }
+
+    fn slice_run(
         &self,
         axis: usize,
         start: usize,
@@ -43,23 +83,60 @@ impl Tensor {
 
     /// View broadcast to `shape`.
     pub fn broadcast_to(&self, shape: &[usize]) -> TensorResult<Tensor> {
+        record(
+            || Op::BroadcastTo(shape.to_vec()),
+            &[self],
+            || self.broadcast_to_run(shape),
+        )
+    }
+
+    fn broadcast_to_run(&self, shape: &[usize]) -> TensorResult<Tensor> {
         let shape = Shape::try_from(shape)?;
         Ok(self.view_of(self.layout.broadcast_to(&shape)?))
     }
 
     /// View with an extent-1 dimension inserted at `axis`.
     pub fn unsqueeze(&self, axis: usize) -> TensorResult<Tensor> {
+        record(|| Op::Unsqueeze(axis), &[self], || self.unsqueeze_run(axis))
+    }
+
+    fn unsqueeze_run(&self, axis: usize) -> TensorResult<Tensor> {
         Ok(self.view_of(self.layout.unsqueeze(axis)?))
     }
 
     /// View without the extent-1 dimension at `axis`.
     pub fn squeeze(&self, axis: usize) -> TensorResult<Tensor> {
+        record(|| Op::Squeeze(axis), &[self], || self.squeeze_run(axis))
+    }
+
+    fn squeeze_run(&self, axis: usize) -> TensorResult<Tensor> {
         Ok(self.view_of(self.layout.squeeze(axis)?))
     }
 
     /// Zero tensor of `dims` with `self` written into the slice `start..end` with `step`
     /// along `axis`: the adjoint of [`slice`](Tensor::slice).
     pub fn scatter_slice(
+        &self,
+        dims: &[usize],
+        axis: usize,
+        start: usize,
+        end: usize,
+        step: usize,
+    ) -> TensorResult<Tensor> {
+        record(
+            || Op::ScatterSlice {
+                dims: dims.to_vec(),
+                axis,
+                start,
+                end,
+                step,
+            },
+            &[self],
+            || self.scatter_slice_run(dims, axis, start, end, step),
+        )
+    }
+
+    fn scatter_slice_run(
         &self,
         dims: &[usize],
         axis: usize,
@@ -89,6 +166,10 @@ impl Tensor {
 
     /// This tensor when row-major without gaps, otherwise a row-major copy.
     pub fn contiguous(&self) -> TensorResult<Tensor> {
+        record(|| Op::Contiguous, &[self], || self.contiguous_run())
+    }
+
+    fn contiguous_run(&self) -> TensorResult<Tensor> {
         if self.is_contiguous() && self.numel() != 0 {
             return Ok(self.clone());
         }
@@ -101,6 +182,10 @@ impl Tensor {
 
     /// Contiguous copy with its own storage, on the same device.
     pub fn copy(&self) -> TensorResult<Tensor> {
+        record(|| Op::Copy, &[self], || self.copy_run())
+    }
+
+    fn copy_run(&self) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
             return super::kernel::copy(self);

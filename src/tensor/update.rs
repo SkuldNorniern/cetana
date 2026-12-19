@@ -6,6 +6,8 @@ use super::error::TensorResult;
 use super::kernel::{buffer, dense};
 #[cfg(feature = "gpu")]
 use crate::kernels::{ADAM_SLOTS, AdamScalars, AdamSlot, SgdScalars};
+#[cfg(feature = "gpu")]
+use crate::trace::forbid;
 
 /// Hyperparameters of one Adam or AdamW step for [`adam_update_many`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,6 +58,7 @@ impl Tensor {
     /// Update this tensor in place from `grad` and the `f32` momentum buffer `buf`, which
     /// is updated too.
     pub fn sgd_update_(&self, grad: &Tensor, buf: &Tensor, update: &SgdUpdate) -> TensorResult<()> {
+        forbid("sgd_update_")?;
         let (grad, buf) = (dense(grad)?, dense(buf)?);
         let scalars = SgdScalars {
             lr: update.lr as f32,
@@ -76,6 +79,7 @@ impl Tensor {
 /// dtypes and step counts. Moments are updated too; storage is shared with clones and views.
 #[cfg(feature = "gpu")]
 pub fn adam_update_many(items: &[AdamTensors<'_>], update: &AdamUpdate) -> TensorResult<()> {
+    forbid("adam_update_many")?;
     let mut dense_parts = Vec::with_capacity(items.len());
     for item in items {
         dense_parts.push((dense(item.grad)?, dense(item.m)?, dense(item.v)?));

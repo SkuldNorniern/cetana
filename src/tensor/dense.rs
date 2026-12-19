@@ -7,6 +7,8 @@ use numina::{Array, ArrayView, DType, Element, Layout, Location, NdArray, Shape}
 use super::error::{TensorError, TensorResult};
 use crate::device::Device;
 use crate::storage::Storage;
+use crate::trace::Tag;
+use crate::trace::{Op, forbid_read, record};
 
 /// Dtype-erased strided tensor over shared host or device storage.
 ///
@@ -17,6 +19,7 @@ pub struct Tensor {
     pub(super) storage: Arc<Storage>,
     pub(super) layout: Layout,
     pub(super) dtype: DType,
+    pub(super) trace: Option<Tag>,
 }
 
 impl Debug for Tensor {
@@ -53,6 +56,7 @@ impl Tensor {
             layout: storage.layout().clone(),
             dtype: storage.dtype(),
             storage: Arc::new(storage),
+            trace: None,
         }
     }
 
@@ -65,7 +69,28 @@ impl Tensor {
             storage: Arc::clone(&self.storage),
             layout,
             dtype: self.dtype,
+            trace: None,
         }
+    }
+
+    pub(crate) fn storage_key(&self) -> usize {
+        Arc::as_ptr(&self.storage) as usize
+    }
+
+    pub(crate) fn trace_tag(&self) -> Option<Tag> {
+        self.trace
+    }
+
+    /// This tensor without a recording tag.
+    pub(crate) fn detached(&self) -> Tensor {
+        let mut t = self.clone();
+        t.trace = None;
+        t
+    }
+
+    pub(crate) fn with_tag(mut self, tag: Tag) -> Tensor {
+        self.trace = Some(tag);
+        self
     }
 
     pub(super) fn same_device(&self, other: &Tensor) -> TensorResult<()> {
@@ -156,17 +181,20 @@ impl Tensor {
         if self.device() == *device {
             return Ok(self.clone());
         }
+        forbid_read("to", self)?;
         let host = Storage::Host(self.to_host_array()?);
         Ok(Tensor::from_storage(host.to_device(device)?))
     }
 
     /// Elements in row-major order.
     pub fn to_vec<T: Element>(&self) -> TensorResult<Vec<T>> {
+        forbid_read("to_vec", self)?;
         self.read(|view| view.to_vec::<T>())
     }
 
     /// The only element of a one-element tensor.
     pub fn item<T: Element>(&self) -> TensorResult<T> {
+        forbid_read("item", self)?;
         if self.numel() != 1 {
             return Err(TensorError::ItemNotScalar {
                 numel: self.numel(),
@@ -178,6 +206,10 @@ impl Tensor {
 
     /// Copy converted to `dtype`.
     pub fn to_dtype(&self, dtype: DType) -> TensorResult<Tensor> {
+        record(|| Op::ToDType(dtype), &[self], || self.to_dtype_run(dtype))
+    }
+
+    fn to_dtype_run(&self, dtype: DType) -> TensorResult<Tensor> {
         if dtype == self.dtype {
             return Ok(self.clone());
         }

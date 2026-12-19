@@ -5,6 +5,7 @@ use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
 use super::window::{Geom, Real, host_compute};
 use crate::device::Device;
+use crate::trace::{Op, pair, record, record_many};
 
 /// Window, stride, zero padding and rounding of a 2-D pooling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,6 +278,18 @@ impl Tensor {
     /// Maxima over windows of `[n, c, h, w]`, and the flat `h * w` index of each in an
     /// `I32` tensor for the backward pass.
     pub fn max_pool2d(&self, spec: &Pool2dSpec) -> TensorResult<(Tensor, Tensor)> {
+        let outs = record_many(
+            || Op::MaxPool2d(*spec),
+            &[self],
+            || {
+                let (a, b) = self.max_pool2d_run(spec)?;
+                Ok(vec![a, b])
+            },
+        )?;
+        pair(outs)
+    }
+
+    fn max_pool2d_run(&self, spec: &Pool2dSpec) -> TensorResult<(Tensor, Tensor)> {
         let geom = pool_geom("max_pool2d", self.dims(), spec)?;
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
@@ -302,6 +315,22 @@ impl Tensor {
 
     /// Gradient of [`max_pool2d`](Tensor::max_pool2d) for the output gradient `self`.
     pub fn max_pool2d_backward(
+        &self,
+        indices: &Tensor,
+        input_dims: &[usize],
+        spec: &Pool2dSpec,
+    ) -> TensorResult<Tensor> {
+        record(
+            || Op::MaxPool2dBackward {
+                input_dims: input_dims.to_vec(),
+                spec: *spec,
+            },
+            &[self, indices],
+            || self.max_pool2d_backward_run(indices, input_dims, spec),
+        )
+    }
+
+    fn max_pool2d_backward_run(
         &self,
         indices: &Tensor,
         input_dims: &[usize],
@@ -338,6 +367,14 @@ impl Tensor {
     /// Means over windows of `[n, c, h, w]`; the divisor counts zero padding unless
     /// `count_include_pad` is off. Dilation must be `[1, 1]`.
     pub fn avg_pool2d(&self, spec: &Pool2dSpec) -> TensorResult<Tensor> {
+        record(
+            || Op::AvgPool2d(*spec),
+            &[self],
+            || self.avg_pool2d_run(spec),
+        )
+    }
+
+    fn avg_pool2d_run(&self, spec: &Pool2dSpec) -> TensorResult<Tensor> {
         let geom = avg_geom("avg_pool2d", self.dims(), spec)?;
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
@@ -362,6 +399,21 @@ impl Tensor {
         input_dims: &[usize],
         spec: &Pool2dSpec,
     ) -> TensorResult<Tensor> {
+        record(
+            || Op::AvgPool2dBackward {
+                input_dims: input_dims.to_vec(),
+                spec: *spec,
+            },
+            &[self],
+            || self.avg_pool2d_backward_run(input_dims, spec),
+        )
+    }
+
+    fn avg_pool2d_backward_run(
+        &self,
+        input_dims: &[usize],
+        spec: &Pool2dSpec,
+    ) -> TensorResult<Tensor> {
         let geom = avg_geom("avg_pool2d_backward", input_dims, spec)?;
         expect_dims(self, &geom.output_dims())?;
         #[cfg(feature = "gpu")]
@@ -381,6 +433,14 @@ impl Tensor {
 
     /// Means over the `out[0] x out[1]` regions that evenly partition each image.
     pub fn adaptive_avg_pool2d(&self, out: [usize; 2]) -> TensorResult<Tensor> {
+        record(
+            || Op::AdaptiveAvgPool2d(out),
+            &[self],
+            || self.adaptive_avg_pool2d_run(out),
+        )
+    }
+
+    fn adaptive_avg_pool2d_run(&self, out: [usize; 2]) -> TensorResult<Tensor> {
         let geom = Geom::adaptive("adaptive_avg_pool2d", self.dims(), out)?;
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
@@ -400,6 +460,16 @@ impl Tensor {
     /// Gradient of [`adaptive_avg_pool2d`](Tensor::adaptive_avg_pool2d) for the output
     /// gradient `self`.
     pub fn adaptive_avg_pool2d_backward(&self, input_dims: &[usize]) -> TensorResult<Tensor> {
+        record(
+            || Op::AdaptiveAvgPool2dBackward {
+                input_dims: input_dims.to_vec(),
+            },
+            &[self],
+            || self.adaptive_avg_pool2d_backward_run(input_dims),
+        )
+    }
+
+    fn adaptive_avg_pool2d_backward_run(&self, input_dims: &[usize]) -> TensorResult<Tensor> {
         if self.rank() != 4 {
             return Err(NuminaError::RankMismatch {
                 expected: 4,

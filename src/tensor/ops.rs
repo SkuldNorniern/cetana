@@ -3,58 +3,89 @@ use numina::cpu::{self, BinaryOp, CompareOp, UnaryOp};
 
 use super::dense::Tensor;
 use super::error::TensorResult;
+use crate::trace::{Op, record};
 
 impl Tensor {
     /// Elementwise `op` with broadcasting; dtypes and devices must match.
     pub fn binary(&self, op: BinaryOp, rhs: &Tensor) -> TensorResult<Tensor> {
-        self.same_device(rhs)?;
-        self.same_dtype("binary", rhs)?;
-        #[cfg(feature = "gpu")]
-        if self.on_gpu() {
-            return super::kernel::binary(op, self, rhs);
-        }
-        Ok(Tensor::from_array(cpu::binary(op, self, rhs)?))
+        record(
+            || Op::Binary(op),
+            &[self, rhs],
+            || {
+                self.same_device(rhs)?;
+                self.same_dtype("binary", rhs)?;
+                #[cfg(feature = "gpu")]
+                if self.on_gpu() {
+                    return super::kernel::binary(op, self, rhs);
+                }
+                Ok(Tensor::from_array(cpu::binary(op, self, rhs)?))
+            },
+        )
     }
 
     /// Elementwise `op` with `scalar` converted to this dtype.
     pub fn binary_scalar(&self, op: BinaryOp, scalar: f64) -> TensorResult<Tensor> {
-        #[cfg(feature = "gpu")]
-        if self.on_gpu() {
-            return super::kernel::binary_scalar(op, self, scalar);
-        }
-        Ok(Tensor::from_array(cpu::binary_scalar(op, self, scalar)?))
+        record(
+            || Op::BinaryScalar(op, scalar),
+            &[self],
+            || {
+                #[cfg(feature = "gpu")]
+                if self.on_gpu() {
+                    return super::kernel::binary_scalar(op, self, scalar);
+                }
+                Ok(Tensor::from_array(cpu::binary_scalar(op, self, scalar)?))
+            },
+        )
     }
 
     /// Elementwise `op`.
     pub fn unary(&self, op: UnaryOp) -> TensorResult<Tensor> {
-        #[cfg(feature = "gpu")]
-        if self.on_gpu() {
-            return super::kernel::unary(op, self);
-        }
-        Ok(Tensor::from_array(cpu::unary(op, self)?))
+        record(
+            || Op::Unary(op),
+            &[self],
+            || {
+                #[cfg(feature = "gpu")]
+                if self.on_gpu() {
+                    return super::kernel::unary(op, self);
+                }
+                Ok(Tensor::from_array(cpu::unary(op, self)?))
+            },
+        )
     }
 
     /// Elementwise comparison producing a bool tensor.
     pub fn compare(&self, op: CompareOp, rhs: &Tensor) -> TensorResult<Tensor> {
-        self.same_device(rhs)?;
-        self.same_dtype("compare", rhs)?;
-        #[cfg(feature = "gpu")]
-        if self.on_gpu() {
-            return super::kernel::compare(op, self, rhs);
-        }
-        Ok(Tensor::from_array(cpu::compare(op, self, rhs)?))
+        record(
+            || Op::Compare(op),
+            &[self, rhs],
+            || {
+                self.same_device(rhs)?;
+                self.same_dtype("compare", rhs)?;
+                #[cfg(feature = "gpu")]
+                if self.on_gpu() {
+                    return super::kernel::compare(op, self, rhs);
+                }
+                Ok(Tensor::from_array(cpu::compare(op, self, rhs)?))
+            },
+        )
     }
 
     /// Elements of `on_true` where this bool tensor is true, else of `on_false`.
     pub fn where_(&self, on_true: &Tensor, on_false: &Tensor) -> TensorResult<Tensor> {
-        self.same_device(on_true)?;
-        self.same_device(on_false)?;
-        on_true.same_dtype("where", on_false)?;
-        #[cfg(feature = "gpu")]
-        if self.on_gpu() {
-            return super::kernel::select(self, on_true, on_false);
-        }
-        Ok(Tensor::from_array(cpu::select(self, on_true, on_false)?))
+        record(
+            || Op::Where,
+            &[self, on_true, on_false],
+            || {
+                self.same_device(on_true)?;
+                self.same_device(on_false)?;
+                on_true.same_dtype("where", on_false)?;
+                #[cfg(feature = "gpu")]
+                if self.on_gpu() {
+                    return super::kernel::select(self, on_true, on_false);
+                }
+                Ok(Tensor::from_array(cpu::select(self, on_true, on_false)?))
+            },
+        )
     }
 
     /// Sum with broadcasting.

@@ -4,6 +4,7 @@ use super::dense::Tensor;
 use super::error::TensorResult;
 use super::kernel::{buffer, dense, wrap};
 use crate::device::Device;
+use crate::trace::forbid_read;
 
 impl Tensor {
     /// Copy to `device`. Between two GPUs the copy never builds a host tensor: it uses the
@@ -16,6 +17,7 @@ impl Tensor {
         if Arc::ptr_eq(dst, &from) {
             return Ok(self.clone());
         }
+        forbid_read("to_peer", self)?;
         let source = dense(self)?;
         let copied = dst.copy_from_peer(buffer(&source)?)?;
         wrap(copied, self.dims())

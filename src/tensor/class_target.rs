@@ -1,3 +1,5 @@
+use std::iter::once;
+
 use numina::{DType, NuminaError};
 
 use super::dense::Tensor;
@@ -5,6 +7,7 @@ use super::error::{TensorError, TensorResult};
 #[cfg(feature = "gpu")]
 use super::kernel::{buffer, dense, wrap};
 use crate::device::Device;
+use crate::trace::{Op, pair, record_many};
 
 impl Tensor {
     /// `(ids, weights)` for a loss over `classes` of these `I32` targets: an `ignore`d
@@ -14,6 +17,28 @@ impl Tensor {
     /// A target outside the classes is an error on the host. A device cannot be asked
     /// without waiting for its queue, so there the target gets a NaN weight.
     pub fn target_weights(
+        &self,
+        classes: usize,
+        ignore: Option<i32>,
+        weight: Option<&Tensor>,
+    ) -> TensorResult<(Tensor, Tensor)> {
+        let inputs: Vec<&Tensor> = once(self).chain(weight).collect();
+        let outs = record_many(
+            || Op::TargetWeights {
+                classes,
+                ignore,
+                weighted: weight.is_some(),
+            },
+            &inputs,
+            || {
+                let (a, b) = self.target_weights_run(classes, ignore, weight)?;
+                Ok(vec![a, b])
+            },
+        )?;
+        pair(outs)
+    }
+
+    fn target_weights_run(
         &self,
         classes: usize,
         ignore: Option<i32>,

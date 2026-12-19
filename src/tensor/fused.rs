@@ -6,6 +6,9 @@ use super::error::{TensorError, TensorResult};
 use super::kernel::{buffer, dense, wrap};
 #[cfg(feature = "gpu")]
 use crate::kernels::SCALE_SLOTS;
+#[cfg(feature = "gpu")]
+use crate::trace::recording;
+use crate::trace::{Op, forbid_read, pair, record, record_many, triple};
 
 /// `(rows, n)` of a tensor viewed as rows over its last axis.
 fn rows_of(op: &'static str, t: &Tensor) -> TensorResult<(usize, usize)> {
@@ -27,6 +30,9 @@ fn expect_features(op: &'static str, t: &Tensor, n: usize) -> TensorResult<()> {
 /// Sum of squares of every element of `tensors`, computed in `f64` from `f32` partial sums
 /// on a device.
 pub fn sum_of_squares(tensors: &[Tensor]) -> TensorResult<f64> {
+    for t in tensors {
+        forbid_read("sum_of_squares", t)?;
+    }
     #[cfg(feature = "gpu")]
     if let Some(first) = tensors.first().filter(|t| t.on_gpu()) {
         let same = tensors
@@ -52,7 +58,9 @@ pub fn sum_of_squares(tensors: &[Tensor]) -> TensorResult<f64> {
 /// between tensors of one dtype.
 pub fn scale_many(tensors: &[Tensor], scale: f64) -> TensorResult<Vec<Tensor>> {
     #[cfg(feature = "gpu")]
-    if let Some(first) = tensors.first().filter(|t| t.on_gpu()) {
+    if !recording()
+        && let Some(first) = tensors.first().filter(|t| t.on_gpu())
+    {
         let same = tensors
             .iter()
             .all(|t| t.on_gpu() && t.same_device(first).is_ok());
@@ -105,6 +113,23 @@ impl Tensor {
         beta: &Tensor,
         eps: f64,
     ) -> TensorResult<(Tensor, Tensor, Tensor)> {
+        let outs = record_many(
+            || Op::LayerNorm { eps },
+            &[self, gamma, beta],
+            || {
+                let (a, b, c) = self.layer_norm_run(gamma, beta, eps)?;
+                Ok(vec![a, b, c])
+            },
+        )?;
+        triple(outs)
+    }
+
+    fn layer_norm_run(
+        &self,
+        gamma: &Tensor,
+        beta: &Tensor,
+        eps: f64,
+    ) -> TensorResult<(Tensor, Tensor, Tensor)> {
         let (rows, n) = rows_of("layer_norm", self)?;
         expect_features("layer_norm", gamma, n)?;
         expect_features("layer_norm", beta, n)?;
@@ -140,6 +165,24 @@ impl Tensor {
     /// Gradients of [`layer_norm`](Tensor::layer_norm) with respect to its input, scale
     /// and shift, given the output gradient `dy` and the saved `mean` and `rstd`.
     pub fn layer_norm_backward(
+        &self,
+        dy: &Tensor,
+        gamma: &Tensor,
+        mean: &Tensor,
+        rstd: &Tensor,
+    ) -> TensorResult<(Tensor, Tensor, Tensor)> {
+        let outs = record_many(
+            || Op::LayerNormBackward,
+            &[self, dy, gamma, mean, rstd],
+            || {
+                let (a, b, c) = self.layer_norm_backward_run(dy, gamma, mean, rstd)?;
+                Ok(vec![a, b, c])
+            },
+        )?;
+        triple(outs)
+    }
+
+    fn layer_norm_backward_run(
         &self,
         dy: &Tensor,
         gamma: &Tensor,
@@ -211,6 +254,14 @@ fn gelu_slope(x: &Tensor) -> TensorResult<Tensor> {
 impl Tensor {
     /// Gradient of [`gelu`](Tensor::gelu) at `self`, given the output gradient `dy`.
     pub fn gelu_backward(&self, dy: &Tensor) -> TensorResult<Tensor> {
+        record(
+            || Op::GeluBackward,
+            &[self, dy],
+            || self.gelu_backward_run(dy),
+        )
+    }
+
+    fn gelu_backward_run(&self, dy: &Tensor) -> TensorResult<Tensor> {
         self.same_device(dy)?;
         self.same_dtype("gelu_backward", dy)?;
         if dy.dims() != self.dims() {
@@ -231,6 +282,14 @@ impl Tensor {
     /// Gradient of [`softmax`](Tensor::softmax), or of [`log_softmax`](Tensor::log_softmax)
     /// when `log`, along `axis`, with `self` the forward output and `dy` its gradient.
     pub fn softmax_backward(&self, dy: &Tensor, axis: usize, log: bool) -> TensorResult<Tensor> {
+        record(
+            || Op::SoftmaxBackward { axis, log },
+            &[self, dy],
+            || self.softmax_backward_run(dy, axis, log),
+        )
+    }
+
+    fn softmax_backward_run(&self, dy: &Tensor, axis: usize, log: bool) -> TensorResult<Tensor> {
         self.same_device(dy)?;
         self.same_dtype("softmax_backward", dy)?;
         if dy.dims() != self.dims() || axis >= self.rank() {
@@ -260,6 +319,18 @@ impl Tensor {
     /// Negative log-likelihood of integer `targets` under the softmax of each row of this
     /// `[rows, classes]` tensor, plus each row's log-sum-exp in `f32` for the backward pass.
     pub fn cross_entropy_rows(&self, targets: &Tensor) -> TensorResult<(Tensor, Tensor)> {
+        let outs = record_many(
+            || Op::CrossEntropyRows,
+            &[self, targets],
+            || {
+                let (a, b) = self.cross_entropy_rows_run(targets)?;
+                Ok(vec![a, b])
+            },
+        )?;
+        pair(outs)
+    }
+
+    fn cross_entropy_rows_run(&self, targets: &Tensor) -> TensorResult<(Tensor, Tensor)> {
         let op = "cross_entropy";
         let invalid = || TensorError::Numina(NuminaError::InvalidOperand { op });
         let &[rows, _] = self.dims() else {
@@ -287,6 +358,19 @@ impl Tensor {
     /// Gradient of [`cross_entropy_rows`](Tensor::cross_entropy_rows) with respect to the
     /// logits `self`, given the gradient `g` of each row's loss and the saved `lse`.
     pub fn cross_entropy_backward(
+        &self,
+        targets: &Tensor,
+        lse: &Tensor,
+        g: &Tensor,
+    ) -> TensorResult<Tensor> {
+        record(
+            || Op::CrossEntropyBackward,
+            &[self, targets, lse, g],
+            || self.cross_entropy_backward_run(targets, lse, g),
+        )
+    }
+
+    fn cross_entropy_backward_run(
         &self,
         targets: &Tensor,
         lse: &Tensor,

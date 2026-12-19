@@ -13,7 +13,7 @@ pub(super) struct Input {
     pub dims: Vec<usize>,
 }
 
-pub(super) fn values(n: usize, seed: u64, low: f64, high: f64) -> Vec<f64> {
+pub(crate) fn values(n: usize, seed: u64, low: f64, high: f64) -> Vec<f64> {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     (0..n)
         .map(|_| {

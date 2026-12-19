@@ -59,6 +59,12 @@ pub enum TensorError {
         input: Vec<usize>,
         kernel: Vec<usize>,
     },
+    NotTraceable {
+        op: &'static str,
+    },
+    NotDifferentiable {
+        op: &'static str,
+    },
 }
 
 impl Display for TensorError {
@@ -104,6 +110,10 @@ impl Display for TensorError {
             TensorError::InvalidWindow { op, input, kernel } => {
                 write!(f, "{op} cannot slide window {kernel:?} over {input:?}")
             }
+            TensorError::NotTraceable { op } => {
+                write!(f, "{op} reads or writes data outside the traced graph")
+            }
+            TensorError::NotDifferentiable { op } => write!(f, "{op} has no gradient rule"),
         }
     }
 }

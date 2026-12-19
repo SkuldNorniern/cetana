@@ -1,9 +1,18 @@
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
+use crate::trace::{Op, record};
 
 impl Tensor {
     /// Join `parts` along dimension 0. They must share dtype, device and trailing dimensions.
     pub fn cat0(parts: &[Tensor]) -> TensorResult<Tensor> {
+        record(
+            || Op::Cat0,
+            &parts.iter().collect::<Vec<&Tensor>>(),
+            || Self::cat0_run(parts),
+        )
+    }
+
+    fn cat0_run(parts: &[Tensor]) -> TensorResult<Tensor> {
         let first = parts.first().ok_or(TensorError::EmptyConcat)?;
         let mut dims = first.dims().to_vec();
         if dims.is_empty() {

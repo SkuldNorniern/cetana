@@ -4,10 +4,23 @@ use super::dense::Tensor;
 use super::error::TensorResult;
 #[cfg(feature = "gpu")]
 use crate::kernels::ReduceKind;
+use crate::trace::{Op, ReduceOp, record};
 
 impl Tensor {
     /// Sum over `axes`.
     pub fn sum(&self, axes: &[usize], keepdim: bool) -> TensorResult<Tensor> {
+        record(
+            || Op::Reduce {
+                kind: ReduceOp::Sum,
+                axes: axes.to_vec(),
+                keepdim,
+            },
+            &[self],
+            || self.sum_run(axes, keepdim),
+        )
+    }
+
+    fn sum_run(&self, axes: &[usize], keepdim: bool) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
             return super::kernel::reduce(ReduceKind::Sum, self, axes, keepdim);
@@ -17,6 +30,18 @@ impl Tensor {
 
     /// Mean over `axes`.
     pub fn mean(&self, axes: &[usize], keepdim: bool) -> TensorResult<Tensor> {
+        record(
+            || Op::Reduce {
+                kind: ReduceOp::Mean,
+                axes: axes.to_vec(),
+                keepdim,
+            },
+            &[self],
+            || self.mean_run(axes, keepdim),
+        )
+    }
+
+    fn mean_run(&self, axes: &[usize], keepdim: bool) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
             return super::kernel::reduce(ReduceKind::Mean, self, axes, keepdim);
@@ -26,6 +51,18 @@ impl Tensor {
 
     /// Maximum over `axes`.
     pub fn max(&self, axes: &[usize], keepdim: bool) -> TensorResult<Tensor> {
+        record(
+            || Op::Reduce {
+                kind: ReduceOp::Max,
+                axes: axes.to_vec(),
+                keepdim,
+            },
+            &[self],
+            || self.max_run(axes, keepdim),
+        )
+    }
+
+    fn max_run(&self, axes: &[usize], keepdim: bool) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
             return super::kernel::reduce(ReduceKind::Max, self, axes, keepdim);
@@ -35,6 +72,18 @@ impl Tensor {
 
     /// Minimum over `axes`.
     pub fn min(&self, axes: &[usize], keepdim: bool) -> TensorResult<Tensor> {
+        record(
+            || Op::Reduce {
+                kind: ReduceOp::Min,
+                axes: axes.to_vec(),
+                keepdim,
+            },
+            &[self],
+            || self.min_run(axes, keepdim),
+        )
+    }
+
+    fn min_run(&self, axes: &[usize], keepdim: bool) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
             return super::kernel::reduce(ReduceKind::Min, self, axes, keepdim);
@@ -44,6 +93,18 @@ impl Tensor {
 
     /// Index of the maximum along `axis`.
     pub fn argmax(&self, axis: usize, keepdim: bool) -> TensorResult<Tensor> {
+        record(
+            || Op::ArgReduce {
+                max: true,
+                axis,
+                keepdim,
+            },
+            &[self],
+            || self.argmax_run(axis, keepdim),
+        )
+    }
+
+    fn argmax_run(&self, axis: usize, keepdim: bool) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
             return super::kernel::arg_reduce(true, self, axis, keepdim);
@@ -53,6 +114,18 @@ impl Tensor {
 
     /// Index of the minimum along `axis`.
     pub fn argmin(&self, axis: usize, keepdim: bool) -> TensorResult<Tensor> {
+        record(
+            || Op::ArgReduce {
+                max: false,
+                axis,
+                keepdim,
+            },
+            &[self],
+            || self.argmin_run(axis, keepdim),
+        )
+    }
+
+    fn argmin_run(&self, axis: usize, keepdim: bool) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
             return super::kernel::arg_reduce(false, self, axis, keepdim);
@@ -62,6 +135,14 @@ impl Tensor {
 
     /// Softmax along `axis`.
     pub fn softmax(&self, axis: usize) -> TensorResult<Tensor> {
+        record(
+            || Op::Softmax { axis, log: false },
+            &[self],
+            || self.softmax_run(axis),
+        )
+    }
+
+    fn softmax_run(&self, axis: usize) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
             return super::kernel::softmax(self, axis, false);
@@ -71,6 +152,14 @@ impl Tensor {
 
     /// Log-softmax along `axis`.
     pub fn log_softmax(&self, axis: usize) -> TensorResult<Tensor> {
+        record(
+            || Op::Softmax { axis, log: true },
+            &[self],
+            || self.log_softmax_run(axis),
+        )
+    }
+
+    fn log_softmax_run(&self, axis: usize) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
             return super::kernel::softmax(self, axis, true);
