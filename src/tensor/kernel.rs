@@ -107,10 +107,7 @@ pub(super) fn binary_scalar(op: BinaryOp, a: &Tensor, s: f64) -> TensorResult<Te
 pub(super) fn unary(op: UnaryOp, a: &Tensor) -> TensorResult<Tensor> {
     float_dtype("unary", a.dtype)?;
     let oa = operand(a, &a.layout)?;
-    match oa.buf.gpu().unary_dev(op, a.dims(), oa.clone())? {
-        Some(out) => wrap(out, a.dims()),
-        None => Err(unsupported("unary", a.dtype)),
-    }
+    wrap(oa.buf.gpu().unary_dev(op, a.dims(), oa.clone())?, a.dims())
 }
 
 pub(super) fn softmax(a: &Tensor, axis: usize) -> TensorResult<Tensor> {
