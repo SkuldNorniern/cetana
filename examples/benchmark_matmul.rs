@@ -7,14 +7,10 @@ use std::time::Instant;
 fn print_active_feature() {
     #[cfg(feature = "cpu")]
     println!("Cetana Backend Feature: CPU");
-    #[cfg(feature = "cuda")]
-    println!("Cetana Backend Feature: CUDA");
-    #[cfg(feature = "mps")]
-    println!("Cetana Backend Feature: MPS");
     #[cfg(feature = "rocm")]
     println!("Cetana Backend Feature: ROCm");
     // Add a fallback if no specific feature is detected (or default)
-    #[cfg(not(any(feature = "cpu", feature = "cuda", feature = "mps", feature = "rocm")))]
+    #[cfg(not(any(feature = "cpu", feature = "rocm")))]
     println!("Cetana Backend Feature: Default/Unknown (likely CPU)");
 }
 

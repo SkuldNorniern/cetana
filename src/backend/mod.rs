@@ -6,16 +6,8 @@ use numina::DTypeId;
 
 #[cfg(feature = "cpu")]
 mod cpu;
-#[cfg(feature = "cuda")]
-mod cuda;
-#[cfg(feature = "mps")]
-mod mps;
 #[cfg(feature = "rocm")]
 mod rocm;
-// #[cfg(feature = "opencl")]
-// mod opencl;
-#[cfg(feature = "vulkan")]
-mod vulkan;
 
 mod buffer;
 mod device;
@@ -26,14 +18,8 @@ pub use feature::DeviceFeatures;
 
 #[cfg(feature = "cpu")]
 pub use cpu::CpuBackend;
-#[cfg(feature = "cuda")]
-pub use cuda::{CudaBackend, CudaBackendError};
-#[cfg(feature = "mps")]
-pub use mps::{MpsBackend, MpsError};
 #[cfg(feature = "rocm")]
 pub use rocm::{RocmBackend, zen_prof_report};
-#[cfg(feature = "vulkan")]
-pub use vulkan::{VulkanBackend, VulkanError};
 
 pub trait Backend: Debug + Send + Sync {
     #[cfg(feature = "rocm")]
@@ -267,12 +253,6 @@ pub trait Backend: Debug + Send + Sync {
 pub enum BackendError {
     #[cfg(feature = "cpu")]
     CpuError(String),
-    #[cfg(feature = "vulkan")]
-    VulkanError(VulkanError),
-    #[cfg(feature = "cuda")]
-    CudaError(CudaBackendError),
-    #[cfg(feature = "mps")]
-    MpsError(MpsError),
     Other(String),
 }
 
@@ -281,12 +261,6 @@ impl Display for BackendError {
         match self {
             #[cfg(feature = "cpu")]
             BackendError::CpuError(e) => write!(f, "{}", e),
-            #[cfg(feature = "vulkan")]
-            BackendError::VulkanError(e) => write!(f, "{}", e),
-            #[cfg(feature = "cuda")]
-            BackendError::CudaError(e) => write!(f, "{}", e),
-            #[cfg(feature = "mps")]
-            BackendError::MpsError(e) => write!(f, "{}", e),
             BackendError::Other(s) => write!(f, "{}", s),
         }
     }
@@ -296,26 +270,5 @@ impl Display for BackendError {
 impl From<String> for BackendError {
     fn from(err: String) -> Self {
         BackendError::CpuError(err)
-    }
-}
-
-#[cfg(feature = "vulkan")]
-impl From<VulkanError> for BackendError {
-    fn from(err: VulkanError) -> Self {
-        BackendError::VulkanError(err)
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl From<CudaBackendError> for BackendError {
-    fn from(err: CudaBackendError) -> Self {
-        BackendError::CudaError(err)
-    }
-}
-
-#[cfg(feature = "mps")]
-impl From<MpsError> for BackendError {
-    fn from(err: MpsError) -> Self {
-        BackendError::MpsError(err)
     }
 }

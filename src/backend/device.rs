@@ -6,13 +6,9 @@ use log::info;
 
 use crate::MlResult;
 use crate::backend::BackendError;
-#[cfg(feature = "cuda")]
-use crate::backend::cuda::CudaDevice;
 use crate::backend::feature::DeviceFeatures;
 #[cfg(target_arch = "x86_64")]
 use crate::backend::feature::{CPU_FEATURE_AVX, CPU_FEATURE_AVX2, CPU_FEATURE_AVX512F};
-#[cfg(feature = "cuda")]
-use crate::backend::feature::{GPU_FEATURE_FP16, GPU_FEATURE_TENSOR_CORES};
 
 static GLOBAL_DEVICE_MANAGER: OnceLock<DeviceManager> = OnceLock::new();
 static DEFAULT_DEVICE: OnceLock<Mutex<DeviceType>> = OnceLock::new();
@@ -20,12 +16,6 @@ static DEFAULT_DEVICE: OnceLock<Mutex<DeviceType>> = OnceLock::new();
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeviceType {
     Cpu,
-    #[cfg(feature = "vulkan")]
-    Vulkan,
-    #[cfg(feature = "cuda")]
-    Cuda,
-    #[cfg(feature = "mps")]
-    Mps,
     #[cfg(feature = "gpu")]
     Zen,
 }
@@ -52,50 +42,6 @@ impl DeviceManager {
 
         // CPU is always available
         available_devices.insert(DeviceType::Cpu);
-
-        // Check for CUDA support
-        #[cfg(feature = "cuda")]
-        {
-            debug!("Checking CUDA support...");
-            match CudaDevice::new(0) {
-                Ok(_) => {
-                    info!("CUDA GPU support confirmed");
-                    available_devices.insert(DeviceType::Cuda);
-                }
-                Err(e) => warn!("CUDA initialization failed: {}", e),
-            }
-        }
-
-        // Check for Vulkan support
-        #[cfg(feature = "vulkan")]
-        {
-            debug!("Checking Vulkan support...");
-            if let Ok(entry) = unsafe { ash::Entry::load() } {
-                match unsafe { entry.enumerate_instance_extension_properties(None) } {
-                    Ok(_) => match crate::backend::VulkanBackend::new() {
-                        Ok(_) => {
-                            info!("Vulkan GPU support confirmed");
-                            available_devices.insert(DeviceType::Vulkan);
-                            // cleanup backend
-                            // backend.cleanup();
-                        }
-                        Err(e) => warn!("Vulkan backend creation failed: {:?}", e),
-                    },
-                    Err(e) => warn!("Vulkan extension enumeration failed: {:?}", e),
-                }
-            } else {
-                warn!("Failed to load Vulkan entry points");
-            }
-        }
-
-        #[cfg(feature = "mps")]
-        {
-            debug!("Checking MPS support...");
-            if mps_is_available() {
-                info!("MPS support confirmed");
-                available_devices.insert(DeviceType::Mps);
-            }
-        }
 
         #[cfg(feature = "rocm")]
         {
@@ -132,21 +78,6 @@ impl DeviceManager {
                     return Ok(DeviceType::Zen);
                 }
 
-                #[cfg(feature = "cuda")]
-                if self.available_devices.contains(&DeviceType::Cuda) {
-                    return Ok(DeviceType::Cuda);
-                }
-
-                #[cfg(feature = "vulkan")]
-                if self.available_devices.contains(&DeviceType::Vulkan) {
-                    return Ok(DeviceType::Vulkan);
-                }
-
-                #[cfg(feature = "mps")]
-                if self.available_devices.contains(&DeviceType::Mps) {
-                    return Ok(DeviceType::Mps);
-                }
-
                 Ok(DeviceType::Cpu)
             }
         }
@@ -166,41 +97,7 @@ impl DeviceManager {
                         DeviceType::Cpu
                     }
                 }
-                #[cfg(all(feature = "cuda", not(feature = "gpu")))]
-                {
-                    if manager.available_devices.contains(&DeviceType::Cuda) {
-                        DeviceType::Cuda
-                    } else {
-                        DeviceType::Cpu
-                    }
-                }
-                #[cfg(all(feature = "vulkan", not(feature = "cuda"), not(feature = "gpu")))]
-                {
-                    if manager.available_devices.contains(&DeviceType::Vulkan) {
-                        DeviceType::Vulkan
-                    } else {
-                        DeviceType::Cpu
-                    }
-                }
-                #[cfg(all(
-                    feature = "mps",
-                    not(feature = "vulkan"),
-                    not(feature = "cuda"),
-                    not(feature = "gpu")
-                ))]
-                {
-                    if manager.available_devices.contains(&DeviceType::Mps) {
-                        DeviceType::Mps
-                    } else {
-                        DeviceType::Cpu
-                    }
-                }
-                #[cfg(not(any(
-                    feature = "cuda",
-                    feature = "vulkan",
-                    feature = "mps",
-                    feature = "gpu"
-                )))]
+                #[cfg(not(feature = "gpu"))]
                 {
                     DeviceType::Cpu
                 }
@@ -233,9 +130,9 @@ impl DeviceManager {
     }
 
     pub fn get_features(&self) -> DeviceFeatures {
-        #[cfg(any(target_arch = "x86_64", feature = "cuda"))]
+        #[cfg(target_arch = "x86_64")]
         let mut features = DeviceFeatures::new();
-        #[cfg(not(any(target_arch = "x86_64", feature = "cuda")))]
+        #[cfg(not(target_arch = "x86_64"))]
         let features = DeviceFeatures::new();
 
         // Add CPU features
@@ -260,36 +157,8 @@ impl DeviceManager {
             );
         }
 
-        // Add GPU features if available
-        #[cfg(feature = "cuda")]
-        if self.available_devices.contains(&DeviceType::Cuda) {
-            features.add(
-                GPU_FEATURE_FP16,
-                true,
-                Some("Half-precision floating point support"),
-            );
-            features.add(
-                GPU_FEATURE_TENSOR_CORES,
-                true,
-                Some("NVIDIA Tensor Cores support"),
-            );
-        }
-
         features
     }
-}
-
-// Helper functions for checking device availability
-#[cfg(feature = "cuda")]
-fn cuda_is_available() -> bool {
-    // Implement CUDA availability check
-    false
-}
-
-#[cfg(feature = "mps")]
-fn mps_is_available() -> bool {
-    // Implement MPS availability check
-    true
 }
 
 pub trait Device {
@@ -333,17 +202,6 @@ mod tests {
         // CPU should always be available as fallback
         let device = manager.select_device(Some(DeviceType::Cpu))?;
         assert_eq!(device, DeviceType::Cpu);
-
-        // Test CUDA device selection based on availability
-        #[cfg(feature = "cuda")]
-        {
-            if manager.available_devices().contains(&DeviceType::Cuda) {
-                let device = manager.select_device(Some(DeviceType::Cuda))?;
-                assert_eq!(device, DeviceType::Cuda);
-            } else {
-                assert!(manager.select_device(Some(DeviceType::Cuda)).is_err());
-            }
-        }
 
         // Test with a device type that doesn't exist
         let unavailable_device = DeviceType::Cpu; // Just placeholder that we'll replace

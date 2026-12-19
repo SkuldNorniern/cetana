@@ -28,29 +28,19 @@ pub use numina::{
 
 #[cfg(feature = "cpu")]
 use crate::backend::CpuBackend;
-#[cfg(feature = "cuda")]
-use crate::backend::CudaBackend;
-#[cfg(any(
-    feature = "vulkan",
-    feature = "cuda",
-    feature = "mps",
-    feature = "cpu",
-    feature = "gpu"
-))]
+#[cfg(any(feature = "cpu", feature = "gpu"))]
 use crate::backend::DeviceManager;
-#[cfg(feature = "mps")]
-use crate::backend::MpsBackend;
 #[cfg(feature = "rocm")]
 use crate::backend::RocmBackend;
-#[cfg(feature = "vulkan")]
-use crate::backend::VulkanBackend;
 use crate::backend::{Backend, Device, DeviceType};
 
 use crate::serialize::{Deserialize, Serialize};
 use crate::{MlError, MlResult};
 
 use aporia::{RandomBackend, backend::XorShift};
-use log::{debug, info, warn};
+use log::{debug, info};
+#[cfg(feature = "rocm")]
+use log::warn;
 
 /// Errors produced by tensor operations and the tensor op DAG.
 #[derive(Debug, Clone)]
@@ -422,7 +412,7 @@ impl<T: TensorElement> Debug for GradFn<T> {
 
 /// Eager multi-dimensional array with backend placement and optional autodiff.
 ///
-/// Data is stored as a flat `Arc<[T]>` with a `shape`; the backend (CPU, CUDA, etc.) is chosen
+/// Data is stored as a flat `Arc<[T]>` with a `shape`; the backend (CPU or ZenGPU) is chosen
 /// at creation and shared by tensors created from this one.
 #[derive(Debug, Clone)]
 pub struct Tensor<T: TensorElement = f32> {
@@ -511,7 +501,7 @@ impl<T: TensorElement> Tensor<T> {
     }
 
     /// Returns the shared backend for the current default device, creating and caching it on
-    /// first use. Backends (esp. GPU ones) are expensive to construct — re-initializing HIP/CUDA
+    /// first use. Backends (esp. GPU ones) are expensive to construct — re-initializing HIP
     /// per tensor is both slow and log-spammy — so every tensor for a given device type shares
     /// one `Arc<dyn Backend>`.
     fn get_default_backend() -> MlResult<Arc<dyn Backend>> {
@@ -531,51 +521,6 @@ impl<T: TensorElement> Tensor<T> {
     fn create_backend(device_type: DeviceType) -> MlResult<Arc<dyn Backend>> {
         debug!("Creating tensor with device: {:?}", device_type);
         let backend: Arc<dyn Backend> = match device_type {
-            #[cfg(feature = "cuda")]
-            DeviceType::Cuda => {
-                debug!("Attempting to create CudaBackend...");
-                match CudaBackend::new() {
-                    Ok(backend) => {
-                        info!("Successfully created CudaBackend");
-                        Arc::new(backend)
-                    }
-                    Err(e) => {
-                        warn!("Failed to create CudaBackend: {:?}, falling back to CPU", e);
-                        Arc::new(CpuBackend::new()?)
-                    }
-                }
-            }
-            #[cfg(feature = "vulkan")]
-            DeviceType::Vulkan => {
-                debug!("Attempting to create VulkanBackend...");
-                match VulkanBackend::new() {
-                    Ok(backend) => {
-                        info!("Successfully created VulkanBackend");
-                        Arc::new(backend)
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to create VulkanBackend: {:?}, falling back to CPU",
-                            e
-                        );
-                        Arc::new(CpuBackend::new()?)
-                    }
-                }
-            }
-            #[cfg(feature = "mps")]
-            DeviceType::Mps => {
-                debug!("Attempting to create MpsBackend...");
-                match MpsBackend::new() {
-                    Ok(backend) => {
-                        info!("Successfully created MpsBackend");
-                        Arc::new(backend)
-                    }
-                    Err(e) => {
-                        warn!("Failed to create MpsBackend: {:?}, falling back to CPU", e);
-                        Arc::new(CpuBackend::new()?)
-                    }
-                }
-            }
             #[cfg(feature = "rocm")]
             DeviceType::Zen => {
                 debug!("Attempting to create RocmBackend (ZenGPU)...");
