@@ -10,6 +10,7 @@ pub mod host;
 pub mod kernels;
 pub mod log;
 pub mod nn;
+pub mod optim;
 pub mod prelude;
 pub mod serialize;
 pub mod storage;
