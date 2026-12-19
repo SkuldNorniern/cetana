@@ -1,0 +1,233 @@
+//! Train a small CNN on procedurally drawn shapes and report loss, accuracy and speed.
+//!
+//! `cargo run --release --example cnn_classify -- [--device cpu|gpu] [--epochs N]
+//! [--batch N] [--train N]`
+
+use std::env;
+use std::error::Error;
+use std::process;
+use std::time::Instant;
+
+use cetana::DType;
+use cetana::autodiff::{Var, functional};
+use cetana::device::Device;
+use cetana::nn::{
+    Activation, AdaptiveAvgPool2d, BatchNorm2d, Conv2d, Conv2dConfig, Flatten, Linear, MaxPool2d,
+    Module, Sequential,
+};
+use cetana::optim::{AdamConfig, AdamW, Optimizer};
+use cetana::tensor::{Conv2dSpec, Pool2dSpec, Tensor};
+
+struct Failure(String);
+
+impl<E: Error> From<E> for Failure {
+    fn from(error: E) -> Self {
+        Failure(error.to_string())
+    }
+}
+
+fn flag(name: &str) -> Option<String> {
+    let args: Vec<String> = env::args().collect();
+    let at = args.iter().position(|a| a == name)?;
+    args.get(at + 1).cloned()
+}
+
+fn number(name: &str, default: usize) -> usize {
+    flag(name).and_then(|s| s.parse().ok()).unwrap_or(default)
+}
+
+fn pick_device() -> Result<Device, Failure> {
+    match flag("--device").as_deref() {
+        None | Some("cpu") => Ok(Device::cpu()),
+        #[cfg(feature = "gpu")]
+        Some("gpu") => Ok(Device::default_gpu()?),
+        Some(other) => Err(Failure(format!("unknown device {other}"))),
+    }
+}
+
+const SIZE: usize = 16;
+const CLASSES: usize = 5;
+const NAMES: [&str; CLASSES] = ["square", "frame", "disc", "cross", "diagonal"];
+
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> f32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.0 >> 40) as f32) / (1u64 << 24) as f32
+    }
+
+    fn range(&mut self, low: f32, high: f32) -> f32 {
+        low + (high - low) * self.next()
+    }
+}
+
+fn inside(class: usize, dx: f32, dy: f32, r: f32) -> bool {
+    match class {
+        0 => dx.abs() <= r && dy.abs() <= r,
+        1 => dx.abs().max(dy.abs()) <= r && dx.abs().max(dy.abs()) >= r - 1.6,
+        2 => dx * dx + dy * dy <= r * r,
+        3 => (dx.abs() <= 1.0 && dy.abs() <= r) || (dy.abs() <= 1.0 && dx.abs() <= r),
+        _ => (dx - dy).abs() <= 1.1 && dx.abs() <= r,
+    }
+}
+
+fn image(class: usize, rng: &mut Lcg) -> Vec<f32> {
+    let r = rng.range(3.0, 5.5);
+    let margin = r + 1.0;
+    let cx = rng.range(margin, SIZE as f32 - margin);
+    let cy = rng.range(margin, SIZE as f32 - margin);
+    let level = rng.range(0.7, 1.0);
+    let mut pixels = Vec::with_capacity(SIZE * SIZE);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let on = inside(class, x as f32 - cx, y as f32 - cy, r);
+            let noise = rng.range(-0.15, 0.15);
+            pixels.push(if on { level } else { 0.0 } + noise);
+        }
+    }
+    pixels
+}
+
+struct Batch {
+    x: Var,
+    y: Tensor,
+    labels: Vec<i32>,
+}
+
+fn dataset(count: usize, batch: usize, seed: u64, device: &Device) -> Result<Vec<Batch>, Failure> {
+    let mut rng = Lcg(seed);
+    let mut batches = Vec::new();
+    let mut done = 0;
+    while done + batch <= count {
+        let mut pixels = Vec::with_capacity(batch * SIZE * SIZE);
+        let mut labels = Vec::with_capacity(batch);
+        for _ in 0..batch {
+            let class = (rng.next() * CLASSES as f32) as usize % CLASSES;
+            pixels.extend(image(class, &mut rng));
+            labels.push(class as i32);
+        }
+        let x = Tensor::from_vec(pixels, &[batch, 1, SIZE, SIZE], device)?;
+        batches.push(Batch {
+            x: Var::new(x),
+            y: Tensor::from_vec(labels.clone(), &[batch], device)?,
+            labels,
+        });
+        done += batch;
+    }
+    Ok(batches)
+}
+
+fn conv(inputs: usize, outputs: usize, seed: u64, cpu: &Device) -> Result<Conv2d, Failure> {
+    let config = Conv2dConfig {
+        in_channels: inputs,
+        out_channels: outputs,
+        kernel: [3, 3],
+        spec: Conv2dSpec {
+            padding: [1, 1],
+            ..Conv2dSpec::default()
+        },
+        bias: false,
+    };
+    Ok(Conv2d::new(&config, seed, DType::F32, cpu)?)
+}
+
+fn hits(logits: &Tensor, labels: &[i32]) -> Result<usize, Failure> {
+    let predicted = logits.argmax(1, false)?.to_vec::<i64>()?;
+    Ok(predicted
+        .iter()
+        .zip(labels)
+        .filter(|(p, l)| **p == i64::from(**l))
+        .count())
+}
+
+fn main() {
+    if let Err(Failure(message)) = run() {
+        eprintln!("error: {message}");
+        process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Failure> {
+    let device = pick_device()?;
+    let cpu = Device::cpu();
+    let epochs = number("--epochs", 12);
+    let batch = number("--batch", 64);
+    let train_count = number("--train", 2048);
+
+    let train = dataset(train_count, batch, 1, &device)?;
+    let test = dataset(512, batch, 2, &device)?;
+    let seen = train.len() * batch;
+
+    let mut net = Sequential::new()
+        .push(conv(1, 8, 1, &cpu)?)
+        .push(BatchNorm2d::new(8, 1e-5, 0.1, DType::F32, &cpu)?)
+        .push(Activation::Relu)
+        .push(MaxPool2d::new(Pool2dSpec::new(2)))
+        .push(conv(8, 16, 2, &cpu)?)
+        .push(BatchNorm2d::new(16, 1e-5, 0.1, DType::F32, &cpu)?)
+        .push(Activation::Relu)
+        .push(MaxPool2d::new(Pool2dSpec::new(2)))
+        .push(AdaptiveAvgPool2d::new([2, 2]))
+        .push(Flatten)
+        .push(Linear::new(16 * 4, CLASSES, true, 3, DType::F32, &cpu)?);
+    net.to(&device)?;
+    let mut optimizer = AdamW::new(
+        net.parameter_vars(),
+        AdamConfig {
+            lr: 5e-3,
+            ..AdamConfig::default()
+        },
+    )?;
+
+    println!(
+        "classes {NAMES:?}  train {seen} images  test {} images  batch {batch}",
+        test.len() * batch
+    );
+    let mut steady = (0.0f64, 0usize);
+    for epoch in 0..epochs {
+        let start = Instant::now();
+        let mut losses = Vec::new();
+        let mut outputs = Vec::new();
+        for b in &train {
+            optimizer.zero_grad();
+            let logits = net.forward(&b.x)?;
+            let loss = functional::cross_entropy(&logits, &b.y)?;
+            loss.backward()?;
+            optimizer.step()?;
+            losses.push(loss.value());
+            outputs.push(logits.value());
+        }
+        let mut loss_sum = 0.0;
+        let mut correct = 0;
+        for ((loss, logits), b) in losses.iter().zip(&outputs).zip(&train) {
+            loss_sum += loss.item::<f32>()?;
+            correct += hits(logits, &b.labels)?;
+        }
+        let seconds = start.elapsed().as_secs_f64();
+        let rate = seen as f64 / seconds;
+        if epoch > 0 {
+            steady = (steady.0 + rate, steady.1 + 1);
+        }
+        println!(
+            "epoch {epoch:3}  loss {:.4}  train acc {:.3}  {rate:.0} imgs/s",
+            loss_sum / train.len() as f32,
+            correct as f32 / seen as f32
+        );
+    }
+
+    net.train(false);
+    let mut correct = 0;
+    for b in &test {
+        correct += hits(&net.forward(&b.x)?.value(), &b.labels)?;
+    }
+    println!(
+        "test acc {:.3}  mean {:.0} imgs/s after warmup",
+        correct as f32 / (test.len() * batch) as f32,
+        steady.0 / steady.1.max(1) as f64
+    );
+    Ok(())
+}
