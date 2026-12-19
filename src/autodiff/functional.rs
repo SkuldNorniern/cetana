@@ -16,11 +16,12 @@ pub fn linear(x: &Var, w: &Var, bias: Option<&Var>) -> AutodiffResult<Var> {
 
 /// Normalise over the last axis, then scale by `gamma` and shift by `beta`.
 pub fn layer_norm(x: &Var, gamma: &Var, beta: &Var, eps: f64) -> AutodiffResult<Var> {
-    let last = [x.dims().len().saturating_sub(1)];
-    let centered = x.sub(&x.mean(&last, true)?)?;
-    let variance = centered.mul(&centered)?.mean(&last, true)?;
-    let scale = variance.add_scalar(eps)?.sqrt()?;
-    centered.div(&scale)?.mul(gamma)?.add(beta)
+    let (input, scale) = (x.value(), gamma.value());
+    let (value, mean, rstd) = input.layer_norm(&scale, &beta.value(), eps)?;
+    Ok(Var::from_op(value, &[x, gamma, beta], move |g| {
+        let (dx, dgamma, dbeta) = input.layer_norm_backward(g, &scale, &mean, &rstd)?;
+        Ok(vec![Some(dx), Some(dgamma), Some(dbeta)])
+    }))
 }
 
 /// Rows of `weight` selected by `ids`, shaped `ids.dims() + [dim]`.

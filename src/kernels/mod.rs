@@ -5,6 +5,7 @@ mod elementwise;
 mod index;
 mod launch;
 mod matmul;
+mod norm;
 mod reduce;
 mod softmax;
 mod strided;

@@ -1,6 +1,7 @@
 mod creation;
 mod dense;
 mod error;
+mod fused;
 mod index;
 #[cfg(feature = "gpu")]
 mod kernel;
