@@ -12,6 +12,7 @@ use super::handshake::{
     Purpose, TcpConfig, accept_before, accept_handshake, arm, connect_handshake, encode_table,
     read_table,
 };
+use super::ring::RingLink;
 use super::wire::{
     HEADER_LEN, Kind, PIECE, decode_header, encode_header, map_io, read_exact, write_all,
 };
@@ -255,6 +256,34 @@ impl TcpLink {
             offset += take;
         }
         Ok(())
+    }
+}
+
+impl RingLink for TcpLink {
+    fn rank(&self) -> usize {
+        self.rank
+    }
+
+    fn world_size(&self) -> usize {
+        self.world_size
+    }
+
+    fn send_bytes(&mut self, kind: Kind, dtype: DType, data: &[u8]) -> Result<()> {
+        self.send_chunk(kind, dtype, data)
+    }
+
+    fn recv_bytes(
+        &mut self,
+        kind: Kind,
+        dtype: DType,
+        len: usize,
+        f: &mut dyn FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.recv_chunk(kind, dtype, len, f)
+    }
+
+    fn flush_sent(&mut self) -> Result<()> {
+        self.flush()
     }
 }
 

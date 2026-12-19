@@ -12,10 +12,10 @@ use super::reduce::{
     ReduceOp, check_reduce, chunk_bounds, narrow_bf16, scale_mean_f32, widen_bf16, width,
     wire_dtype,
 };
-use super::ring;
+use super::ring::{self, RingLink};
 use super::tcp::{self, Staging, TcpLink};
 use super::work::Work;
-use crate::tensor::Tensor;
+use crate::tensor::{PendingRead, Tensor, TensorResult};
 
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -119,10 +119,14 @@ impl ProcessGroup {
         Work::new(rx)
     }
 
-    /// Reduce `t` across ranks; every rank receives the result.
+    /// Reduce `t` across ranks; every rank receives the result. A tensor on a GPU starts
+    /// copying to the host now, overlapping launches recorded after this call, and the result
+    /// is copied back from the group's worker.
     pub fn all_reduce_async(&self, t: &Tensor, op: ReduceOp) -> Work<Tensor> {
         let t = t.clone();
-        self.submit(move |link| link.all_reduce(&t, op))
+        let read =
+            (self.world_size > 1 && check_reduce(op, t.dtype()).is_ok()).then(|| t.begin_read());
+        self.submit(move |link| link.all_reduce(&t, read, op))
     }
 
     /// Blocking [`all_reduce_async`](Self::all_reduce_async).
@@ -213,16 +217,41 @@ fn stage(t: &Tensor, staging: &mut Staging) -> Result<(DType, bool)> {
     }
 }
 
-fn unstage(staging: &mut Staging, widened: bool, like: &Tensor, dims: &[usize]) -> Result<Tensor> {
+/// All-reduce `t`, whose bytes are arriving as `read`, over `link` and copy the result back.
+/// bf16 is summed in f32 on the wire and rounded once at the end.
+fn reduce_staged(
+    link: &mut impl RingLink,
+    wire_buf: &mut Vec<u8>,
+    t: &Tensor,
+    read: PendingRead,
+    op: ReduceOp,
+) -> Result<Tensor> {
+    let mut bytes = read.wait()?;
+    let widened = t.dtype() == DType::BF16;
+    let wire = wire_dtype(t.dtype());
+    let es = width(wire)?;
+    let world = link.world_size();
     if widened {
-        narrow_bf16(&staging.wire, &mut staging.raw);
+        widen_bf16(&bytes, wire_buf);
     }
-    Ok(Tensor::from_bytes(
-        like.dtype(),
-        dims,
-        &staging.raw,
-        &like.device(),
-    )?)
+    {
+        let buf: &mut [u8] = if widened { wire_buf } else { &mut bytes };
+        let n = buf.len() / es;
+        let bounds = |i: usize| {
+            let (a, b) = chunk_bounds(n, world, i);
+            (a * es, b * es)
+        };
+        ring::reduce_scatter(link, buf, wire, op, &bounds)?;
+        if op == ReduceOp::Mean {
+            let (a, b) = bounds(link.rank());
+            scale_mean_f32(&mut buf[a..b], world);
+        }
+        ring::all_gather(link, buf, wire, &bounds)?;
+    }
+    if widened {
+        narrow_bf16(wire_buf, &mut bytes);
+    }
+    Ok(Tensor::begin_from_staged(t.dtype(), t.dims(), bytes, &t.device())?.wait()?)
 }
 
 fn buffer(staging: &mut Staging, widened: bool) -> &mut Vec<u8> {
@@ -234,29 +263,34 @@ fn buffer(staging: &mut Staging, widened: bool) -> &mut Vec<u8> {
 }
 
 impl Link {
-    fn all_reduce(&mut self, t: &Tensor, op: ReduceOp) -> Result<Tensor> {
+    fn all_reduce(
+        &mut self,
+        t: &Tensor,
+        read: Option<TensorResult<PendingRead>>,
+        op: ReduceOp,
+    ) -> Result<Tensor> {
         check_reduce(op, t.dtype())?;
+        if matches!(self, Link::Solo) {
+            return Ok(t.clone());
+        }
+        let read = match read {
+            Some(read) => read,
+            None => t.begin_read(),
+        };
         match self {
             Link::Solo => Ok(t.clone()),
-            Link::Local(link) => link.all_reduce(t, op),
-            Link::Tcp(link) => with_staging(link, |link, staging| {
-                let (wire, widened) = stage(t, staging)?;
-                let es = width(wire)?;
-                let world = link.world_size;
-                let bytes = buffer(staging, widened);
-                let n = bytes.len() / es;
-                let bounds = |i: usize| {
-                    let (a, b) = chunk_bounds(n, world, i);
-                    (a * es, b * es)
-                };
-                ring::reduce_scatter(link, bytes, wire, op, &bounds)?;
-                if op == ReduceOp::Mean {
-                    let (a, b) = bounds(link.rank);
-                    scale_mean_f32(&mut bytes[a..b], world);
-                }
-                ring::all_gather(link, bytes, wire, &bounds)?;
-                unstage(staging, widened, t, t.dims())
-            }),
+            Link::Local(link) => {
+                let mut wire = take(&mut link.wire);
+                let result = reduce_staged(link, &mut wire, t, read?, op);
+                link.wire = wire;
+                result
+            }
+            Link::Tcp(link) => {
+                let mut wire = take(&mut link.staging.wire);
+                let result = reduce_staged(link, &mut wire, t, read?, op);
+                link.staging.wire = wire;
+                result
+            }
         }
     }
 

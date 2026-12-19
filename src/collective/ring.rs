@@ -5,53 +5,77 @@ use super::reduce::{ReduceOp, combine_bytes};
 use super::tcp::TcpLink;
 use super::wire::Kind;
 
+/// Ordered byte stream to the next rank and from the previous one, which the ring
+/// collectives run over.
+pub(super) trait RingLink {
+    fn rank(&self) -> usize;
+    fn world_size(&self) -> usize;
+    /// Queue `data` for the next rank without waiting for it to be received.
+    fn send_bytes(&mut self, kind: Kind, dtype: DType, data: &[u8]) -> Result<()>;
+    /// Receive `len` bytes from the previous rank, handing them to `f` as `(offset, piece)`.
+    fn recv_bytes(
+        &mut self,
+        kind: Kind,
+        dtype: DType,
+        len: usize,
+        f: &mut dyn FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<()>;
+    /// Block until everything queued by `send_bytes` was handed over.
+    fn flush_sent(&mut self) -> Result<()>;
+}
+
 /// Byte range of each rank's chunk.
 pub(super) type Bounds<'a> = &'a dyn Fn(usize) -> (usize, usize);
 
 /// Ring reduce-scatter: afterwards chunk `rank` of `buf` holds the reduction of every rank's chunk.
 pub(super) fn reduce_scatter(
-    link: &mut TcpLink,
+    link: &mut impl RingLink,
     buf: &mut [u8],
     dtype: DType,
     op: ReduceOp,
     bounds: Bounds<'_>,
 ) -> Result<()> {
-    let world = link.world_size;
+    let world = link.world_size();
     for step in 0..world - 1 {
-        let send = (link.rank + 2 * world - 1 - step) % world;
-        let recv = (link.rank + 2 * world - 2 - step) % world;
+        let send = (link.rank() + 2 * world - 1 - step) % world;
+        let recv = (link.rank() + 2 * world - 2 - step) % world;
         let (start, end) = bounds(send);
-        link.send_chunk(Kind::ReduceScatter, dtype, &buf[start..end])?;
+        link.send_bytes(Kind::ReduceScatter, dtype, &buf[start..end])?;
         let (start, end) = bounds(recv);
         let target = &mut buf[start..end];
-        link.recv_chunk(Kind::ReduceScatter, dtype, end - start, |offset, piece| {
-            combine_bytes(&mut target[offset..offset + piece.len()], piece, dtype, op)
-        })?;
+        link.recv_bytes(
+            Kind::ReduceScatter,
+            dtype,
+            end - start,
+            &mut |offset, piece| {
+                combine_bytes(&mut target[offset..offset + piece.len()], piece, dtype, op)
+            },
+        )?;
     }
-    link.flush()
+    link.flush_sent()
 }
 
 /// Ring all-gather: every rank starts owning chunk `rank` and ends with all chunks.
 pub(super) fn all_gather(
-    link: &mut TcpLink,
+    link: &mut impl RingLink,
     buf: &mut [u8],
     dtype: DType,
     bounds: Bounds<'_>,
 ) -> Result<()> {
-    let world = link.world_size;
+    let world = link.world_size();
     for step in 0..world - 1 {
-        let send = (link.rank + world - step) % world;
-        let recv = (link.rank + 2 * world - 1 - step) % world;
+        let send = (link.rank() + world - step) % world;
+        let recv = (link.rank() + 2 * world - 1 - step) % world;
         let (start, end) = bounds(send);
-        link.send_chunk(Kind::AllGather, dtype, &buf[start..end])?;
+        link.send_bytes(Kind::AllGather, dtype, &buf[start..end])?;
         let (start, end) = bounds(recv);
         let target = &mut buf[start..end];
-        link.recv_chunk(Kind::AllGather, dtype, end - start, |offset, piece| {
+        link.recv_bytes(Kind::AllGather, dtype, end - start, &mut |offset, piece| {
             target[offset..offset + piece.len()].copy_from_slice(piece);
             Ok(())
         })?;
     }
-    link.flush()
+    link.flush_sent()
 }
 
 /// Pipeline `buf` from `root` around the ring, forwarding piece by piece.

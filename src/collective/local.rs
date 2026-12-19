@@ -5,6 +5,8 @@ use numina::DType;
 
 use super::error::{CollectiveError, Result};
 use super::reduce::{ReduceOp, check_reduce, chunk_bounds, wire_dtype};
+use super::ring::RingLink;
+use super::wire::Kind;
 use crate::device::Device;
 use crate::tensor::Tensor;
 
@@ -16,19 +18,28 @@ pub(super) struct LocalLink {
     pub(super) world_size: usize,
     to_next: Sender<Tensor>,
     from_prev: Receiver<Tensor>,
+    bytes_to_next: Sender<Vec<u8>>,
+    bytes_from_prev: Receiver<Vec<u8>>,
+    pub(super) wire: Vec<u8>,
     timeout: Duration,
 }
 
 pub(super) fn ring(world_size: usize, timeout: Duration) -> Vec<LocalLink> {
     let (senders, receivers): (Vec<_>, Vec<_>) = (0..world_size).map(|_| channel()).unzip();
+    let (byte_senders, byte_receivers): (Vec<_>, Vec<_>) =
+        (0..world_size).map(|_| channel()).unzip();
     receivers
         .into_iter()
+        .zip(byte_receivers)
         .enumerate()
-        .map(|(rank, from_prev)| LocalLink {
+        .map(|(rank, (from_prev, bytes_from_prev))| LocalLink {
             rank,
             world_size,
             to_next: senders[(rank + 1) % world_size].clone(),
             from_prev,
+            bytes_to_next: byte_senders[(rank + 1) % world_size].clone(),
+            bytes_from_prev,
+            wire: Vec::new(),
             timeout,
         })
         .collect()
@@ -143,17 +154,6 @@ impl LocalLink {
         Ok(flat.to_dtype(dtype)?.reshape(dims)?)
     }
 
-    pub(super) fn all_reduce(&self, t: &Tensor, op: ReduceOp) -> Result<Tensor> {
-        let (flat, dtype) = self.prepare(t, op)?;
-        let device = t.device();
-        let mut chunks = self.chunks(&flat, self.world_size)?;
-        self.reduce_scatter_phase(&mut chunks, op, &device)?;
-        self.scale_own(&mut chunks, op)?;
-        self.all_gather_phase(&mut chunks, &device)?;
-        let joined = join(&chunks, &device)?;
-        self.finish(joined, dtype, t.dims())
-    }
-
     pub(super) fn reduce_scatter(&self, t: &Tensor, op: ReduceOp) -> Result<Tensor> {
         let (flat, dtype) = self.prepare(t, op)?;
         let device = t.device();
@@ -222,6 +222,53 @@ impl LocalLink {
                 self.send(token.clone())?;
             }
         }
+        Ok(())
+    }
+}
+
+impl RingLink for LocalLink {
+    fn rank(&self) -> usize {
+        self.rank
+    }
+
+    fn world_size(&self) -> usize {
+        self.world_size
+    }
+
+    fn send_bytes(&mut self, _: Kind, _: DType, data: &[u8]) -> Result<()> {
+        self.bytes_to_next
+            .send(data.to_vec())
+            .map_err(|_| CollectiveError::PeerClosed {
+                peer: (self.rank + 1) % self.world_size,
+            })
+    }
+
+    fn recv_bytes(
+        &mut self,
+        _: Kind,
+        _: DType,
+        len: usize,
+        f: &mut dyn FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let piece = match self.bytes_from_prev.recv_timeout(self.timeout) {
+            Ok(piece) => piece,
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(CollectiveError::Timeout { peer: self.prev() });
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(CollectiveError::PeerClosed { peer: self.prev() });
+            }
+        };
+        if piece.len() != len {
+            return Err(CollectiveError::LengthMismatch {
+                expected: len,
+                got: piece.len(),
+            });
+        }
+        f(0, &piece)
+    }
+
+    fn flush_sent(&mut self) -> Result<()> {
         Ok(())
     }
 }

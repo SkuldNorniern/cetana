@@ -50,13 +50,11 @@ pub(super) fn widen_bf16(bytes: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// Replace `out` with the bf16 rounding of the f32 `bytes`.
-pub(super) fn narrow_bf16(bytes: &[u8], out: &mut Vec<u8>) {
-    out.clear();
-    out.reserve(bytes.len() / 2);
-    for quad in bytes.chunks_exact(4) {
+/// Write the bf16 rounding of the f32 `bytes` into `out`, which holds half as many bytes.
+pub(super) fn narrow_bf16(bytes: &[u8], out: &mut [u8]) {
+    for (quad, pair) in bytes.chunks_exact(4).zip(out.chunks_exact_mut(2)) {
         let value = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
-        out.extend_from_slice(&BFloat16::from_f32(value).to_bits().to_le_bytes());
+        pair.copy_from_slice(&BFloat16::from_f32(value).to_bits().to_le_bytes());
     }
 }
 
