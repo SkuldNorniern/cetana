@@ -8,6 +8,9 @@ mod module;
 mod norm;
 mod sequential;
 
+#[cfg(test)]
+use crate::device::Device;
+
 pub use activation::Activation;
 pub use dropout::Dropout;
 pub use embedding::Embedding;
@@ -19,9 +22,9 @@ pub use norm::LayerNorm;
 pub use sequential::Sequential;
 
 #[cfg(test)]
-pub(crate) fn gpu_device() -> Option<crate::device::Device> {
+pub(crate) fn gpu_device() -> Option<Device> {
     #[cfg(feature = "gpu")]
-    match crate::device::Device::default_gpu() {
+    match Device::default_gpu() {
         Ok(device) => return Some(device),
         Err(error) => println!("skipping gpu test: {error}"),
     }

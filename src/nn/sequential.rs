@@ -77,7 +77,7 @@ mod tests {
     use numina::DType;
 
     use super::*;
-    use crate::nn::{Activation, Dropout, Embedding, LayerNorm, Linear};
+    use crate::nn::{Activation, Dropout, Embedding, LayerNorm, Linear, NnError};
     use crate::tensor::Tensor;
 
     fn mlp(seed: u64) -> Sequential {
@@ -128,7 +128,7 @@ mod tests {
         missing.remove("4.weight");
         assert!(matches!(
             target.load_state_dict(&missing),
-            Err(crate::nn::NnError::MissingParameter { .. })
+            Err(NnError::MissingParameter { .. })
         ));
         let mut extra = state;
         extra.insert(
@@ -137,7 +137,7 @@ mod tests {
         );
         assert!(matches!(
             target.load_state_dict(&extra),
-            Err(crate::nn::NnError::UnexpectedParameter { .. })
+            Err(NnError::UnexpectedParameter { .. })
         ));
     }
 

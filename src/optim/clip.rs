@@ -39,6 +39,8 @@ pub fn clip_grad_value(params: &[Var], limit: f64) -> OptimResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use super::*;
     use crate::device::Device;
     use crate::tensor::Tensor;
@@ -62,14 +64,14 @@ mod tests {
         assert!((norm - 5.0).abs() < 1e-6);
         assert!((grad(&a)[0] - 0.6).abs() < 1e-5 && (grad(&b)[0] - 0.8).abs() < 1e-5);
         let small = param(&[0.3, 0.4]);
-        clip_grad_norm(std::slice::from_ref(&small), 1.0).unwrap();
+        clip_grad_norm(from_ref(&small), 1.0).unwrap();
         assert_eq!(grad(&small), vec![0.3, 0.4]);
     }
 
     #[test]
     fn value_clip_clamps_both_sides() {
         let p = param(&[-3.0, 0.5, 2.0]);
-        clip_grad_value(std::slice::from_ref(&p), 1.0).unwrap();
+        clip_grad_value(from_ref(&p), 1.0).unwrap();
         assert_eq!(grad(&p), vec![-1.0, 0.5, 1.0]);
     }
 }
