@@ -5,6 +5,8 @@ pub mod autograd;
 pub mod backend;
 #[cfg(feature = "gpu")]
 pub mod device;
+#[cfg(feature = "gpu")]
+pub mod kernels;
 pub mod log;
 pub mod loss;
 pub mod nn;
