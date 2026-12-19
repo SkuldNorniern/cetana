@@ -1,7 +1,7 @@
 use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
 
-use crate::device::{DevTensor, ZenEngine, Result, err};
+use crate::device::{DevTensor, Result, ZenEngine, expect_len};
 
 const EMB_GATHER_ZSL: ZslShader = zsl!(
     push P { n: u32, c: u32 }
@@ -74,9 +74,8 @@ impl ZenEngine {
         n: usize,
         c: usize,
     ) -> Result<DevTensor> {
-        if weight.len != vocab * c || idx.len != n {
-            return Err(err("embedding_dev input length mismatch"));
-        }
+        expect_len("embedding_dev", weight.len, vocab * c)?;
+        expect_len("embedding_dev", idx.len, n)?;
         let out = self.alloc_dev(n * c)?;
         let pipeline = self.kernel_pipeline(
             "emb_gather",
@@ -102,9 +101,8 @@ impl ZenEngine {
         n: usize,
         c: usize,
     ) -> Result<DevTensor> {
-        if g.len != n * c || idx.len != n {
-            return Err(err("embedding_bwd_dev input length mismatch"));
-        }
+        expect_len("embedding_bwd_dev", g.len, n * c)?;
+        expect_len("embedding_bwd_dev", idx.len, n)?;
         let dw = self.alloc_dev(vocab * c)?;
         self.zero_dev(&dw)?;
         let pipeline = self.kernel_pipeline(

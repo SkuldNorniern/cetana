@@ -1,7 +1,7 @@
 use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
 
-use crate::device::{DevTensor, ZenEngine, Result, err};
+use crate::device::{DevTensor, DeviceError, Result, ZenEngine, expect_len};
 
 const TRANSPOSE2D_ZSL: ZslShader = zsl!(
     push P { rows: u32, cols: u32 }
@@ -169,9 +169,7 @@ void zsl_kernel(const float* __restrict__ g, float* __restrict__ dx,
 
 impl ZenEngine {
     pub fn transpose2d_dev(&self, x: &DevTensor, rows: usize, cols: usize) -> Result<DevTensor> {
-        if x.len != rows * cols {
-            return Err(err("transpose2d_dev input length mismatch"));
-        }
+        expect_len("transpose2d_dev", x.len, rows * cols)?;
         let out = self.alloc_dev(x.len)?;
         let pipeline = self.kernel_pipeline(
             "transpose2d",
@@ -196,9 +194,7 @@ impl ZenEngine {
         rows: usize,
         cols: usize,
     ) -> Result<DevTensor> {
-        if x.len != batch * rows * cols {
-            return Err(err("transpose_last2_dev input length mismatch"));
-        }
+        expect_len("transpose_last2_dev", x.len, batch * rows * cols)?;
         let out = self.alloc_dev(x.len)?;
         let pipeline = self.kernel_pipeline(
             "transpose_last2",
@@ -221,9 +217,10 @@ impl ZenEngine {
     }
 
     pub fn bias_add_dev(&self, x: &DevTensor, bias: &DevTensor, c: usize) -> Result<DevTensor> {
-        if c == 0 || x.len % c != 0 || bias.len != c {
-            return Err(err("bias_add_dev input length mismatch"));
+        if c == 0 || x.len % c != 0 {
+            return Err(DeviceError::InvalidShape { op: "bias_add_dev" });
         }
+        expect_len("bias_add_dev", bias.len, c)?;
         let out = self.alloc_dev(x.len)?;
         let pipeline = self.kernel_pipeline(
             "bias_add",
@@ -242,9 +239,7 @@ impl ZenEngine {
     }
 
     pub fn bias_rowsum_dev(&self, g: &DevTensor, rows: usize, c: usize) -> Result<DevTensor> {
-        if g.len != rows * c {
-            return Err(err("bias_rowsum_dev input length mismatch"));
-        }
+        expect_len("bias_rowsum_dev", g.len, rows * c)?;
         let dbias = self.alloc_dev(c)?;
         let pipeline = self.kernel_pipeline(
             "bias_rowsum",
@@ -270,8 +265,9 @@ impl ZenEngine {
         len: usize,
         start: usize,
     ) -> Result<DevTensor> {
-        if x.len != r * c || start + len > c {
-            return Err(err("slice_cols_dev input length mismatch"));
+        expect_len("slice_cols_dev", x.len, r * c)?;
+        if start + len > c {
+            return Err(DeviceError::InvalidShape { op: "slice_cols_dev" });
         }
         let out = self.alloc_dev(r * len)?;
         let pipeline = self.kernel_pipeline(
@@ -303,8 +299,9 @@ impl ZenEngine {
         len: usize,
         start: usize,
     ) -> Result<DevTensor> {
-        if g.len != r * len || start + len > c {
-            return Err(err("slice_cols_bwd_dev input length mismatch"));
+        expect_len("slice_cols_bwd_dev", g.len, r * len)?;
+        if start + len > c {
+            return Err(DeviceError::InvalidShape { op: "slice_cols_bwd_dev" });
         }
         let dx = self.alloc_dev(r * c)?;
         self.zero_dev(&dx)?;

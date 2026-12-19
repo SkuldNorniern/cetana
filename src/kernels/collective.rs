@@ -2,7 +2,7 @@ use super::elementwise::ADD;
 use zengpu::{Bindings, Scalar};
 use numina::{DType};
 
-use crate::device::{DevTensor, ZenEngine, Result, err, elem_bytes};
+use crate::device::{DevTensor, DeviceError, Result, ZenEngine, elem_bytes, expect_dtype, expect_len};
 
 impl ZenEngine {
     /// Add a device-resident tensor owned by another engine into `local`.
@@ -13,34 +13,21 @@ impl ZenEngine {
         peer: &ZenEngine,
         peer_buf: &DevTensor,
     ) -> Result<()> {
-        if local.len != peer_buf.len {
-            return Err(err(format!(
-                "peer reduce tensor length mismatch: {} != {}",
-                local.len, peer_buf.len
-            )));
-        }
-        if local.dtype != peer_buf.dtype {
-            return Err(err(format!(
-                "peer reduce tensor dtype mismatch: {:?} != {:?}",
-                local.dtype, peer_buf.dtype
-            )));
-        }
-        if local.dtype != DType::F32 {
-            return Err(err(format!(
-                "peer reduce only supports F32, got {:?}",
-                local.dtype
-            )));
-        }
+        expect_len("reduce_add_peer", peer_buf.len, local.len)?;
+        expect_dtype("reduce_add_peer", peer_buf.dtype, local.dtype)?;
+        expect_dtype("reduce_add_peer", local.dtype, DType::F32)?;
 
         let temp = self.alloc_dev_dtype(local.len, local.dtype)?;
         let bytes = local
             .len
             .checked_mul(elem_bytes(local.dtype)?)
-            .ok_or_else(|| err("peer reduce byte size overflow"))? as u64;
+            .ok_or(DeviceError::SizeOverflow {
+                op: "reduce_add_peer",
+            })? as u64;
         let result = (|| {
             self.device_ref()
                 .copy_from_peer(temp.buf, peer.device_ref(), peer_buf.buf, bytes)
-                .map_err(|e| err(e.to_string()))?;
+                ?;
             let pipeline = self.kernel_pipeline("add", &ADD, None, [256, 1, 1])?;
             let bindings = Bindings {
                 buffers: &[local.buf.index(), temp.buf.index(), local.buf.index()],

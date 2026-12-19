@@ -5,7 +5,7 @@ use zengpu::shader::ZslShader;
 use zengpu::{BackendPreference, Bindings, ComputePipelineDesc, PipelineHandle, ShaderDesc};
 
 use super::ZenEngine;
-use super::error::{Result, err};
+use super::error::{DeviceError, Result};
 use super::profile::{DISPATCH_NS, N_DISPATCH, prof};
 
 /// A compiled kernel kept alive for the engine's lifetime.
@@ -18,7 +18,7 @@ impl ZenEngine {
     fn pick<'a>(&self, shader: &'a ZslShader) -> Result<(ShaderDesc<'a>, &'static str)> {
         shader
             .for_backend(self.backend)
-            .map_err(|e| err(e.to_string()))
+            .map_err(DeviceError::from)
     }
 
     /// Compiled pipeline for `shader`, building and caching it under `name` on first use.
@@ -35,7 +35,7 @@ impl ZenEngine {
         let sh = self
             .device
             .create_shader(desc)
-            .map_err(|e| err(e.to_string()))?;
+            ?;
         let pipeline = self
             .device
             .create_compute_pipeline(ComputePipelineDesc {
@@ -43,7 +43,7 @@ impl ZenEngine {
                 entry,
                 block,
             })
-            .map_err(|e| err(e.to_string()))?;
+            ?;
         self.pipelines.lock().unwrap().insert(
             name.to_owned(),
             CachedPipeline {
@@ -69,7 +69,7 @@ impl ZenEngine {
         let sh = self
             .device
             .create_shader(desc)
-            .map_err(|e| err(e.to_string()))?;
+            ?;
         let pipeline = self
             .device
             .create_compute_pipeline(ComputePipelineDesc {
@@ -77,7 +77,7 @@ impl ZenEngine {
                 entry,
                 block,
             })
-            .map_err(|e| err(e.to_string()))?;
+            ?;
         self.pipelines.lock().unwrap().insert(
             name.to_owned(),
             CachedPipeline {
@@ -122,6 +122,6 @@ impl ZenEngine {
             DISPATCH_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
             N_DISPATCH.fetch_add(1, Ordering::Relaxed);
         }
-        result.map_err(|e| err(e.to_string()))
+        result.map_err(DeviceError::from)
     }
 }

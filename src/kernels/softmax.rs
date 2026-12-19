@@ -1,7 +1,7 @@
 use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
 
-use crate::device::{DevTensor, ZenEngine, Result, err};
+use crate::device::{DevTensor, Result, ZenEngine, expect_len};
 
 const SOFTMAX_FWD_ZSL: ZslShader = zsl!(
     push P { rows: u32, d: u32 }
@@ -108,9 +108,7 @@ void zsl_kernel(const float* __restrict__ y, const float* __restrict__ g,
 
 impl ZenEngine {
     pub fn softmax_dev(&self, x: &DevTensor, rows: usize, d: usize) -> Result<DevTensor> {
-        if x.len != rows * d {
-            return Err(err("softmax_dev input length mismatch"));
-        }
+        expect_len("softmax_dev", x.len, rows * d)?;
         let y = self.alloc_dev(x.len)?;
         let pipeline = self.kernel_pipeline(
             "softmax_fwd",
@@ -140,9 +138,8 @@ impl ZenEngine {
         rows: usize,
         d: usize,
     ) -> Result<DevTensor> {
-        if y.len != rows * d || g.len != y.len {
-            return Err(err("softmax_bwd_dev input length mismatch"));
-        }
+        expect_len("softmax_bwd_dev", y.len, rows * d)?;
+        expect_len("softmax_bwd_dev", g.len, y.len)?;
         let dx = self.alloc_dev(y.len)?;
         let pipeline = self.kernel_pipeline(
             "softmax_bwd",

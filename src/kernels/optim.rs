@@ -1,7 +1,7 @@
 use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
 
-use crate::device::{DevTensor, ZenEngine, Result, err};
+use crate::device::{DevTensor, Result, ZenEngine, expect_len};
 
 const ADAM_STEP_ZSL: ZslShader = zsl!(
     push P { lr: f32, b1: f32, b2: f32, eps: f32, wd: f32, bc1: f32, bc2: f32, n: u32 }
@@ -66,9 +66,10 @@ impl ZenEngine {
         bc2: f32,
         n: usize,
     ) -> Result<()> {
-        if w.len != n || g.len != n || m.len != n || v.len != n {
-            return Err(err("adam_step_dev input length mismatch"));
-        }
+        expect_len("adam_step_dev", w.len, n)?;
+        expect_len("adam_step_dev", g.len, n)?;
+        expect_len("adam_step_dev", m.len, n)?;
+        expect_len("adam_step_dev", v.len, n)?;
         let pipeline = self.kernel_pipeline(
             "adam_step",
             &ADAM_STEP_ZSL,

@@ -1,7 +1,7 @@
 use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
 
-use crate::device::{DevTensor, ZenEngine, Result, err};
+use crate::device::{DevTensor, Result, ZenEngine, expect_len};
 
 const LAYERNORM_FWD_ZSL: ZslShader = zsl!(
     push P { rows: u32, d: u32, eps: f32 }
@@ -170,9 +170,9 @@ impl ZenEngine {
         d: usize,
         eps: f32,
     ) -> Result<(DevTensor, DevTensor, DevTensor)> {
-        if x.len != rows * d || gamma.len != d || beta.len != d {
-            return Err(err("layernorm_dev input length mismatch"));
-        }
+        expect_len("layernorm_dev", x.len, rows * d)?;
+        expect_len("layernorm_dev", gamma.len, d)?;
+        expect_len("layernorm_dev", beta.len, d)?;
         let out = self.alloc_dev(x.len)?;
         let xhat = self.alloc_dev(x.len)?;
         let invstd = self.alloc_dev(rows)?;
@@ -217,9 +217,10 @@ impl ZenEngine {
         rows: usize,
         d: usize,
     ) -> Result<(DevTensor, DevTensor, DevTensor)> {
-        if g.len != rows * d || xhat.len != g.len || invstd.len != rows || gamma.len != d {
-            return Err(err("layernorm_bwd_dev input length mismatch"));
-        }
+        expect_len("layernorm_bwd_dev", g.len, rows * d)?;
+        expect_len("layernorm_bwd_dev", xhat.len, g.len)?;
+        expect_len("layernorm_bwd_dev", invstd.len, rows)?;
+        expect_len("layernorm_bwd_dev", gamma.len, d)?;
         let dx = self.alloc_dev(g.len)?;
         // The backward kernel atomically accumulates these cross-row reductions.
         let dgamma = self.alloc_dev(d)?;

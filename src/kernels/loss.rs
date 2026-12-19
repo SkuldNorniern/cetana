@@ -1,7 +1,7 @@
 use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
 
-use crate::device::{DevTensor, ZenEngine, Result, err};
+use crate::device::{DevTensor, Result, ZenEngine, expect_len};
 
 const CE_FWD_ZSL: ZslShader = zsl!(
     push P { n: u32, v: u32 }
@@ -100,9 +100,8 @@ impl ZenEngine {
         n: usize,
         v: usize,
     ) -> Result<(DevTensor, DevTensor)> {
-        if logits.len != n * v || targets.len != n {
-            return Err(err("cross_entropy_dev input length mismatch"));
-        }
+        expect_len("cross_entropy_dev", logits.len, n * v)?;
+        expect_len("cross_entropy_dev", targets.len, n)?;
         let probs = self.alloc_dev(logits.len)?;
         let rowloss = self.alloc_dev(n)?;
         let pipeline =
@@ -130,9 +129,8 @@ impl ZenEngine {
         v: usize,
         scale: f32,
     ) -> Result<DevTensor> {
-        if probs.len != n * v || targets.len != n {
-            return Err(err("cross_entropy_bwd_dev input length mismatch"));
-        }
+        expect_len("cross_entropy_bwd_dev", probs.len, n * v)?;
+        expect_len("cross_entropy_bwd_dev", targets.len, n)?;
         let dlogits = self.alloc_dev(probs.len)?;
         let pipeline =
             self.kernel_pipeline("ce_bwd", &CE_BWD_ZSL, Some(CE_BWD_HIP), [256, 1, 1])?;

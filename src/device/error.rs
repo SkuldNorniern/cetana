@@ -1,20 +1,81 @@
+use std::error::Error;
+use std::fmt::{Display, Formatter, Result as FmtResult};
+
+use numina::DType;
+use zengpu::{BackendPreference, GpuError};
+
 #[derive(Debug)]
-pub enum ZenError {
-    Execution(String),
+pub enum DeviceError {
+    NoAdapter,
+    AdapterOutOfRange { index: usize, found: usize },
+    Gpu(GpuError),
+    Unsupported { op: &'static str, backend: BackendPreference },
+    UnsupportedDType { dtype: DType },
+    UnsupportedCast { from: DType, to: DType },
+    DTypeMismatch { op: &'static str, expected: DType, got: DType },
+    LengthMismatch { op: &'static str, expected: usize, got: usize },
+    InvalidShape { op: &'static str },
+    SizeOverflow { op: &'static str },
 }
 
-impl std::fmt::Display for ZenError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for DeviceError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
-            ZenError::Execution(msg) => write!(f, "zengpu execution error: {msg}"),
+            DeviceError::NoAdapter => write!(f, "no GPU adapters found"),
+            DeviceError::AdapterOutOfRange { index, found } => {
+                write!(f, "adapter {index} out of range ({found} found)")
+            }
+            DeviceError::Gpu(error) => write!(f, "gpu error: {error}"),
+            DeviceError::Unsupported { op, backend } => {
+                write!(f, "{op} is not supported on the {backend:?} backend")
+            }
+            DeviceError::UnsupportedDType { dtype } => {
+                write!(f, "unsupported resident device dtype {dtype:?}")
+            }
+            DeviceError::UnsupportedCast { from, to } => {
+                write!(f, "unsupported device cast {from:?} -> {to:?}")
+            }
+            DeviceError::DTypeMismatch { op, expected, got } => {
+                write!(f, "{op} expected dtype {expected:?}, got {got:?}")
+            }
+            DeviceError::LengthMismatch { op, expected, got } => {
+                write!(f, "{op} expected length {expected}, got {got}")
+            }
+            DeviceError::InvalidShape { op } => write!(f, "{op} received an invalid shape"),
+            DeviceError::SizeOverflow { op } => write!(f, "{op} size overflow"),
         }
     }
 }
 
-impl std::error::Error for ZenError {}
+impl Error for DeviceError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            DeviceError::Gpu(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
-pub type Result<T> = std::result::Result<T, ZenError>;
+impl From<GpuError> for DeviceError {
+    fn from(error: GpuError) -> Self {
+        DeviceError::Gpu(error)
+    }
+}
 
-pub(crate) fn err(s: impl Into<String>) -> ZenError {
-    ZenError::Execution(s.into())
+pub type Result<T> = std::result::Result<T, DeviceError>;
+
+pub(crate) fn expect_len(op: &'static str, got: usize, expected: usize) -> Result<()> {
+    if got == expected {
+        Ok(())
+    } else {
+        Err(DeviceError::LengthMismatch { op, expected, got })
+    }
+}
+
+pub(crate) fn expect_dtype(op: &'static str, got: DType, expected: DType) -> Result<()> {
+    if got == expected {
+        Ok(())
+    } else {
+        Err(DeviceError::DTypeMismatch { op, expected, got })
+    }
 }

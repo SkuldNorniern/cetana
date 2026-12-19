@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use zengpu::{BackendPreference, Instance};
 
-use super::error::{Result, err};
+use super::error::{DeviceError, Result};
 use super::ZenEngine;
 
 impl ZenEngine {
@@ -14,22 +14,18 @@ impl ZenEngine {
     /// Open the `index`-th GPU adapter. Each engine owns one device; for multi-GPU,
     /// create one engine per adapter and drive them from separate threads.
     pub fn with_adapter(index: usize) -> Result<Self> {
-        let (instance, backend) = build_instance().map_err(|e| err(format!("ZenGPU init: {e}")))?;
+        let (instance, backend) = build_instance()?;
         let adapters = instance.enumerate_adapters();
         if adapters.is_empty() {
-            return Err(err("no ZenGPU adapters found"));
+            return Err(DeviceError::NoAdapter);
         }
-        let adapter = adapters.get(index).ok_or_else(|| {
-            err(format!(
-                "adapter {index} out of range ({} found)",
-                adapters.len()
-            ))
+        let adapter = adapters.get(index).ok_or(DeviceError::AdapterOutOfRange {
+            index,
+            found: adapters.len(),
         })?;
         let device_name = adapter.info().name.clone();
         let device = Arc::new(
-            adapter
-                .open(zengpu::DeviceRequest::default())
-                .map_err(|e| err(format!("open device: {e}")))?,
+            adapter.open(zengpu::DeviceRequest::default())?,
         );
         Ok(Self {
             device,

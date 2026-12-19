@@ -1,7 +1,7 @@
 use zengpu::{BackendPreference, Bindings, Scalar};
 use numina::{DType};
 
-use crate::device::{DevTensor, ZenEngine, Result, err, elem_bytes};
+use crate::device::{DevTensor, DeviceError, Result, ZenEngine, elem_bytes};
 
 // Raw HIP only for now: ZSL does not yet have a bf16 element type.
 const CAST_F32_TO_BF16_HIP: &str = r#"
@@ -47,7 +47,10 @@ impl ZenEngine {
                 return self.copy_dev(x);
             }
             if self.backend != BackendPreference::Hip {
-                return Err(err("bf16 device casts currently require the HIP backend"));
+                return Err(DeviceError::Unsupported {
+                    op: "cast_dev",
+                    backend: self.backend,
+                });
             }
             let out = self.alloc_dev_dtype(x.len, to)?;
             let pipeline = self.pipeline_hip("copy_bf16", COPY_BF16_HIP, [256, 1, 1])?;
@@ -61,12 +64,20 @@ impl ZenEngine {
             return Ok(out);
         }
         if self.backend != BackendPreference::Hip {
-            return Err(err("bf16 device casts currently require the HIP backend"));
+            return Err(DeviceError::Unsupported {
+                    op: "cast_dev",
+                    backend: self.backend,
+                });
         }
         let (name, source) = match (x.dtype, to) {
             (DType::F32, DType::BF16) => ("cast_f32_to_bf16", CAST_F32_TO_BF16_HIP),
             (DType::BF16, DType::F32) => ("cast_bf16_to_f32", CAST_BF16_TO_F32_HIP),
-            _ => return Err(err(format!("unsupported device cast: {:?} -> {to:?}", x.dtype))),
+            _ => {
+                return Err(DeviceError::UnsupportedCast {
+                    from: x.dtype,
+                    to,
+                });
+            }
         };
         let out = self.alloc_dev_dtype(x.len, to)?;
         let pipeline = self.pipeline_hip(name, source, [256, 1, 1])?;

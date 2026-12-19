@@ -4,7 +4,7 @@ use zengpu::{BackendPreference, Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
 use numina::{DType};
 
-use crate::device::{DevTensor, ZenEngine, Result, err, prof, DISPATCH_NS, N_DISPATCH};
+use crate::device::{DISPATCH_NS, DevTensor, DeviceError, N_DISPATCH, Result, ZenEngine, expect_dtype, expect_len, prof};
 
 const TILED_SGEMM_ZSL: ZslShader = zsl!(
     push P { m: u32, n: u32, k: u32 }
@@ -443,7 +443,7 @@ impl ZenEngine {
         let grid = [(n as u32 + tile - 1) / tile, (m as u32 + tile - 1) / tile, 1];
         self.device
             .dispatch(pipeline, bindings, grid)
-            .map_err(|e| err(e.to_string()))?;
+            ?;
 
         Ok(c)
     }
@@ -457,12 +457,12 @@ impl ZenEngine {
         n: usize,
         k: usize,
     ) -> Result<DevTensor> {
-        if a.dtype != DType::F32 || b.dtype != DType::F32 || bias.dtype != DType::F32 {
-            return Err(err("matmul_bias_dev requires f32 operands"));
-        }
-        if a.len != m * k || b.len != k * n || bias.len != n {
-            return Err(err("matmul_bias_dev input length mismatch"));
-        }
+        expect_dtype("matmul_bias_dev", a.dtype, DType::F32)?;
+        expect_dtype("matmul_bias_dev", b.dtype, DType::F32)?;
+        expect_dtype("matmul_bias_dev", bias.dtype, DType::F32)?;
+        expect_len("matmul_bias_dev", a.len, m * k)?;
+        expect_len("matmul_bias_dev", b.len, k * n)?;
+        expect_len("matmul_bias_dev", bias.len, n)?;
         let c = self.alloc_dev(m * n)?;
         let pipeline = self.kernel_pipeline(
             "sgemm_bias",
@@ -484,7 +484,7 @@ impl ZenEngine {
         let grid = [(n as u32 + tile - 1) / tile, (m as u32 + tile - 1) / tile, 1];
         self.device
             .dispatch(pipeline, bindings, grid)
-            .map_err(|e| err(e.to_string()))?;
+            ?;
         Ok(c)
     }
 
@@ -498,21 +498,16 @@ impl ZenEngine {
         n: usize,
         k: usize,
     ) -> Result<DevTensor> {
-        if a.dtype != DType::BF16 || b.dtype != DType::BF16 {
-            return Err(err("matmul_bf16_dev requires bf16 operands"));
-        }
+        expect_dtype("matmul_bf16_dev", a.dtype, DType::BF16)?;
+        expect_dtype("matmul_bf16_dev", b.dtype, DType::BF16)?;
         if self.backend != BackendPreference::Hip {
-            return Err(err("bf16 device GEMM currently requires the HIP backend"));
+            return Err(DeviceError::Unsupported {
+                op: "matmul_bf16_dev",
+                backend: self.backend,
+            });
         }
-        if a.len != m * k || b.len != k * n {
-            return Err(err(format!(
-                "bf16 GEMM shape mismatch: A={}, B={}, expected {} and {}",
-                a.len,
-                b.len,
-                m * k,
-                k * n
-            )));
-        }
+        expect_len("matmul_bf16_dev", a.len, m * k)?;
+        expect_len("matmul_bf16_dev", b.len, k * n)?;
         let c = self.alloc_dev_dtype(m * n, DType::BF16)?;
         let pipeline = self.pipeline_hip(
             "sgemm_bf16_tiled",
@@ -573,7 +568,7 @@ impl ZenEngine {
         ];
         self.device
             .dispatch(pipeline, bindings, grid)
-            .map_err(|e| err(e.to_string()))?;
+            ?;
 
         Ok(c)
     }
@@ -589,21 +584,16 @@ impl ZenEngine {
         n: usize,
         k: usize,
     ) -> Result<DevTensor> {
-        if a.dtype != DType::BF16 || b.dtype != DType::BF16 {
-            return Err(err("matmul_batched_bf16_dev requires bf16 operands"));
-        }
+        expect_dtype("matmul_batched_bf16_dev", a.dtype, DType::BF16)?;
+        expect_dtype("matmul_batched_bf16_dev", b.dtype, DType::BF16)?;
         if self.backend != BackendPreference::Hip {
-            return Err(err("bf16 device batched GEMM currently requires the HIP backend"));
+            return Err(DeviceError::Unsupported {
+                op: "matmul_batched_bf16_dev",
+                backend: self.backend,
+            });
         }
-        if a.len != batch * m * k || b.len != batch * k * n {
-            return Err(err(format!(
-                "bf16 batched GEMM shape mismatch: A={}, B={}, expected {} and {}",
-                a.len,
-                b.len,
-                batch * m * k,
-                batch * k * n
-            )));
-        }
+        expect_len("matmul_batched_bf16_dev", a.len, batch * m * k)?;
+        expect_len("matmul_batched_bf16_dev", b.len, batch * k * n)?;
         let c = self.alloc_dev_dtype(batch * m * n, DType::BF16)?;
         let pipeline = self.pipeline_hip(
             "bgemm_bf16_tiled",
@@ -629,9 +619,9 @@ impl ZenEngine {
     }
 
     pub fn matmul(&self, a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Result<Vec<f32>> {
-        let ba = self.upload(a).map_err(|e| err(e.to_string()))?;
-        let bb = self.upload(b).map_err(|e| err(e.to_string()))?;
-        let bc = self.alloc(m * n * 4).map_err(|e| err(e.to_string()))?;
+        let ba = self.upload(a)?;
+        let bb = self.upload(b)?;
+        let bc = self.alloc(m * n * 4)?;
 
         let pipeline = self.kernel_pipeline(
             "sgemm_tiled",
@@ -658,9 +648,9 @@ impl ZenEngine {
             DISPATCH_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
             N_DISPATCH.fetch_add(1, Ordering::Relaxed);
         }
-        result.map_err(|e| err(e.to_string()))?;
+        result?;
 
-        let out = self.download(bc, m * n).map_err(|e| err(e.to_string()))?;
+        let out = self.download(bc, m * n)?;
 
         self.recycle(ba, a.len() * 4);
         self.recycle(bb, b.len() * 4);
@@ -679,9 +669,9 @@ impl ZenEngine {
         n: usize,
         k: usize,
     ) -> Result<Vec<f32>> {
-        let ba = self.upload(a).map_err(|e| err(e.to_string()))?;
-        let bb = self.upload(b).map_err(|e| err(e.to_string()))?;
-        let bc = self.alloc(batch * m * n * 4).map_err(|e| err(e.to_string()))?;
+        let ba = self.upload(a)?;
+        let bb = self.upload(b)?;
+        let bc = self.alloc(batch * m * n * 4)?;
 
         let pipeline = self.kernel_pipeline(
             "bgemm_tiled",
@@ -712,11 +702,11 @@ impl ZenEngine {
             DISPATCH_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
             N_DISPATCH.fetch_add(1, Ordering::Relaxed);
         }
-        result.map_err(|e| err(e.to_string()))?;
+        result?;
 
         let out = self
             .download(bc, batch * m * n)
-            .map_err(|e| err(e.to_string()))?;
+            ?;
 
         self.recycle(ba, a.len() * 4);
         self.recycle(bb, b.len() * 4);

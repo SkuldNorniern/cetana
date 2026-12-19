@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
 
-use crate::device::{DevTensor, ZenEngine, Result, err, prof, DISPATCH_NS, N_DISPATCH};
+use crate::device::{DISPATCH_NS, DevTensor, N_DISPATCH, Result, ZenEngine, expect_len, prof};
 
 const COPY_ZSL: ZslShader = zsl!(
     push P { n: u32 }
@@ -202,12 +202,7 @@ impl ZenEngine {
         shader: &ZslShader,
         name: &'static str,
     ) -> Result<DevTensor> {
-        if a.len != b.len {
-            return Err(err(format!(
-                "device tensor length mismatch: {} != {}",
-                a.len, b.len
-            )));
-        }
+        expect_len(name, b.len, a.len)?;
 
         let c = self.alloc_dev(a.len)?;
         let pipeline = self.kernel_pipeline(name, shader, None, [256, 1, 1])?;
@@ -220,7 +215,7 @@ impl ZenEngine {
         let grid = [(a.len as u32 + 255) / 256, 1, 1];
         self.device
             .dispatch(pipeline, bindings, grid)
-            .map_err(|e| err(e.to_string()))?;
+            ?;
 
         Ok(c)
     }
@@ -296,9 +291,9 @@ impl ZenEngine {
         extra_scalars: &[Scalar],
     ) -> Result<Vec<f32>> {
         let n = a.len();
-        let ba = self.upload(a).map_err(|e| err(e.to_string()))?;
-        let bb = self.upload(b).map_err(|e| err(e.to_string()))?;
-        let bc = self.alloc(n * 4).map_err(|e| err(e.to_string()))?;
+        let ba = self.upload(a)?;
+        let bb = self.upload(b)?;
+        let bc = self.alloc(n * 4)?;
 
         let pipeline = self.kernel_pipeline(name, shader, None, [256, 1, 1])?;
 
@@ -318,9 +313,9 @@ impl ZenEngine {
             DISPATCH_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
             N_DISPATCH.fetch_add(1, Ordering::Relaxed);
         }
-        result.map_err(|e| err(e.to_string()))?;
+        result?;
 
-        let out = self.download(bc, n).map_err(|e| err(e.to_string()))?;
+        let out = self.download(bc, n)?;
 
         self.recycle(ba, n * 4);
         self.recycle(bb, n * 4);
@@ -336,8 +331,8 @@ impl ZenEngine {
         extra_scalars: &[Scalar],
     ) -> Result<Vec<f32>> {
         let n = a.len();
-        let ba = self.upload(a).map_err(|e| err(e.to_string()))?;
-        let bb = self.alloc(n * 4).map_err(|e| err(e.to_string()))?;
+        let ba = self.upload(a)?;
+        let bb = self.alloc(n * 4)?;
 
         let pipeline = self.kernel_pipeline(name, shader, None, [256, 1, 1])?;
 
@@ -357,9 +352,9 @@ impl ZenEngine {
             DISPATCH_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
             N_DISPATCH.fetch_add(1, Ordering::Relaxed);
         }
-        result.map_err(|e| err(e.to_string()))?;
+        result?;
 
-        let out = self.download(bb, n).map_err(|e| err(e.to_string()))?;
+        let out = self.download(bb, n)?;
 
         self.recycle(ba, n * 4);
         self.recycle(bb, n * 4);

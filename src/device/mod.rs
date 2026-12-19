@@ -13,11 +13,11 @@ mod profile;
 use pipeline::CachedPipeline;
 
 pub use buffer::DevTensor;
-pub use error::{Result, ZenError};
+pub use error::{DeviceError, Result};
 pub use profile::prof_report;
 
 pub(crate) use buffer::elem_bytes;
-pub(crate) use error::err;
+pub(crate) use error::{expect_dtype, expect_len};
 pub(crate) use profile::{DISPATCH_NS, N_DISPATCH, prof};
 
 pub struct ZenEngine {
