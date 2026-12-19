@@ -9,6 +9,9 @@ mod index;
 mod kernel;
 mod linalg;
 mod ops;
+mod pool;
+#[cfg(feature = "gpu")]
+mod pool_kernel;
 mod reduce;
 mod update;
 mod view;
@@ -20,4 +23,5 @@ pub use conv::Conv2dSpec;
 pub use dense::Tensor;
 pub use error::{TensorError, TensorResult};
 pub use fused::{scale_many, sum_of_squares};
+pub use pool::Pool2dSpec;
 pub use update::{AdamTensors, AdamUpdate, SgdUpdate, adam_update_many};

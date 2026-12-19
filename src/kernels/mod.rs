@@ -11,6 +11,7 @@ mod loss;
 mod matmul;
 mod multi;
 mod norm;
+mod pool;
 mod reduce;
 mod softmax;
 mod strided;
