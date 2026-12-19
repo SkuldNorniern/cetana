@@ -40,22 +40,24 @@ pub(super) fn wire_dtype(dtype: DType) -> DType {
     }
 }
 
-pub(super) fn widen_bf16(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len() * 2);
+/// Replace `out` with the f32 widening of the bf16 `bytes`.
+pub(super) fn widen_bf16(bytes: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(bytes.len() * 2);
     for pair in bytes.chunks_exact(2) {
         let value = BFloat16::from_bits(u16::from_le_bytes([pair[0], pair[1]])).to_f32();
         out.extend_from_slice(&value.to_le_bytes());
     }
-    out
 }
 
-pub(super) fn narrow_bf16(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len() / 2);
+/// Replace `out` with the bf16 rounding of the f32 `bytes`.
+pub(super) fn narrow_bf16(bytes: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(bytes.len() / 2);
     for quad in bytes.chunks_exact(4) {
         let value = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
         out.extend_from_slice(&BFloat16::from_f32(value).to_bits().to_le_bytes());
     }
-    out
 }
 
 fn fmax(a: f32, b: f32) -> f32 {

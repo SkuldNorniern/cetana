@@ -73,7 +73,11 @@ pub(super) fn broadcast(
         let piece = link.recv_frame(Kind::Broadcast, dtype, take)?;
         buf[offset..offset + take].copy_from_slice(piece);
         if forward {
-            link.send_frame(Kind::Broadcast, dtype, buf[offset..offset + take].to_vec())?;
+            link.send_frame(
+                Kind::Broadcast,
+                dtype,
+                link.frame_from(&buf[offset..offset + take]),
+            )?;
         }
         offset += take;
         if offset >= len {

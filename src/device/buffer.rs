@@ -144,6 +144,30 @@ impl Gpu {
         Ok(result?)
     }
 
+    /// Read `dst.len()` bytes of `t` starting at `byte_offset` into `dst`.
+    pub fn download_dev_bytes_into(
+        &self,
+        t: &DeviceBuffer,
+        byte_offset: usize,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        let end = byte_offset.checked_add(dst.len());
+        if end.is_none_or(|end| end > t.byte_size) {
+            return Err(DeviceError::LengthMismatch {
+                op: "download_dev_bytes_into",
+                expected: t.byte_size.saturating_sub(byte_offset),
+                got: dst.len(),
+            });
+        }
+        self.flush()?;
+        let start = prof().then(Instant::now);
+        let result = self.device.read_buffer_into(t.buf, byte_offset as u64, dst);
+        if let Some(start) = start {
+            DOWNLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        Ok(result?)
+    }
+
     /// Device buffer holding `values`, uploaded once per distinct content while the cache
     /// has room. The second item keeps an uncached buffer alive for the dispatch.
     pub(crate) fn meta_buffer(

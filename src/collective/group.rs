@@ -1,3 +1,4 @@
+use std::mem::take;
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
 use std::time::Duration;
@@ -12,7 +13,7 @@ use super::reduce::{
     wire_dtype,
 };
 use super::ring;
-use super::tcp::{self, TcpLink};
+use super::tcp::{self, Staging, TcpLink};
 use super::work::Work;
 use crate::tensor::Tensor;
 
@@ -188,20 +189,47 @@ fn host_dims_first(dims: &[usize], world_size: usize) -> Vec<usize> {
     out
 }
 
-fn wire_bytes(t: &Tensor) -> Result<(Vec<u8>, DType)> {
-    let bytes = t.to_bytes()?;
+fn with_staging<T>(
+    link: &mut TcpLink,
+    run: impl FnOnce(&mut TcpLink, &mut Staging) -> Result<T>,
+) -> Result<T> {
+    let mut staging = take(&mut link.staging);
+    let result = run(link, &mut staging);
+    link.staging = staging;
+    result
+}
+
+/// Copy `t` into the staging buffers in its wire dtype. The flag says the data is in
+/// `wire` (widened bf16) rather than `raw`.
+fn stage(t: &Tensor, staging: &mut Staging) -> Result<(DType, bool)> {
+    staging.raw.resize(t.dtype().byte_len(t.numel())?, 0);
+    t.read_into(&mut staging.raw)?;
     if t.dtype() == DType::BF16 {
-        Ok((widen_bf16(&bytes), DType::F32))
+        widen_bf16(&staging.raw, &mut staging.wire);
+        Ok((DType::F32, true))
     } else {
-        Ok((bytes, t.dtype()))
+        Ok((t.dtype(), false))
     }
 }
 
-fn from_wire(mut bytes: Vec<u8>, dtype: DType, dims: &[usize], like: &Tensor) -> Result<Tensor> {
-    if dtype == DType::BF16 {
-        bytes = narrow_bf16(&bytes);
+fn unstage(staging: &mut Staging, widened: bool, like: &Tensor, dims: &[usize]) -> Result<Tensor> {
+    if widened {
+        narrow_bf16(&staging.wire, &mut staging.raw);
     }
-    Ok(Tensor::from_bytes(dtype, dims, &bytes, &like.device())?)
+    Ok(Tensor::from_bytes(
+        like.dtype(),
+        dims,
+        &staging.raw,
+        &like.device(),
+    )?)
+}
+
+fn buffer(staging: &mut Staging, widened: bool) -> &mut Vec<u8> {
+    if widened {
+        &mut staging.wire
+    } else {
+        &mut staging.raw
+    }
 }
 
 impl Link {
@@ -210,23 +238,24 @@ impl Link {
         match self {
             Link::Solo => Ok(t.clone()),
             Link::Local(link) => link.all_reduce(t, op),
-            Link::Tcp(link) => {
-                let (mut bytes, wire) = wire_bytes(t)?;
+            Link::Tcp(link) => with_staging(link, |link, staging| {
+                let (wire, widened) = stage(t, staging)?;
                 let es = width(wire)?;
-                let n = bytes.len() / es;
                 let world = link.world_size;
+                let bytes = buffer(staging, widened);
+                let n = bytes.len() / es;
                 let bounds = |i: usize| {
                     let (a, b) = chunk_bounds(n, world, i);
                     (a * es, b * es)
                 };
-                ring::reduce_scatter(link, &mut bytes, wire, op, &bounds)?;
+                ring::reduce_scatter(link, bytes, wire, op, &bounds)?;
                 if op == ReduceOp::Mean {
                     let (a, b) = bounds(link.rank);
                     scale_mean_f32(&mut bytes[a..b], world);
                 }
-                ring::all_gather(link, &mut bytes, wire, &bounds)?;
-                from_wire(bytes, t.dtype(), t.dims(), t)
-            }
+                ring::all_gather(link, bytes, wire, &bounds)?;
+                unstage(staging, widened, t, t.dims())
+            }),
         }
     }
 
@@ -235,28 +264,24 @@ impl Link {
         match self {
             Link::Solo => Ok(t.contiguous()?.reshape(&[t.numel()])?),
             Link::Local(link) => link.reduce_scatter(t, op),
-            Link::Tcp(link) => {
-                let (mut bytes, wire) = wire_bytes(t)?;
+            Link::Tcp(link) => with_staging(link, |link, staging| {
+                let (wire, widened) = stage(t, staging)?;
                 let es = width(wire)?;
-                let n = bytes.len() / es;
                 let world = link.world_size;
+                let bytes = buffer(staging, widened);
+                let n = bytes.len() / es;
                 let bounds = |i: usize| {
                     let (a, b) = chunk_bounds(n, world, i);
                     (a * es, b * es)
                 };
-                ring::reduce_scatter(link, &mut bytes, wire, op, &bounds)?;
+                ring::reduce_scatter(link, bytes, wire, op, &bounds)?;
                 let (a, b) = bounds(link.rank);
-                let mut mine = bytes[a..b].to_vec();
                 if op == ReduceOp::Mean {
-                    scale_mean_f32(&mut mine, world);
+                    scale_mean_f32(&mut bytes[a..b], world);
                 }
-                let len = (b - a) / es;
-                let mut out = Tensor::from_bytes(wire, &[len], &mine, &t.device())?;
-                if t.dtype() != wire {
-                    out = out.to_dtype(t.dtype())?;
-                }
-                Ok(out)
-            }
+                let out = Tensor::from_bytes(wire, &[(b - a) / es], &bytes[a..b], &t.device())?;
+                Ok(out.to_dtype(t.dtype())?)
+            }),
         }
     }
 
@@ -265,18 +290,23 @@ impl Link {
         match self {
             Link::Solo => Ok(t.clone()),
             Link::Local(link) => link.all_gather(t),
-            Link::Tcp(link) => {
+            Link::Tcp(link) => with_staging(link, |link, staging| {
                 width(t.dtype())?;
-                let own = t.to_bytes()?;
-                let per = own.len();
+                let per = t.dtype().byte_len(t.numel())?;
                 let world = link.world_size;
-                let mut bytes = vec![0u8; per * world];
-                bytes[link.rank * per..(link.rank + 1) * per].copy_from_slice(&own);
+                staging.raw.resize(per * world, 0);
+                let own = link.rank * per..(link.rank + 1) * per;
+                t.read_into(&mut staging.raw[own])?;
                 let bounds = |i: usize| (i * per, (i + 1) * per);
-                ring::all_gather(link, &mut bytes, t.dtype(), &bounds)?;
+                ring::all_gather(link, &mut staging.raw, t.dtype(), &bounds)?;
                 let dims = host_dims_first(t.dims(), world);
-                Ok(Tensor::from_bytes(t.dtype(), &dims, &bytes, &t.device())?)
-            }
+                Ok(Tensor::from_bytes(
+                    t.dtype(),
+                    &dims,
+                    &staging.raw,
+                    &t.device(),
+                )?)
+            }),
         }
     }
 
@@ -285,20 +315,19 @@ impl Link {
         match self {
             Link::Solo => Ok(t.clone()),
             Link::Local(link) => link.broadcast(t, root),
-            Link::Tcp(link) => {
-                let mut bytes = if link.rank == root {
-                    t.to_bytes()?
-                } else {
-                    vec![0u8; t.dtype().byte_len(t.numel())?]
-                };
-                ring::broadcast(link, &mut bytes, t.dtype(), root)?;
+            Link::Tcp(link) => with_staging(link, |link, staging| {
+                staging.raw.resize(t.dtype().byte_len(t.numel())?, 0);
+                if link.rank == root {
+                    t.read_into(&mut staging.raw)?;
+                }
+                ring::broadcast(link, &mut staging.raw, t.dtype(), root)?;
                 Ok(Tensor::from_bytes(
                     t.dtype(),
                     t.dims(),
-                    &bytes,
+                    &staging.raw,
                     &t.device(),
                 )?)
-            }
+            }),
         }
     }
 

@@ -27,6 +27,14 @@ enum Command {
 
 type ErrorSlot = Arc<Mutex<Option<CollectiveError>>>;
 
+/// Host memory a collective stages tensors through; kept between calls so the hot path
+/// allocates nothing once warm.
+#[derive(Default)]
+pub(super) struct Staging {
+    pub(super) raw: Vec<u8>,
+    pub(super) wire: Vec<u8>,
+}
+
 /// One rank's two ring links: frames go to `next` through a writer thread and arrive from `prev`.
 pub(super) struct TcpLink {
     pub(super) rank: usize,
@@ -40,6 +48,8 @@ pub(super) struct TcpLink {
     writer: Option<JoinHandle<()>>,
     recv_seq: u64,
     scratch: Vec<u8>,
+    spare: Receiver<Vec<u8>>,
+    pub(super) staging: Staging,
 }
 
 impl Drop for TcpLink {
@@ -51,7 +61,13 @@ impl Drop for TcpLink {
     }
 }
 
-fn run_writer(mut stream: TcpStream, commands: Receiver<Command>, failure: ErrorSlot, peer: usize) {
+fn run_writer(
+    mut stream: TcpStream,
+    commands: Receiver<Command>,
+    spare: Sender<Vec<u8>>,
+    failure: ErrorSlot,
+    peer: usize,
+) {
     let mut seq = 0u64;
     let mut failed = false;
     for command in commands {
@@ -64,6 +80,7 @@ fn run_writer(mut stream: TcpStream, commands: Receiver<Command>, failure: Error
                 if failed {
                     continue;
                 }
+                let mut payload = payload;
                 let header = encode_header(kind, dtype, seq, payload.len());
                 seq += 1;
                 let result = write_all(&mut stream, &header, IoContext::WriteFrame, peer)
@@ -73,6 +90,8 @@ fn run_writer(mut stream: TcpStream, commands: Receiver<Command>, failure: Error
                     let mut slot = failure.lock().unwrap_or_else(PoisonError::into_inner);
                     slot.get_or_insert(error);
                 }
+                payload.clear();
+                let _ = spare.send(payload);
             }
             Command::Flush(done) => {
                 let _ = done.send(());
@@ -93,12 +112,13 @@ impl TcpLink {
         let io = |error| map_io(error, IoContext::Configure, next);
         let shutdown = to_next.try_clone().map_err(io)?;
         let (tx, rx) = channel();
+        let (spare_tx, spare) = channel();
         let failure: ErrorSlot = Arc::new(Mutex::new(None));
         let writer = thread::Builder::new()
             .name(format!("cetana-tcp-writer-{rank}"))
             .spawn({
                 let failure = Arc::clone(&failure);
-                move || run_writer(to_next, rx, failure, next)
+                move || run_writer(to_next, rx, spare_tx, failure, next)
             })
             .map_err(io)?;
         Ok(Self {
@@ -113,6 +133,8 @@ impl TcpLink {
             writer: Some(writer),
             recv_seq: 0,
             scratch: Vec::new(),
+            spare,
+            staging: Staging::default(),
         })
     }
 
@@ -152,9 +174,16 @@ impl TcpLink {
             return self.send_frame(kind, dtype, Vec::new());
         }
         for piece in data.chunks(PIECE) {
-            self.send_frame(kind, dtype, piece.to_vec())?;
+            self.send_frame(kind, dtype, self.frame_from(piece))?;
         }
         Ok(())
+    }
+
+    /// A frame payload holding `piece`, reusing a buffer the writer finished with.
+    pub(super) fn frame_from(&self, piece: &[u8]) -> Vec<u8> {
+        let mut payload = self.spare.try_recv().unwrap_or_default();
+        payload.extend_from_slice(piece);
+        payload
     }
 
     /// Block until every queued frame was written, reporting a write failure.

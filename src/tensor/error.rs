@@ -33,6 +33,10 @@ pub enum TensorError {
     },
     NotHostAccessible,
     NotDeviceResident,
+    ByteLength {
+        expected: usize,
+        got: usize,
+    },
     ItemNotScalar {
         numel: usize,
     },
@@ -76,6 +80,9 @@ impl Display for TensorError {
             }
             TensorError::NotHostAccessible => write!(f, "tensor data is not host accessible"),
             TensorError::NotDeviceResident => write!(f, "tensor data is not device resident"),
+            TensorError::ByteLength { expected, got } => {
+                write!(f, "expected {expected} bytes, got {got}")
+            }
             TensorError::ItemNotScalar { numel } => {
                 write!(f, "item needs one element, tensor has {numel}")
             }
