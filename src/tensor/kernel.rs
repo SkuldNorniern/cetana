@@ -1,10 +1,10 @@
 use numina::cpu::{BinaryOp, CompareOp, UnaryOp};
-use numina::{DType, Layout, broadcast_shapes};
+use numina::{DType, Layout, NuminaError, broadcast_shapes};
 
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
 use crate::device::DeviceBuffer;
-use crate::kernels::Operand;
+use crate::kernels::{Operand, ReduceKind};
 use crate::storage::Storage;
 
 pub(super) fn unsupported(op: &'static str, dtype: DType) -> TensorError {
@@ -149,6 +149,97 @@ pub(super) fn unary(op: UnaryOp, a: &Tensor) -> TensorResult<Tensor> {
     float_dtype("unary", a.dtype)?;
     let oa = operand(a, &a.layout)?;
     wrap(oa.buf.gpu().unary_dev(op, a.dims(), oa.clone())?, a.dims())
+}
+
+fn reduce_name(kind: ReduceKind) -> &'static str {
+    match kind {
+        ReduceKind::Sum => "sum",
+        ReduceKind::Mean => "mean",
+        ReduceKind::Max => "max",
+        ReduceKind::Min => "min",
+    }
+}
+
+struct Rows {
+    moved: Tensor,
+    rows: usize,
+    n: usize,
+    dims: Vec<usize>,
+}
+
+fn rows_view(t: &Tensor, axes: &[usize], keepdim: bool) -> TensorResult<Rows> {
+    let rank = t.rank();
+    let mut axes = axes.to_vec();
+    axes.sort_unstable();
+    if let Some(&axis) = axes.iter().find(|&&axis| axis >= rank) {
+        return Err(NuminaError::AxisOutOfRange { axis, rank }.into());
+    }
+    if let Some(pair) = axes.windows(2).find(|pair| pair[0] == pair[1]) {
+        return Err(NuminaError::DuplicateAxis { axis: pair[0] }.into());
+    }
+    let dims = t.dims();
+    let kept: Vec<usize> = (0..rank).filter(|i| !axes.contains(i)).collect();
+    let perm: Vec<usize> = kept.iter().chain(&axes).copied().collect();
+    let out_dims = (0..rank)
+        .filter_map(|i| match (axes.contains(&i), keepdim) {
+            (false, _) => Some(dims[i]),
+            (true, true) => Some(1),
+            (true, false) => None,
+        })
+        .collect();
+    Ok(Rows {
+        moved: t.permute(&perm)?.contiguous()?,
+        rows: kept.iter().map(|&i| dims[i]).product(),
+        n: axes.iter().map(|&i| dims[i]).product(),
+        dims: out_dims,
+    })
+}
+
+fn row_base(rows: &Rows) -> usize {
+    if rows.rows * rows.n == 0 {
+        0
+    } else {
+        rows.moved.layout.offset()
+    }
+}
+
+pub(super) fn reduce(
+    kind: ReduceKind,
+    t: &Tensor,
+    axes: &[usize],
+    keepdim: bool,
+) -> TensorResult<Tensor> {
+    let name = reduce_name(kind);
+    float_dtype(name, t.dtype)?;
+    let view = rows_view(t, axes, keepdim)?;
+    let extreme = matches!(kind, ReduceKind::Max | ReduceKind::Min);
+    if extreme && view.n == 0 && view.rows != 0 {
+        return Err(NuminaError::InvalidOperand { op: name }.into());
+    }
+    let buf = buffer(&view.moved)?;
+    let out = buf
+        .gpu()
+        .reduce_rows_dev(kind, buf, row_base(&view), view.rows, view.n)?;
+    wrap(out, &view.dims)
+}
+
+pub(super) fn arg_reduce(
+    largest: bool,
+    t: &Tensor,
+    axis: usize,
+    keepdim: bool,
+) -> TensorResult<Tensor> {
+    let name = if largest { "argmax" } else { "argmin" };
+    float_dtype(name, t.dtype)?;
+    let view = rows_view(t, &[axis], keepdim)?;
+    if view.n == 0 && view.rows != 0 {
+        return Err(NuminaError::InvalidOperand { op: name }.into());
+    }
+    let buf = buffer(&view.moved)?;
+    let out = buf
+        .gpu()
+        .arg_rows_dev(largest, buf, row_base(&view), view.rows, view.n)?;
+    wrap(out, &view.dims)
 }
 
 pub(super) fn softmax(a: &Tensor, axis: usize) -> TensorResult<Tensor> {
@@ -656,14 +747,166 @@ mod tests {
     }
 
     #[test]
+    fn axis_reductions_match_cpu() {
+        let Some(dev) = gpu() else { return };
+        let cases: [(&[usize], &[&[usize]]); 7] = [
+            (
+                &[4, 5, 6],
+                &[&[2], &[0], &[1], &[0, 2], &[0, 1, 2], &[], &[2, 0]],
+            ),
+            (&[3, 1, 2], &[&[1], &[0, 1], &[2]]),
+            (&[3, 5000], &[&[1], &[0]]),
+            (&[70000], &[&[0]]),
+            (&[100, 40], &[&[1], &[0, 1]]),
+            (&[2, 3, 700], &[&[2], &[1, 2], &[0, 2]]),
+            (&[], &[&[]]),
+        ];
+        for dtype in [DType::F32, DType::BF16] {
+            for (dims, axes_list) in cases {
+                let n: usize = dims.iter().product();
+                let (c, g) = float_pair(&data(n, 120), dims, dtype, &dev);
+                for axes in axes_list.iter() {
+                    for keepdim in [false, true] {
+                        let t = tol(dtype, 1e-4) * if n > 1000 { 10.0 } else { 1.0 };
+                        close(
+                            &g.sum(axes, keepdim).unwrap(),
+                            &c.sum(axes, keepdim).unwrap(),
+                            t,
+                        );
+                        close(
+                            &g.mean(axes, keepdim).unwrap(),
+                            &c.mean(axes, keepdim).unwrap(),
+                            t,
+                        );
+                        close(
+                            &g.max(axes, keepdim).unwrap(),
+                            &c.max(axes, keepdim).unwrap(),
+                            0.0,
+                        );
+                        close(
+                            &g.min(axes, keepdim).unwrap(),
+                            &c.min(axes, keepdim).unwrap(),
+                            0.0,
+                        );
+                    }
+                }
+            }
+        }
+        let dims = [4usize, 5, 6];
+        let (c, g) = pair(&data(120, 121), &dims, &dev);
+        for layout in view_layouts(&dims) {
+            let (vc, vg) = (c.view_of(layout.clone()), g.view_of(layout));
+            let last = vc.rank().saturating_sub(1);
+            for axes in [&[0usize][..], &[last], &[0, last]] {
+                if vc.rank() == 0 || axes.iter().any(|&a| a >= vc.rank()) {
+                    continue;
+                }
+                close(
+                    &vg.sum(axes, false).unwrap(),
+                    &vc.sum(axes, false).unwrap(),
+                    1e-4,
+                );
+                close(
+                    &vg.max(axes, true).unwrap(),
+                    &vc.max(axes, true).unwrap(),
+                    0.0,
+                );
+            }
+        }
+        let (c, g) = pair(&[1.0, f32::NAN, 3.0, 2.0, 5.0, 4.0], &[2, 3], &dev);
+        for op in [Tensor::max, Tensor::min] {
+            close(
+                &op(&g, &[1], false).unwrap(),
+                &op(&c, &[1], false).unwrap(),
+                0.0,
+            );
+        }
+        let empty = Tensor::from_slice(&Vec::<f32>::new(), &[3, 0], &dev).unwrap();
+        let empty_c = Tensor::from_slice(&Vec::<f32>::new(), &[3, 0], &Device::cpu()).unwrap();
+        close(
+            &empty.sum(&[1], false).unwrap(),
+            &empty_c.sum(&[1], false).unwrap(),
+            0.0,
+        );
+        close(
+            &empty.mean(&[1], false).unwrap(),
+            &empty_c.mean(&[1], false).unwrap(),
+            0.0,
+        );
+        assert!(empty.max(&[1], false).is_err() && empty.argmax(1, false).is_err());
+        assert_eq!(empty.sum(&[0], false).unwrap().dims(), [0]);
+        assert!(matches!(
+            g.sum(&[2], false),
+            Err(TensorError::Numina(NuminaError::AxisOutOfRange { .. }))
+        ));
+        assert!(matches!(
+            g.sum(&[1, 1], false),
+            Err(TensorError::Numina(NuminaError::DuplicateAxis { .. }))
+        ));
+    }
+
+    #[test]
+    fn arg_reductions_match_cpu() {
+        let Some(dev) = gpu() else { return };
+        let cases: [&[usize]; 5] = [&[4, 5, 6], &[3, 700], &[1, 70000], &[9, 1], &[5]];
+        for dtype in [DType::F32, DType::BF16] {
+            for dims in cases {
+                let n: usize = dims.iter().product();
+                let mut values: Vec<f32> = data(n, 130).iter().map(|v| (v * 2.0).round()).collect();
+                if n > 8 {
+                    values[n / 2] = f32::NAN;
+                    values[n / 2 + 1] = f32::NAN;
+                    values[3] = 9.0;
+                    values[4] = 9.0;
+                }
+                let (c, g) = float_pair(&values, dims, dtype, &dev);
+                for axis in 0..dims.len() {
+                    for keepdim in [false, true] {
+                        let got = g.argmax(axis, keepdim).unwrap();
+                        assert_eq!(got.dtype(), DType::I64);
+                        assert_same::<i64>(&got, &c.argmax(axis, keepdim).unwrap());
+                        assert_same::<i64>(
+                            &g.argmin(axis, keepdim).unwrap(),
+                            &c.argmin(axis, keepdim).unwrap(),
+                        );
+                    }
+                }
+                let clean: Vec<f32> = values
+                    .iter()
+                    .map(|v| if v.is_nan() { 1.0 } else { *v })
+                    .collect();
+                let (c, g) = float_pair(&clean, dims, dtype, &dev);
+                assert_same::<i64>(&g.argmax(0, false).unwrap(), &c.argmax(0, false).unwrap());
+                assert_same::<i64>(&g.argmin(0, false).unwrap(), &c.argmin(0, false).unwrap());
+            }
+        }
+        let dims = [4usize, 5, 6];
+        let (c, g) = pair(&data(120, 131), &dims, &dev);
+        for layout in view_layouts(&dims) {
+            let (vc, vg) = (c.view_of(layout.clone()), g.view_of(layout));
+            if vc.rank() == 0 {
+                continue;
+            }
+            assert_same::<i64>(&vg.argmax(0, false).unwrap(), &vc.argmax(0, false).unwrap());
+            let last = vc.rank() - 1;
+            assert_same::<i64>(
+                &vg.argmin(last, true).unwrap(),
+                &vc.argmin(last, true).unwrap(),
+            );
+        }
+    }
+
+    #[test]
     fn missing_kernels_and_mixed_devices_are_typed_errors() {
         let Some(dev) = gpu() else { return };
         let (ca, ga) = pair(&data(6, 12), &[2, 3], &dev);
         assert!(matches!(
-            ga.sum(&[0], false),
+            Tensor::from_slice(&[1i32, 2], &[2], &dev)
+                .unwrap()
+                .sum(&[0], false),
             Err(TensorError::UnsupportedOnDevice {
                 op: "sum",
-                dtype: DType::F32
+                dtype: DType::I32
             })
         ));
         let ints = Tensor::from_slice(&[1i32, 2, 3, 4, 5, 6], &[2, 3], &dev).unwrap();

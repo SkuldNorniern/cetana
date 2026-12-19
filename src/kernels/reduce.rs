@@ -1,0 +1,244 @@
+use numina::DType;
+use zengpu::{Bindings, Scalar};
+
+use super::walk::float_buffer;
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
+
+const BLOCK: usize = 256;
+const SMALL_ROW: usize = 32;
+const TARGET_GROUPS: usize = 1024;
+const MIN_SPLIT: usize = 2048;
+const NEG_INF: &str = "bitcast_f32(4286578688u32)";
+const POS_INF: &str = "bitcast_f32(2139095040u32)";
+const NAN: &str = "bitcast_f32(2143289344u32)";
+
+/// Reduction applied across the trailing axis of a row-major matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReduceKind {
+    Sum,
+    Mean,
+    Max,
+    Min,
+}
+
+struct Fold {
+    init: &'static str,
+    update: &'static str,
+    nan_flag: bool,
+}
+
+fn fold(kind: ReduceKind) -> Fold {
+    match kind {
+        ReduceKind::Sum | ReduceKind::Mean => Fold {
+            init: "0.0",
+            update: "acc = acc + v",
+            nan_flag: false,
+        },
+        ReduceKind::Max => Fold {
+            init: NEG_INF,
+            update: "acc = select(v > acc, v, acc)",
+            nan_flag: true,
+        },
+        ReduceKind::Min => Fold {
+            init: POS_INF,
+            update: "acc = select(v < acc, v, acc)",
+            nan_flag: true,
+        },
+    }
+}
+
+fn scan(kind: ReduceKind) -> String {
+    let f = fold(kind);
+    let mut s = format!("let acc: f32 = {}\n", f.init);
+    if f.nan_flag {
+        s.push_str("let nan: f32 = 0.0\n");
+    }
+    s
+}
+
+fn step(kind: ReduceKind) -> String {
+    let f = fold(kind);
+    let mut s = format!("let v = x[idx]\n{}\n", f.update);
+    if f.nan_flag {
+        s.push_str("nan = select(isnan(v), 1.0, nan)\n");
+    }
+    s
+}
+
+fn finish(kind: ReduceKind, whole: bool) -> String {
+    match kind {
+        ReduceKind::Sum | ReduceKind::Mean => {
+            let divide = if kind == ReduceKind::Mean && whole {
+                " / p.denom"
+            } else {
+                ""
+            };
+            format!("let total = workgroup_reduce_add(acc)\nlet result = total{divide}\n")
+        }
+        ReduceKind::Max => format!(
+            "let top = workgroup_reduce_max(acc)\nlet bad = workgroup_reduce_max(nan)\nlet result = select(bad > 0.5, {NAN}, top)\n"
+        ),
+        ReduceKind::Min => format!(
+            "let low = workgroup_reduce_min(acc)\nlet bad = workgroup_reduce_max(nan)\nlet result = select(bad > 0.5, {NAN}, low)\n"
+        ),
+    }
+}
+
+const PUSH: &str = "push P { rows: u32, n: u32, base: u32, splits: u32, chunk: u32, denom: f32 }\n";
+
+fn group_source(kind: ReduceKind, input: &str, output: &str, whole: bool) -> String {
+    format!(
+        "{PUSH}@workgroup_size(256)\nkernel reduce_rows(x: device buffer<{input}>, out: device mut buffer<{output}>, p: P, id: global_id) {{\nlet g = group_id().x\nlet r = g / p.splits\nlet s = g - r * p.splits\nlet lane = local_id().x\nlet start = s * p.chunk\nlet stop = min(start + p.chunk, p.n)\nlet row = p.base + r * p.n\n{}let chunks = (stop - start + 255u32) / 256u32\nfor c in 0..chunks {{\nlet j = start + lane + c * 256u32\nif j < stop {{\nlet idx = row + j\n{}}}\n}}\n{}if lane == 0u32 {{\nout[g] = result\n}}\n}}\n",
+        scan(kind),
+        step(kind),
+        finish(kind, whole)
+    )
+}
+
+fn small_source(kind: ReduceKind, ty: &str) -> String {
+    let result = match kind {
+        ReduceKind::Sum => "acc",
+        ReduceKind::Mean => "acc / p.denom",
+        ReduceKind::Max | ReduceKind::Min => "select(nan > 0.5, bitcast_f32(2143289344u32), acc)",
+    };
+    format!(
+        "{PUSH}@workgroup_size(256)\nkernel reduce_small(x: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet r = id.x\nif r < p.rows {{\n{}let row = p.base + r * p.n\nfor j in 0..p.n {{\nlet idx = row + j\n{}}}\nout[r] = {result}\n}}\n}}\n",
+        scan(kind),
+        step(kind)
+    )
+}
+
+fn arg_source(largest: bool, ty: &str) -> String {
+    let (init, better, pick) = if largest {
+        (NEG_INF, "v > bv", "workgroup_reduce_max(bv)")
+    } else {
+        (POS_INF, "v < bv", "workgroup_reduce_min(bv)")
+    };
+    format!(
+        "{PUSH}@workgroup_size(256)\nkernel arg_rows(x: device buffer<{ty}>, out: device mut buffer<u32>, p: P, id: global_id) {{\nlet r = group_id().x\nlet lane = local_id().x\nlet row = p.base + r * p.n\nlet chunks = (p.n + 255u32) / 256u32\nlet bv: f32 = {init}\nlet bi: u32 = 4294967295u32\nfor c in 0..chunks {{\nlet j = lane + c * 256u32\nif j < p.n {{\nlet v = x[row + j]\nlet take = bi == 4294967295u32 || (isnan(v) && bv == bv) || {better}\nif take {{\nbv = v\nbi = j\n}}\n}}\n}}\nlet first_nan = workgroup_reduce_min(select(isnan(bv), bi, 4294967295u32))\nlet best = {pick}\nlet first_best = workgroup_reduce_min(select(bv == best, bi, 4294967295u32))\nif lane == 0u32 {{\nout[2u32 * r] = select(first_nan != 4294967295u32, first_nan, first_best)\nout[2u32 * r + 1u32] = 0u32\n}}\n}}\n"
+    )
+}
+
+impl Gpu {
+    fn run_rows(
+        &self,
+        key: &str,
+        source: &str,
+        buffers: [&DeviceBuffer; 2],
+        grid: usize,
+        scalars: [Scalar; 6],
+        small: bool,
+    ) -> Result<()> {
+        let pipeline = self.pipeline_text(key, source, [BLOCK as u32, 1, 1])?;
+        let indices = [buffers[0].buf.index(), buffers[1].buf.index()];
+        let bindings = Bindings {
+            buffers: &indices,
+            textures: &[],
+            images: &[],
+            scalars: &scalars,
+        };
+        let groups = if small { grid.div_ceil(BLOCK) } else { grid };
+        let groups =
+            u32::try_from(groups).map_err(|_| DeviceError::SizeOverflow { op: "reduce" })?;
+        self.dispatch_profiled(pipeline, bindings, [groups, 1, 1])
+    }
+
+    /// Reduce each of `rows` rows of `n` elements starting at element `base` of `x`.
+    pub(crate) fn reduce_rows_dev(
+        &self,
+        kind: ReduceKind,
+        x: &DeviceBuffer,
+        base: usize,
+        rows: usize,
+        n: usize,
+    ) -> Result<DeviceBuffer> {
+        let dtype = x.dtype();
+        let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        let too_big = |_| DeviceError::SizeOverflow { op: "reduce" };
+        let needed = rows.checked_mul(n).and_then(|e| e.checked_add(base));
+        if needed.is_none_or(|end| end > x.len() || end > u32::MAX as usize) {
+            return Err(DeviceError::InvalidShape { op: "reduce" });
+        }
+        if n == 0 && matches!(kind, ReduceKind::Max | ReduceKind::Min) && rows != 0 {
+            return Err(DeviceError::InvalidShape { op: "reduce" });
+        }
+        let out = self.alloc_dev_dtype(rows, dtype)?;
+        if rows == 0 {
+            return Ok(out);
+        }
+        let scalar = |splits: usize,
+                      chunk: usize,
+                      n: usize,
+                      base: usize,
+                      rows: usize|
+         -> Result<[Scalar; 6]> {
+            let u = |v: usize| u32::try_from(v).map(Scalar::U32).map_err(too_big);
+            Ok([
+                u(rows)?,
+                u(n)?,
+                u(base)?,
+                u(splits)?,
+                u(chunk)?,
+                Scalar::F32(n as f32),
+            ])
+        };
+        if n <= SMALL_ROW {
+            let key = format!("reduce_small_{kind:?}_{ty}");
+            let source = small_source(kind, ty);
+            let mut args = scalar(1, n, n, base, rows)?;
+            args[5] = Scalar::F32(n as f32);
+            self.run_rows(&key, &source, [x, &out], rows, args, true)?;
+            return Ok(out);
+        }
+        let wanted = (TARGET_GROUPS / rows).max(1).min(n.div_ceil(MIN_SPLIT));
+        let chunk = n.div_ceil(wanted).next_multiple_of(BLOCK);
+        let splits = n.div_ceil(chunk);
+        if splits == 1 {
+            let key = format!("reduce_rows_{kind:?}_{ty}_{ty}_whole");
+            let source = group_source(kind, ty, ty, true);
+            let args = scalar(1, n, n, base, rows)?;
+            self.run_rows(&key, &source, [x, &out], rows, args, false)?;
+            return Ok(out);
+        }
+        let partial = self.alloc_dev_dtype(rows * splits, DType::F32)?;
+        let key = format!("reduce_rows_{kind:?}_{ty}_f32_part");
+        let source = group_source(kind, ty, "f32", false);
+        let mut args = scalar(splits, chunk, n, base, rows)?;
+        args[5] = Scalar::F32(n as f32);
+        self.run_rows(&key, &source, [x, &partial], rows * splits, args, false)?;
+        let key = format!("reduce_rows_{kind:?}_f32_{ty}_whole");
+        let source = group_source(kind, "f32", ty, true);
+        let mut args = scalar(1, splits, splits, 0, rows)?;
+        args[5] = Scalar::F32(n as f32);
+        self.run_rows(&key, &source, [&partial, &out], rows, args, false)?;
+        Ok(out)
+    }
+
+    /// Index of the first extreme of each row, as an `i64` buffer.
+    pub(crate) fn arg_rows_dev(
+        &self,
+        largest: bool,
+        x: &DeviceBuffer,
+        base: usize,
+        rows: usize,
+        n: usize,
+    ) -> Result<DeviceBuffer> {
+        let dtype = x.dtype();
+        let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        let needed = rows.checked_mul(n).and_then(|e| e.checked_add(base));
+        if needed.is_none_or(|end| end > x.len() || end > u32::MAX as usize)
+            || (n == 0 && rows != 0)
+        {
+            return Err(DeviceError::InvalidShape { op: "arg_reduce" });
+        }
+        let out = self.alloc_dev_dtype(rows, DType::I64)?;
+        if rows == 0 {
+            return Ok(out);
+        }
+        let key = format!("arg_rows_{largest}_{ty}");
+        let u = |v: usize| Scalar::U32(v as u32);
+        let args = [u(rows), u(n), u(base), u(1), u(n), Scalar::F32(1.0)];
+        self.run_rows(&key, &arg_source(largest, ty), [x, &out], rows, args, false)?;
+        Ok(out)
+    }
+}

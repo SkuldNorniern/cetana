@@ -10,9 +10,11 @@ mod loss;
 mod matmul;
 mod norm;
 mod optim;
+mod reduce;
 mod softmax;
 mod strided;
 mod unary;
 mod walk;
 
+pub(crate) use reduce::ReduceKind;
 pub(crate) use walk::Operand;

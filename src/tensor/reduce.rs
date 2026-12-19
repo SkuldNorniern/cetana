@@ -2,50 +2,61 @@ use numina::cpu;
 
 use super::dense::Tensor;
 use super::error::TensorResult;
+#[cfg(feature = "gpu")]
+use crate::kernels::ReduceKind;
 
 impl Tensor {
-    fn reject_on_gpu(&self, op: &'static str) -> TensorResult<()> {
-        #[cfg(feature = "gpu")]
-        if self.on_gpu() {
-            return Err(super::kernel::unsupported(op, self.dtype));
-        }
-        let _ = op;
-        Ok(())
-    }
-
     /// Sum over `axes`.
     pub fn sum(&self, axes: &[usize], keepdim: bool) -> TensorResult<Tensor> {
-        self.reject_on_gpu("sum")?;
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return super::kernel::reduce(ReduceKind::Sum, self, axes, keepdim);
+        }
         Ok(Tensor::from_array(cpu::sum(self, axes, keepdim)?))
     }
 
     /// Mean over `axes`.
     pub fn mean(&self, axes: &[usize], keepdim: bool) -> TensorResult<Tensor> {
-        self.reject_on_gpu("mean")?;
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return super::kernel::reduce(ReduceKind::Mean, self, axes, keepdim);
+        }
         Ok(Tensor::from_array(cpu::mean(self, axes, keepdim)?))
     }
 
     /// Maximum over `axes`.
     pub fn max(&self, axes: &[usize], keepdim: bool) -> TensorResult<Tensor> {
-        self.reject_on_gpu("max")?;
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return super::kernel::reduce(ReduceKind::Max, self, axes, keepdim);
+        }
         Ok(Tensor::from_array(cpu::max(self, axes, keepdim)?))
     }
 
     /// Minimum over `axes`.
     pub fn min(&self, axes: &[usize], keepdim: bool) -> TensorResult<Tensor> {
-        self.reject_on_gpu("min")?;
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return super::kernel::reduce(ReduceKind::Min, self, axes, keepdim);
+        }
         Ok(Tensor::from_array(cpu::min(self, axes, keepdim)?))
     }
 
     /// Index of the maximum along `axis`.
     pub fn argmax(&self, axis: usize, keepdim: bool) -> TensorResult<Tensor> {
-        self.reject_on_gpu("argmax")?;
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return super::kernel::arg_reduce(true, self, axis, keepdim);
+        }
         Ok(Tensor::from_array(cpu::argmax(self, axis, keepdim)?))
     }
 
     /// Index of the minimum along `axis`.
     pub fn argmin(&self, axis: usize, keepdim: bool) -> TensorResult<Tensor> {
-        self.reject_on_gpu("argmin")?;
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return super::kernel::arg_reduce(false, self, axis, keepdim);
+        }
         Ok(Tensor::from_array(cpu::argmin(self, axis, keepdim)?))
     }
 
@@ -60,7 +71,10 @@ impl Tensor {
 
     /// Log-softmax along `axis`.
     pub fn log_softmax(&self, axis: usize) -> TensorResult<Tensor> {
-        self.reject_on_gpu("log_softmax")?;
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return Err(super::kernel::unsupported("log_softmax", self.dtype));
+        }
         Ok(Tensor::from_array(cpu::log_softmax(self, axis)?))
     }
 }
