@@ -4,6 +4,8 @@ use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
 #[cfg(feature = "gpu")]
 use super::kernel::{buffer, dense, wrap};
+#[cfg(feature = "gpu")]
+use crate::kernels::SCALE_SLOTS;
 
 /// `(rows, n)` of a tensor viewed as rows over its last axis.
 fn rows_of(op: &'static str, t: &Tensor) -> TensorResult<(usize, usize)> {
@@ -44,6 +46,50 @@ pub fn sum_of_squares(tensors: &[Tensor]) -> TensorResult<f64> {
         total += f64::from(g.mul(&g)?.sum(&axes, false)?.item::<f32>()?);
     }
     Ok(total)
+}
+
+/// Each of `tensors` times `scale`, as new tensors. On a device the launches are shared
+/// between tensors of one dtype.
+pub fn scale_many(tensors: &[Tensor], scale: f64) -> TensorResult<Vec<Tensor>> {
+    #[cfg(feature = "gpu")]
+    if let Some(first) = tensors.first().filter(|t| t.on_gpu()) {
+        let same = tensors
+            .iter()
+            .all(|t| t.on_gpu() && t.same_device(first).is_ok());
+        if same {
+            return scale_many_on_device(tensors, scale);
+        }
+    }
+    tensors.iter().map(|t| t.mul_scalar(scale)).collect()
+}
+
+#[cfg(feature = "gpu")]
+fn scale_many_on_device(tensors: &[Tensor], scale: f64) -> TensorResult<Vec<Tensor>> {
+    let dense: Vec<Tensor> = tensors.iter().map(dense).collect::<TensorResult<_>>()?;
+    let mut out: Vec<Option<Tensor>> = vec![None; tensors.len()];
+    for dtype in [DType::F32, DType::BF16] {
+        let at: Vec<usize> = (0..dense.len())
+            .filter(|&i| dense[i].dtype() == dtype)
+            .collect();
+        for chunk in at.chunks(SCALE_SLOTS) {
+            let buffers: Vec<_> = chunk
+                .iter()
+                .map(|&i| buffer(&dense[i]))
+                .collect::<TensorResult<_>>()?;
+            let gpu = buffers[0].gpu();
+            let scaled = gpu.scale_group_dev(&buffers, scale as f32)?;
+            for (&i, buf) in chunk.iter().zip(scaled) {
+                out[i] = Some(wrap(buf, tensors[i].dims())?);
+            }
+        }
+    }
+    out.into_iter()
+        .zip(tensors)
+        .map(|(done, t)| match done {
+            Some(done) => Ok(done),
+            None => t.mul_scalar(scale),
+        })
+        .collect()
 }
 
 fn reciprocal(t: &Tensor) -> TensorResult<Tensor> {
@@ -408,7 +454,11 @@ mod tests {
     fn sum_of_squares_matches_cpu() {
         let Some(dev) = gpu() else { return };
         for dtype in [DType::F32, DType::BF16] {
-            let sizes = [1usize, 37, 4096, 70_000, 0];
+            let sizes: Vec<usize> = [1usize, 37, 4096, 70_000, 0, 5, 300, 9]
+                .into_iter()
+                .cycle()
+                .take(40)
+                .collect();
             let mut cpu = Vec::new();
             let mut on_gpu = Vec::new();
             for (i, &n) in sizes.iter().enumerate() {
@@ -424,5 +474,28 @@ mod tests {
             );
         }
         assert_eq!(sum_of_squares(&[]).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn scale_many_matches_cpu() {
+        let Some(dev) = gpu() else { return };
+        let sizes: Vec<usize> = [1usize, 37, 4096, 0, 300]
+            .into_iter()
+            .cycle()
+            .take(23)
+            .collect();
+        let (mut cpu, mut on_gpu) = (Vec::new(), Vec::new());
+        for (i, &n) in sizes.iter().enumerate() {
+            let dtype = if i % 3 == 0 { DType::BF16 } else { DType::F32 };
+            let (c, g) = pair(&data(n, 40 + i as u64), &[n], dtype, &dev);
+            cpu.push(c);
+            on_gpu.push(g);
+        }
+        let want = scale_many(&cpu, 0.37).unwrap();
+        let got = scale_many(&on_gpu, 0.37).unwrap();
+        for (g, w) in got.iter().zip(&want) {
+            assert_eq!(g.dtype(), w.dtype());
+            close(g, w, 1e-2);
+        }
     }
 }

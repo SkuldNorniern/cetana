@@ -15,6 +15,26 @@ pub(crate) fn count(op: &'static str, n: usize) -> Result<Scalar> {
 }
 
 impl Gpu {
+    /// Like [`Gpu::launch_groups`] over a full `grid`.
+    pub(crate) fn launch_grid(
+        &self,
+        key: &str,
+        source: &str,
+        buffers: &[&DeviceBuffer],
+        scalars: &[Scalar],
+        grid: [u32; 3],
+    ) -> Result<()> {
+        let pipeline = self.pipeline_text(key, source, [BLOCK, 1, 1])?;
+        let indices: Vec<u32> = buffers.iter().map(|b| b.buf.index()).collect();
+        let bindings = Bindings {
+            buffers: &indices,
+            textures: &[],
+            images: &[],
+            scalars,
+        };
+        self.dispatch_profiled(pipeline, bindings, grid)
+    }
+
     /// Run a text kernel with one workgroup of [`BLOCK`] threads per group over dense buffers.
     pub(crate) fn launch_groups(
         &self,

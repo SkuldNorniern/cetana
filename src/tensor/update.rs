@@ -5,9 +5,9 @@ use super::error::TensorResult;
 #[cfg(feature = "gpu")]
 use super::kernel::{buffer, dense};
 #[cfg(feature = "gpu")]
-use crate::kernels::{AdamScalars, SgdScalars};
+use crate::kernels::{ADAM_SLOTS, AdamScalars, AdamSlot, SgdScalars};
 
-/// One Adam or AdamW step for [`Tensor::adam_update_`].
+/// Hyperparameters of one Adam or AdamW step for [`adam_update_many`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AdamUpdate {
     pub lr: f64,
@@ -17,7 +17,16 @@ pub struct AdamUpdate {
     pub weight_decay: f64,
     /// Decay the weight directly instead of adding an L2 term to the gradient.
     pub decoupled: bool,
-    /// One-based step count, for bias correction.
+}
+
+/// A parameter with its gradient and `f32` moments, and its one-based step count for bias
+/// correction.
+#[derive(Debug, Clone, Copy)]
+pub struct AdamTensors<'a> {
+    pub weight: &'a Tensor,
+    pub grad: &'a Tensor,
+    pub m: &'a Tensor,
+    pub v: &'a Tensor,
     pub step: i32,
 }
 
@@ -34,8 +43,7 @@ pub struct SgdUpdate {
 
 #[cfg(feature = "gpu")]
 impl Tensor {
-    /// True when [`adam_update_`](Tensor::adam_update_) and
-    /// [`sgd_update_`](Tensor::sgd_update_) can run on this tensor: dense device storage.
+    /// True when [`adam_update_many`] and [`sgd_update_`](Tensor::sgd_update_) can run on this tensor: dense device storage.
     pub fn updates_in_place(&self) -> bool {
         match buffer(self) {
             Ok(buf) => {
@@ -43,39 +51,6 @@ impl Tensor {
             }
             Err(_) => false,
         }
-    }
-
-    /// Update this tensor in place from `grad` and the `f32` moments `m` and `v`, which
-    /// are updated too. Every storage is shared with its clones and views.
-    pub fn adam_update_(
-        &self,
-        grad: &Tensor,
-        m: &Tensor,
-        v: &Tensor,
-        update: &AdamUpdate,
-    ) -> TensorResult<()> {
-        let (grad, m, v) = (dense(grad)?, dense(m)?, dense(v)?);
-        let c = update;
-        let (keep, l2) = if c.decoupled {
-            (1.0 - c.lr * c.weight_decay, 0.0)
-        } else {
-            (1.0, c.weight_decay)
-        };
-        let scalars = AdamScalars {
-            lr: c.lr as f32,
-            beta1: c.beta1 as f32,
-            beta2: c.beta2 as f32,
-            eps: c.eps as f32,
-            l2: l2 as f32,
-            keep: keep as f32,
-            bias1: (1.0 - c.beta1.powi(c.step)) as f32,
-            bias2: (1.0 - c.beta2.powi(c.step)) as f32,
-        };
-        let weight = buffer(self)?;
-        weight
-            .gpu()
-            .adam_update_dev(weight, buffer(&grad)?, buffer(&m)?, buffer(&v)?, scalars)?;
-        Ok(())
     }
 
     /// Update this tensor in place from `grad` and the `f32` momentum buffer `buf`, which
@@ -97,6 +72,65 @@ impl Tensor {
     }
 }
 
+/// Update every `items` weight in place, sharing launches between tensors with equal
+/// dtypes and step counts. Moments are updated too; storage is shared with clones and views.
+#[cfg(feature = "gpu")]
+pub fn adam_update_many(items: &[AdamTensors<'_>], update: &AdamUpdate) -> TensorResult<()> {
+    let mut dense_parts = Vec::with_capacity(items.len());
+    for item in items {
+        dense_parts.push((dense(item.grad)?, dense(item.m)?, dense(item.v)?));
+    }
+    let mut done = vec![false; items.len()];
+    for first in 0..items.len() {
+        if done[first] {
+            continue;
+        }
+        let key = |i: usize| {
+            (
+                items[i].weight.dtype(),
+                dense_parts[i].0.dtype(),
+                items[i].step,
+            )
+        };
+        let group: Vec<usize> = (first..items.len())
+            .filter(|&i| !done[i] && key(i) == key(first))
+            .collect();
+        let (keep, l2) = if update.decoupled {
+            (1.0 - update.lr * update.weight_decay, 0.0)
+        } else {
+            (1.0, update.weight_decay)
+        };
+        let step = items[first].step;
+        let scalars = AdamScalars {
+            lr: update.lr as f32,
+            beta1: update.beta1 as f32,
+            beta2: update.beta2 as f32,
+            eps: update.eps as f32,
+            l2: l2 as f32,
+            keep: keep as f32,
+            bias1: (1.0 - update.beta1.powi(step)) as f32,
+            bias2: (1.0 - update.beta2.powi(step)) as f32,
+        };
+        for chunk in group.chunks(ADAM_SLOTS) {
+            let mut slots = Vec::with_capacity(chunk.len());
+            for &i in chunk {
+                let (grad, m, v) = &dense_parts[i];
+                slots.push(AdamSlot {
+                    weight: buffer(items[i].weight)?,
+                    grad: buffer(grad)?,
+                    m: buffer(m)?,
+                    v: buffer(v)?,
+                });
+            }
+            slots[0].weight.gpu().adam_group_dev(&slots, scalars)?;
+        }
+        for &i in &group {
+            done[i] = true;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(not(feature = "gpu"))]
 use super::dense::Tensor;
 #[cfg(not(feature = "gpu"))]
@@ -110,17 +144,6 @@ impl Tensor {
     }
 
     /// Needs the `gpu` feature.
-    pub fn adam_update_(
-        &self,
-        _grad: &Tensor,
-        _m: &Tensor,
-        _v: &Tensor,
-        _update: &AdamUpdate,
-    ) -> TensorResult<()> {
-        Err(TensorError::NotDeviceResident)
-    }
-
-    /// Needs the `gpu` feature.
     pub fn sgd_update_(
         &self,
         _grad: &Tensor,
@@ -129,4 +152,10 @@ impl Tensor {
     ) -> TensorResult<()> {
         Err(TensorError::NotDeviceResident)
     }
+}
+
+/// Needs the `gpu` feature.
+#[cfg(not(feature = "gpu"))]
+pub fn adam_update_many(_items: &[AdamTensors<'_>], _update: &AdamUpdate) -> TensorResult<()> {
+    Err(TensorError::NotDeviceResident)
 }

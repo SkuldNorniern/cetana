@@ -1,0 +1,249 @@
+use std::fmt::Write;
+
+use zengpu::Scalar;
+
+use super::launch::count;
+use super::update::AdamScalars;
+use super::walk::float_buffer;
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, expect_dtype};
+
+/// Tensors one multi-tensor launch can take: a kernel gets at most 32 parameters.
+pub(crate) const SUM_SQ_SLOTS: usize = 15;
+pub(crate) const SCALE_SLOTS: usize = 10;
+pub(crate) const ADAM_SLOTS: usize = 5;
+const SUM_SQ_GROUPS: usize = 64;
+
+fn sum_sq_source(ty: &str) -> String {
+    let mut s = String::from("push P { slot: u32");
+    for i in 0..SUM_SQ_SLOTS {
+        let _ = write!(s, ", n{i}: u32");
+    }
+    s.push_str(" }\n@workgroup_size(256)\nkernel sum_squares(");
+    for i in 0..SUM_SQ_SLOTS {
+        let _ = write!(s, "x{i}: device buffer<{ty}>, ");
+    }
+    s.push_str("parts: device mut buffer<f32>, p: P, id: global_id) {\n");
+    s.push_str("let t = group_id().x / 64u32\nlet g = group_id().x % 64u32\nlet lane = local_id().x\nlet n: u32 = 0u32\n");
+    for i in 0..SUM_SQ_SLOTS {
+        let _ = writeln!(s, "if t == {i}u32 {{\nn = p.n{i}\n}}");
+    }
+    s.push_str("let acc: f32 = 0.0\nlet stride = 64u32 * 256u32\nlet chunks = (n + stride - 1u32) / stride\nfor c in 0..chunks {\nlet j = g * 256u32 + lane + c * stride\nif j < n {\nlet v: f32 = 0.0\n");
+    for i in 0..SUM_SQ_SLOTS {
+        let _ = writeln!(s, "if t == {i}u32 {{\nv = x{i}[j]\n}}");
+    }
+    s.push_str("acc = acc + v * v\n}\n}\nlet total = workgroup_reduce_add(acc)\nif lane == 0u32 {\nparts[(p.slot + t) * 64u32 + g] = total\n}\n}\n");
+    s
+}
+
+fn scale_source(ty: &str) -> String {
+    let mut s = String::from("push P { scale: f32");
+    for i in 0..SCALE_SLOTS {
+        let _ = write!(s, ", n{i}: u32");
+    }
+    s.push_str(" }\n@workgroup_size(256)\nkernel scale(");
+    for i in 0..SCALE_SLOTS {
+        let _ = write!(
+            s,
+            "x{i}: device buffer<{ty}>, o{i}: device mut buffer<{ty}>, "
+        );
+    }
+    s.push_str("p: P, id: global_id) {\nlet t = group_id().y\nlet i = id.x\n");
+    for k in 0..SCALE_SLOTS {
+        let _ = writeln!(
+            s,
+            "if t == {k}u32 && i < p.n{k} {{\no{k}[i] = x{k}[i] * p.scale\n}}"
+        );
+    }
+    s.push_str("}\n");
+    s
+}
+
+fn adam_source(weight: &str, grad: &str) -> String {
+    let mut s = String::from(
+        "push P { step: f32, b1: f32, b2: f32, eps: f32, l2: f32, keep: f32, inv_bias2: f32",
+    );
+    for i in 0..ADAM_SLOTS {
+        let _ = write!(s, ", n{i}: u32");
+    }
+    s.push_str(" }\n@workgroup_size(256)\nkernel adam(");
+    for i in 0..ADAM_SLOTS {
+        let _ = write!(
+            s,
+            "w{i}: device mut buffer<{weight}>, g{i}: device buffer<{grad}>, m{i}: device mut buffer<f32>, v{i}: device mut buffer<f32>, "
+        );
+    }
+    s.push_str("p: P, id: global_id) {\nlet t = group_id().y\nlet i = id.x\n");
+    for k in 0..ADAM_SLOTS {
+        let _ = write!(
+            s,
+            "if t == {k}u32 && i < p.n{k} {{
+let wv = w{k}[i] * p.keep
+let gv = g{k}[i] + p.l2 * wv
+let mn = p.b1 * m{k}[i] + (1.0 - p.b1) * gv
+let vn = p.b2 * v{k}[i] + (1.0 - p.b2) * gv * gv
+m{k}[i] = mn
+v{k}[i] = vn
+w{k}[i] = wv - p.step * mn / (sqrt(vn * p.inv_bias2) + p.eps)
+}}
+"
+        );
+    }
+    s.push_str("}\n");
+    s
+}
+
+/// One tensor of a multi-tensor Adam launch.
+pub(crate) struct AdamSlot<'a> {
+    pub weight: &'a DeviceBuffer,
+    pub grad: &'a DeviceBuffer,
+    pub m: &'a DeviceBuffer,
+    pub v: &'a DeviceBuffer,
+}
+
+impl Gpu {
+    /// Writes the sum of squares of each of `xs` as 64 partial sums at slot `slot + i` of
+    /// `parts`. `xs` must hold at most [`SUM_SQ_SLOTS`] buffers of one dtype.
+    pub(crate) fn sum_squares_group_dev(
+        &self,
+        xs: &[&DeviceBuffer],
+        parts: &DeviceBuffer,
+        slot: usize,
+    ) -> Result<()> {
+        let op = "sum_squares";
+        let Some(first) = xs.first() else {
+            return Ok(());
+        };
+        let dtype = first.dtype();
+        let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        expect_dtype(op, parts.dtype(), numina::DType::F32)?;
+        if xs.len() > SUM_SQ_SLOTS || (slot + xs.len()) * SUM_SQ_GROUPS > parts.len() {
+            return Err(DeviceError::InvalidShape { op });
+        }
+        let mut buffers: Vec<&DeviceBuffer> = xs.to_vec();
+        buffers.resize(SUM_SQ_SLOTS, first);
+        buffers.push(parts);
+        let mut scalars = vec![count(op, slot)?];
+        for i in 0..SUM_SQ_SLOTS {
+            scalars.push(match xs.get(i) {
+                Some(x) => {
+                    expect_dtype(op, x.dtype(), dtype)?;
+                    count(op, x.len())?
+                }
+                None => Scalar::U32(0),
+            });
+        }
+        let groups = u32::try_from(xs.len() * SUM_SQ_GROUPS)
+            .map_err(|_| DeviceError::SizeOverflow { op })?;
+        self.launch_groups(
+            &format!("sum_squares_multi_{ty}"),
+            &sum_sq_source(ty),
+            &buffers,
+            &scalars,
+            groups,
+        )
+    }
+
+    /// Each of `xs` times `scale`, as new buffers. `xs` must hold at most [`SCALE_SLOTS`]
+    /// buffers of one dtype.
+    pub(crate) fn scale_group_dev(
+        &self,
+        xs: &[&DeviceBuffer],
+        scale: f32,
+    ) -> Result<Vec<DeviceBuffer>> {
+        let op = "scale";
+        let Some(first) = xs.first() else {
+            return Ok(Vec::new());
+        };
+        let dtype = first.dtype();
+        let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        if xs.len() > SCALE_SLOTS {
+            return Err(DeviceError::InvalidShape { op });
+        }
+        let mut outs = Vec::with_capacity(xs.len());
+        for x in xs {
+            expect_dtype(op, x.dtype(), dtype)?;
+            outs.push(self.alloc_dev_dtype(x.len(), dtype)?);
+        }
+        let mut buffers: Vec<&DeviceBuffer> = Vec::new();
+        for i in 0..SCALE_SLOTS {
+            buffers.push(xs.get(i).copied().unwrap_or(first));
+            buffers.push(outs.get(i).unwrap_or(&outs[0]));
+        }
+        let mut scalars = vec![Scalar::F32(scale)];
+        let mut widest = 0;
+        for i in 0..SCALE_SLOTS {
+            let len = xs.get(i).map_or(0, |x| x.len());
+            widest = widest.max(len);
+            scalars.push(count(op, len)?);
+        }
+        if widest == 0 {
+            return Ok(outs);
+        }
+        let blocks =
+            u32::try_from(widest.div_ceil(256)).map_err(|_| DeviceError::SizeOverflow { op })?;
+        self.launch_grid(
+            &format!("scale_multi_{ty}"),
+            &scale_source(ty),
+            &buffers,
+            &scalars,
+            [blocks, SCALE_SLOTS as u32, 1],
+        )?;
+        Ok(outs)
+    }
+
+    /// One Adam step on every slot in place. `slots` must hold at most [`ADAM_SLOTS`]
+    /// entries that share weight and gradient dtypes.
+    pub(crate) fn adam_group_dev(&self, slots: &[AdamSlot<'_>], s: AdamScalars) -> Result<()> {
+        let op = "adam_update";
+        let Some(first) = slots.first() else {
+            return Ok(());
+        };
+        let (wd, gd) = (first.weight.dtype(), first.grad.dtype());
+        let wt = float_buffer(wd).ok_or(DeviceError::UnsupportedDType { dtype: wd })?;
+        let gt = float_buffer(gd).ok_or(DeviceError::UnsupportedDType { dtype: gd })?;
+        if slots.len() > ADAM_SLOTS {
+            return Err(DeviceError::InvalidShape { op });
+        }
+        let mut buffers: Vec<&DeviceBuffer> = Vec::new();
+        let mut scalars = vec![
+            Scalar::F32(s.lr / s.bias1),
+            Scalar::F32(s.beta1),
+            Scalar::F32(s.beta2),
+            Scalar::F32(s.eps),
+            Scalar::F32(s.l2),
+            Scalar::F32(s.keep),
+            Scalar::F32(1.0 / s.bias2),
+        ];
+        let mut widest = 0;
+        for i in 0..ADAM_SLOTS {
+            let slot = slots.get(i).unwrap_or(first);
+            if i < slots.len() {
+                expect_dtype(op, slot.weight.dtype(), wd)?;
+                expect_dtype(op, slot.grad.dtype(), gd)?;
+                expect_dtype(op, slot.m.dtype(), numina::DType::F32)?;
+                expect_dtype(op, slot.v.dtype(), numina::DType::F32)?;
+                super::update::expect_same_len(op, slot.weight, [slot.grad, slot.m, slot.v])?;
+            }
+            buffers.extend([slot.weight, slot.grad, slot.m, slot.v]);
+            let len = if i < slots.len() {
+                slot.weight.len()
+            } else {
+                0
+            };
+            widest = widest.max(len);
+            scalars.push(count(op, len)?);
+        }
+        if widest == 0 {
+            return Ok(());
+        }
+        let blocks =
+            u32::try_from(widest.div_ceil(256)).map_err(|_| DeviceError::SizeOverflow { op })?;
+        self.launch_grid(
+            &format!("adam_multi_{wt}_{gt}"),
+            &adam_source(wt, gt),
+            &buffers,
+            &scalars,
+            [blocks, ADAM_SLOTS as u32, 1],
+        )
+    }
+}

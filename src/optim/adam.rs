@@ -3,7 +3,7 @@ use numina::DType;
 use super::Optimizer;
 use super::error::{OptimResult, require};
 use crate::autodiff::Var;
-use crate::tensor::{AdamUpdate, Tensor};
+use crate::tensor::{AdamTensors, AdamUpdate, Tensor, adam_update_many};
 
 /// Hyperparameters for [`Adam`] and [`AdamW`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,17 +96,38 @@ impl AdamCore {
         Ok(w.sub(&step)?)
     }
 
-    fn update_in_place(&mut self, index: usize, w: &Tensor, grad: &Tensor) -> OptimResult<()> {
+    fn step(&mut self) -> OptimResult<()> {
         let c = self.config;
-        let (m, v, steps) = match self.state[index].take() {
-            Some(s) => (s.m, s.v, s.steps),
-            None => {
-                let zeros = Tensor::zeros(w.dims(), DType::F32, &w.device())?;
-                let v = Tensor::zeros(w.dims(), DType::F32, &w.device())?;
-                (zeros, v, 0)
+        let mut fused: Vec<(Tensor, Tensor, Moments)> = Vec::new();
+        let mut fused_at: Vec<usize> = Vec::new();
+        for index in 0..self.params.len() {
+            let param = self.params[index].clone();
+            let Some(grad) = param.grad() else { continue };
+            let w = param.value();
+            if w.updates_in_place() && grad.device() == w.device() && grad.dims() == w.dims() {
+                let (m, v, steps) = match self.state[index].take() {
+                    Some(s) => (s.m, s.v, s.steps),
+                    None => {
+                        let m = Tensor::zeros(w.dims(), DType::F32, &w.device())?;
+                        let v = Tensor::zeros(w.dims(), DType::F32, &w.device())?;
+                        (m, v, 0)
+                    }
+                };
+                fused.push((
+                    w,
+                    grad,
+                    Moments {
+                        m,
+                        v,
+                        steps: steps + 1,
+                    },
+                ));
+                fused_at.push(index);
+                continue;
             }
-        };
-        let steps = steps + 1;
+            let next = self.update(index, &w.to_dtype(DType::F32)?, &grad.to_dtype(DType::F32)?)?;
+            param.set_value(next.to_dtype(w.dtype())?)?;
+        }
         let update = AdamUpdate {
             lr: c.lr,
             beta1: c.beta1,
@@ -114,26 +135,22 @@ impl AdamCore {
             eps: c.eps,
             weight_decay: c.weight_decay,
             decoupled: self.decoupled,
-            step: steps,
         };
-        let result = w.adam_update_(grad, &m, &v, &update);
-        self.state[index] = Some(Moments { m, v, steps });
-        Ok(result?)
-    }
-
-    fn step(&mut self) -> OptimResult<()> {
-        for index in 0..self.params.len() {
-            let param = self.params[index].clone();
-            let Some(grad) = param.grad() else { continue };
-            let w = param.value();
-            if w.updates_in_place() && grad.device() == w.device() && grad.dims() == w.dims() {
-                self.update_in_place(index, &w, &grad)?;
-                continue;
-            }
-            let next = self.update(index, &w.to_dtype(DType::F32)?, &grad.to_dtype(DType::F32)?)?;
-            param.set_value(next.to_dtype(w.dtype())?)?;
+        let items: Vec<AdamTensors<'_>> = fused
+            .iter()
+            .map(|(w, grad, s)| AdamTensors {
+                weight: w,
+                grad,
+                m: &s.m,
+                v: &s.v,
+                step: s.steps,
+            })
+            .collect();
+        let result = adam_update_many(&items, &update);
+        for (index, (_, _, moments)) in fused_at.into_iter().zip(fused) {
+            self.state[index] = Some(moments);
         }
-        Ok(())
+        Ok(result?)
     }
 }
 
@@ -299,7 +316,7 @@ mod tests {
         let Some(gpu) = gpu_device() else {
             return;
         };
-        let values: Vec<f32> = (0..37).map(|i| (i as f32 * 0.37).sin()).collect();
+        let sizes = [37usize, 1, 300, 5, 4096, 12, 77, 3, 260, 9, 40, 2];
         for (dtype, tol) in [(DType::F32, 1e-5), (DType::BF16, 2e-2)] {
             for decoupled in [false, true] {
                 let config = AdamConfig {
@@ -308,42 +325,53 @@ mod tests {
                     ..AdamConfig::default()
                 };
                 let make = |device: &Device| {
-                    let w = Tensor::from_slice(&values, &[37], &Device::cpu())
-                        .unwrap()
-                        .to_dtype(dtype)
-                        .unwrap()
-                        .to(device)
-                        .unwrap();
-                    let var = Var::parameter(w);
-                    let core = AdamCore::new(vec![var.clone()], config, decoupled).unwrap();
-                    (var, core)
+                    let vars: Vec<Var> = sizes
+                        .iter()
+                        .map(|&n| {
+                            let values: Vec<f32> =
+                                (0..n).map(|i| (i as f32 * 0.37).sin()).collect();
+                            let w = Tensor::from_slice(&values, &[n], &Device::cpu())
+                                .unwrap()
+                                .to_dtype(dtype)
+                                .unwrap()
+                                .to(device)
+                                .unwrap();
+                            Var::parameter(w)
+                        })
+                        .collect();
+                    let core = AdamCore::new(vars.clone(), config, decoupled).unwrap();
+                    (vars, core)
                 };
                 let (on_cpu, mut cpu_core) = make(&Device::cpu());
                 let (on_gpu, mut gpu_core) = make(&gpu);
                 for step in 0..6 {
-                    let g: Vec<f32> = (0..37)
-                        .map(|i| ((i + step) as f32 * 0.91).cos() * 0.5)
-                        .collect();
-                    for (var, device) in [(&on_cpu, Device::cpu()), (&on_gpu, gpu.clone())] {
-                        let grad = Tensor::from_slice(&g, &[37], &Device::cpu())
-                            .unwrap()
-                            .to_dtype(dtype)
-                            .unwrap()
-                            .to(&device)
-                            .unwrap();
-                        var.set_grad(Some(grad));
+                    for (vars, device) in [(&on_cpu, Device::cpu()), (&on_gpu, gpu.clone())] {
+                        for (var, &n) in vars.iter().zip(&sizes) {
+                            let g: Vec<f32> = (0..n)
+                                .map(|i| ((i + step) as f32 * 0.91).cos() * 0.5)
+                                .collect();
+                            let grad = Tensor::from_slice(&g, &[n], &Device::cpu())
+                                .unwrap()
+                                .to_dtype(dtype)
+                                .unwrap()
+                                .to(&device)
+                                .unwrap();
+                            var.set_grad(Some(grad));
+                        }
                     }
                     cpu_core.step().unwrap();
                     gpu_core.step().unwrap();
                 }
                 let widen =
                     |var: &Var| read(&Var::parameter(var.value().to_dtype(DType::F32).unwrap()));
-                let want = widen(&on_cpu);
-                let got = widen(&on_gpu);
-                assert!(
-                    got.iter().zip(&want).all(|(a, b)| (a - b).abs() <= tol),
-                    "{dtype:?} decoupled={decoupled}: {got:?} vs {want:?}"
-                );
+                for (cpu_var, gpu_var) in on_cpu.iter().zip(&on_gpu) {
+                    let want = widen(cpu_var);
+                    let got = widen(gpu_var);
+                    assert!(
+                        got.iter().zip(&want).all(|(a, b)| (a - b).abs() <= tol),
+                        "{dtype:?} decoupled={decoupled}: {got:?} vs {want:?}"
+                    );
+                }
             }
         }
     }

@@ -1,6 +1,6 @@
 use super::error::OptimResult;
 use crate::autodiff::Var;
-use crate::tensor::{Tensor, sum_of_squares};
+use crate::tensor::{Tensor, scale_many, sum_of_squares};
 
 /// Scale all gradients so their joint L2 norm is at most `max_norm`. Returns the norm
 /// before scaling. Gradients are left alone when the norm is not finite.
@@ -10,10 +10,10 @@ pub fn clip_grad_norm(params: &[Var], max_norm: f64) -> OptimResult<f64> {
     let norm = total.sqrt();
     let scale = max_norm / (norm + 1e-6);
     if norm.is_finite() && scale < 1.0 {
-        for param in params {
-            if let Some(grad) = param.grad() {
-                param.set_grad(Some(grad.mul_scalar(scale)?));
-            }
+        let scaled = scale_many(&grads, scale)?;
+        let owners = params.iter().filter(|param| param.grad().is_some());
+        for (param, grad) in owners.zip(scaled) {
+            param.set_grad(Some(grad));
         }
     }
     Ok(norm)

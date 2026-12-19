@@ -1,3 +1,4 @@
+use super::SUM_SQ_SLOTS;
 use super::launch::{count, groups_for};
 use super::walk::float_buffer;
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, expect_dtype, expect_len};
@@ -55,55 +56,7 @@ out[i] = dy[i] * slope
 
 const SUM_SQ_GROUPS: usize = 64;
 
-fn sum_sq_source(ty: &str) -> String {
-    format!(
-        "push P {{ n: u32, slot: u32 }}
-@workgroup_size(256)
-kernel sum_squares(x: device buffer<{ty}>, parts: device mut buffer<f32>, p: P, id: global_id) {{
-let g = group_id().x
-let lane = local_id().x
-let acc: f32 = 0.0
-let stride = 64u32 * 256u32
-let chunks = (p.n + stride - 1u32) / stride
-for c in 0..chunks {{
-let j = g * 256u32 + lane + c * stride
-if j < p.n {{
-acc = acc + x[j] * x[j]
-}}
-}}
-let total = workgroup_reduce_add(acc)
-if lane == 0u32 {{
-parts[p.slot * 64u32 + g] = total
-}}
-}}
-"
-    )
-}
-
 impl Gpu {
-    /// Writes the sum of squares of `x` as 64 partial sums to slot `slot` of `parts`.
-    pub(crate) fn sum_squares_dev(
-        &self,
-        x: &DeviceBuffer,
-        parts: &DeviceBuffer,
-        slot: usize,
-    ) -> Result<()> {
-        let op = "sum_squares";
-        let dtype = x.dtype();
-        let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
-        expect_dtype(op, parts.dtype(), numina::DType::F32)?;
-        if (slot + 1) * SUM_SQ_GROUPS > parts.len() {
-            return Err(DeviceError::InvalidShape { op });
-        }
-        self.launch_groups(
-            &format!("sum_squares_{ty}"),
-            &sum_sq_source(ty),
-            &[x, parts],
-            &[count(op, x.len())?, count(op, slot)?],
-            SUM_SQ_GROUPS as u32,
-        )
-    }
-
     /// Sum of squares of every element of `tensors` as a one-element `f32` buffer.
     pub(crate) fn sum_squares_many_dev(&self, tensors: &[&DeviceBuffer]) -> Result<DeviceBuffer> {
         let live: Vec<&DeviceBuffer> = tensors.iter().copied().filter(|x| !x.is_empty()).collect();
@@ -111,8 +64,21 @@ impl Gpu {
             return self.zeros_dev(1);
         }
         let parts = self.alloc_dev_dtype(live.len() * SUM_SQ_GROUPS, numina::DType::F32)?;
-        for (slot, x) in live.iter().enumerate() {
-            self.sum_squares_dev(x, &parts, slot)?;
+        let mut slot = 0;
+        for dtype in [numina::DType::F32, numina::DType::BF16] {
+            let same: Vec<&DeviceBuffer> = live
+                .iter()
+                .copied()
+                .filter(|x| x.dtype() == dtype)
+                .collect();
+            for chunk in same.chunks(SUM_SQ_SLOTS) {
+                self.sum_squares_group_dev(chunk, &parts, slot)?;
+                slot += chunk.len();
+            }
+        }
+        if slot != live.len() {
+            let dtype = live[0].dtype();
+            return Err(DeviceError::UnsupportedDType { dtype });
         }
         self.reduce_rows_dev(
             super::ReduceKind::Sum,
