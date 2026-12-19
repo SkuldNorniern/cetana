@@ -236,7 +236,7 @@ mod tests {
             sum.to_vec::<f32>().unwrap(),
             [11.0, 22.0, 33.0, 14.0, 25.0, 36.0]
         );
-        let direct = numina::cpu::mul(&a, &b).unwrap().to_vec::<f32>().unwrap();
+        let direct = cpu::mul(&a, &b).unwrap().to_vec::<f32>().unwrap();
         assert_eq!(a.mul(&b).unwrap().to_vec::<f32>().unwrap(), direct);
         let col = t(&[1.0, 2.0], &[2, 1]);
         let diff = a.sub(&col).unwrap();

@@ -44,10 +44,7 @@ mod tests {
             out.to_vec::<f32>().unwrap(),
             [1.0, 4.0, 3.0, 8.0, 5.0, 12.0, 7.0, 16.0]
         );
-        let direct = numina::cpu::matmul(&a, &b)
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap();
+        let direct = cpu::matmul(&a, &b).unwrap().to_vec::<f32>().unwrap();
         assert_eq!(out.to_vec::<f32>().unwrap(), direct);
         assert!(
             a.matmul(&Tensor::zeros(&[3, 2], DType::F32, &cpu).unwrap())
