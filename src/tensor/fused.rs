@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use numina::{DType, NuminaError};
 
 use super::dense::Tensor;
@@ -9,7 +11,7 @@ use crate::kernels::SCALE_SLOTS;
 #[cfg(feature = "gpu")]
 #[cfg(feature = "gpu")]
 use crate::trace::recording;
-use crate::trace::{Op, forbid_read, pair, record, record_many, triple};
+use crate::trace::{Fused, Op, forbid_read, pair, record, record_many, triple};
 
 /// `(rows, n)` of a tensor viewed as rows over its last axis.
 fn rows_of(op: &'static str, t: &Tensor) -> TensorResult<(usize, usize)> {
@@ -106,6 +108,23 @@ fn reciprocal(t: &Tensor) -> TensorResult<Tensor> {
 }
 
 impl Tensor {
+    /// Run a fused elementwise kernel over `inputs`, which broadcast to its shape, giving
+    /// one tensor per result. On the host or without a device kernel the steps run as
+    /// separate operations.
+    pub fn fused(kernel: &Arc<Fused>, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
+        record_many(
+            || Op::Fused(Arc::clone(kernel)),
+            inputs,
+            || {
+                #[cfg(feature = "gpu")]
+                if inputs.first().is_some_and(|t| t.on_gpu()) {
+                    return super::kernel::fused(kernel, inputs);
+                }
+                kernel.evaluate(inputs)
+            },
+        )
+    }
+
     /// Layer norm over the last axis, scaled by `gamma` and shifted by `beta`, with the
     /// mean and reciprocal standard deviation of each row in `f32` for the backward pass.
     pub fn layer_norm(

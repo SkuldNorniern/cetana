@@ -4,7 +4,7 @@ use std::slice;
 use super::walk::{Operand, Walk, float_buffer, walk_source};
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
 
-fn expression(op: UnaryOp) -> Result<&'static str> {
+pub(super) fn expression(op: UnaryOp) -> Result<&'static str> {
     Ok(match op {
         UnaryOp::Neg => "-x",
         UnaryOp::Abs => "abs(x)",

@@ -10,6 +10,12 @@ pub(crate) static DISPATCH_NS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static DOWNLOAD_NS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static ALLOC_NS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static N_DISPATCH: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LAUNCHES: AtomicU64 = AtomicU64::new(0);
+
+/// Kernels launched on any device since the process started.
+pub fn launches() -> u64 {
+    LAUNCHES.load(Ordering::Relaxed)
+}
 
 static KERNELS: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(None);
 

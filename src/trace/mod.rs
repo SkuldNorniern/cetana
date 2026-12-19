@@ -7,6 +7,7 @@ mod apply;
 #[cfg(test)]
 mod check;
 mod error;
+mod fuse;
 mod grad;
 mod graph;
 mod interpret;
@@ -16,6 +17,7 @@ mod record;
 mod vmap;
 
 pub use error::{TraceError, TraceResult};
+pub use fuse::{Fused, Step};
 pub use grad::{grad, value_and_grad};
 pub use graph::{Graph, Node, Op, ReduceOp, ValueId, ValueInfo};
 pub use interpret::trace;

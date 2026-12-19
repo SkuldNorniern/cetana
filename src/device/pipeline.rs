@@ -11,7 +11,7 @@ use zengpu::{
 
 use super::Gpu;
 use super::error::{DeviceError, Result};
-use super::profile::{DISPATCH_NS, N_DISPATCH, prof, record_kernel};
+use super::profile::{DISPATCH_NS, LAUNCHES, N_DISPATCH, prof, record_kernel};
 
 /// A compiled kernel kept alive for the device's lifetime.
 pub(super) struct CachedPipeline {
@@ -175,6 +175,7 @@ impl Gpu {
         bindings: Bindings<'_>,
         grid: [u32; 3],
     ) -> Result<()> {
+        LAUNCHES.fetch_add(1, Ordering::Relaxed);
         if !prof() {
             let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             queue.push(Queued {

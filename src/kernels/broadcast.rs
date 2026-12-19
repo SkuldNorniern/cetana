@@ -8,7 +8,7 @@ use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
 
 const NAN_BITS: &str = "bitcast_f32(2143289344u32)";
 
-fn expression(op: BinaryOp) -> Result<String> {
+pub(super) fn expression(op: BinaryOp) -> Result<String> {
     Ok(match op {
         BinaryOp::Add => "x + y".into(),
         BinaryOp::Sub => "x - y".into(),

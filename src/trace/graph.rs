@@ -1,6 +1,9 @@
+use std::sync::Arc;
+
 use numina::DType;
 use numina::cpu::{BinaryOp, CompareOp, UnaryOp};
 
+use super::fuse::Fused;
 use crate::device::Device;
 use crate::tensor::{Conv2dSpec, Pool2dSpec, Tensor};
 
@@ -119,6 +122,8 @@ pub enum Op {
     AdaptiveAvgPool2dBackward {
         input_dims: Vec<usize>,
     },
+    /// Elementwise steps compiled into one kernel by [`Graph::fuse_elementwise`].
+    Fused(Arc<Fused>),
 }
 
 impl Op {
@@ -167,6 +172,7 @@ impl Op {
             Op::AvgPool2dBackward { .. } => "avg_pool2d_backward",
             Op::AdaptiveAvgPool2d(_) => "adaptive_avg_pool2d",
             Op::AdaptiveAvgPool2dBackward { .. } => "adaptive_avg_pool2d_backward",
+            Op::Fused(_) => "fused",
         }
     }
 

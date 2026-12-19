@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use super::error::TraceResult;
 use super::graph::Graph;
 use super::interpret::trace;
+use crate::device::Device;
 use crate::tensor::Tensor;
 
 type Function = dyn Fn(&[Tensor]) -> TraceResult<Vec<Tensor>> + Send + Sync;
@@ -51,7 +52,16 @@ impl Jit {
             return Ok(Arc::clone(graph));
         }
         let (traced, _) = trace(&self.f, inputs)?;
-        let graph = Arc::new(traced.optimize()?);
+        let optimized = traced.optimize()?;
+        let on_device = optimized
+            .values()
+            .iter()
+            .any(|info| !matches!(info.device, Device::Cpu));
+        let graph = Arc::new(if on_device {
+            optimized.fuse_elementwise()
+        } else {
+            optimized
+        });
         self.compiles.fetch_add(1, Ordering::Relaxed);
         cache.insert(key, Arc::clone(&graph));
         Ok(graph)

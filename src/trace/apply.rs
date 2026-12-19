@@ -128,5 +128,6 @@ pub(crate) fn apply(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
         Op::AdaptiveAvgPool2dBackward { input_dims } => {
             one(x?.adaptive_avg_pool2d_backward(input_dims))
         }
+        Op::Fused(kernel) => Tensor::fused(kernel, inputs),
     }
 }

@@ -3,6 +3,7 @@ mod cast;
 mod compare;
 mod conv;
 mod elementwise;
+mod fused;
 mod gemm;
 mod gradient;
 mod index;

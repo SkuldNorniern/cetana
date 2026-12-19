@@ -8,6 +8,7 @@ use super::error::{TensorError, TensorResult};
 use crate::device::{DeviceBuffer, Gpu};
 use crate::kernels::{Gemm, GemmOperand, Operand, ReduceKind};
 use crate::storage::Storage;
+use crate::trace::Fused;
 
 pub(super) fn unsupported(op: &'static str, dtype: DType) -> TensorError {
     TensorError::UnsupportedOnDevice { op, dtype }
@@ -74,6 +75,29 @@ fn materialize(t: &Tensor) -> TensorResult<Tensor> {
         .gpu()
         .strided_copy_dev(buf, t.dims(), t.layout.strides(), offset)?;
     wrap(out, t.dims())
+}
+
+pub(super) fn fused(kernel: &Fused, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
+    let shape = Shape::try_from(kernel.shape.as_slice())?;
+    let layouts = inputs
+        .iter()
+        .map(|t| t.layout.broadcast_to(&shape))
+        .collect::<Result<Vec<_>, _>>()?;
+    let operands = inputs
+        .iter()
+        .zip(&layouts)
+        .map(|(t, layout)| operand(t, layout))
+        .collect::<TensorResult<Vec<_>>>()?;
+    let Some(first) = operands.first() else {
+        return Err(TensorError::EmptyConcat);
+    };
+    let outs = first
+        .buf
+        .gpu()
+        .fused_dev(kernel, &kernel.shape, &operands)?;
+    outs.into_iter()
+        .map(|buf| wrap(buf, &kernel.shape))
+        .collect()
 }
 
 pub(super) fn cat0(parts: &[Tensor], dims: &[usize]) -> TensorResult<Tensor> {

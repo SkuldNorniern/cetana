@@ -4,7 +4,7 @@ use numina::cpu::CompareOp;
 use super::walk::{Operand, Walk, float_buffer, walk_source};
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, expect_dtype};
 
-fn symbol(op: CompareOp) -> Result<&'static str> {
+pub(super) fn symbol(op: CompareOp) -> Result<&'static str> {
     Ok(match op {
         CompareOp::Eq => "==",
         CompareOp::Ne => "!=",
