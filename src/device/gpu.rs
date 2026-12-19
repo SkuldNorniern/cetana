@@ -33,6 +33,8 @@ pub struct Gpu {
     pub(super) pending: Mutex<Vec<zengpu::Submission>>,
     /// Launches recorded but not yet handed to the device, submitted together.
     pub(super) queue: Mutex<Vec<Queued>>,
+    /// Host slots peer copies stage through, kept so repeated copies allocate nothing.
+    pub(super) host_slots: Mutex<Vec<Vec<u8>>>,
 }
 
 impl Gpu {

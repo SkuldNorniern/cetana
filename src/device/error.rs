@@ -43,6 +43,7 @@ pub enum DeviceError {
     UnsupportedBackend {
         backend: BackendPreference,
     },
+    CopyWorkerPanicked,
     Released,
 }
 
@@ -74,6 +75,7 @@ impl Display for DeviceError {
             DeviceError::UnsupportedBackend { backend } => {
                 write!(f, "backend {backend:?} has no device api mapping")
             }
+            DeviceError::CopyWorkerPanicked => write!(f, "peer copy worker panicked"),
             DeviceError::Released => write!(f, "gpu handle is being released"),
         }
     }

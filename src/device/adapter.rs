@@ -41,6 +41,7 @@ impl Gpu {
             metas: Mutex::new(HashMap::new()),
             pending: Mutex::new(Vec::new()),
             queue: Mutex::new(Vec::new()),
+            host_slots: Mutex::new(Vec::new()),
         }))
     }
 
