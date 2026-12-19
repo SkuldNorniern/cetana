@@ -16,7 +16,7 @@ use crate::nn::{Module, NnError};
 use crate::tensor::{Tensor, TensorError};
 
 /// Default bucket size: gradients are reduced in groups of about this many bytes.
-pub const DEFAULT_BUCKET_BYTES: usize = 25 << 20;
+pub const DEFAULT_BUCKET_BYTES: usize = 4 << 20;
 
 /// Errors from [`Ddp`].
 #[derive(Debug)]
