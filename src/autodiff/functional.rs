@@ -33,6 +33,82 @@ pub fn layer_norm(x: &Var, gamma: &Var, beta: &Var, eps: f64) -> AutodiffResult<
     }))
 }
 
+/// Result of [`batch_norm_train`]: the normalised value and the statistics it used.
+#[derive(Debug)]
+pub struct BatchNorm {
+    pub output: Var,
+    /// Per-channel mean over the batch.
+    pub mean: Tensor,
+    /// Per-channel variance over the batch with the `n / (n - 1)` correction, as running
+    /// statistics are updated with.
+    pub var: Tensor,
+}
+
+fn channel_view(v: &Var, rank: usize) -> AutodiffResult<Var> {
+    let mut dims = vec![1; rank];
+    dims[1] = v.value().numel();
+    v.reshape(&dims)
+}
+
+fn channel_axes(rank: usize) -> Vec<usize> {
+    (0..rank).filter(|&axis| axis != 1).collect()
+}
+
+/// Normalise `x`, shaped `[n, c, ..]`, with the mean and biased variance of each channel
+/// over every other axis, then scale by `gamma` and shift by `beta`, both shaped `[c]`.
+pub fn batch_norm_train(x: &Var, gamma: &Var, beta: &Var, eps: f64) -> AutodiffResult<BatchNorm> {
+    let dims = x.dims();
+    let rank = dims.len();
+    if rank < 2 {
+        return Err(AutodiffError::ShapeMismatch {
+            expected: vec![0, 0],
+            got: dims,
+        });
+    }
+    let axes = channel_axes(rank);
+    let mean = x.mean(&axes, true)?;
+    let centered = x.sub(&mean)?;
+    let var = centered.mul(&centered)?.mean(&axes, true)?;
+    let normalised = centered.div(&var.add_scalar(eps)?.sqrt()?)?;
+    let output = normalised
+        .mul(&channel_view(gamma, rank)?)?
+        .add(&channel_view(beta, rank)?)?;
+    let count = dims.iter().product::<usize>() / dims[1].max(1);
+    let correction = count as f64 / count.saturating_sub(1).max(1) as f64;
+    Ok(BatchNorm {
+        output,
+        mean: mean.value().reshape(&[dims[1]])?,
+        var: var.value().mul_scalar(correction)?.reshape(&[dims[1]])?,
+    })
+}
+
+/// Normalise `x`, shaped `[n, c, ..]`, with fixed per-channel `mean` and `var` of shape
+/// `[c]`, then scale by `gamma` and shift by `beta`.
+pub fn batch_norm_eval(
+    x: &Var,
+    gamma: &Var,
+    beta: &Var,
+    mean: &Tensor,
+    var: &Tensor,
+    eps: f64,
+) -> AutodiffResult<Var> {
+    let rank = x.dims().len();
+    if rank < 2 {
+        return Err(AutodiffError::ShapeMismatch {
+            expected: vec![0, 0],
+            got: x.dims(),
+        });
+    }
+    let mut shape = vec![1; rank];
+    shape[1] = mean.numel();
+    let mean = Var::new(mean.reshape(&shape)?);
+    let std = Var::new(var.reshape(&shape)?.add_scalar(eps)?.sqrt()?);
+    x.sub(&mean)?
+        .div(&std)?
+        .mul(&channel_view(gamma, rank)?)?
+        .add(&channel_view(beta, rank)?)
+}
+
 /// Rows of `weight` selected by `ids`, shaped `ids.dims() + [dim]`.
 ///
 /// `ids` is an `I32` tensor on the device of `weight`.
@@ -121,6 +197,64 @@ mod tests {
         check_numeric(&|v| cross_entropy(&v[0], &targets), &[logits], 1e-6);
         let (p, t) = (input(&[3, 2], 69, -1.0, 1.0), input(&[3, 2], 70, -1.0, 1.0));
         check_numeric(&|v| mse(&v[0], &v[1]), &[p, t], 1e-6);
+    }
+
+    #[test]
+    fn batch_norm_matches_finite_differences() {
+        let x = input(&[3, 2, 3, 2], 140, -1.0, 1.0);
+        let gamma = input(&[2], 141, 0.5, 1.5);
+        let beta = input(&[2], 142, -0.5, 0.5);
+        let all = [x, gamma, beta];
+        check_numeric(
+            &|v| Ok(batch_norm_train(&v[0], &v[1], &v[2], 1e-5)?.output),
+            &all,
+            1e-5,
+        );
+        let stats = |v: &Var| {
+            let cpu = Device::cpu();
+            let make = |data: &[f64]| {
+                Tensor::from_vec(data.to_vec(), &[2], &cpu)
+                    .unwrap()
+                    .to_dtype(v.dtype())
+                    .unwrap()
+            };
+            (make(&[0.3, -0.2]), make(&[0.8, 1.7]))
+        };
+        check_numeric(
+            &|v| {
+                let (mean, var) = stats(&v[0]);
+                batch_norm_eval(&v[0], &v[1], &v[2], &mean, &var, 1e-5)
+            },
+            &all,
+            1e-6,
+        );
+        let flat = input(&[4, 3], 143, -1.0, 1.0);
+        let (g, b) = (input(&[3], 144, 0.5, 1.5), input(&[3], 145, -0.5, 0.5));
+        check_numeric(
+            &|v| Ok(batch_norm_train(&v[0], &v[1], &v[2], 1e-5)?.output),
+            &[flat, g, b],
+            1e-5,
+        );
+    }
+
+    #[test]
+    fn batch_norm_agrees_on_device_and_reports_statistics() {
+        let all = [
+            input(&[4, 3, 5, 4], 146, -1.0, 1.0),
+            input(&[3], 147, 0.5, 1.5),
+            input(&[3], 148, -0.5, 0.5),
+        ];
+        let op = |v: &[Var]| Ok(batch_norm_train(&v[0], &v[1], &v[2], 1e-5)?.output);
+        check_device(&op, &all, DType::F32, 1e-3);
+        check_device(&op, &all, DType::BF16, 1e-1);
+        let x = Var::new(
+            Tensor::from_vec(vec![1.0f32, 3.0, 10.0, 14.0], &[2, 2], &Device::cpu()).unwrap(),
+        );
+        let ones = Var::new(Tensor::ones(&[2], DType::F32, &Device::cpu()).unwrap());
+        let zeros = Var::new(Tensor::zeros(&[2], DType::F32, &Device::cpu()).unwrap());
+        let out = batch_norm_train(&x, &ones, &zeros, 0.0).unwrap();
+        assert_eq!(out.mean.to_vec::<f32>().unwrap(), [5.5, 8.5]);
+        assert_eq!(out.var.to_vec::<f32>().unwrap(), [40.5, 60.5]);
     }
 
     #[test]
