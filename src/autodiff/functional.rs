@@ -1,6 +1,7 @@
 use numina::DType;
 
 use super::error::{AutodiffError, AutodiffResult};
+pub use super::loss::{Reduction, bce, bce_with_logits, l1, nll, smooth_l1};
 use super::var::Var;
 use crate::device::Device;
 use crate::tensor::{Conv2dSpec, Tensor};

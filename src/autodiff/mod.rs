@@ -3,6 +3,7 @@ mod check;
 mod error;
 pub mod functional;
 mod graph;
+mod loss;
 mod rules;
 mod var;
 

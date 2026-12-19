@@ -21,6 +21,9 @@ pub enum AutodiffError {
     InvalidProbability {
         p: f64,
     },
+    InvalidBeta {
+        beta: f64,
+    },
 }
 
 impl Display for AutodiffError {
@@ -37,6 +40,9 @@ impl Display for AutodiffError {
             AutodiffError::NotFloat { op } => write!(f, "{op} is only differentiable on floats"),
             AutodiffError::InvalidProbability { p } => {
                 write!(f, "probability {p} is outside [0, 1)")
+            }
+            AutodiffError::InvalidBeta { beta } => {
+                write!(f, "smooth l1 beta {beta} is negative or not a number")
             }
         }
     }

@@ -7,6 +7,7 @@ use crate::tensor::Tensor;
 
 pub(super) type Op<'a> = &'a dyn Fn(&[Var]) -> AutodiffResult<Var>;
 
+#[derive(Clone)]
 pub(super) struct Input {
     pub values: Vec<f64>,
     pub dims: Vec<usize>,
