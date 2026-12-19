@@ -5,7 +5,7 @@ use numina::DeviceApi;
 use zengpu::{BackendPreference, Instance};
 
 use super::error::{DeviceError, Result};
-use super::pipeline::CachedPipeline;
+use super::pipeline::{CachedPipeline, Queued};
 
 pub struct Gpu {
     pub(crate) device: Arc<zengpu::Device>,
@@ -31,6 +31,8 @@ pub struct Gpu {
     /// Launches not yet known to be finished. A stream runs them in order, so waiting on
     /// the last one covers all of them.
     pub(super) pending: Mutex<Vec<zengpu::Submission>>,
+    /// Launches recorded but not yet handed to the device, submitted together.
+    pub(super) queue: Mutex<Vec<Queued>>,
 }
 
 impl Gpu {

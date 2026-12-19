@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use zengpu::shader::{ZslShader, create_zsl};
 use zengpu::{
-    BackendPreference, Bindings, ComputePipelineDesc, PipelineHandle, ShaderDesc, Submission,
+    BackendPreference, Bindings, ComputePipelineDesc, DispatchOp, PipelineHandle, Scalar,
+    ShaderDesc, Submission,
 };
 
 use super::Gpu;
@@ -175,8 +176,17 @@ impl Gpu {
         grid: [u32; 3],
     ) -> Result<()> {
         if !prof() {
-            let submission = self.device.submit(0, pipeline, bindings, grid)?;
-            return self.retire(submission);
+            let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            queue.push(Queued {
+                pipeline,
+                buffers: bindings.buffers.to_vec(),
+                scalars: bindings.scalars.to_vec(),
+                grid,
+            });
+            if queue.len() >= MAX_QUEUED {
+                return self.submit_queue(&mut queue).map_err(DeviceError::from);
+            }
+            return Ok(());
         }
         let start = Instant::now();
         let result = self.device.dispatch(pipeline, bindings, grid);
@@ -189,7 +199,27 @@ impl Gpu {
         result.map_err(DeviceError::from)
     }
 
-    fn retire(&self, submission: Submission) -> Result<()> {
+    fn submit_queue(&self, queue: &mut Vec<Queued>) -> zengpu::Result<()> {
+        if queue.is_empty() {
+            return Ok(());
+        }
+        let ops: Vec<DispatchOp<'_>> = queue
+            .iter()
+            .map(|q| DispatchOp {
+                pipeline: q.pipeline,
+                bindings: Bindings {
+                    buffers: &q.buffers,
+                    textures: &[],
+                    images: &[],
+                    scalars: &q.scalars,
+                },
+                grid: q.grid,
+            })
+            .collect();
+        let result = self.device.submit_batch(0, &ops);
+        drop(ops);
+        queue.clear();
+        let submission = result?;
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         pending.push(submission);
         if pending.len() >= MAX_PENDING {
@@ -198,20 +228,36 @@ impl Gpu {
         Ok(())
     }
 
+    /// Hand every recorded launch to the device. Call before the host touches a buffer.
+    pub(crate) fn flush(&self) -> zengpu::Result<()> {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        self.submit_queue(&mut queue)
+    }
+
     /// Block until every launch so far has finished.
     pub fn synchronize(&self) -> Result<()> {
+        self.flush()?;
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        wait_all(&mut pending)
+        Ok(wait_all(&mut pending)?)
     }
 }
 
-const MAX_PENDING: usize = 256;
+/// A launch waiting in the queue.
+pub(super) struct Queued {
+    pipeline: PipelineHandle,
+    buffers: Vec<u32>,
+    scalars: Vec<Scalar>,
+    grid: [u32; 3],
+}
 
-fn wait_all(pending: &mut Vec<Submission>) -> Result<()> {
+const MAX_QUEUED: usize = 64;
+const MAX_PENDING: usize = 32;
+
+fn wait_all(pending: &mut Vec<Submission>) -> zengpu::Result<()> {
     let result = match pending.last() {
         Some(last) => last.wait(Duration::MAX),
         None => Ok(()),
     };
     let rest: zengpu::Result<()> = pending.drain(..).try_for_each(|s| s.wait(Duration::MAX));
-    result.and(rest).map_err(DeviceError::from)
+    result.and(rest)
 }

@@ -55,6 +55,7 @@ impl Gpu {
             bucket.push(buf);
         } else {
             drop(pool);
+            let _ = self.flush();
             self.device.destroy_buffer(buf);
         }
     }
