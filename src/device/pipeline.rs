@@ -1,0 +1,127 @@
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use zengpu::shader::ZslShader;
+use zengpu::{BackendPreference, Bindings, ComputePipelineDesc, PipelineHandle, ShaderDesc};
+
+use super::ZenEngine;
+use super::error::{Result, err};
+use super::profile::{DISPATCH_NS, N_DISPATCH, prof};
+
+/// A compiled kernel kept alive for the engine's lifetime.
+pub(super) struct CachedPipeline {
+    pub(super) shader: zengpu::ShaderHandle,
+    pub(super) pipeline: zengpu::PipelineHandle,
+}
+
+impl ZenEngine {
+    fn pick<'a>(&self, shader: &'a ZslShader) -> Result<(ShaderDesc<'a>, &'static str)> {
+        shader
+            .for_backend(self.backend)
+            .map_err(|e| err(e.to_string()))
+    }
+
+    /// Compiled pipeline for `shader`, building and caching it under `name` on first use.
+    pub(crate) fn pipeline_for(
+        &self,
+        shader: &ZslShader,
+        name: &str,
+        block: [u32; 3],
+    ) -> Result<PipelineHandle> {
+        if let Some(cached) = self.pipelines.lock().unwrap().get(name) {
+            return Ok(cached.pipeline);
+        }
+        let (desc, entry) = self.pick(shader)?;
+        let sh = self
+            .device
+            .create_shader(desc)
+            .map_err(|e| err(e.to_string()))?;
+        let pipeline = self
+            .device
+            .create_compute_pipeline(ComputePipelineDesc {
+                shader: sh,
+                entry,
+                block,
+            })
+            .map_err(|e| err(e.to_string()))?;
+        self.pipelines.lock().unwrap().insert(
+            name.to_owned(),
+            CachedPipeline {
+                shader: sh,
+                pipeline,
+            },
+        );
+        Ok(pipeline)
+    }
+
+    /// Compiled raw HIP pipeline, building and caching it under `name` on first use.
+    pub(crate) fn pipeline_hip(
+        &self,
+        name: &str,
+        src: &'static str,
+        block: [u32; 3],
+    ) -> Result<PipelineHandle> {
+        if let Some(cached) = self.pipelines.lock().unwrap().get(name) {
+            return Ok(cached.pipeline);
+        }
+        let desc = zengpu::ShaderDesc::hip(src);
+        let entry = "zsl_kernel";
+        let sh = self
+            .device
+            .create_shader(desc)
+            .map_err(|e| err(e.to_string()))?;
+        let pipeline = self
+            .device
+            .create_compute_pipeline(ComputePipelineDesc {
+                shader: sh,
+                entry,
+                block,
+            })
+            .map_err(|e| err(e.to_string()))?;
+        self.pipelines.lock().unwrap().insert(
+            name.to_owned(),
+            CachedPipeline {
+                shader: sh,
+                pipeline,
+            },
+        );
+        Ok(pipeline)
+    }
+
+    /// Select the portable ZSL kernel unless HIP has an override and it has not
+    /// been disabled for parity testing. Raw and portable variants use distinct
+    /// cache keys so an engine can safely compile both.
+    pub(crate) fn kernel_pipeline(
+        &self,
+        name: &'static str,
+        zsl: &ZslShader,
+        raw_hip: Option<&'static str>,
+        block: [u32; 3],
+    ) -> Result<PipelineHandle> {
+        if self.raw_hip_enabled() && raw_hip.is_some() {
+            self.pipeline_hip(name, raw_hip.unwrap(), block)
+        } else {
+            let name_zsl = format!("{name}_zsl");
+            self.pipeline_for(zsl, &name_zsl, block)
+        }
+    }
+
+    pub(crate) fn raw_hip_enabled(&self) -> bool {
+        self.backend == BackendPreference::Hip && std::env::var("ZEN_FORCE_ZSL").is_err()
+    }
+
+    pub(crate) fn dispatch_profiled(
+        &self,
+        pipeline: zengpu::PipelineHandle,
+        bindings: Bindings<'_>,
+        grid: [u32; 3],
+    ) -> Result<()> {
+        let start = prof().then(Instant::now);
+        let result = self.device.dispatch(pipeline, bindings, grid);
+        if let Some(start) = start {
+            DISPATCH_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            N_DISPATCH.fetch_add(1, Ordering::Relaxed);
+        }
+        result.map_err(|e| err(e.to_string()))
+    }
+}
