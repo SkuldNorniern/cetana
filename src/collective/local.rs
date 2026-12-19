@@ -1,3 +1,4 @@
+use std::iter::once;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
@@ -6,7 +7,7 @@ use numina::DType;
 use super::error::{CollectiveError, Result};
 use super::reduce::{ReduceOp, check_reduce, chunk_bounds, wire_dtype};
 use super::ring::RingLink;
-use super::wire::Kind;
+use super::wire::{Kind, PIECE};
 use crate::device::Device;
 use crate::tensor::Tensor;
 
@@ -20,6 +21,8 @@ pub(super) struct LocalLink {
     from_prev: Receiver<Tensor>,
     bytes_to_next: Sender<Vec<u8>>,
     bytes_from_prev: Receiver<Vec<u8>>,
+    spent_to_prev: Sender<Vec<u8>>,
+    spent_from_next: Receiver<Vec<u8>>,
     pub(super) wire: Vec<u8>,
     timeout: Duration,
 }
@@ -28,6 +31,9 @@ pub(super) fn ring(world_size: usize, timeout: Duration) -> Vec<LocalLink> {
     let (senders, receivers): (Vec<_>, Vec<_>) = (0..world_size).map(|_| channel()).unzip();
     let (byte_senders, byte_receivers): (Vec<_>, Vec<_>) =
         (0..world_size).map(|_| channel()).unzip();
+    let (spent_senders, spent_receivers): (Vec<_>, Vec<_>) =
+        (0..world_size).map(|_| channel()).unzip();
+    let mut spent_receivers: Vec<_> = spent_receivers.into_iter().map(Some).collect();
     receivers
         .into_iter()
         .zip(byte_receivers)
@@ -39,6 +45,8 @@ pub(super) fn ring(world_size: usize, timeout: Duration) -> Vec<LocalLink> {
             from_prev,
             bytes_to_next: byte_senders[(rank + 1) % world_size].clone(),
             bytes_from_prev,
+            spent_to_prev: spent_senders[(rank + world_size - 1) % world_size].clone(),
+            spent_from_next: spent_receivers[rank].take().unwrap_or_else(|| channel().1),
             wire: Vec::new(),
             timeout,
         })
@@ -236,11 +244,22 @@ impl RingLink for LocalLink {
     }
 
     fn send_bytes(&mut self, _: Kind, _: DType, data: &[u8]) -> Result<()> {
-        self.bytes_to_next
-            .send(data.to_vec())
-            .map_err(|_| CollectiveError::PeerClosed {
-                peer: (self.rank + 1) % self.world_size,
-            })
+        let pieces: &mut dyn Iterator<Item = &[u8]> = if data.is_empty() {
+            &mut once(data)
+        } else {
+            &mut data.chunks(PIECE)
+        };
+        for piece in pieces {
+            let mut payload = self.spent_from_next.try_recv().unwrap_or_default();
+            payload.clear();
+            payload.extend_from_slice(piece);
+            self.bytes_to_next
+                .send(payload)
+                .map_err(|_| CollectiveError::PeerClosed {
+                    peer: (self.rank + 1) % self.world_size,
+                })?;
+        }
+        Ok(())
     }
 
     fn recv_bytes(
@@ -250,22 +269,32 @@ impl RingLink for LocalLink {
         len: usize,
         f: &mut dyn FnMut(usize, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let piece = match self.bytes_from_prev.recv_timeout(self.timeout) {
-            Ok(piece) => piece,
-            Err(RecvTimeoutError::Timeout) => {
-                return Err(CollectiveError::Timeout { peer: self.prev() });
+        let mut offset = 0;
+        loop {
+            let piece = match self.bytes_from_prev.recv_timeout(self.timeout) {
+                Ok(piece) => piece,
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(CollectiveError::Timeout { peer: self.prev() });
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(CollectiveError::PeerClosed { peer: self.prev() });
+                }
+            };
+            let expected = PIECE.min(len - offset);
+            if piece.len() != expected {
+                return Err(CollectiveError::LengthMismatch {
+                    expected,
+                    got: piece.len(),
+                });
             }
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err(CollectiveError::PeerClosed { peer: self.prev() });
+            let done = f(offset, &piece);
+            let _ = self.spent_to_prev.send(piece);
+            done?;
+            offset += expected;
+            if offset >= len {
+                return Ok(());
             }
-        };
-        if piece.len() != len {
-            return Err(CollectiveError::LengthMismatch {
-                expected: len,
-                got: piece.len(),
-            });
         }
-        f(0, &piece)
     }
 
     fn flush_sent(&mut self) -> Result<()> {
