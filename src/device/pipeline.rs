@@ -1,10 +1,12 @@
 use std::env;
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use zengpu::shader::{ZslShader, create_zsl};
-use zengpu::{BackendPreference, Bindings, ComputePipelineDesc, PipelineHandle, ShaderDesc};
+use zengpu::{
+    BackendPreference, Bindings, ComputePipelineDesc, PipelineHandle, ShaderDesc, Submission,
+};
 
 use super::Gpu;
 use super::error::{DeviceError, Result};
@@ -172,16 +174,44 @@ impl Gpu {
         bindings: Bindings<'_>,
         grid: [u32; 3],
     ) -> Result<()> {
-        let start = prof().then(Instant::now);
-        let result = self.device.dispatch(pipeline, bindings, grid);
-        if let Some(start) = start {
-            DISPATCH_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            N_DISPATCH.fetch_add(1, Ordering::Relaxed);
-            record_kernel(
-                self.pipeline_name(pipeline),
-                start.elapsed().as_nanos() as u64,
-            );
+        if !prof() {
+            let submission = self.device.submit(0, pipeline, bindings, grid)?;
+            return self.retire(submission);
         }
+        let start = Instant::now();
+        let result = self.device.dispatch(pipeline, bindings, grid);
+        DISPATCH_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        N_DISPATCH.fetch_add(1, Ordering::Relaxed);
+        record_kernel(
+            self.pipeline_name(pipeline),
+            start.elapsed().as_nanos() as u64,
+        );
         result.map_err(DeviceError::from)
     }
+
+    fn retire(&self, submission: Submission) -> Result<()> {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.push(submission);
+        if pending.len() >= MAX_PENDING {
+            return wait_all(&mut pending);
+        }
+        Ok(())
+    }
+
+    /// Block until every launch so far has finished.
+    pub fn synchronize(&self) -> Result<()> {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        wait_all(&mut pending)
+    }
+}
+
+const MAX_PENDING: usize = 256;
+
+fn wait_all(pending: &mut Vec<Submission>) -> Result<()> {
+    let result = match pending.last() {
+        Some(last) => last.wait(Duration::MAX),
+        None => Ok(()),
+    };
+    let rest: zengpu::Result<()> = pending.drain(..).try_for_each(|s| s.wait(Duration::MAX));
+    result.and(rest).map_err(DeviceError::from)
 }

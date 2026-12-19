@@ -28,6 +28,9 @@ pub struct Gpu {
     /// Kernel-parameter buffers keyed by content. Training repeats the same shapes every
     /// step, so each distinct walk uploads once.
     pub(super) metas: Mutex<HashMap<Vec<i32>, zengpu::BufferHandle>>,
+    /// Launches not yet known to be finished. A stream runs them in order, so waiting on
+    /// the last one covers all of them.
+    pub(super) pending: Mutex<Vec<zengpu::Submission>>,
 }
 
 impl Gpu {
@@ -58,6 +61,7 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        let _ = self.synchronize();
         let mut destroyed = HashSet::new();
         for (_, buf) in self
             .metas
