@@ -4,8 +4,8 @@ use std::slice;
 use super::walk::{Operand, Walk, float_buffer, walk_source};
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
 
-fn expression(op: UnaryOp) -> &'static str {
-    match op {
+fn expression(op: UnaryOp) -> Result<&'static str> {
+    Ok(match op {
         UnaryOp::Neg => "-x",
         UnaryOp::Abs => "abs(x)",
         UnaryOp::Sin => "sin(x)",
@@ -18,7 +18,8 @@ fn expression(op: UnaryOp) -> &'static str {
         UnaryOp::Relu => "select(x < 0.0, 0.0, x)",
         UnaryOp::Gelu => "0.5 * x * (1.0 + tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))",
         UnaryOp::Silu => "x / (1.0 + exp(0.0 - x))",
-    }
+        _ => return Err(DeviceError::NoKernelForOp { op: "unary" }),
+    })
 }
 
 impl Gpu {
@@ -32,7 +33,7 @@ impl Gpu {
         let name = "unary";
         let dtype = a.buf.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
-        let expr = expression(op);
+        let expr = expression(op)?;
         let walk = Walk::new(name, shape, slice::from_ref(&a))?;
         let out = self.alloc_dev_dtype(walk.numel, dtype)?;
         if walk.numel != 0 {

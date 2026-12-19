@@ -8,8 +8,8 @@ use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
 
 const NAN_BITS: &str = "bitcast_f32(2143289344u32)";
 
-fn expression(op: BinaryOp) -> String {
-    match op {
+fn expression(op: BinaryOp) -> Result<String> {
+    Ok(match op {
         BinaryOp::Add => "x + y".into(),
         BinaryOp::Sub => "x - y".into(),
         BinaryOp::Mul => "x * y".into(),
@@ -21,20 +21,21 @@ fn expression(op: BinaryOp) -> String {
         BinaryOp::Minimum => {
             format!("select(isnan(x) || isnan(y), {NAN_BITS}, select(x < y, x, y))")
         }
-    }
+        _ => return Err(DeviceError::NoKernelForOp { op: "binary" }),
+    })
 }
 
-fn source(op: BinaryOp, ty: &str, scalar: bool) -> String {
+fn source(op: BinaryOp, ty: &str, scalar: bool) -> Result<String> {
     let (extra, rhs, buffers, walk) = if scalar {
         (", s: f32", "p.s", "", walk_source(1))
     } else {
         ("", "b[u32(o1)]", "b: device buffer<{ty}>, ", walk_source(2))
     };
     let buffers = buffers.replace("{ty}", ty);
-    let expr = expression(op);
-    format!(
+    let expr = expression(op)?;
+    Ok(format!(
         "push P {{ n: u32, rank: u32{extra} }}\n@workgroup_size(256)\nkernel binary(meta: device buffer<i32>, a: device buffer<{ty}>, {buffers}out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{walk}let x = a[u32(o0)]\nlet y = {rhs}\nout[i] = {expr}\n}}\n}}\n"
-    )
+    ))
 }
 
 impl Gpu {
@@ -57,7 +58,7 @@ impl Gpu {
             self.launch_walk(
                 name,
                 &key,
-                &source(op, ty, false),
+                &source(op, ty, false)?,
                 &walk,
                 &[a.buf, b.buf, &out],
                 &[],
@@ -84,7 +85,7 @@ impl Gpu {
             self.launch_walk(
                 name,
                 &key,
-                &source(op, ty, true),
+                &source(op, ty, true)?,
                 &walk,
                 &[a.buf, &out],
                 &[Scalar::F32(scalar)],

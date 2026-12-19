@@ -45,6 +45,9 @@ pub enum DeviceError {
     },
     CopyWorkerPanicked,
     Released,
+    NoKernelForOp {
+        op: &'static str,
+    },
 }
 
 impl Display for DeviceError {
@@ -72,6 +75,9 @@ impl Display for DeviceError {
             }
             DeviceError::InvalidShape { op } => write!(f, "{op} received an invalid shape"),
             DeviceError::SizeOverflow { op } => write!(f, "{op} size overflow"),
+            DeviceError::NoKernelForOp { op } => {
+                write!(f, "no gpu kernel for this {op} variant")
+            }
             DeviceError::UnsupportedBackend { backend } => {
                 write!(f, "backend {backend:?} has no device api mapping")
             }

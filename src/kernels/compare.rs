@@ -4,15 +4,16 @@ use numina::cpu::CompareOp;
 use super::walk::{Operand, Walk, float_buffer, walk_source};
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, expect_dtype};
 
-fn symbol(op: CompareOp) -> &'static str {
-    match op {
+fn symbol(op: CompareOp) -> Result<&'static str> {
+    Ok(match op {
         CompareOp::Eq => "==",
         CompareOp::Ne => "!=",
         CompareOp::Lt => "<",
         CompareOp::Le => "<=",
         CompareOp::Gt => ">",
         CompareOp::Ge => ">=",
-    }
+        _ => return Err(DeviceError::NoKernelForOp { op: "compare" }),
+    })
 }
 
 impl Gpu {
@@ -34,7 +35,7 @@ impl Gpu {
             let source = format!(
                 "push P {{ n: u32, rank: u32 }}\n@workgroup_size(256)\nkernel compare(meta: device buffer<i32>, a: device buffer<{ty}>, b: device buffer<{ty}>, out: device mut buffer<u8>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}let x = a[u32(o0)]\nlet y = b[u32(o1)]\nout[i] = select(x {} y, 1u, 0u)\n}}\n}}\n",
                 walk_source(2),
-                symbol(op)
+                symbol(op)?
             );
             let key = format!("compare_{op:?}_{ty}");
             self.launch_walk(name, &key, &source, &walk, &[a.buf, b.buf, &out], &[])?;

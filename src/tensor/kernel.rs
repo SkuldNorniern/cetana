@@ -102,6 +102,7 @@ fn binary_name(op: BinaryOp) -> &'static str {
         BinaryOp::Maximum => "maximum",
         BinaryOp::Minimum => "minimum",
         BinaryOp::Pow => "pow",
+        _ => "binary",
     }
 }
 
