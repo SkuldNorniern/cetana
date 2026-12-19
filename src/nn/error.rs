@@ -1,0 +1,52 @@
+use std::error::Error;
+use std::fmt::{Display, Formatter, Result as FmtResult};
+
+use crate::autodiff::AutodiffError;
+use crate::tensor::TensorError;
+
+/// Errors from building or running a [`Module`](super::Module).
+#[derive(Debug)]
+pub enum NnError {
+    Autodiff(AutodiffError),
+    Tensor(TensorError),
+    MissingParameter { name: String },
+    UnexpectedParameter { name: String },
+}
+
+impl Display for NnError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        match self {
+            NnError::Autodiff(error) => write!(f, "autodiff error: {error}"),
+            NnError::Tensor(error) => write!(f, "tensor error: {error}"),
+            NnError::MissingParameter { name } => write!(f, "state is missing parameter {name}"),
+            NnError::UnexpectedParameter { name } => {
+                write!(f, "state has no parameter named {name}")
+            }
+        }
+    }
+}
+
+impl Error for NnError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            NnError::Autodiff(error) => Some(error),
+            NnError::Tensor(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<AutodiffError> for NnError {
+    fn from(error: AutodiffError) -> Self {
+        NnError::Autodiff(error)
+    }
+}
+
+impl From<TensorError> for NnError {
+    fn from(error: TensorError) -> Self {
+        NnError::Tensor(error)
+    }
+}
+
+/// Result alias for [`NnError`].
+pub type NnResult<T> = Result<T, NnError>;

@@ -9,6 +9,7 @@ pub mod host;
 #[cfg(feature = "gpu")]
 pub mod kernels;
 pub mod log;
+pub mod nn;
 pub mod prelude;
 pub mod serialize;
 pub mod storage;
