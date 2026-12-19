@@ -87,6 +87,7 @@ impl Var {
             };
             let Some(edge) = &var.0.edge else {
                 var.accumulate_grad(grad)?;
+                var.notify_grad_ready();
                 continue;
             };
             let grads = (edge.rule)(&grad)?;
@@ -187,6 +188,49 @@ mod tests {
         };
         diamond.backward().unwrap();
         assert_eq!(x.grad().unwrap().to_vec::<f32>().unwrap(), [16.0, -24.0]);
+    }
+
+    #[test]
+    fn grad_ready_fires_once_per_leaf_with_the_final_gradient() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let x = cpu_var(&[2.0, -3.0], &[2], true);
+        let w = cpu_var(&[1.0, 4.0], &[2], true);
+        let frozen = cpu_var(&[5.0, 5.0], &[2], false);
+        type Seen = Mutex<Vec<(usize, Vec<f32>)>>;
+        let seen: Arc<Seen> = Arc::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        for (index, var) in [&x, &w, &frozen].into_iter().enumerate() {
+            let seen = Arc::clone(&seen);
+            let calls = Arc::clone(&calls);
+            var.on_grad_ready(Some(Arc::new(move |leaf: &Var| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let grad = leaf.grad().unwrap().to_vec::<f32>().unwrap();
+                seen.lock().unwrap().push((index, grad));
+            })));
+        }
+        let loss = x
+            .mul(&x)
+            .unwrap()
+            .add(&x.mul(&w).unwrap())
+            .unwrap()
+            .add(&frozen)
+            .unwrap()
+            .sum_all()
+            .unwrap();
+        loss.backward().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let seen = seen.lock().unwrap();
+        let grad_of = |index: usize| &seen.iter().find(|(i, _)| *i == index).unwrap().1;
+        assert_eq!(grad_of(0), &x.grad().unwrap().to_vec::<f32>().unwrap());
+        assert_eq!(grad_of(0), &[5.0, -2.0]);
+        assert_eq!(grad_of(1), &[2.0, -3.0]);
+        assert!(seen.iter().all(|(index, _)| *index != 2));
+        drop(seen);
+        x.on_grad_ready(None);
+        loss.backward().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[test]

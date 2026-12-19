@@ -8,4 +8,4 @@ mod rules;
 mod var;
 
 pub use error::{AutodiffError, AutodiffResult};
-pub use var::{NoGradGuard, Var, is_grad_enabled, no_grad, with_no_grad};
+pub use var::{GradHook, NoGradGuard, Var, is_grad_enabled, no_grad, with_no_grad};

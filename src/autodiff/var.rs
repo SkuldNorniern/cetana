@@ -49,6 +49,9 @@ pub fn with_no_grad<R>(f: impl FnOnce() -> R) -> R {
 /// that need none.
 pub(super) type Rule = Box<dyn Fn(&Tensor) -> AutodiffResult<Vec<Option<Tensor>>> + Send + Sync>;
 
+/// Callback run when a leaf's gradient is final for the current backward pass.
+pub type GradHook = Arc<dyn Fn(&Var) + Send + Sync>;
+
 pub(super) struct Edge {
     pub(super) inputs: Vec<Var>,
     pub(super) rule: Rule,
@@ -59,6 +62,7 @@ pub(super) struct Node {
     value: RwLock<Tensor>,
     requires_grad: bool,
     grad: Mutex<Option<Tensor>>,
+    ready: Mutex<Option<GradHook>>,
     pub(super) edge: Option<Edge>,
 }
 
@@ -100,6 +104,7 @@ impl Var {
             value: RwLock::new(value),
             requires_grad,
             grad: Mutex::new(None),
+            ready: Mutex::new(None),
             edge,
         }))
     }
@@ -209,6 +214,25 @@ impl Var {
     /// Replace the accumulated gradient, as gradient clipping does.
     pub fn set_grad(&self, grad: Option<Tensor>) {
         *self.0.grad.lock().unwrap_or_else(PoisonError::into_inner) = grad;
+    }
+
+    /// Run `hook` on this leaf each time a backward pass has accumulated its last
+    /// contribution, while the rest of that pass is still running. Replaces any earlier
+    /// hook; `None` removes it. The hook must not call [`backward`](Var::backward).
+    pub fn on_grad_ready(&self, hook: Option<GradHook>) {
+        *self.0.ready.lock().unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    pub(super) fn notify_grad_ready(&self) {
+        let hook = self
+            .0
+            .ready
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(self);
+        }
     }
 
     pub(super) fn accumulate_grad(&self, grad: Tensor) -> AutodiffResult<()> {
