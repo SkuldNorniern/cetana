@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use numina::DeviceApi;
 use zengpu::{BackendPreference, Instance};
 
+use super::DeviceInfo;
 use super::Gpu;
 use super::error::{DeviceError, Result};
 
@@ -26,11 +27,7 @@ impl Gpu {
         })?;
         let device_name = adapter.info().name.clone();
         let device = Arc::new(adapter.open(zengpu::DeviceRequest::default())?);
-        let api = match backend {
-            BackendPreference::Hip => DeviceApi::Hip,
-            BackendPreference::Vulkan => DeviceApi::Vulkan,
-            backend => return Err(DeviceError::UnsupportedBackend { backend }),
-        };
+        let api = api_of(backend)?;
         Ok(Arc::new_cyclic(|me| Self {
             device,
             instance,
@@ -50,6 +47,33 @@ impl Gpu {
             .map(|(instance, _)| instance.enumerate_adapters().len())
             .unwrap_or(0)
     }
+}
+
+fn api_of(backend: BackendPreference) -> Result<DeviceApi> {
+    match backend {
+        BackendPreference::Hip => Ok(DeviceApi::Hip),
+        BackendPreference::Vulkan => Ok(DeviceApi::Vulkan),
+        backend => Err(DeviceError::UnsupportedBackend { backend }),
+    }
+}
+
+pub(super) fn infos() -> Vec<DeviceInfo> {
+    let Ok((instance, backend)) = build_instance() else {
+        return Vec::new();
+    };
+    let Ok(api) = api_of(backend) else {
+        return Vec::new();
+    };
+    instance
+        .enumerate_adapters()
+        .iter()
+        .enumerate()
+        .map(|(ordinal, adapter)| DeviceInfo {
+            ordinal,
+            name: adapter.info().name.clone(),
+            backend: api,
+        })
+        .collect()
 }
 
 fn build_instance() -> zengpu::Result<(Instance, BackendPreference)> {

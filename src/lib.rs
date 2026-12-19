@@ -3,7 +3,6 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 
 pub mod autograd;
 pub mod backend;
-#[cfg(feature = "gpu")]
 pub mod device;
 #[cfg(feature = "gpu")]
 pub mod kernels;
