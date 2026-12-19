@@ -4,11 +4,9 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-mod zen;
-
-use zen::ZenEngine;
 use numina::DType;
-use zen::DevTensor;
+
+use crate::device::{self as zen, DevTensor, ZenEngine};
 
 use crate::backend::{Backend, DeviceType};
 
