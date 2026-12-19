@@ -28,6 +28,8 @@ impl Default for AdamConfig {
     }
 }
 
+mod state;
+
 #[derive(Debug)]
 struct Moments {
     m: Tensor,

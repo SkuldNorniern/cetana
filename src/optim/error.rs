@@ -1,6 +1,8 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
+use numina::DType;
+
 use crate::autodiff::AutodiffError;
 use crate::tensor::TensorError;
 
@@ -9,7 +11,33 @@ use crate::tensor::TensorError;
 pub enum OptimError {
     Autodiff(AutodiffError),
     Tensor(TensorError),
-    InvalidHyperparameter { name: &'static str, value: f64 },
+    InvalidHyperparameter {
+        name: &'static str,
+        value: f64,
+    },
+    StateNameCount {
+        expected: usize,
+        got: usize,
+    },
+    StateMissing {
+        key: String,
+    },
+    StateUnexpected {
+        key: String,
+    },
+    StateShape {
+        key: String,
+        expected: Vec<usize>,
+        got: Vec<usize>,
+    },
+    StateDType {
+        key: String,
+        expected: DType,
+        got: DType,
+    },
+    StateStep {
+        key: String,
+    },
 }
 
 impl Display for OptimError {
@@ -20,6 +48,18 @@ impl Display for OptimError {
             OptimError::InvalidHyperparameter { name, value } => {
                 write!(f, "invalid {name}: {value}")
             }
+            OptimError::StateNameCount { expected, got } => {
+                write!(f, "optimizer has {expected} parameters, got {got} names")
+            }
+            OptimError::StateMissing { key } => write!(f, "optimizer state is missing {key}"),
+            OptimError::StateUnexpected { key } => write!(f, "optimizer state has stray {key}"),
+            OptimError::StateShape { key, expected, got } => {
+                write!(f, "{key}: expected shape {expected:?}, got {got:?}")
+            }
+            OptimError::StateDType { key, expected, got } => {
+                write!(f, "{key}: expected {expected:?}, got {got:?}")
+            }
+            OptimError::StateStep { key } => write!(f, "{key}: step must be a non-negative i32"),
         }
     }
 }

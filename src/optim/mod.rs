@@ -3,6 +3,7 @@ mod clip;
 mod error;
 mod schedule;
 mod sgd;
+mod state;
 
 pub use adam::{Adam, AdamConfig, AdamW};
 pub use clip::{clip_grad_norm, clip_grad_value};

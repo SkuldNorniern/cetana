@@ -26,6 +26,8 @@ impl Default for SgdConfig {
     }
 }
 
+mod state;
+
 /// Stochastic gradient descent with optional momentum, Nesterov and L2 decay.
 #[derive(Debug)]
 pub struct Sgd {
