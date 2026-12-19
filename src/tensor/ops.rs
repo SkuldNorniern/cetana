@@ -6,17 +6,17 @@ use std::{
     ops::{Add, Div, Mul, Neg, Sub},
 };
 
-impl<T: TensorElement> Tensor<T> {
+impl<T: TensorElement> HostTensor<T> {
     /// Checks whether two tensors have the same shape.
     ///
     /// # Arguments
-    /// * `other` - Tensor to compare shapes with.
+    /// * `other` - HostTensor to compare shapes with.
     ///
     /// # Errors
     /// Returns an error if the shapes do not match.
-    pub fn chk_shape(&self, other: &Tensor<T>) -> MlResult<()> {
+    pub fn chk_shape(&self, other: &HostTensor<T>) -> MlResult<()> {
         if self.shape != other.shape {
-            return Err(MlError::TensorError(TensorError::InvalidShape {
+            return Err(MlError::HostTensorError(HostTensorError::InvalidShape {
                 expected: self.shape.clone(),
                 got: other.shape.clone(),
             }));
@@ -29,11 +29,11 @@ impl<T: TensorElement> Tensor<T> {
     /// Supports matrix + vector broadcasting for shapes `[m, n]` and `[n]`.
     ///
     /// # Arguments
-    /// * `other` - Tensor to add.
+    /// * `other` - HostTensor to add.
     ///
     /// # Errors
     /// Returns an error if shapes are incompatible.
-    pub fn add(&self, other: &Tensor<T>) -> MlResult<Tensor<T>>
+    pub fn add(&self, other: &HostTensor<T>) -> MlResult<HostTensor<T>>
     where
         T::Accum: Add<Output = T::Accum>,
     {
@@ -51,12 +51,12 @@ impl<T: TensorElement> Tensor<T> {
                     result[idx] = T::from_accum(left + right);
                 }
             }
-            return Tensor::from_vec(result, &self.shape, self.get_backend());
+            return HostTensor::from_vec(result, &self.shape, self.get_backend());
         }
 
         match self.chk_shape(other) {
             Err(e) => Err(e),
-            _ => Tensor::from_vec(
+            _ => HostTensor::from_vec(
                 self.map_binary(other, |a, b| a + b),
                 &self.shape,
                 self.get_backend(),
@@ -68,14 +68,14 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Arguments
     /// * `scalar` - Scalar value to add.
-    pub fn add_scalar(&self, scalar: f32) -> MlResult<Tensor<T>>
+    pub fn add_scalar(&self, scalar: f32) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
         T::Accum: Add<Output = T::Accum>,
     {
         let scalar = T::accum_from_f32(scalar);
         let result = self.map_unary(|x| x + scalar);
-        Tensor::from_vec(result, &self.shape, self.get_backend())
+        HostTensor::from_vec(result, &self.shape, self.get_backend())
     }
 
     /// Subtracts two tensors element-wise.
@@ -83,11 +83,11 @@ impl<T: TensorElement> Tensor<T> {
     /// Supports matrix - vector broadcasting for shapes `[m, n]` and `[n]`.
     ///
     /// # Arguments
-    /// * `other` - Tensor to subtract.
+    /// * `other` - HostTensor to subtract.
     ///
     /// # Errors
     /// Returns an error if shapes are incompatible.
-    pub fn sub(&self, other: &Tensor<T>) -> MlResult<Tensor<T>>
+    pub fn sub(&self, other: &HostTensor<T>) -> MlResult<HostTensor<T>>
     where
         T::Accum: Sub<Output = T::Accum>,
     {
@@ -104,12 +104,12 @@ impl<T: TensorElement> Tensor<T> {
                     result[idx] = T::from_accum(left - right);
                 }
             }
-            return Tensor::from_vec(result, &self.shape, self.get_backend());
+            return HostTensor::from_vec(result, &self.shape, self.get_backend());
         }
 
         match self.chk_shape(other) {
             Err(e) => Err(e),
-            _ => Tensor::from_vec(
+            _ => HostTensor::from_vec(
                 self.map_binary(other, |a, b| a - b),
                 &self.shape,
                 self.get_backend(),
@@ -121,44 +121,44 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Arguments
     /// * `scalar` - Scalar value to subtract.
-    pub fn sub_scalar(&self, scalar: f32) -> MlResult<Tensor<T>>
+    pub fn sub_scalar(&self, scalar: f32) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
         T::Accum: Sub<Output = T::Accum>,
     {
         let scalar = T::accum_from_f32(scalar);
         let result = self.map_unary(|x| x - scalar);
-        Tensor::from_vec(result, &self.shape, self.get_backend())
+        HostTensor::from_vec(result, &self.shape, self.get_backend())
     }
 
     /// Subtracts each element in the tensor from a scalar.
     ///
     /// # Arguments
     /// * `scalar` - Scalar value to subtract from.
-    pub fn scalar_sub(&self, scalar: f32) -> MlResult<Tensor<T>>
+    pub fn scalar_sub(&self, scalar: f32) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
         T::Accum: Sub<Output = T::Accum>,
     {
         let scalar = T::accum_from_f32(scalar);
         let result = self.map_unary(|x| scalar - x);
-        Tensor::from_vec(result, &self.shape, self.get_backend())
+        HostTensor::from_vec(result, &self.shape, self.get_backend())
     }
 
     /// Multiplies two tensors element-wise.
     ///
     /// # Arguments
-    /// * `other` - Tensor to multiply with.
+    /// * `other` - HostTensor to multiply with.
     ///
     /// # Errors
     /// Returns an error if shapes are incompatible.
-    pub fn mul(&self, other: &Tensor<T>) -> MlResult<Tensor<T>>
+    pub fn mul(&self, other: &HostTensor<T>) -> MlResult<HostTensor<T>>
     where
         T::Accum: Mul<Output = T::Accum>,
     {
         match self.chk_shape(other) {
             Err(e) => Err(e),
-            _ => Tensor::from_vec(
+            _ => HostTensor::from_vec(
                 self.map_binary(other, |a, b| a * b),
                 &self.shape,
                 self.get_backend(),
@@ -170,30 +170,30 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Arguments
     /// * `scalar` - Scalar value to multiply by.
-    pub fn mul_scalar(&self, scalar: f32) -> MlResult<Tensor<T>>
+    pub fn mul_scalar(&self, scalar: f32) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
         T::Accum: Mul<Output = T::Accum>,
     {
         let scalar = T::accum_from_f32(scalar);
         let result = self.map_unary(|x| x * scalar);
-        Tensor::from_vec(result, &self.shape, self.get_backend())
+        HostTensor::from_vec(result, &self.shape, self.get_backend())
     }
 
     /// Divides two tensors element-wise.
     ///
     /// # Arguments
-    /// * `other` - Tensor to divide by.
+    /// * `other` - HostTensor to divide by.
     ///
     /// # Errors
     /// Returns an error if shapes are incompatible.
-    pub fn div(&self, other: &Tensor<T>) -> MlResult<Tensor<T>>
+    pub fn div(&self, other: &HostTensor<T>) -> MlResult<HostTensor<T>>
     where
         T::Accum: Div<Output = T::Accum>,
     {
         match self.chk_shape(other) {
             Err(e) => Err(e),
-            _ => Tensor::from_vec(
+            _ => HostTensor::from_vec(
                 self.map_binary(other, |a, b| a / b),
                 &self.shape,
                 self.get_backend(),
@@ -205,78 +205,78 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Arguments
     /// * `scalar` - Scalar value to divide by.
-    pub fn div_scalar(&self, scalar: f32) -> MlResult<Tensor<T>>
+    pub fn div_scalar(&self, scalar: f32) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
         T::Accum: Div<Output = T::Accum>,
     {
         let scalar = T::accum_from_f32(scalar);
         let result = self.map_unary(|x| x / scalar);
-        Tensor::from_vec(result, &self.shape, self.get_backend())
+        HostTensor::from_vec(result, &self.shape, self.get_backend())
     }
 
     /// Divides a scalar by each element in the tensor.
     ///
     /// # Arguments
     /// * `scalar` - Scalar value to divide by.
-    pub fn scalar_div(&self, scalar: f32) -> MlResult<Tensor<T>>
+    pub fn scalar_div(&self, scalar: f32) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
         T::Accum: Div<Output = T::Accum>,
     {
         let scalar = T::accum_from_f32(scalar);
         let result = self.map_unary(|x| scalar / x);
-        Tensor::from_vec(result, &self.shape, self.get_backend())
+        HostTensor::from_vec(result, &self.shape, self.get_backend())
     }
 
     /// Negates each element in the tensor.
-    pub fn neg(&self) -> MlResult<Tensor<T>>
+    pub fn neg(&self) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
         T::Accum: Neg<Output = T::Accum>,
     {
         let result = self.map_unary(|x| -x);
-        Tensor::from_vec(result, &self.shape, self.get_backend())
+        HostTensor::from_vec(result, &self.shape, self.get_backend())
     }
 
     /// Applies the exponential function to each element in the tensor.
-    pub fn exp(&self) -> MlResult<Tensor<T>>
+    pub fn exp(&self) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
     {
         let result = self.map_unary(|x| T::exp(x));
-        Tensor::from_vec(result, &self.shape, self.get_backend())
+        HostTensor::from_vec(result, &self.shape, self.get_backend())
     }
 
     /// Raises each element in the tensor to a power.
     ///
     /// # Arguments
     /// * `power` - Power to raise each element to.
-    pub fn pow(&self, power: f32) -> MlResult<Tensor<T>>
+    pub fn pow(&self, power: f32) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
     {
         let result = self.map_unary(|x| T::powf(x, power));
-        Tensor::from_vec(result, &self.shape, self.get_backend())
+        HostTensor::from_vec(result, &self.shape, self.get_backend())
     }
 
     /// Raises each element in the tensor to a power.
     ///
     /// # Arguments
     /// * `exponent` - Power to raise each element to.
-    pub fn pow_scalar(&self, exponent: f32) -> MlResult<Tensor<T>>
+    pub fn pow_scalar(&self, exponent: f32) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
     {
         let result = self.map_unary(|x| T::powf(x, exponent));
-        Tensor::from_vec(result, &self.shape, self.get_backend())
+        HostTensor::from_vec(result, &self.shape, self.get_backend())
     }
 
     /// Raises a scalar to the power of each element in the tensor.
     ///
     /// # Arguments
     /// * `scalar` - Scalar base value.
-    pub fn scalar_pow(&self, scalar: f32) -> MlResult<Tensor<T>>
+    pub fn scalar_pow(&self, scalar: f32) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
         T::Accum: Mul<Output = T::Accum> + PartialEq + Default,
@@ -291,16 +291,16 @@ impl<T: TensorElement> Tensor<T> {
                 T::exp(T::ln(base) * exp)
             }
         });
-        Tensor::from_vec(result, &self.shape, self.get_backend())
+        HostTensor::from_vec(result, &self.shape, self.get_backend())
     }
 
     /// Takes the square root of each element in the tensor.
-    pub fn sqrt(&self) -> MlResult<Tensor<T>>
+    pub fn sqrt(&self) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
     {
         let result = self.map_unary(|x| T::sqrt(x));
-        Tensor::from_vec(result, &self.shape, self.get_backend())
+        HostTensor::from_vec(result, &self.shape, self.get_backend())
     }
 
     /// Squares each element of the tensor.
@@ -310,9 +310,9 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Examples
     /// ```
-    /// use cetana::tensor::Tensor;
+    /// use cetana::tensor::HostTensor;
     ///
-    /// let a = Tensor::new(vec![vec![-2.0, 1.0, 0.5]]).unwrap();
+    /// let a = HostTensor::new(vec![vec![-2.0, 1.0, 0.5]]).unwrap();
     /// let b = a.square().unwrap();
     /// assert_eq!(b.data(), &[4.0, 1.0, 0.25]);
     /// ```
@@ -325,12 +325,12 @@ impl<T: TensorElement> Tensor<T> {
     }
 
     /// Applies the natural logarithm to each element in the tensor.
-    pub fn log(&self) -> MlResult<Tensor<T>>
+    pub fn log(&self) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
     {
         let result = self.map_unary(|x| T::ln(x));
-        Tensor::from_vec(result, &self.shape, self.get_backend())
+        HostTensor::from_vec(result, &self.shape, self.get_backend())
     }
 
     /// Performs matrix multiplication between two tensors.
@@ -339,11 +339,11 @@ impl<T: TensorElement> Tensor<T> {
     /// batched matrix multiplication with broadcasted batch dimensions.
     ///
     /// # Arguments
-    /// * `other` - Tensor to multiply with.
+    /// * `other` - HostTensor to multiply with.
     ///
     /// # Errors
     /// Returns an error if the shapes are incompatible or if either tensor is empty.
-    pub fn matmul(&self, other: &Tensor<T>) -> MlResult<Tensor<T>>
+    pub fn matmul(&self, other: &HostTensor<T>) -> MlResult<HostTensor<T>>
     where
         T::Accum: Add<Output = T::Accum> + Mul<Output = T::Accum> + Default + Copy,
     {
@@ -351,7 +351,7 @@ impl<T: TensorElement> Tensor<T> {
         let right = other.data.as_ref();
 
         if left.is_empty() || right.is_empty() {
-            return Err(MlError::TensorError(TensorError::EmptyTensor));
+            return Err(MlError::HostTensorError(HostTensorError::EmptyTensor));
         }
 
         let a = self.shape.len();
@@ -366,12 +366,12 @@ impl<T: TensorElement> Tensor<T> {
                     .fold(T::Accum::default(), |acc, (&a, &b)| {
                         acc + a.to_accum() * b.to_accum()
                     });
-                Tensor::from_vec(vec![T::from_accum(sum)], &[], self.get_backend())
+                HostTensor::from_vec(vec![T::from_accum(sum)], &[], self.get_backend())
             }
             (2, 1) => {
                 if self.shape[1] != other.shape[0] {
-                    return Err(MlError::TensorError(
-                        TensorError::MatrixMultiplicationError {
+                    return Err(MlError::HostTensorError(
+                        HostTensorError::MatrixMultiplicationError {
                             left_shape: self.shape.clone(),
                             right_shape: other.shape.clone(),
                         },
@@ -388,12 +388,12 @@ impl<T: TensorElement> Tensor<T> {
                     }
                     result[i] = T::from_accum(sum);
                 }
-                Tensor::from_vec(result, &[m], self.get_backend())
+                HostTensor::from_vec(result, &[m], self.get_backend())
             }
             (1, 2) => {
                 if self.shape[0] != other.shape[0] {
-                    return Err(MlError::TensorError(
-                        TensorError::MatrixMultiplicationError {
+                    return Err(MlError::HostTensorError(
+                        HostTensorError::MatrixMultiplicationError {
                             left_shape: self.shape.clone(),
                             right_shape: other.shape.clone(),
                         },
@@ -410,7 +410,7 @@ impl<T: TensorElement> Tensor<T> {
                     }
                     result[j] = T::from_accum(sum);
                 }
-                Tensor::from_vec(result, &[n], self.get_backend())
+                HostTensor::from_vec(result, &[n], self.get_backend())
             }
             (a, b) => {
                 let batch_size = if a > 2 {
@@ -423,8 +423,8 @@ impl<T: TensorElement> Tensor<T> {
                 let n = other.shape[b - 1];
 
                 if k != other.shape[b - 2] {
-                    return Err(MlError::TensorError(
-                        TensorError::MatrixMultiplicationError {
+                    return Err(MlError::HostTensorError(
+                        HostTensorError::MatrixMultiplicationError {
                             left_shape: self.shape.clone(),
                             right_shape: other.shape.clone(),
                         },
@@ -444,8 +444,8 @@ impl<T: TensorElement> Tensor<T> {
                 } else if batch_size == other_batch_size {
                     batch_size
                 } else {
-                    return Err(MlError::TensorError(
-                        TensorError::MatrixMultiplicationError {
+                    return Err(MlError::HostTensorError(
+                        HostTensorError::MatrixMultiplicationError {
                             left_shape: self.shape.clone(),
                             right_shape: other.shape.clone(),
                         },
@@ -486,7 +486,7 @@ impl<T: TensorElement> Tensor<T> {
                 output_shape.push(m);
                 output_shape.push(n);
 
-                Tensor::from_vec(result, &output_shape, self.get_backend())
+                HostTensor::from_vec(result, &output_shape, self.get_backend())
             }
         }
     }
@@ -498,7 +498,7 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Returns
     /// A tensor with 1.0 where elements are equal to `scalar`, otherwise 0.0.
-    pub fn eq_scalar(&self, scalar: f32) -> MlResult<Tensor<T>>
+    pub fn eq_scalar(&self, scalar: f32) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
         T::Accum: PartialEq,
@@ -515,7 +515,7 @@ impl<T: TensorElement> Tensor<T> {
                 }
             })
             .collect();
-        Tensor::from_vec(data, &self.shape, self.get_backend())
+        HostTensor::from_vec(data, &self.shape, self.get_backend())
     }
 
     /// Returns the k largest elements along the last dimension.
@@ -529,28 +529,32 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Errors
     /// Returns an error if `k` is 0 or larger than the last dimension.
-    pub fn topk(&self, k: usize, sorted: bool) -> MlResult<(Tensor<T>, Tensor<f32>)>
+    pub fn topk(&self, k: usize, sorted: bool) -> MlResult<(HostTensor<T>, HostTensor<f32>)>
     where
         T::Accum: PartialOrd + Copy,
     {
         if k == 0 {
-            return Err(MlError::TensorError(TensorError::InvalidOperation {
-                op: "topk",
-                reason: "k must be greater than 0".to_string(),
-            }));
+            return Err(MlError::HostTensorError(
+                HostTensorError::InvalidOperation {
+                    op: "topk",
+                    reason: "k must be greater than 0".to_string(),
+                },
+            ));
         }
 
         let last_dim = self.shape.len() - 1;
         let last_dim_size = self.shape[last_dim];
 
         if k > last_dim_size {
-            return Err(MlError::TensorError(TensorError::InvalidOperation {
-                op: "topk",
-                reason: format!(
-                    "k ({}) cannot be larger than last dimension size ({})",
-                    k, last_dim_size
-                ),
-            }));
+            return Err(MlError::HostTensorError(
+                HostTensorError::InvalidOperation {
+                    op: "topk",
+                    reason: format!(
+                        "k ({}) cannot be larger than last dimension size ({})",
+                        k, last_dim_size
+                    ),
+                },
+            ));
         }
 
         // Calculate the number of slices
@@ -597,8 +601,8 @@ impl<T: TensorElement> Tensor<T> {
         new_shape[last_dim] = k;
 
         Ok((
-            Tensor::from_vec(values, &new_shape, self.get_backend())?,
-            Tensor::<f32>::from_vec(indices, &new_shape, self.get_backend())?,
+            HostTensor::from_vec(values, &new_shape, self.get_backend())?,
+            HostTensor::<f32>::from_vec(indices, &new_shape, self.get_backend())?,
         ))
     }
 
@@ -609,18 +613,18 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Example
     /// ```
-    /// use cetana::tensor::Tensor;
+    /// use cetana::tensor::HostTensor;
     ///
-    /// let a = Tensor::new(vec![vec![-1.0, 2.0, -3.0]]).unwrap();
+    /// let a = HostTensor::new(vec![vec![-1.0, 2.0, -3.0]]).unwrap();
     /// let b = a.abs().unwrap();
     /// assert_eq!(b.data(), &[1.0, 2.0, 3.0]);
     /// ```
-    pub fn abs(&self) -> MlResult<Tensor<T>>
+    pub fn abs(&self) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
     {
         let data = self.map_unary(|x| T::abs(x));
-        Tensor::from_vec(data, &self.shape, self.get_backend())
+        HostTensor::from_vec(data, &self.shape, self.get_backend())
     }
 
     /// Returns the maximum value of all elements in the tensor.
@@ -639,9 +643,9 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Example
     /// ```
-    /// use cetana::tensor::Tensor;
+    /// use cetana::tensor::HostTensor;
     ///
-    /// let a = Tensor::new(vec![vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]]).unwrap();
+    /// let a = HostTensor::new(vec![vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]]).unwrap();
     ///
     /// // Global maximum
     /// let max_all = a.mat_max(None, false).unwrap();
@@ -655,7 +659,7 @@ impl<T: TensorElement> Tensor<T> {
         &self,
         dim: Option<i32>,
         keepdim: bool,
-    ) -> MlResult<(Tensor<T>, Option<Tensor<f32>>)>
+    ) -> MlResult<(HostTensor<T>, Option<HostTensor<f32>>)>
     where
         T::Accum: PartialOrd + Copy,
     {
@@ -665,7 +669,7 @@ impl<T: TensorElement> Tensor<T> {
                 let (first, rest) = self
                     .data
                     .split_first()
-                    .ok_or(MlError::TensorError(TensorError::EmptyTensor))?;
+                    .ok_or(MlError::HostTensorError(HostTensorError::EmptyTensor))?;
                 let mut max_val = *first;
                 let mut max_acc = first.to_accum();
                 for &val in rest {
@@ -676,7 +680,7 @@ impl<T: TensorElement> Tensor<T> {
                     }
                 }
                 Ok((
-                    Tensor::from_vec(vec![max_val], &[1], self.get_backend())?,
+                    HostTensor::from_vec(vec![max_val], &[1], self.get_backend())?,
                     None,
                 ))
             }
@@ -688,7 +692,7 @@ impl<T: TensorElement> Tensor<T> {
                 };
 
                 if dim >= self.shape.len() {
-                    return Err(MlError::TensorError(TensorError::InvalidAxis {
+                    return Err(MlError::HostTensorError(HostTensorError::InvalidAxis {
                         axis: dim,
                         shape: self.shape.clone(),
                     }));
@@ -707,7 +711,7 @@ impl<T: TensorElement> Tensor<T> {
                 let dim_size = self.shape[dim];
 
                 if dim_size == 0 {
-                    return Err(MlError::TensorError(TensorError::EmptyTensor));
+                    return Err(MlError::HostTensorError(HostTensorError::EmptyTensor));
                 }
 
                 let mut max_values = Vec::with_capacity(self.data.len() / dim_size);
@@ -737,8 +741,8 @@ impl<T: TensorElement> Tensor<T> {
                 }
 
                 Ok((
-                    Tensor::from_vec(max_values, &new_shape, self.get_backend())?,
-                    Some(Tensor::<f32>::from_vec(
+                    HostTensor::from_vec(max_values, &new_shape, self.get_backend())?,
+                    Some(HostTensor::<f32>::from_vec(
                         max_indices,
                         &new_shape,
                         self.get_backend(),
@@ -756,13 +760,13 @@ mod tests {
     #[test]
     fn test_topk() -> MlResult<()> {
         // Test 1: Basic 1D tensor
-        let tensor = Tensor::new_from_vec(vec![1.0, 4.0, 3.0, 2.0, 5.0], &[5])?;
+        let tensor = HostTensor::new_from_vec(vec![1.0, 4.0, 3.0, 2.0, 5.0], &[5])?;
         let (values, indices) = tensor.topk(3, true)?;
         assert_eq!(values.data(), &[5.0, 4.0, 3.0]);
         assert_eq!(indices.data(), &[4.0, 1.0, 2.0]);
 
         // Test 2: 2D tensor
-        let tensor = Tensor::new_from_vec(
+        let tensor = HostTensor::new_from_vec(
             vec![1.0, 4.0, 3.0, 2.0, 5.0, 2.0, 3.0, 1.0, 4.0, 5.0],
             &[2, 5],
         )?;
@@ -772,7 +776,7 @@ mod tests {
         assert_eq!(indices.data(), &[4.0, 1.0, 4.0, 3.0]);
 
         // Test 3: Unsorted output
-        let tensor = Tensor::new_from_vec(vec![1.0, 4.0, 3.0, 2.0, 5.0], &[5])?;
+        let tensor = HostTensor::new_from_vec(vec![1.0, 4.0, 3.0, 2.0, 5.0], &[5])?;
         let (values, indices) = tensor.topk(3, false)?;
         assert_eq!(values.data(), &[4.0, 3.0, 5.0]);
         assert_eq!(indices.data(), &[1.0, 2.0, 4.0]);
@@ -782,7 +786,7 @@ mod tests {
     #[test]
     fn test_max() -> MlResult<()> {
         // Test global maximum
-        let a = Tensor::new(vec![vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]])?;
+        let a = HostTensor::new(vec![vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]])?;
         let (max_all, _) = a.mat_max(None, false)?;
         assert_eq!(max_all.data(), &[6.0]);
 
@@ -809,8 +813,8 @@ mod tests {
     #[test]
     fn test_matmul_2d_2d() -> MlResult<()> {
         // Case 1: 2D * 2D Matrix Multiplication
-        let a = Tensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3])?;
-        let b = Tensor::new_from_vec(vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0], &[3, 2])?;
+        let a = HostTensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3])?;
+        let b = HostTensor::new_from_vec(vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0], &[3, 2])?;
         let c = a.matmul(&b)?;
 
         assert_eq!(c.shape(), &[2, 2]);
@@ -821,8 +825,8 @@ mod tests {
     #[test]
     fn test_matmul_1d_2d() -> MlResult<()> {
         // Case 2: 1D * 2D (Vector-Matrix Multiplication)
-        let a = Tensor::new_from_vec(vec![1.0, 2.0, 3.0], &[3])?;
-        let b = Tensor::new_from_vec(vec![4.0, 5.0, 6.0, 7.0, 8.0, 9.0], &[3, 2])?;
+        let a = HostTensor::new_from_vec(vec![1.0, 2.0, 3.0], &[3])?;
+        let b = HostTensor::new_from_vec(vec![4.0, 5.0, 6.0, 7.0, 8.0, 9.0], &[3, 2])?;
         let c = a.matmul(&b)?;
 
         assert_eq!(c.shape(), &[2]);
@@ -833,8 +837,8 @@ mod tests {
     #[test]
     fn test_matmul_2d_1d() -> MlResult<()> {
         // Case 3: 2D * 1D (Matrix-Vector Multiplication)
-        let a = Tensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3])?;
-        let b = Tensor::new_from_vec(vec![7.0, 8.0, 9.0], &[3])?;
+        let a = HostTensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3])?;
+        let b = HostTensor::new_from_vec(vec![7.0, 8.0, 9.0], &[3])?;
         let c = a.matmul(&b)?;
 
         assert_eq!(c.shape(), &[2]);
@@ -845,8 +849,8 @@ mod tests {
     #[test]
     fn test_matmul_3d_3d() -> MlResult<()> {
         // Case 4: 3D * 3D (Batch Matrix Multiplication)
-        let a = Tensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], &[2, 2, 2])?;
-        let b = Tensor::new_from_vec(
+        let a = HostTensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], &[2, 2, 2])?;
+        let b = HostTensor::new_from_vec(
             vec![9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0],
             &[2, 2, 2],
         )?;
@@ -863,15 +867,15 @@ mod tests {
     #[test]
     fn test_matmul_invalid_shapes() -> MlResult<()> {
         // Test incompatible shapes
-        let a = Tensor::new_from_vec(vec![1.0, 2.0, 3.0], &[3])?;
-        let b = Tensor::new_from_vec(vec![4.0, 5.0], &[2])?;
+        let a = HostTensor::new_from_vec(vec![1.0, 2.0, 3.0], &[3])?;
+        let b = HostTensor::new_from_vec(vec![4.0, 5.0], &[2])?;
 
         // This should return an error since the shapes are incompatible
         assert!(a.matmul(&b).is_err());
 
         // Test incompatible batch dimensions
-        let a = Tensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0], &[2, 2])?;
-        let b = Tensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[3, 2])?;
+        let a = HostTensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0], &[2, 2])?;
+        let b = HostTensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[3, 2])?;
 
         // This should return an error since the batch dimensions don't match
         assert!(a.matmul(&b).is_err());
@@ -882,8 +886,8 @@ mod tests {
     #[test]
     fn test_matmul_1x1() -> MlResult<()> {
         // Case 5: 1x1 Matrix Multiplication
-        let a = Tensor::new_from_vec(vec![2.0], &[1, 1])?;
-        let b = Tensor::new_from_vec(vec![3.0], &[1, 1])?;
+        let a = HostTensor::new_from_vec(vec![2.0], &[1, 1])?;
+        let b = HostTensor::new_from_vec(vec![3.0], &[1, 1])?;
         let c = a.matmul(&b)?;
 
         assert_eq!(c.shape(), &[1, 1]);
@@ -894,8 +898,8 @@ mod tests {
     #[test]
     fn test_matmul_1d_1d() -> MlResult<()> {
         // Case 6: 1D * 1D (Dot Product)
-        let a = Tensor::new_from_vec(vec![1.0, 2.0, 3.0], &[3])?;
-        let b = Tensor::new_from_vec(vec![4.0, 5.0, 6.0], &[3])?;
+        let a = HostTensor::new_from_vec(vec![1.0, 2.0, 3.0], &[3])?;
+        let b = HostTensor::new_from_vec(vec![4.0, 5.0, 6.0], &[3])?;
         let c = a.matmul(&b)?;
 
         // assert_eq!(c.shape(), &[]); // scalar output
@@ -906,8 +910,8 @@ mod tests {
     #[test]
     fn test_matmul_3d_2d_broadcasting() -> MlResult<()> {
         // Case 7: 3D * 2D Broadcasting
-        let a = Tensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], &[2, 2, 2])?;
-        let b = Tensor::new_from_vec(vec![9.0, 10.0, 11.0, 12.0], &[2, 2])?;
+        let a = HostTensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], &[2, 2, 2])?;
+        let b = HostTensor::new_from_vec(vec![9.0, 10.0, 11.0, 12.0], &[2, 2])?;
         let c = a.matmul(&b)?;
 
         assert_eq!(c.shape(), &[2, 2, 2]);
@@ -921,13 +925,13 @@ mod tests {
     #[test]
     fn test_matmul_4d_4d() -> MlResult<()> {
         // Case 8: 4D * 4D Batch Matrix Multiplication
-        let a = Tensor::new_from_vec(
+        let a = HostTensor::new_from_vec(
             vec![
                 1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0,
             ],
             &[2, 2, 2, 2],
         )?;
-        let b = Tensor::new_from_vec(
+        let b = HostTensor::new_from_vec(
             vec![
                 5.0, 6.0, 7.0, 8.0, 5.0, 6.0, 7.0, 8.0, 5.0, 6.0, 7.0, 8.0, 5.0, 6.0, 7.0, 8.0,
             ],
@@ -947,8 +951,8 @@ mod tests {
     #[test]
     fn test_matmul_empty() -> MlResult<()> {
         // Case 9: Empty Matrix Multiplication
-        let a: Tensor<f32> = Tensor::new_from_vec(vec![], &[0, 2])?;
-        let b: Tensor<f32> = Tensor::new_from_vec(vec![], &[2, 0])?;
+        let a: HostTensor<f32> = HostTensor::new_from_vec(vec![], &[0, 2])?;
+        let b: HostTensor<f32> = HostTensor::new_from_vec(vec![], &[2, 0])?;
 
         // This should return an error for empty tensors
         assert!(a.matmul(&b).is_err());
@@ -958,8 +962,8 @@ mod tests {
     #[test]
     fn test_matmul_broadcast_batch_dims() -> MlResult<()> {
         // Case 10: Broadcasting with Different Batch Dimensions
-        let a = Tensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0], &[1, 2, 2])?;
-        let b = Tensor::new_from_vec(
+        let a = HostTensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0], &[1, 2, 2])?;
+        let b = HostTensor::new_from_vec(
             vec![5.0, 6.0, 7.0, 8.0, 5.0, 6.0, 7.0, 8.0, 5.0, 6.0, 7.0, 8.0],
             &[3, 1, 2, 2],
         )?;

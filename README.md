@@ -55,11 +55,11 @@ Cetana is a Rust-based machine learning library designed to provide efficient an
 ### Basic Tensor Operations
 
 ```rust
-use cetana::tensor::{Tensor, Device};
+use cetana::tensor::{HostTensor, Device};
 
 // Create tensors
-let a = Tensor::new(&[1.0, 2.0, 3.0, 4.0], &[2, 2], Device::CPU)?;
-let b = Tensor::new(&[5.0, 6.0, 7.0, 8.0], &[2, 2], Device::CPU)?;
+let a = HostTensor::new(&[1.0, 2.0, 3.0, 4.0], &[2, 2], Device::CPU)?;
+let b = HostTensor::new(&[5.0, 6.0, 7.0, 8.0], &[2, 2], Device::CPU)?;
 
 // Perform operations
 let c = a.add(&b)?;
@@ -146,11 +146,11 @@ cetana = "0.1.0"
 ### Quick Start
 
 ```rust
-use cetana::tensor::Tensor;
+use cetana::tensor::HostTensor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create your first tensor
-    let tensor = Tensor::new(&[1.0, 2.0, 3.0], &[3], cetana::tensor::Device::CPU)?;
+    let tensor = HostTensor::new(&[1.0, 2.0, 3.0], &[3], cetana::tensor::Device::CPU)?;
     println!("Hello from Cetana: {:?}", tensor);
     Ok(())
 }

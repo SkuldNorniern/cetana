@@ -4,7 +4,7 @@ use super::shape;
 use super::*;
 use std::sync::Arc;
 
-impl<T: TensorElement> Tensor<T> {
+impl<T: TensorElement> HostTensor<T> {
     /// Swaps two dimensions of the tensor.
     ///
     /// # Arguments
@@ -14,13 +14,15 @@ impl<T: TensorElement> Tensor<T> {
     /// # Errors
     /// Returns an error if the tensor has fewer than two dimensions or if a
     /// dimension is out of range.
-    pub fn transpose(&self, dim0: i32, dim1: i32) -> MlResult<Tensor<T>> {
+    pub fn transpose(&self, dim0: i32, dim1: i32) -> MlResult<HostTensor<T>> {
         let rank = self.shape.len();
         if rank < 2 {
-            return Err(MlError::TensorError(TensorError::InvalidOperation {
-                op: "transpose",
-                reason: "Tensor must have at least 2 dimensions".to_string(),
-            }));
+            return Err(MlError::HostTensorError(
+                HostTensorError::InvalidOperation {
+                    op: "transpose",
+                    reason: "Tensor must have at least 2 dimensions".to_string(),
+                },
+            ));
         }
 
         // Convert negative dimensions to positive
@@ -28,7 +30,7 @@ impl<T: TensorElement> Tensor<T> {
         let d1 = if dim1 < 0 { rank as i32 + dim1 } else { dim1 } as usize;
 
         if d0 >= rank || d1 >= rank {
-            return Err(MlError::TensorError(TensorError::InvalidAxis {
+            return Err(MlError::HostTensorError(HostTensorError::InvalidAxis {
                 axis: d0.max(d1),
                 shape: self.shape.clone(),
             }));
@@ -67,7 +69,7 @@ impl<T: TensorElement> Tensor<T> {
             result[target_idx] = self.data[i];
         }
 
-        Tensor::from_vec(result, &new_shape, self.get_backend())
+        HostTensor::from_vec(result, &new_shape, self.get_backend())
     }
 
     /// Reshapes the tensor to the requested shape.
@@ -78,7 +80,7 @@ impl<T: TensorElement> Tensor<T> {
     /// # Errors
     /// Returns an error if the new shape is incompatible with the number of
     /// elements or if more than one dimension is -1.
-    pub fn reshape(&self, shape: &[isize]) -> MlResult<Tensor<T>> {
+    pub fn reshape(&self, shape: &[isize]) -> MlResult<HostTensor<T>> {
         let total_elements = self.data.len();
         let new_shape = shape::infer_shape(shape, total_elements, &self.shape, "reshape")?;
 
@@ -94,13 +96,15 @@ impl<T: TensorElement> Tensor<T> {
     /// # Errors
     /// Returns an error if `sizes` has fewer dimensions than the tensor or if
     /// a non-singleton dimension would need to change.
-    pub fn expand(&self, sizes: &[usize]) -> MlResult<Tensor<T>> {
+    pub fn expand(&self, sizes: &[usize]) -> MlResult<HostTensor<T>> {
         // Validate expansion
         if sizes.len() < self.shape.len() {
-            return Err(MlError::TensorError(TensorError::InvalidOperation {
-                op: "expand",
-                reason: "Cannot expand to fewer dimensions".to_string(),
-            }));
+            return Err(MlError::HostTensorError(
+                HostTensorError::InvalidOperation {
+                    op: "expand",
+                    reason: "Cannot expand to fewer dimensions".to_string(),
+                },
+            ));
         }
 
         // Calculate the expanded shape
@@ -110,13 +114,15 @@ impl<T: TensorElement> Tensor<T> {
         // Validate each dimension
         for (i, &size) in sizes.iter().enumerate() {
             if expanded_shape[i] != 1 && expanded_shape[i] != size {
-                return Err(MlError::TensorError(TensorError::InvalidOperation {
-                    op: "expand",
-                    reason: format!(
-                        "Cannot expand dimension {} from {} to {}",
-                        i, expanded_shape[i], size
-                    ),
-                }));
+                return Err(MlError::HostTensorError(
+                    HostTensorError::InvalidOperation {
+                        op: "expand",
+                        reason: format!(
+                            "Cannot expand dimension {} from {} to {}",
+                            i, expanded_shape[i], size
+                        ),
+                    },
+                ));
             }
         }
 
@@ -163,9 +169,9 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Example
     /// ```
-    /// use cetana::tensor::Tensor;
+    /// use cetana::tensor::HostTensor;
     ///
-    /// let x = Tensor::new(vec![vec![1.0, 2.0, 3.0, 4.0]]).unwrap();
+    /// let x = HostTensor::new(vec![vec![1.0, 2.0, 3.0, 4.0]]).unwrap();
     /// let y = x.view(&[-1, 2]).unwrap();  // Reshape to [2, 2]
     /// assert_eq!(y.shape(), &[2, 2]);
     /// ```
@@ -187,12 +193,14 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Errors
     /// Returns an error if `chunks` is 0 or `dim` is out of range.
-    pub fn chunk(&self, chunks: usize, dim: i32) -> MlResult<Vec<Tensor<T>>> {
+    pub fn chunk(&self, chunks: usize, dim: i32) -> MlResult<Vec<HostTensor<T>>> {
         if chunks == 0 {
-            return Err(MlError::TensorError(TensorError::InvalidOperation {
-                op: "chunk",
-                reason: "Number of chunks must be positive".to_string(),
-            }));
+            return Err(MlError::HostTensorError(
+                HostTensorError::InvalidOperation {
+                    op: "chunk",
+                    reason: "Number of chunks must be positive".to_string(),
+                },
+            ));
         }
 
         let ndim = self.shape.len();
@@ -203,7 +211,7 @@ impl<T: TensorElement> Tensor<T> {
         };
 
         if dim >= ndim {
-            return Err(MlError::TensorError(TensorError::InvalidAxis {
+            return Err(MlError::HostTensorError(HostTensorError::InvalidAxis {
                 axis: dim,
                 shape: self.shape.clone(),
             }));
@@ -243,7 +251,7 @@ impl<T: TensorElement> Tensor<T> {
                 }
             }
 
-            result.push(Tensor::from_vec(
+            result.push(HostTensor::from_vec(
                 chunk_data,
                 &new_shape,
                 self.get_backend(),
@@ -263,17 +271,19 @@ impl<T: TensorElement> Tensor<T> {
     /// # Errors
     /// Returns an error if the number of range sets does not match the tensor
     /// rank or if any range is out of bounds.
-    pub fn slice(&self, ranges: &[&[Range<usize>]]) -> MlResult<Tensor<T>> {
+    pub fn slice(&self, ranges: &[&[Range<usize>]]) -> MlResult<HostTensor<T>> {
         // Validate number of dimensions
         if ranges.len() != self.shape.len() {
-            return Err(MlError::TensorError(TensorError::InvalidOperation {
-                op: "slice",
-                reason: format!(
-                    "Number of slice dimensions ({}) must match tensor dimensions ({})",
-                    ranges.len(),
-                    self.shape.len()
-                ),
-            }));
+            return Err(MlError::HostTensorError(
+                HostTensorError::InvalidOperation {
+                    op: "slice",
+                    reason: format!(
+                        "Number of slice dimensions ({}) must match tensor dimensions ({})",
+                        ranges.len(),
+                        self.shape.len()
+                    ),
+                },
+            ));
         }
 
         // Calculate new shape and validate ranges
@@ -291,13 +301,15 @@ impl<T: TensorElement> Tensor<T> {
             let mut dim_new_size = 0;
             for range in *ranges_for_dim {
                 if range.end > dim_size {
-                    return Err(MlError::TensorError(TensorError::InvalidOperation {
-                        op: "slice",
-                        reason: format!(
-                            "Range end ({}) exceeds dimension size ({}) for dimension {}",
-                            range.end, dim_size, dim
-                        ),
-                    }));
+                    return Err(MlError::HostTensorError(
+                        HostTensorError::InvalidOperation {
+                            op: "slice",
+                            reason: format!(
+                                "Range end ({}) exceeds dimension size ({}) for dimension {}",
+                                range.end, dim_size, dim
+                            ),
+                        },
+                    ));
                 }
                 dim_new_size += range.end - range.start;
             }
@@ -382,7 +394,7 @@ impl<T: TensorElement> Tensor<T> {
             &mut new_data,
         );
 
-        Tensor::from_vec(new_data, &new_shape, self.get_backend())
+        HostTensor::from_vec(new_data, &new_shape, self.get_backend())
     }
 
     /// Clamps values into the range [min, max].
@@ -393,7 +405,7 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Returns
     /// A new tensor with values clamped between the provided bounds.
-    pub fn clamp_full(&self, min: Option<f32>, max: Option<f32>) -> MlResult<Tensor<T>>
+    pub fn clamp_full(&self, min: Option<f32>, max: Option<f32>) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
         T::Accum: PartialOrd + Copy,
@@ -414,7 +426,7 @@ impl<T: TensorElement> Tensor<T> {
             x
         });
 
-        Tensor::from_vec(data, &self.shape, self.get_backend())
+        HostTensor::from_vec(data, &self.shape, self.get_backend())
     }
 
     /// Clamps values to be at least `min`.
@@ -424,7 +436,7 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Returns
     /// A new tensor with values clamped to the minimum value.
-    pub fn clamp_min(&self, min: f32) -> MlResult<Tensor<T>>
+    pub fn clamp_min(&self, min: f32) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
         T::Accum: PartialOrd + Copy,
@@ -439,7 +451,7 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Returns
     /// A new tensor with values clamped to the maximum value.
-    pub fn clamp_max(&self, max: f32) -> MlResult<Tensor<T>>
+    pub fn clamp_max(&self, max: f32) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
         T::Accum: PartialOrd + Copy,
@@ -457,12 +469,14 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Errors
     /// Returns an error if the tensor has fewer than two dimensions.
-    pub fn tril(&self, diagonal: i32) -> MlResult<Tensor<T>> {
+    pub fn tril(&self, diagonal: i32) -> MlResult<HostTensor<T>> {
         if self.shape.len() < 2 {
-            return Err(MlError::TensorError(TensorError::InvalidOperation {
-                op: "tril",
-                reason: "Input tensor must have at least 2 dimensions".to_string(),
-            }));
+            return Err(MlError::HostTensorError(
+                HostTensorError::InvalidOperation {
+                    op: "tril",
+                    reason: "Input tensor must have at least 2 dimensions".to_string(),
+                },
+            ));
         }
 
         let rows = self.shape[self.shape.len() - 2];
@@ -496,7 +510,7 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Returns
     /// A new tensor containing the lower triangular mask matrix.
-    pub fn tril_mask(size: usize, diagonal: i32) -> MlResult<Tensor<T>> {
+    pub fn tril_mask(size: usize, diagonal: i32) -> MlResult<HostTensor<T>> {
         let mut data = vec![T::zero(); size * size];
 
         for i in 0..size {
@@ -507,7 +521,7 @@ impl<T: TensorElement> Tensor<T> {
             }
         }
 
-        Tensor::new_from_vec(data, &[size, size])
+        HostTensor::new_from_vec(data, &[size, size])
     }
 
     /// Replaces values where the mask is 1.
@@ -520,7 +534,7 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Errors
     /// Returns an error if the mask contains values other than 0 or 1.
-    pub fn masked_fill(&self, mask: &Tensor<T>, value: f32) -> MlResult<Tensor<T>>
+    pub fn masked_fill(&self, mask: &HostTensor<T>, value: f32) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
         T::Accum: PartialEq + Copy,
@@ -533,10 +547,12 @@ impl<T: TensorElement> Tensor<T> {
             let acc = x.to_accum();
             acc == zero || acc == one
         }) {
-            return Err(MlError::TensorError(TensorError::InvalidOperation {
-                op: "masked_fill",
-                reason: "Mask tensor must contain only 0s and 1s".to_string(),
-            }));
+            return Err(MlError::HostTensorError(
+                HostTensorError::InvalidOperation {
+                    op: "masked_fill",
+                    reason: "Mask tensor must contain only 0s and 1s".to_string(),
+                },
+            ));
         }
 
         // Create output tensor
@@ -594,7 +610,7 @@ impl<T: TensorElement> Tensor<T> {
     }
 
     // Helper method to check if tensor is broadcastable with another tensor
-    fn is_broadcastable_with(&self, other: &Tensor<T>) -> bool {
+    fn is_broadcastable_with(&self, other: &HostTensor<T>) -> bool {
         let self_rank = self.shape.len();
         let other_rank = other.shape.len();
         let max_rank = self_rank.max(other_rank);
@@ -619,7 +635,7 @@ impl<T: TensorElement> Tensor<T> {
     }
 
     // Helper method to get broadcast shape
-    fn get_broadcast_shape(&self, other: &Tensor<T>) -> MlResult<Vec<usize>> {
+    fn get_broadcast_shape(&self, other: &HostTensor<T>) -> MlResult<Vec<usize>> {
         let self_padded = self.pad_shape(self.shape.len().max(other.shape.len()));
         let other_padded = other.pad_shape(self.shape.len().max(other.shape.len()));
 
@@ -660,23 +676,30 @@ impl<T: TensorElement> Tensor<T> {
     /// # Errors
     /// Returns an error if `dim` is out of range, if indices are invalid, or if
     /// `index` and `src` lengths do not match.
-    pub fn scatter(&mut self, index: &Tensor<f32>, src: &Tensor<T>, dim: i32) -> MlResult<()> {
+    pub fn scatter(
+        &mut self,
+        index: &HostTensor<f32>,
+        src: &HostTensor<T>,
+        dim: i32,
+    ) -> MlResult<()> {
         let ndim = self.shape.len();
         let dim = if dim < 0 { dim + ndim as i32 } else { dim } as usize;
 
         // Validate dimensions
         if dim >= ndim {
-            return Err(MlError::TensorError(TensorError::InvalidAxis {
+            return Err(MlError::HostTensorError(HostTensorError::InvalidAxis {
                 axis: dim,
                 shape: self.shape.clone(),
             }));
         }
 
         if index.data().len() != src.data().len() {
-            return Err(MlError::TensorError(TensorError::InvalidOperation {
-                op: "scatter",
-                reason: "index and src must have the same number of elements".to_string(),
-            }));
+            return Err(MlError::HostTensorError(
+                HostTensorError::InvalidOperation {
+                    op: "scatter",
+                    reason: "index and src must have the same number of elements".to_string(),
+                },
+            ));
         }
 
         // Calculate strides for the output tensor
@@ -687,21 +710,25 @@ impl<T: TensorElement> Tensor<T> {
         for i in 0..index.data().len() {
             let raw_index = index.data()[i];
             if !raw_index.is_finite() || raw_index.fract() != 0.0 || raw_index < 0.0 {
-                return Err(MlError::TensorError(TensorError::InvalidOperation {
-                    op: "scatter",
-                    reason: "index tensor must contain non-negative integers".to_string(),
-                }));
+                return Err(MlError::HostTensorError(
+                    HostTensorError::InvalidOperation {
+                        op: "scatter",
+                        reason: "index tensor must contain non-negative integers".to_string(),
+                    },
+                ));
             }
 
             let target_idx = raw_index as usize;
             if target_idx >= self.shape[dim] {
-                return Err(MlError::TensorError(TensorError::InvalidOperation {
-                    op: "scatter",
-                    reason: format!(
-                        "Index {} out of bounds for dimension {} with size {}",
-                        target_idx, dim, self.shape[dim]
-                    ),
-                }));
+                return Err(MlError::HostTensorError(
+                    HostTensorError::InvalidOperation {
+                        op: "scatter",
+                        reason: format!(
+                            "Index {} out of bounds for dimension {} with size {}",
+                            target_idx, dim, self.shape[dim]
+                        ),
+                    },
+                ));
             }
 
             // Calculate base index
@@ -737,12 +764,14 @@ impl<T: TensorElement> Tensor<T> {
     /// # Errors
     /// Returns an error if the tensor list is empty, if `dim` is out of range,
     /// or if shapes are incompatible.
-    pub fn cat(tensors: &[&Tensor<T>], dim: i32) -> MlResult<Tensor<T>> {
+    pub fn cat(tensors: &[&HostTensor<T>], dim: i32) -> MlResult<HostTensor<T>> {
         if tensors.is_empty() {
-            return Err(MlError::TensorError(TensorError::InvalidOperation {
-                op: "cat",
-                reason: "Empty tensor list".to_string(),
-            }));
+            return Err(MlError::HostTensorError(
+                HostTensorError::InvalidOperation {
+                    op: "cat",
+                    reason: "Empty tensor list".to_string(),
+                },
+            ));
         }
 
         let ref_shape = tensors[0].shape();
@@ -750,7 +779,7 @@ impl<T: TensorElement> Tensor<T> {
         let dim = if dim < 0 { dim + ndim as i32 } else { dim } as usize;
 
         if dim >= ndim {
-            return Err(MlError::TensorError(TensorError::InvalidAxis {
+            return Err(MlError::HostTensorError(HostTensorError::InvalidAxis {
                 axis: dim,
                 shape: ref_shape.to_vec(),
             }));
@@ -762,7 +791,7 @@ impl<T: TensorElement> Tensor<T> {
 
         for (i, tensor) in tensors.iter().enumerate() {
             if tensor.shape().len() != ndim {
-                return Err(MlError::TensorError(TensorError::InvalidShape {
+                return Err(MlError::HostTensorError(HostTensorError::InvalidShape {
                     expected: ref_shape.to_vec(),
                     got: tensor.shape().to_vec(),
                 }));
@@ -770,10 +799,15 @@ impl<T: TensorElement> Tensor<T> {
 
             for (d, (&s1, &s2)) in ref_shape.iter().zip(tensor.shape().iter()).enumerate() {
                 if d != dim && s1 != s2 {
-                    return Err(MlError::TensorError(TensorError::InvalidOperation {
-                        op: "cat",
-                        reason: format!("Tensor {} has incompatible shape at dimension {}", i, d),
-                    }));
+                    return Err(MlError::HostTensorError(
+                        HostTensorError::InvalidOperation {
+                            op: "cat",
+                            reason: format!(
+                                "Tensor {} has incompatible shape at dimension {}",
+                                i, d
+                            ),
+                        },
+                    ));
                 }
             }
             new_shape[dim] += tensor.shape()[dim];
@@ -812,7 +846,7 @@ impl<T: TensorElement> Tensor<T> {
             result.push(tensors[tensor_idx].data()[src_idx]);
         }
 
-        Tensor::from_vec(result, &new_shape, tensors[0].get_backend())
+        HostTensor::from_vec(result, &new_shape, tensors[0].get_backend())
     }
 
     /// Splits the tensor into chunks of `split_size` along a dimension.
@@ -826,7 +860,7 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Errors
     /// Returns an error if `split_size` is 0 or `dim` is out of range.
-    pub fn split(&self, split_size: usize, dim: i32) -> MlResult<Vec<Tensor<T>>> {
+    pub fn split(&self, split_size: usize, dim: i32) -> MlResult<Vec<HostTensor<T>>> {
         let ndim = self.shape.len();
         let dim = if dim < 0 {
             (dim + ndim as i32) as usize
@@ -835,17 +869,19 @@ impl<T: TensorElement> Tensor<T> {
         };
 
         if dim >= ndim {
-            return Err(MlError::TensorError(TensorError::InvalidAxis {
+            return Err(MlError::HostTensorError(HostTensorError::InvalidAxis {
                 axis: dim,
                 shape: self.shape.clone(),
             }));
         }
 
         if split_size == 0 {
-            return Err(MlError::TensorError(TensorError::InvalidOperation {
-                op: "split",
-                reason: "Split size must be positive".to_string(),
-            }));
+            return Err(MlError::HostTensorError(
+                HostTensorError::InvalidOperation {
+                    op: "split",
+                    reason: "Split size must be positive".to_string(),
+                },
+            ));
         }
 
         let dim_size = self.shape[dim];
@@ -882,7 +918,7 @@ impl<T: TensorElement> Tensor<T> {
                 }
             }
 
-            result.push(Tensor::from_vec(
+            result.push(HostTensor::from_vec(
                 split_data,
                 &new_shape,
                 self.get_backend(),
@@ -901,9 +937,9 @@ mod tests {
     #[test]
     fn test_scatter() -> MlResult<()> {
         // Test 2D scatter
-        let mut x = Tensor::zeros(&[3, 5])?;
-        let src = Tensor::new_from_vec(vec![1.0, 2.0, 3.0], &[3, 1])?;
-        let index = Tensor::new_from_vec(vec![0.0, 2.0, 4.0], &[3, 1])?;
+        let mut x = HostTensor::zeros(&[3, 5])?;
+        let src = HostTensor::new_from_vec(vec![1.0, 2.0, 3.0], &[3, 1])?;
+        let index = HostTensor::new_from_vec(vec![0.0, 2.0, 4.0], &[3, 1])?;
         x.scatter(&index, &src, 1)?;
 
         let expected = vec![
@@ -912,9 +948,9 @@ mod tests {
         assert_eq!(x.data(), &expected);
 
         // Test negative dimension
-        let mut x = Tensor::zeros(&[3, 4])?;
-        let src = Tensor::new_from_vec(vec![1.0, 2.0, 3.0], &[3, 1])?;
-        let index = Tensor::new_from_vec(vec![0.0, 1.0, 2.0], &[3, 1])?;
+        let mut x = HostTensor::zeros(&[3, 4])?;
+        let src = HostTensor::new_from_vec(vec![1.0, 2.0, 3.0], &[3, 1])?;
+        let index = HostTensor::new_from_vec(vec![0.0, 1.0, 2.0], &[3, 1])?;
         x.scatter(&index, &src, -1)?;
 
         let expected = vec![1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0];
@@ -925,30 +961,30 @@ mod tests {
     #[test]
     fn test_cat() -> MlResult<()> {
         // Test 1: Basic concatenation along dimension 0
-        let t1 = Tensor::new_from_vec(vec![1.0, 2.0], &[1, 2])?;
-        let t2 = Tensor::new_from_vec(vec![3.0, 4.0], &[1, 2])?;
-        let result = Tensor::cat(&[&t1, &t2], 0)?;
+        let t1 = HostTensor::new_from_vec(vec![1.0, 2.0], &[1, 2])?;
+        let t2 = HostTensor::new_from_vec(vec![3.0, 4.0], &[1, 2])?;
+        let result = HostTensor::cat(&[&t1, &t2], 0)?;
         assert_eq!(result.shape(), &[2, 2]);
         assert_eq!(result.data(), &[1.0, 2.0, 3.0, 4.0]);
 
         // Test 2: Concatenation along dimension 1
-        let t1 = Tensor::new_from_vec(vec![1.0, 2.0], &[2, 1])?;
-        let t2 = Tensor::new_from_vec(vec![3.0, 4.0], &[2, 1])?;
-        let result = Tensor::cat(&[&t1, &t2], 1)?;
+        let t1 = HostTensor::new_from_vec(vec![1.0, 2.0], &[2, 1])?;
+        let t2 = HostTensor::new_from_vec(vec![3.0, 4.0], &[2, 1])?;
+        let result = HostTensor::cat(&[&t1, &t2], 1)?;
         assert_eq!(result.shape(), &[2, 2]);
         assert_eq!(result.data(), &[1.0, 3.0, 2.0, 4.0]);
 
         // Test 3: 3D tensor concatenation
-        let t1 = Tensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0], &[1, 2, 2])?;
-        let t2 = Tensor::new_from_vec(vec![5.0, 6.0, 7.0, 8.0], &[1, 2, 2])?;
-        let result = Tensor::cat(&[&t1, &t2], 0)?;
+        let t1 = HostTensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0], &[1, 2, 2])?;
+        let t2 = HostTensor::new_from_vec(vec![5.0, 6.0, 7.0, 8.0], &[1, 2, 2])?;
+        let result = HostTensor::cat(&[&t1, &t2], 0)?;
         assert_eq!(result.shape(), &[2, 2, 2]);
         assert_eq!(result.data(), &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
 
         // Test 4: Negative dimension
-        let t1 = Tensor::new_from_vec(vec![1.0, 2.0], &[1, 2])?;
-        let t2 = Tensor::new_from_vec(vec![3.0, 4.0], &[1, 2])?;
-        let result = Tensor::cat(&[&t1, &t2], -2)?;
+        let t1 = HostTensor::new_from_vec(vec![1.0, 2.0], &[1, 2])?;
+        let t2 = HostTensor::new_from_vec(vec![3.0, 4.0], &[1, 2])?;
+        let result = HostTensor::cat(&[&t1, &t2], -2)?;
         assert_eq!(result.shape(), &[2, 2]);
         assert_eq!(result.data(), &[1.0, 2.0, 3.0, 4.0]);
 
@@ -958,7 +994,7 @@ mod tests {
     #[test]
     fn test_split() -> MlResult<()> {
         // Test 1: Basic splitting along dimension 0
-        let tensor = Tensor::new(vec![
+        let tensor = HostTensor::new(vec![
             vec![1.0, 2.0, 3.0],
             vec![4.0, 5.0, 6.0],
             vec![7.0, 8.0, 9.0],

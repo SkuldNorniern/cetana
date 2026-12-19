@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{MlResult, nn::Layer, tensor::Tensor};
+use crate::{MlResult, nn::Layer, tensor::HostTensor};
 use aporia::backend::Xoshiro256StarStar;
 
 /// Represents different padding modes for the convolutional layer
@@ -17,8 +17,8 @@ pub struct Conv2d {
     kernel_size: usize,
     stride: usize,
     padding: PaddingMode,
-    weights: Tensor,
-    bias: Option<Tensor>,
+    weights: HostTensor,
+    bias: Option<HostTensor>,
 }
 
 impl Conv2d {
@@ -57,7 +57,7 @@ impl Conv2d {
             weight_data.push(val);
         }
 
-        let weights = Tensor::new_from_vec(
+        let weights = HostTensor::new_from_vec(
             weight_data,
             &[out_channels, in_channels, kernel_size, kernel_size],
         )?;
@@ -69,7 +69,7 @@ impl Conv2d {
                 let val = -k + r * (2.0 * k);
                 bias_data.push(val);
             }
-            Some(Tensor::new_from_vec(bias_data, &[out_channels])?)
+            Some(HostTensor::new_from_vec(bias_data, &[out_channels])?)
         } else {
             None
         };
@@ -96,13 +96,13 @@ impl Conv2d {
         }
     }
 
-    pub fn weights(&self) -> &Tensor {
+    pub fn weights(&self) -> &HostTensor {
         &self.weights
     }
 }
 
 impl Layer for Conv2d {
-    fn forward(&self, input: &Tensor) -> MlResult<Tensor> {
+    fn forward(&self, input: &HostTensor) -> MlResult<HostTensor> {
         let input_shape = input.shape();
         if input_shape.len() != 4 {
             return Err("Conv2d expects 4D input (batch_size, channels, height, width)".into());
@@ -168,7 +168,7 @@ impl Layer for Conv2d {
             }
         }
 
-        Tensor::from_vec(
+        HostTensor::from_vec(
             output,
             &[batch_size, self.out_channels, output_height, output_width],
             input.get_backend(),
@@ -178,10 +178,10 @@ impl Layer for Conv2d {
     /// Computes the gradient for backpropagation
     fn backward(
         &mut self,
-        input: &Tensor,
-        grad_output: &Tensor,
+        input: &HostTensor,
+        grad_output: &HostTensor,
         learning_rate: f32,
-    ) -> MlResult<Tensor> {
+    ) -> MlResult<HostTensor> {
         let input_shape = input.shape();
         let batch_size = input_shape[0];
         let height = input_shape[2];
@@ -251,7 +251,7 @@ impl Layer for Conv2d {
         }
 
         // Update weights
-        let weight_grad = Tensor::from_vec(
+        let weight_grad = HostTensor::from_vec(
             grad_weights,
             &[
                 self.out_channels,
@@ -265,11 +265,12 @@ impl Layer for Conv2d {
 
         // Update bias if it exists
         if let Some(bias) = &mut self.bias {
-            let bias_grad = Tensor::from_vec(grad_bias, &[self.out_channels], input.get_backend())?;
+            let bias_grad =
+                HostTensor::from_vec(grad_bias, &[self.out_channels], input.get_backend())?;
             *bias = bias.sub(&bias_grad.mul_scalar(learning_rate)?)?;
         }
 
-        Tensor::from_vec(grad_input, input_shape, input.get_backend())
+        HostTensor::from_vec(grad_input, input_shape, input.get_backend())
     }
 }
 
@@ -288,7 +289,7 @@ mod tests {
     #[test]
     fn test_conv2d_forward() -> MlResult<()> {
         let conv = Conv2d::new(1, 1, 2, 1, PaddingMode::Valid, false)?;
-        let input = Tensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0], &[1, 1, 2, 2])?;
+        let input = HostTensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0], &[1, 1, 2, 2])?;
 
         let output = conv.forward(&input)?;
         assert_eq!(output.shape(), &[1, 1, 1, 1]);
@@ -298,10 +299,10 @@ mod tests {
     #[test]
     fn test_conv2d_backward() -> MlResult<()> {
         let mut conv = Conv2d::new(1, 1, 2, 1, PaddingMode::Valid, false)?;
-        let input = Tensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0], &[1, 1, 2, 2])?;
+        let input = HostTensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0], &[1, 1, 2, 2])?;
 
         let _output = conv.forward(&input)?;
-        let grad_output = Tensor::new_from_vec(vec![1.0], &[1, 1, 1, 1])?;
+        let grad_output = HostTensor::new_from_vec(vec![1.0], &[1, 1, 1, 1])?;
 
         let grad_input = conv.backward(&input, &grad_output, 0.1)?;
         assert_eq!(grad_input.shape(), input.shape());

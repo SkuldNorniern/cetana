@@ -1,12 +1,12 @@
-//! Reverse-mode autograd on top of [`crate::tensor::Tensor`] (`f32`).
+//! Reverse-mode autograd on top of [`crate::tensor::HostTensor`] (`f32`).
 //!
-//! cetana's eager `Tensor` ops are not differentiable on their own (they build no
+//! cetana's eager `HostTensor` ops are not differentiable on their own (they build no
 //! backward graph). This module adds a small define-by-run tape: a [`Var`] wraps an
-//! `f32` `Tensor` value, remembers the ops that produced it, and can run reverse-mode
+//! `f32` `HostTensor` value, remembers the ops that produced it, and can run reverse-mode
 //! backprop to accumulate gradients into leaf parameters. An [`Optimizer`] then reads
 //! those gradients and updates the parameters in place.
 //!
-//! The numeric work is delegated to `Tensor`, so anything `Tensor` offloads to a GPU
+//! The numeric work is delegated to `HostTensor`, so anything `HostTensor` offloads to a GPU
 //! backend (e.g. matmul through [`matmul`]) runs on that device; the rest is host math.
 
 use std::cell::RefCell;
@@ -20,7 +20,7 @@ use numina::DType;
 
 use crate::MlResult;
 use crate::backend::{Backend, DeviceType};
-use crate::tensor::Tensor;
+use crate::tensor::HostTensor;
 
 // ── host-math helpers (hand-written multi-thread, no external deps) ──────────
 //
@@ -112,17 +112,17 @@ fn map2(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32 + Sync) -> Vec<f32> {
     out
 }
 
-/// Equal-shape elementwise binary op as a Tensor.
-fn ew2(a: &Tensor, b: &Tensor, f: impl Fn(f32, f32) -> f32 + Sync) -> MlResult<Tensor> {
+/// Equal-shape elementwise binary op as a HostTensor.
+fn ew2(a: &HostTensor, b: &HostTensor, f: impl Fn(f32, f32) -> f32 + Sync) -> MlResult<HostTensor> {
     debug_assert_eq!(a.shape(), b.shape());
-    Tensor::new_from_vec(map2(a.data(), b.data(), f), a.shape())
+    HostTensor::new_from_vec(map2(a.data(), b.data(), f), a.shape())
 }
 
 /// Axis-swap transpose, multi-threaded and without per-element div/mod over the full rank.
 ///
 /// Views the tensor as `[outer, A, mid, B, inner]` (A/B = the swapped axes) and copies
 /// `inner`-sized contiguous blocks: `out[o, b, m, a, .] = src[o, a, m, b, .]`.
-fn transpose_fast(t: &Tensor, d0: i32, d1: i32) -> MlResult<Tensor> {
+fn transpose_fast(t: &HostTensor, d0: i32, d1: i32) -> MlResult<HostTensor> {
     let shape = t.shape().to_vec();
     let rank = shape.len() as i32;
     let mut p = (if d0 < 0 { rank + d0 } else { d0 }) as usize;
@@ -155,13 +155,13 @@ fn transpose_fast(t: &Tensor, d0: i32, d1: i32) -> MlResult<Tensor> {
         let off = (((oi * a + ai) * mid + mi) * b + bi) * inner;
         dst.copy_from_slice(&src[off..off + inner]);
     });
-    Tensor::new_from_vec(out, &out_shape)
+    HostTensor::new_from_vec(out, &out_shape)
 }
 
 type BackwardFn = dyn Fn(&Val, &[Var]) -> MlResult<Vec<Val>>;
 
 enum Val {
-    Host(Tensor),
+    Host(HostTensor),
     Dev {
         id: u64,
         shape: Vec<usize>,
@@ -180,7 +180,7 @@ impl Drop for Val {
 /// Non-owning access to a Var value. A device ID in this view is borrowed from
 /// the Var and must never be freed by the caller.
 enum ValView {
-    Host(Tensor),
+    Host(HostTensor),
     Dev {
         id: u64,
         shape: Vec<usize>,
@@ -195,11 +195,13 @@ fn val_shape(value: &Val) -> Vec<usize> {
     }
 }
 
-fn val_to_host(value: &Val) -> Tensor {
+fn val_to_host(value: &Val) -> HostTensor {
     match value {
         Val::Host(tensor) => tensor.clone(),
-        Val::Dev { id, shape, backend } => Tensor::new_from_vec(backend.dev_download(*id), shape)
-            .expect("device-resident tensor has invalid shape"),
+        Val::Dev { id, shape, backend } => {
+            HostTensor::new_from_vec(backend.dev_download(*id), shape)
+                .expect("device-resident tensor has invalid shape")
+        }
     }
 }
 
@@ -214,7 +216,7 @@ fn val_copy(value: &Val) -> Val {
 
 fn val_scale(value: &Val, scale: f32) -> MlResult<Val> {
     match value {
-        Val::Host(tensor) => Ok(Val::Host(Tensor::new_from_vec(
+        Val::Host(tensor) => Ok(Val::Host(HostTensor::new_from_vec(
             map1(tensor.data(), |x| x * scale),
             tensor.shape(),
         )?)),
@@ -240,7 +242,7 @@ pub struct Var(Rc<VarInner>);
 
 impl Var {
     /// A leaf tensor. Set `requires_grad` for trainable parameters and inputs you want grads for.
-    pub fn leaf(value: Tensor, requires_grad: bool) -> Self {
+    pub fn leaf(value: HostTensor, requires_grad: bool) -> Self {
         Var(Rc::new(VarInner {
             value: RefCell::new(Val::Host(value)),
             grad: RefCell::new(None),
@@ -251,16 +253,16 @@ impl Var {
     }
 
     /// A trainable parameter leaf.
-    pub fn param(value: Tensor) -> Self {
+    pub fn param(value: HostTensor) -> Self {
         Self::leaf(value, true)
     }
 
     /// A constant leaf (no gradient tracked).
-    pub fn constant(value: Tensor) -> Self {
+    pub fn constant(value: HostTensor) -> Self {
         Self::leaf(value, false)
     }
 
-    fn from_op(value: Tensor, parents: Vec<Var>, backward: Box<BackwardFn>) -> Self {
+    fn from_op(value: HostTensor, parents: Vec<Var>, backward: Box<BackwardFn>) -> Self {
         Self::from_op_val(Val::Host(value), parents, backward)
     }
 
@@ -275,7 +277,7 @@ impl Var {
     }
 
     /// Current value (cloned; shares the underlying `Arc` data cheaply).
-    pub fn value(&self) -> Tensor {
+    pub fn value(&self) -> HostTensor {
         val_to_host(&self.0.value.borrow())
     }
 
@@ -317,12 +319,12 @@ impl Var {
     }
 
     /// The accumulated gradient after [`Var::backward`], if any.
-    pub fn grad(&self) -> Option<Tensor> {
+    pub fn grad(&self) -> Option<HostTensor> {
         self.0.grad.borrow().as_ref().map(val_to_host)
     }
 
     /// Overwrite the stored value (used by optimizers to apply an update in place).
-    pub fn set_value(&self, value: Tensor) {
+    pub fn set_value(&self, value: HostTensor) {
         self.0.value.replace(Val::Host(value));
     }
 
@@ -333,7 +335,7 @@ impl Var {
 
     /// Overwrite the gradient (e.g. injecting an externally averaged gradient
     /// before an optimizer step in data-parallel training).
-    pub fn set_grad(&self, grad: Tensor) {
+    pub fn set_grad(&self, grad: HostTensor) {
         self.set_grad_val(Val::Host(grad));
     }
 
@@ -391,7 +393,7 @@ impl Var {
         }
         build(self, &mut visited, &mut topo);
 
-        self.accumulate(Val::Host(Tensor::ones(&self.shape())?))?;
+        self.accumulate(Val::Host(HostTensor::ones(&self.shape())?))?;
 
         for v in topo.iter().rev() {
             let Some(backward) = &v.0.backward else {
@@ -430,7 +432,7 @@ pub fn clear_thread_backend() {
     THREAD_BACKEND.with(|b| *b.borrow_mut() = None);
 }
 
-fn active_backend(t: &Tensor) -> Arc<dyn Backend> {
+fn active_backend(t: &HostTensor) -> Arc<dyn Backend> {
     THREAD_BACKEND
         .with(|b| b.borrow().clone())
         .unwrap_or_else(|| t.get_backend())
@@ -671,8 +673,8 @@ impl SavedLayernorm {
 /// 2-D matmul that offloads to the tensor's backend when it is not the CPU.
 ///
 /// This is the one heavy op we route explicitly: for a GPU (`Zen`/ROCm) backend it calls
-/// `Backend::matmul` (device GEMM); otherwise it falls back to `Tensor::matmul` (host).
-pub fn matmul(a: &Tensor, b: &Tensor) -> MlResult<Tensor> {
+/// `Backend::matmul` (device GEMM); otherwise it falls back to `HostTensor::matmul` (host).
+pub fn matmul(a: &HostTensor, b: &HostTensor) -> MlResult<HostTensor> {
     let (as_, bs) = (a.shape(), b.shape());
     assert_eq!(as_.len(), 2, "matmul lhs must be 2-D");
     assert_eq!(bs.len(), 2, "matmul rhs must be 2-D");
@@ -682,7 +684,7 @@ pub fn matmul(a: &Tensor, b: &Tensor) -> MlResult<Tensor> {
     let backend = active_backend(a);
     if backend.device() != DeviceType::Cpu {
         let out = backend.matmul(a.data(), b.data(), m, n, k);
-        Tensor::new_from_vec(out, &[m, n])
+        HostTensor::new_from_vec(out, &[m, n])
     } else {
         a.matmul(b)
     }
@@ -854,7 +856,7 @@ impl Var {
             ));
         }
         let v = self.value();
-        let value = Tensor::new_from_vec(map1(v.data(), |x| x * s), v.shape())?;
+        let value = HostTensor::new_from_vec(map1(v.data(), |x| x * s), v.shape())?;
         Ok(Var::from_op(
             value,
             vec![self.clone()],
@@ -977,7 +979,7 @@ impl Var {
         let v = self.value();
         let n = v.data().len() as f32;
         let sum: f32 = v.data().iter().copied().sum();
-        let value = Tensor::new_from_vec(vec![sum / n], &[1])?;
+        let value = HostTensor::new_from_vec(vec![sum / n], &[1])?;
         let shape = v.shape().to_vec();
         Ok(Var::from_op(
             value,
@@ -985,7 +987,7 @@ impl Var {
             Box::new(move |g, _p| {
                 let g = val_to_host(g);
                 let gv = g.data()[0] / n;
-                Ok(vec![Val::Host(Tensor::new_from_vec(
+                Ok(vec![Val::Host(HostTensor::new_from_vec(
                     vec![gv; shape.iter().product()],
                     &shape,
                 )?)])
@@ -994,7 +996,7 @@ impl Var {
     }
 
     /// Mean-squared-error against a constant target of equal shape → `[1]`.
-    pub fn mse(&self, target: &Tensor) -> MlResult<Var> {
+    pub fn mse(&self, target: &HostTensor) -> MlResult<Var> {
         let diff = self.sub(&Var::constant(target.clone()))?;
         let sq = diff.mul(&diff)?;
         sq.mean()
@@ -1002,8 +1004,8 @@ impl Var {
 }
 
 /// Batched matmul `[.., m, k] @ [.., k, n]` with equal leading dims, offloaded to the
-/// backend's batched GEMM when it is not the CPU; otherwise `Tensor::matmul` (host).
-pub fn bmm(a: &Tensor, b: &Tensor) -> MlResult<Tensor> {
+/// backend's batched GEMM when it is not the CPU; otherwise `HostTensor::matmul` (host).
+pub fn bmm(a: &HostTensor, b: &HostTensor) -> MlResult<HostTensor> {
     let (as_, bs) = (a.shape().to_vec(), b.shape().to_vec());
     let ar = as_.len();
     let br = bs.len();
@@ -1020,7 +1022,7 @@ pub fn bmm(a: &Tensor, b: &Tensor) -> MlResult<Tensor> {
         let mut shape = as_[..ar - 2].to_vec();
         shape.push(m);
         shape.push(n);
-        Tensor::new_from_vec(out, &shape)
+        HostTensor::new_from_vec(out, &shape)
     } else {
         a.matmul(b)
     }
@@ -1182,7 +1184,7 @@ impl Var {
         for i in 0..r {
             out[i * len..(i + 1) * len].copy_from_slice(&xd[i * c + start..i * c + start + len]);
         }
-        let value = Tensor::new_from_vec(out, &[r, len])?;
+        let value = HostTensor::new_from_vec(out, &[r, len])?;
         Ok(Var::from_op(
             value,
             vec![self.clone()],
@@ -1194,7 +1196,7 @@ impl Var {
                     dx[i * c + start..i * c + start + len]
                         .copy_from_slice(&gd[i * len..(i + 1) * len]);
                 }
-                Ok(vec![Val::Host(Tensor::new_from_vec(dx, &[r, c])?)])
+                Ok(vec![Val::Host(HostTensor::new_from_vec(dx, &[r, c])?)])
             }),
         ))
     }
@@ -1234,25 +1236,28 @@ impl Var {
         let b = bias.value();
         let bcast = broadcast_to(b.data(), &bs, &xs);
         let out = map2(x.data(), &bcast, |a, c| a + c);
-        let value = Tensor::new_from_vec(out, &xs)?;
+        let value = HostTensor::new_from_vec(out, &xs)?;
         Ok(Var::from_op(
             value,
             vec![self.clone(), bias.clone()],
             Box::new(move |g, _p| {
                 let gh = val_to_host(g);
                 let db = sum_to(gh.data(), &xs, &bs);
-                Ok(vec![val_copy(g), Val::Host(Tensor::new_from_vec(db, &bs)?)])
+                Ok(vec![
+                    val_copy(g),
+                    Val::Host(HostTensor::new_from_vec(db, &bs)?),
+                ])
             }),
         ))
     }
 
     /// Add a constant tensor broadcast to `self`'s shape (e.g. a causal mask). No grad to the constant.
-    pub fn add_const(&self, c: &Tensor) -> MlResult<Var> {
+    pub fn add_const(&self, c: &HostTensor) -> MlResult<Var> {
         let x = self.value();
         let xs = x.shape().to_vec();
         let bcast = broadcast_to(c.data(), c.shape(), &xs);
         let out = map2(x.data(), &bcast, |a, m| a + m);
-        let value = Tensor::new_from_vec(out, &xs)?;
+        let value = HostTensor::new_from_vec(out, &xs)?;
         Ok(Var::from_op(
             value,
             vec![self.clone()],
@@ -1385,7 +1390,7 @@ impl Var {
                 *v /= sum;
             }
         });
-        let value = Tensor::new_from_vec(y.clone(), &shape)?;
+        let value = HostTensor::new_from_vec(y.clone(), &shape)?;
         Ok(Var::from_op(
             value,
             vec![self.clone()],
@@ -1401,7 +1406,7 @@ impl Var {
                         row[j] = yr[j] * (gr[j] - dot);
                     }
                 });
-                Ok(vec![Val::Host(Tensor::new_from_vec(dx, &shape)?)])
+                Ok(vec![Val::Host(HostTensor::new_from_vec(dx, &shape)?)])
             }),
         ))
     }
@@ -1438,7 +1443,7 @@ impl Var {
         let shape = x.shape().to_vec();
         let xin = x.data().to_vec();
         let out = map1(&xin, |v| 0.5 * v * (1.0 + (C * (v + A * v * v * v)).tanh()));
-        let value = Tensor::new_from_vec(out, &shape)?;
+        let value = HostTensor::new_from_vec(out, &shape)?;
         Ok(Var::from_op(
             value,
             vec![self.clone()],
@@ -1451,7 +1456,7 @@ impl Var {
                     let dt = (1.0 - t * t) * dinner;
                     gi * (0.5 * (1.0 + t) + 0.5 * v * dt)
                 });
-                Ok(vec![Val::Host(Tensor::new_from_vec(dx, &shape)?)])
+                Ok(vec![Val::Host(HostTensor::new_from_vec(dx, &shape)?)])
             }),
         ))
     }
@@ -1532,7 +1537,7 @@ impl Var {
                 row[j] = xh[j] * gd[j] + bd[j];
             }
         });
-        let value = Tensor::new_from_vec(out, &shape)?;
+        let value = HostTensor::new_from_vec(out, &shape)?;
         let cshape = vec![d];
         Ok(Var::from_op(
             value,
@@ -1566,9 +1571,9 @@ impl Var {
                     }
                 }
                 Ok(vec![
-                    Val::Host(Tensor::new_from_vec(dx, &shape)?),
-                    Val::Host(Tensor::new_from_vec(dgamma, &cshape)?),
-                    Val::Host(Tensor::new_from_vec(dbeta, &cshape)?),
+                    Val::Host(HostTensor::new_from_vec(dx, &shape)?),
+                    Val::Host(HostTensor::new_from_vec(dgamma, &cshape)?),
+                    Val::Host(HostTensor::new_from_vec(dbeta, &cshape)?),
                 ])
             }),
         ))
@@ -1612,7 +1617,7 @@ pub fn embedding(weight: &Var, idx: &[usize]) -> MlResult<Var> {
         let row = idx[i];
         dst.copy_from_slice(&wd[row * c..(row + 1) * c]);
     });
-    let value = Tensor::new_from_vec(out, &[n, c])?;
+    let value = HostTensor::new_from_vec(out, &[n, c])?;
     let idx_owned = idx.to_vec();
     Ok(Var::from_op(
         value,
@@ -1626,7 +1631,7 @@ pub fn embedding(weight: &Var, idx: &[usize]) -> MlResult<Var> {
                     dw[row * c + j] += gd[i * c + j];
                 }
             }
-            Ok(vec![Val::Host(Tensor::new_from_vec(dw, &[v, c])?)])
+            Ok(vec![Val::Host(HostTensor::new_from_vec(dw, &[v, c])?)])
         }),
     ))
 }
@@ -1651,7 +1656,7 @@ pub fn cross_entropy(logits: &Var, targets: &[usize]) -> MlResult<Var> {
         let rowloss = backend.dev_download(rowloss_id);
         backend.dev_free(rowloss_id);
         let loss = rowloss.iter().sum::<f32>() / n as f32;
-        let value = Tensor::new_from_vec(vec![loss], &[1])?;
+        let value = HostTensor::new_from_vec(vec![loss], &[1])?;
         let saved_probs = SavedDev::owned(probs_id, &backend);
         let saved_targets = SavedDev::owned(targets_id, &backend);
         let backward_backend = backend.clone();
@@ -1698,7 +1703,7 @@ pub fn cross_entropy(logits: &Var, targets: &[usize]) -> MlResult<Var> {
         loss += -(probs[r * v + targets[r]] + 1e-12).ln();
     }
     loss /= n as f32;
-    let value = Tensor::new_from_vec(vec![loss], &[1])?;
+    let value = HostTensor::new_from_vec(vec![loss], &[1])?;
     let targets_owned = targets.to_vec();
     Ok(Var::from_op(
         value,
@@ -1715,7 +1720,7 @@ pub fn cross_entropy(logits: &Var, targets: &[usize]) -> MlResult<Var> {
                     row[j] = (pr[j] - delta) * scale;
                 }
             });
-            Ok(vec![Val::Host(Tensor::new_from_vec(dl, &shape)?)])
+            Ok(vec![Val::Host(HostTensor::new_from_vec(dl, &shape)?)])
         }),
     ))
 }
@@ -1878,7 +1883,7 @@ impl Adam {
                     });
                 }
             });
-            p.set_value(Tensor::new_from_vec(w, &shape)?);
+            p.set_value(HostTensor::new_from_vec(w, &shape)?);
         }
         Ok(())
     }
@@ -1897,11 +1902,11 @@ mod tests {
         for i in 0..n {
             let mut dp = base.data().to_vec();
             dp[i] += eps;
-            x.set_value(Tensor::new_from_vec(dp, &shape)?);
+            x.set_value(HostTensor::new_from_vec(dp, &shape)?);
             let lp = f()?;
             let mut dm = base.data().to_vec();
             dm[i] -= eps;
-            x.set_value(Tensor::new_from_vec(dm, &shape)?);
+            x.set_value(HostTensor::new_from_vec(dm, &shape)?);
             let lm = f()?;
             g[i] = (lp - lm) / (2.0 * eps);
         }
@@ -1913,10 +1918,12 @@ mod tests {
     #[test]
     fn gradcheck_ops() -> MlResult<()> {
         let mk = || {
-            Var::param(Tensor::new_from_vec(vec![0.3, -1.2, 0.8, 2.1, -0.5, 0.1], &[2, 3]).unwrap())
+            Var::param(
+                HostTensor::new_from_vec(vec![0.3, -1.2, 0.8, 2.1, -0.5, 0.1], &[2, 3]).unwrap(),
+            )
         };
         // weight vector to make a scalar out of the op output
-        let w = Tensor::new_from_vec(vec![0.5, -0.3, 0.9, 0.2, 0.7, -0.6], &[2, 3])?;
+        let w = HostTensor::new_from_vec(vec![0.5, -0.3, 0.9, 0.2, 0.7, -0.6], &[2, 3])?;
 
         // softmax
         let x = mk();
@@ -1964,8 +1971,8 @@ mod tests {
 
         // layernorm (grad wrt input)
         let x = mk();
-        let gamma = Var::constant(Tensor::new_from_vec(vec![1.0, 1.0, 1.0], &[3])?);
-        let beta = Var::constant(Tensor::new_from_vec(vec![0.0, 0.0, 0.0], &[3])?);
+        let gamma = Var::constant(HostTensor::new_from_vec(vec![1.0, 1.0, 1.0], &[3])?);
+        let beta = Var::constant(HostTensor::new_from_vec(vec![0.0, 0.0, 0.0], &[3])?);
         let num = numgrad(&x, || {
             let y = x.layernorm(&gamma, &beta, 1e-5)?;
             Ok(y.value()
@@ -1995,9 +2002,9 @@ mod tests {
         // 4 tokens → 4 classes, identity mapping to memorize.
         let vocab = 4usize;
         let dim = 8usize;
-        let emb = Var::param(Tensor::randn(&[vocab, dim])?.mul_scalar(0.1)?);
-        let w = Var::param(Tensor::randn(&[dim, vocab])?.mul_scalar(0.1)?);
-        let b = Var::param(Tensor::zeros(&[vocab])?);
+        let emb = Var::param(HostTensor::randn(&[vocab, dim])?.mul_scalar(0.1)?);
+        let w = Var::param(HostTensor::randn(&[dim, vocab])?.mul_scalar(0.1)?);
+        let b = Var::param(HostTensor::zeros(&[vocab])?);
         let mut opt = Adam::new(vec![emb.clone(), w.clone(), b.clone()], 0.05, 0.0);
 
         let inputs = [0usize, 1, 2, 3];
@@ -2020,8 +2027,8 @@ mod tests {
     #[test]
     fn linear_regression_converges() -> MlResult<()> {
         // Data: 4 samples, 2 features. Target uses true weights [1.5, -2.0].
-        let x = Tensor::new_from_vec(vec![1.0, 2.0, 2.0, 1.0, 0.5, -1.0, 3.0, 0.0], &[4, 2])?;
-        let y = Tensor::new_from_vec(
+        let x = HostTensor::new_from_vec(vec![1.0, 2.0, 2.0, 1.0, 0.5, -1.0, 3.0, 0.0], &[4, 2])?;
+        let y = HostTensor::new_from_vec(
             vec![
                 1.0 * 1.5 + 2.0 * -2.0,
                 2.0 * 1.5 + 1.0 * -2.0,
@@ -2031,7 +2038,7 @@ mod tests {
             &[4, 1],
         )?;
 
-        let w = Var::param(Tensor::zeros(&[2, 1])?);
+        let w = Var::param(HostTensor::zeros(&[2, 1])?);
         let x_var = Var::constant(x);
 
         let lr = 0.05f32;

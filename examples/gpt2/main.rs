@@ -3,15 +3,15 @@ mod dataloader;
 mod model;
 
 use cetana::optimizer::{Adam, Optimizer};
-use cetana::{MlResult, backend::DeviceManager, tensor::Tensor};
+use cetana::{MlResult, backend::DeviceManager, tensor::HostTensor};
 use config::GPTConfig;
 use dataloader::DataLoader;
 use model::GPT;
 use std::time::Instant;
 
-fn create_position_ids(seq_length: usize) -> MlResult<Tensor> {
+fn create_position_ids(seq_length: usize) -> MlResult<HostTensor> {
     let positions: Vec<f32> = (0..seq_length).map(|x| x as f32).collect();
-    Tensor::new_from_vec(positions, &[1, seq_length])
+    HostTensor::new_from_vec(positions, &[1, seq_length])
 }
 
 fn estimate_mfu(config: &GPTConfig, iter_num: usize, elapsed: f32) -> f32 {

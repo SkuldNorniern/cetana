@@ -1,4 +1,4 @@
-use crate::{MlResult, nn::Activation, tensor::Tensor};
+use crate::{MlResult, nn::Activation, tensor::HostTensor};
 
 /// Rectified Linear Unit (ReLU) activation function module.
 ///
@@ -20,18 +20,18 @@ impl ReLU {
 }
 
 impl Activation for ReLU {
-    fn act_forward(&self, input: &Tensor) -> MlResult<Tensor> {
+    fn act_forward(&self, input: &HostTensor) -> MlResult<HostTensor> {
         input.clamp_full(Some(0.0), None)
     }
 
-    fn act_backward(&self, input: &Tensor, grad_output: &Tensor) -> MlResult<Tensor> {
+    fn act_backward(&self, input: &HostTensor, grad_output: &HostTensor) -> MlResult<HostTensor> {
         // Create a tensor of ones and zeros based on input > 0
-        let ones = Tensor::from_vec(
+        let ones = HostTensor::from_vec(
             vec![1.0; input.data().len()],
             input.shape(),
             input.get_backend(),
         )?;
-        let zeros = Tensor::from_vec(
+        let zeros = HostTensor::from_vec(
             vec![0.0; input.data().len()],
             input.shape(),
             input.get_backend(),
@@ -53,7 +53,7 @@ mod tests {
     #[test]
     fn test_relu_forward() -> MlResult<()> {
         let relu = ReLU::new();
-        let input = Tensor::new_from_vec(vec![-2.0, -1.0, 0.0, 1.0, 2.0], &[1, 5])?;
+        let input = HostTensor::new_from_vec(vec![-2.0, -1.0, 0.0, 1.0, 2.0], &[1, 5])?;
         let output = relu.act_forward(&input)?;
 
         assert_eq!(output.data(), &[0.0, 0.0, 0.0, 1.0, 2.0]);
@@ -63,8 +63,8 @@ mod tests {
     #[test]
     fn test_relu_backward() -> MlResult<()> {
         let relu = ReLU::new();
-        let input = Tensor::new_from_vec(vec![-1.0, 0.0, 1.0], &[1, 3])?;
-        let grad_output = Tensor::new_from_vec(vec![1.0, 1.0, 1.0], &[1, 3])?;
+        let input = HostTensor::new_from_vec(vec![-1.0, 0.0, 1.0], &[1, 3])?;
+        let grad_output = HostTensor::new_from_vec(vec![1.0, 1.0, 1.0], &[1, 3])?;
 
         let grad_input = relu.act_backward(&input, &grad_output)?;
         assert_eq!(grad_input.data(), &[0.0, 0.0, 1.0]);
@@ -74,7 +74,7 @@ mod tests {
     #[test]
     fn test_relu_2d() -> MlResult<()> {
         let relu = ReLU::new();
-        let input = Tensor::new(vec![vec![-1.0, 2.0], vec![3.0, -4.0]])?;
+        let input = HostTensor::new(vec![vec![-1.0, 2.0], vec![3.0, -4.0]])?;
 
         let output = relu.act_forward(&input)?;
         assert_eq!(output.data(), &[0.0, 2.0, 3.0, 0.0]);

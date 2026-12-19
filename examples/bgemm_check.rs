@@ -1,5 +1,5 @@
 use cetana::backend::DeviceManager;
-use cetana::tensor::Tensor;
+use cetana::tensor::HostTensor;
 
 fn main() -> cetana::MlResult<()> {
     let dm = DeviceManager::new();
@@ -34,8 +34,8 @@ fn main() -> cetana::MlResult<()> {
             }
         }
 
-        let ta = Tensor::new_from_vec(a, &[batch, m, k])?;
-        let tb = Tensor::new_from_vec(b, &[batch, k, n])?;
+        let ta = HostTensor::new_from_vec(a, &[batch, m, k])?;
+        let tb = HostTensor::new_from_vec(b, &[batch, k, n])?;
         let gpu = cetana::autograd::bmm(&ta, &tb)?;
         let host = ta.matmul(&tb)?;
 
@@ -70,8 +70,8 @@ fn main() -> cetana::MlResult<()> {
                 }
             }
         }
-        let ta = Tensor::new_from_vec(a.clone(), &[batch, m, k])?;
-        let tb = Tensor::new_from_vec(b.clone(), &[batch, k, n])?;
+        let ta = HostTensor::new_from_vec(a.clone(), &[batch, m, k])?;
+        let tb = HostTensor::new_from_vec(b.clone(), &[batch, k, n])?;
         let gpu = cetana::autograd::bmm(&ta, &tb)?;
         let mut errpos = None;
         let mut gpu_err = 0.0f32;

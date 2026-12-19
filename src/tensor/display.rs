@@ -2,9 +2,9 @@
 
 use std::fmt;
 
-use crate::tensor::{Tensor, TensorElement};
+use crate::tensor::{HostTensor, TensorElement};
 
-impl<T: TensorElement + fmt::Display> fmt::Display for Tensor<T> {
+impl<T: TensorElement + fmt::Display> fmt::Display for HostTensor<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "Shape: {:?}", self.shape())?;
         writeln!(f, "Data:")?;

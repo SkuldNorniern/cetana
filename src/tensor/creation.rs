@@ -1,9 +1,9 @@
-//! Tensor creation: zeros, ones, full, arange, randn, and related constructors.
+//! HostTensor creation: zeros, ones, full, arange, randn, and related constructors.
 
 use super::*;
 use std::f32::consts::PI;
 
-impl<T: TensorElement> Tensor<T> {
+impl<T: TensorElement> HostTensor<T> {
     /// Creates a tensor filled with zeros.
     ///
     /// # Arguments
@@ -14,9 +14,9 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Examples
     /// ```
-    /// use cetana::tensor::Tensor;
+    /// use cetana::tensor::HostTensor;
     ///
-    /// let zeros = Tensor::<f32>::zeros(&[2, 3]).unwrap();
+    /// let zeros = HostTensor::<f32>::zeros(&[2, 3]).unwrap();
     /// assert_eq!(zeros.shape(), &[2, 3]);
     /// assert!(zeros.data().iter().all(|&x| x == 0.0));
     ///
@@ -37,9 +37,9 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Examples
     /// ```
-    /// use cetana::tensor::Tensor;
+    /// use cetana::tensor::HostTensor;
     ///
-    /// let x = Tensor::<f32>::randn(&[2, 3]).unwrap();
+    /// let x = HostTensor::<f32>::randn(&[2, 3]).unwrap();
     /// let zeros = x.zeros_like().unwrap();
     /// assert_eq!(zeros.shape(), x.shape());
     /// assert!(zeros.data().iter().all(|&x| x == 0.0));
@@ -58,9 +58,9 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Examples
     /// ```
-    /// use cetana::tensor::Tensor;
+    /// use cetana::tensor::HostTensor;
     ///
-    /// let ones = Tensor::<f32>::ones(&[2, 3]).unwrap();
+    /// let ones = HostTensor::<f32>::ones(&[2, 3]).unwrap();
     /// assert_eq!(ones.shape(), &[2, 3]);
     /// assert!(ones.data().iter().all(|&x| x == 1.0));
     /// ```
@@ -80,9 +80,9 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Examples
     /// ```
-    /// use cetana::tensor::Tensor;
+    /// use cetana::tensor::HostTensor;
     ///
-    /// let x = Tensor::<f32>::randn(&[2, 3]).unwrap();
+    /// let x = HostTensor::<f32>::randn(&[2, 3]).unwrap();
     /// let ones = x.ones_like().unwrap();
     /// assert_eq!(ones.shape(), x.shape());
     /// assert!(ones.data().iter().all(|&x| x == 1.0));
@@ -105,7 +105,7 @@ impl<T: TensorElement> Tensor<T> {
     {
         let size: usize = shape.iter().product();
         if size == 0 {
-            return Err(MlError::TensorError(TensorError::InvalidShape {
+            return Err(MlError::HostTensorError(HostTensorError::InvalidShape {
                 expected: shape.to_vec(),
                 got: vec![0],
             }));
@@ -163,7 +163,7 @@ impl<T: TensorElement> Tensor<T> {
         let total_size: usize = size.iter().product();
         let data = vec![fill_value; total_size];
 
-        Tensor::new_from_vec(data, size)
+        HostTensor::new_from_vec(data, size)
     }
 
     /// Creates a 1-D tensor with values in the half-open interval [start, end)
@@ -188,10 +188,12 @@ impl<T: TensorElement> Tensor<T> {
         let step = step.unwrap_or(1.0);
 
         if step == 0.0 {
-            return Err(MlError::TensorError(TensorError::InvalidOperation {
-                op: "arange",
-                reason: "step cannot be zero".to_string(),
-            }));
+            return Err(MlError::HostTensorError(
+                HostTensorError::InvalidOperation {
+                    op: "arange",
+                    reason: "step cannot be zero".to_string(),
+                },
+            ));
         }
 
         // Calculate size using ceiling division

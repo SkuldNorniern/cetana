@@ -1,8 +1,8 @@
+use crate::HostTensorError;
 use crate::MlError;
 use crate::MlResult;
-use crate::TensorError;
 use crate::nn::Layer;
-use crate::tensor::Tensor;
+use crate::tensor::HostTensor;
 
 #[derive(Debug)]
 pub struct LayerNorm {
@@ -10,8 +10,8 @@ pub struct LayerNorm {
     eps: f32,
     #[allow(dead_code)]
     elementwise_affine: bool,
-    weight: Option<Tensor>,
-    bias: Option<Tensor>,
+    weight: Option<HostTensor>,
+    bias: Option<HostTensor>,
 }
 
 impl LayerNorm {
@@ -28,7 +28,7 @@ impl LayerNorm {
         // Initialize weights with ones
         let weight = if elementwise_affine {
             let ones = vec![1.0; normalized_shape.iter().product()];
-            Some(Tensor::new_from_vec(ones, &normalized_shape)?)
+            Some(HostTensor::new_from_vec(ones, &normalized_shape)?)
         } else {
             None
         };
@@ -36,7 +36,7 @@ impl LayerNorm {
         // Initialize bias with zeros
         let bias = if elementwise_affine && use_bias {
             let zeros = vec![0.0; normalized_shape.iter().product()];
-            Some(Tensor::new_from_vec(zeros, &normalized_shape)?)
+            Some(HostTensor::new_from_vec(zeros, &normalized_shape)?)
         } else {
             None
         };
@@ -50,7 +50,7 @@ impl LayerNorm {
         })
     }
 
-    pub fn get_parameters(&self) -> Vec<(Tensor, Option<Tensor>)> {
+    pub fn get_parameters(&self) -> Vec<(HostTensor, Option<HostTensor>)> {
         let mut params = Vec::new();
         if let Some(weight) = &self.weight {
             params.push((weight.clone(), None));
@@ -61,23 +61,23 @@ impl LayerNorm {
         params
     }
 
-    pub fn weight(&self) -> Option<&Tensor> {
+    pub fn weight(&self) -> Option<&HostTensor> {
         self.weight.as_ref()
     }
 
-    pub fn bias(&self) -> Option<&Tensor> {
+    pub fn bias(&self) -> Option<&HostTensor> {
         self.bias.as_ref()
     }
 }
 
 impl Layer for LayerNorm {
-    fn forward(&self, input: &Tensor) -> MlResult<Tensor> {
+    fn forward(&self, input: &HostTensor) -> MlResult<HostTensor> {
         let normalized_shape = &self.normalized_shape;
         let input_shape = input.shape();
 
         // Validate input shape
         if input_shape.len() < normalized_shape.len() {
-            return Err(MlError::TensorError(TensorError::InvalidShape {
+            return Err(MlError::HostTensorError(HostTensorError::InvalidShape {
                 expected: normalized_shape.to_vec(),
                 got: input_shape.to_vec(),
             }));
@@ -87,7 +87,7 @@ impl Layer for LayerNorm {
         let start_idx = input_shape.len() - normalized_shape.len();
         for (i, &dim) in normalized_shape.iter().enumerate() {
             if input_shape[start_idx + i] != dim {
-                return Err(MlError::TensorError(TensorError::InvalidShape {
+                return Err(MlError::HostTensorError(HostTensorError::InvalidShape {
                     expected: normalized_shape.to_vec(),
                     got: input_shape[start_idx..].to_vec(),
                 }));
@@ -117,15 +117,15 @@ impl Layer for LayerNorm {
             });
         }
 
-        Tensor::from_vec(normalized, input_shape, input.get_backend())
+        HostTensor::from_vec(normalized, input_shape, input.get_backend())
     }
 
     fn backward(
         &mut self,
-        _input: &Tensor,
-        grad_output: &Tensor,
+        _input: &HostTensor,
+        grad_output: &HostTensor,
         _learning_rate: f32,
-    ) -> MlResult<Tensor> {
+    ) -> MlResult<HostTensor> {
         // TODO: Implement backward pass
         // For now, just return the gradient as-is
         Ok(grad_output.clone())
@@ -145,7 +145,7 @@ mod tests {
         let input_data = vec![
             1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
         ];
-        let input = Tensor::new_from_vec(input_data, &[3, 4])?;
+        let input = HostTensor::new_from_vec(input_data, &[3, 4])?;
         log::debug!("input: {:?}", input);
         let output = ln.forward(&input)?;
         log::debug!("output: {:?}", output);
@@ -155,7 +155,7 @@ mod tests {
             -1.3416, -0.4472, 0.4472, 1.3416, -1.3416, -0.4472, 0.4472, 1.3416, -1.3416, -0.4472,
             0.4472, 1.3416,
         ];
-        let expected_output_tensor = Tensor::new_from_vec(expected_output.clone(), &[3, 4])?;
+        let expected_output_tensor = HostTensor::new_from_vec(expected_output.clone(), &[3, 4])?;
         log::debug!("expected_output: {:?}", expected_output_tensor);
 
         // Compare output values with tolerance

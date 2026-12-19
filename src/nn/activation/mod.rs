@@ -13,24 +13,24 @@ pub use tanh::Tanh;
 
 use crate::MlResult;
 use crate::nn::Layer;
-use crate::tensor::Tensor;
+use crate::tensor::HostTensor;
 
 pub trait Activation: Layer {
-    fn act_forward(&self, input: &Tensor) -> MlResult<Tensor>;
-    fn act_backward(&self, input: &Tensor, grad_output: &Tensor) -> MlResult<Tensor>;
+    fn act_forward(&self, input: &HostTensor) -> MlResult<HostTensor>;
+    fn act_backward(&self, input: &HostTensor, grad_output: &HostTensor) -> MlResult<HostTensor>;
 }
 
 impl<T: Activation> Layer for T {
-    fn forward(&self, input: &Tensor) -> MlResult<Tensor> {
+    fn forward(&self, input: &HostTensor) -> MlResult<HostTensor> {
         Self::act_forward(self, input)
     }
 
     fn backward(
         &mut self,
-        input: &Tensor,
-        grad_output: &Tensor,
+        input: &HostTensor,
+        grad_output: &HostTensor,
         _learning_rate: f32,
-    ) -> MlResult<Tensor> {
+    ) -> MlResult<HostTensor> {
         Self::act_backward(self, input, grad_output)
     }
 }
@@ -41,11 +41,11 @@ mod tests {
 
     use crate::MlResult;
     use crate::nn::Layer;
-    use crate::tensor::Tensor;
+    use crate::tensor::HostTensor;
 
     #[test]
     fn test_relu() -> MlResult<()> {
-        let input = Tensor::new(vec![vec![-1.0, 0.0, 1.0]])?;
+        let input = HostTensor::new(vec![vec![-1.0, 0.0, 1.0]])?;
         let relu = ReLU::new();
         let output = relu.forward(&input)?;
         assert_eq!(output.data(), &[0.0, 0.0, 1.0]);
@@ -54,7 +54,7 @@ mod tests {
 
     #[test]
     fn test_sigmoid() -> MlResult<()> {
-        let input = Tensor::new(vec![vec![0.0]])?;
+        let input = HostTensor::new(vec![vec![0.0]])?;
         let sigmoid = Sigmoid::new();
         let output = sigmoid.forward(&input)?;
         assert!((output.data()[0] - 0.5).abs() < 1e-6);
@@ -63,7 +63,7 @@ mod tests {
 
     #[test]
     fn test_tanh() -> MlResult<()> {
-        let input = Tensor::new(vec![vec![0.0]])?;
+        let input = HostTensor::new(vec![vec![0.0]])?;
         let tanh = Tanh::new();
         let output = tanh.forward(&input)?;
         assert!(output.data()[0].abs() < 1e-6);

@@ -5,7 +5,7 @@ use cetana::{
         Layer, Linear,
         activation::{ReLU, Sigmoid},
     },
-    tensor::Tensor,
+    tensor::HostTensor,
 };
 use std::time::Instant;
 
@@ -49,14 +49,14 @@ impl SimpleNN {
         })
     }
 
-    fn forward(&mut self, x: &Tensor) -> MlResult<Tensor> {
+    fn forward(&mut self, x: &HostTensor) -> MlResult<HostTensor> {
         let hidden = self.hidden.forward(x)?;
         let hidden_activated = self.hidden_act.forward(&hidden)?;
         let output = self.output.forward(&hidden_activated)?;
         self.output_act.forward(&output)
     }
 
-    fn train_step(&mut self, x: &Tensor, y: &Tensor, learning_rate: f32) -> MlResult<f32> {
+    fn train_step(&mut self, x: &HostTensor, y: &HostTensor, learning_rate: f32) -> MlResult<f32> {
         // Forward pass
         let hidden = self.hidden.forward(x)?;
         let hidden_activated = self.hidden_act.forward(&hidden)?;
@@ -82,8 +82,8 @@ impl SimpleNN {
 
     fn evaluate(
         &mut self,
-        x: &Tensor,
-        y: &Tensor,
+        x: &HostTensor,
+        y: &HostTensor,
         threshold: Float,
     ) -> NetworkResult<(Float, Float)> {
         let predictions = self.forward(x)?;
@@ -103,7 +103,7 @@ impl SimpleNN {
         Ok((accuracy, loss))
     }
 
-    fn compute_loss(&self, predictions: &Tensor, targets: &Tensor) -> NetworkResult<Float> {
+    fn compute_loss(&self, predictions: &HostTensor, targets: &HostTensor) -> NetworkResult<Float> {
         let diff = predictions.sub(targets)?;
         let loss = diff.mul_scalar(0.5)?.sum(&[1], true)?;
         Ok(loss.data()[0])
@@ -134,14 +134,14 @@ fn main() -> MlResult<()> {
     println!("Output Layer: 1 neuron (Sigmoid activation)\n");
 
     // Create training data (XOR)
-    let x_train = Tensor::new(vec![
+    let x_train = HostTensor::new(vec![
         vec![0.0, 0.0],
         vec![0.0, 1.0],
         vec![1.0, 0.0],
         vec![1.0, 1.0],
     ])?;
 
-    let y_train = Tensor::new(vec![vec![0.0], vec![1.0], vec![1.0], vec![0.0]])?;
+    let y_train = HostTensor::new(vec![vec![0.0], vec![1.0], vec![1.0], vec![0.0]])?;
 
     // Training parameters
     let mut model = SimpleNN::new()?;

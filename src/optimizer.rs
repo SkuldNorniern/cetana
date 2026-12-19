@@ -2,14 +2,14 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use crate::MlResult;
-use crate::tensor::Tensor;
+use crate::tensor::HostTensor;
 
 use log::{debug, info, trace};
 
 pub trait Optimizer {
     fn step(&mut self) -> MlResult<()>;
     fn zero_grad(&mut self);
-    fn add_param(&mut self, param: Tensor, grad: Option<Tensor>);
+    fn add_param(&mut self, param: HostTensor, grad: Option<HostTensor>);
     fn set_lr(&mut self, lr: f32);
 }
 
@@ -26,14 +26,14 @@ impl Display for OptimError {
 }
 
 pub struct Adam {
-    params: Vec<(Tensor, Option<Tensor>)>, // (parameter, gradient)
+    params: Vec<(HostTensor, Option<HostTensor>)>, // (parameter, gradient)
     lr: f32,
     betas: (f32, f32),
     eps: f32,
     weight_decay: f32,
     step_count: usize,
-    exp_avg: HashMap<usize, Tensor>,
-    exp_avg_sq: HashMap<usize, Tensor>,
+    exp_avg: HashMap<usize, HostTensor>,
+    exp_avg_sq: HashMap<usize, HostTensor>,
 }
 
 impl Adam {
@@ -90,7 +90,7 @@ impl Optimizer for Adam {
             // Initialize momentum buffers if needed
             if let Entry::Vacant(e) = self.exp_avg.entry(i) {
                 debug!("Initializing momentum buffers for parameter {}", i);
-                let zeros = Tensor::zeros(grad.shape())?;
+                let zeros = HostTensor::zeros(grad.shape())?;
                 trace!("Created zero tensor with shape {:?}", zeros.shape());
                 e.insert(zeros.clone());
                 self.exp_avg_sq.insert(i, zeros);
@@ -177,7 +177,7 @@ impl Optimizer for Adam {
         debug!("All gradients have been zeroed");
     }
 
-    fn add_param(&mut self, param: Tensor, grad: Option<Tensor>) {
+    fn add_param(&mut self, param: HostTensor, grad: Option<HostTensor>) {
         let param_idx = self.params.len();
         debug!(
             "Adding parameter {} with shape {:?}",

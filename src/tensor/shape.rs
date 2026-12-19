@@ -2,7 +2,7 @@
 
 use crate::{MlError, MlResult};
 
-use super::TensorError;
+use super::HostTensorError;
 
 /// Normalizes dimension indices (negative = from end), dedupes, and checks bounds.
 pub(super) fn normalize_dims(dims: &[i32], shape: &[usize]) -> MlResult<Vec<usize>> {
@@ -15,7 +15,7 @@ pub(super) fn normalize_dims(dims: &[i32], shape: &[usize]) -> MlResult<Vec<usiz
     positive_dims.dedup();
 
     if let Some(&dim) = positive_dims.iter().find(|&&d| d >= rank) {
-        return Err(MlError::TensorError(TensorError::InvalidAxis {
+        return Err(MlError::HostTensorError(HostTensorError::InvalidAxis {
             axis: dim,
             shape: shape.to_vec(),
         }));
@@ -52,17 +52,21 @@ pub(super) fn infer_shape(
     for (i, &dim) in shape.iter().enumerate() {
         if dim == -1 {
             if infer_dim.is_some() {
-                return Err(MlError::TensorError(TensorError::InvalidOperation {
-                    op,
-                    reason: "Only one dimension can be inferred (-1)".to_string(),
-                }));
+                return Err(MlError::HostTensorError(
+                    HostTensorError::InvalidOperation {
+                        op,
+                        reason: "Only one dimension can be inferred (-1)".to_string(),
+                    },
+                ));
             }
             infer_dim = Some(i);
         } else if dim < -1 {
-            return Err(MlError::TensorError(TensorError::InvalidOperation {
-                op,
-                reason: format!("Invalid dimension size: {}", dim),
-            }));
+            return Err(MlError::HostTensorError(
+                HostTensorError::InvalidOperation {
+                    op,
+                    reason: format!("Invalid dimension size: {}", dim),
+                },
+            ));
         } else {
             known_size *= dim as usize;
             new_shape.push(dim as usize);
@@ -71,10 +75,12 @@ pub(super) fn infer_shape(
 
     if let Some(idx) = infer_dim {
         if known_size == 0 {
-            return Err(MlError::TensorError(TensorError::InvalidOperation {
-                op,
-                reason: "Cannot infer dimension with zero elements".to_string(),
-            }));
+            return Err(MlError::HostTensorError(
+                HostTensorError::InvalidOperation {
+                    op,
+                    reason: "Cannot infer dimension with zero elements".to_string(),
+                },
+            ));
         }
         let inferred_size = total_elements / known_size;
         new_shape.insert(idx, inferred_size);
@@ -82,7 +88,7 @@ pub(super) fn infer_shape(
 
     let new_total: usize = new_shape.iter().product();
     if new_total != total_elements {
-        return Err(MlError::TensorError(TensorError::InvalidShape {
+        return Err(MlError::HostTensorError(HostTensorError::InvalidShape {
             expected: new_shape,
             got: original_shape.to_vec(),
         }));

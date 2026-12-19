@@ -1,4 +1,4 @@
-use crate::{MlResult, nn::Activation, nn::Sigmoid, tensor::Tensor};
+use crate::{MlResult, nn::Activation, nn::Sigmoid, tensor::HostTensor};
 
 /// Sigmoid Linear Unit(Silu) activation function module.
 ///
@@ -21,17 +21,17 @@ impl Silu {
 }
 
 impl Activation for Silu {
-    fn act_forward(&self, input: &Tensor) -> MlResult<Tensor> {
+    fn act_forward(&self, input: &HostTensor) -> MlResult<HostTensor> {
         let sigmoid = Sigmoid::new();
         let sigmoid_x = sigmoid.act_forward(input)?;
         input.mul(&sigmoid_x)
     }
 
-    fn act_backward(&self, input: &Tensor, grad_output: &Tensor) -> MlResult<Tensor> {
+    fn act_backward(&self, input: &HostTensor, grad_output: &HostTensor) -> MlResult<HostTensor> {
         // 1. sigmoid
         let sigmoid_x = Sigmoid::new().act_forward(input)?;
         // 2. inner_term = x * (1 - sigmoid(x))
-        let ones = Tensor::from_vec(
+        let ones = HostTensor::from_vec(
             vec![1.0; input.data().len()],
             input.shape(),
             input.get_backend(),
@@ -50,7 +50,7 @@ mod tests {
     #[test]
     fn test_silu_forward() -> MlResult<()> {
         let silu = Silu::new();
-        let input = Tensor::new_from_vec(vec![-2.0, -1.0, 0.0, 1.0, 2.0], &[1, 5])?;
+        let input = HostTensor::new_from_vec(vec![-2.0, -1.0, 0.0, 1.0, 2.0], &[1, 5])?;
         let output = silu.act_forward(&input)?;
 
         let expected = [-0.238, -0.269, 0.0, 0.731, 1.762];
@@ -63,8 +63,8 @@ mod tests {
     #[test]
     fn test_silu_backward() -> MlResult<()> {
         let silu = Silu::new();
-        let input = Tensor::new_from_vec(vec![-1.0, 0.0, 1.0], &[1, 3])?;
-        let grad_output = Tensor::new_from_vec(vec![1.0, 1.0, 1.0], &[1, 3])?;
+        let input = HostTensor::new_from_vec(vec![-1.0, 0.0, 1.0], &[1, 3])?;
+        let grad_output = HostTensor::new_from_vec(vec![1.0, 1.0, 1.0], &[1, 3])?;
         let grad_input = silu.act_backward(&input, &grad_output)?;
 
         let expected = [0.072, 0.5, 0.928];

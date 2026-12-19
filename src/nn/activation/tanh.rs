@@ -1,4 +1,4 @@
-use crate::{MlResult, nn::Activation, nn::Layer, tensor::Tensor};
+use crate::{MlResult, nn::Activation, nn::Layer, tensor::HostTensor};
 
 /// Hyperbolic tangent activation function module.
 ///
@@ -19,7 +19,7 @@ impl Tanh {
 }
 
 impl Activation for Tanh {
-    fn act_forward(&self, input: &Tensor) -> MlResult<Tensor> {
+    fn act_forward(&self, input: &HostTensor) -> MlResult<HostTensor> {
         // Using exp from backend
         let pos_exp = input.mul_scalar(2.0)?.exp()?;
 
@@ -30,12 +30,12 @@ impl Activation for Tanh {
         numerator.div(&denominator)
     }
 
-    fn act_backward(&self, input: &Tensor, grad_output: &Tensor) -> MlResult<Tensor> {
+    fn act_backward(&self, input: &HostTensor, grad_output: &HostTensor) -> MlResult<HostTensor> {
         // Calculate tanh(x) using forward pass
         let tanh_x = self.forward(input)?;
 
         // 1 - tanh²(x)
-        let ones = Tensor::from_vec(
+        let ones = HostTensor::from_vec(
             vec![1.0; input.data().len()],
             input.shape(),
             input.get_backend(),
@@ -54,7 +54,7 @@ mod tests {
     #[test]
     fn test_tanh_forward() -> MlResult<()> {
         let tanh = Tanh::new();
-        let input = Tensor::new_from_vec(vec![-2.0, -1.0, 0.0, 1.0, 2.0], &[1, 5])?;
+        let input = HostTensor::new_from_vec(vec![-2.0, -1.0, 0.0, 1.0, 2.0], &[1, 5])?;
         let output = tanh.act_forward(&input)?;
 
         // Check approximate values
@@ -68,8 +68,8 @@ mod tests {
     #[test]
     fn test_tanh_backward() -> MlResult<()> {
         let tanh = Tanh::new();
-        let input = Tensor::new_from_vec(vec![-1.0, 0.0, 1.0], &[1, 3])?;
-        let grad_output = Tensor::new_from_vec(vec![1.0, 1.0, 1.0], &[1, 3])?;
+        let input = HostTensor::new_from_vec(vec![-1.0, 0.0, 1.0], &[1, 3])?;
+        let grad_output = HostTensor::new_from_vec(vec![1.0, 1.0, 1.0], &[1, 3])?;
 
         let grad_input = tanh.act_backward(&input, &grad_output)?;
 

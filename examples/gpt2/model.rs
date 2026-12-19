@@ -5,7 +5,7 @@ use cetana::{
     nn::embedding::Embedding,
     nn::{Dropout, Layer, LayerNorm, Linear, Swish, activation::Softmax},
     optimizer::Optimizer,
-    tensor::Tensor,
+    tensor::HostTensor,
 };
 use log::{debug, info, trace};
 
@@ -60,8 +60,8 @@ impl GPT {
 
     pub fn train_step(
         &mut self,
-        input_ids: &Tensor,
-        targets: &Tensor,
+        input_ids: &HostTensor,
+        targets: &HostTensor,
         optimizer: &mut impl Optimizer,
         grad_clip: f32,
     ) -> MlResult<f32> {
@@ -124,9 +124,9 @@ impl GPT {
 
     pub fn forward(
         &mut self,
-        idx: &Tensor,
-        targets: Option<&Tensor>,
-    ) -> MlResult<(Tensor, Option<f32>)> {
+        idx: &HostTensor,
+        targets: Option<&HostTensor>,
+    ) -> MlResult<(HostTensor, Option<f32>)> {
         info!("Starting forward pass");
         let shape = idx.shape();
         let (b, t) = (shape[0], shape[1]);
@@ -153,7 +153,7 @@ impl GPT {
 
         // Position embeddings
         debug!("Computing position embeddings");
-        let pos = Tensor::arange(Some(0.0), t as f32, Some(1.0))?;
+        let pos = HostTensor::arange(Some(0.0), t as f32, Some(1.0))?;
         trace!("Position indices: {:?}", pos);
         let pos_emb = self.position_embedding.forward(&pos)?;
         trace!(
@@ -232,11 +232,11 @@ impl GPT {
 
     pub fn generate(
         &mut self,
-        idx: &Tensor,
+        idx: &HostTensor,
         max_new_tokens: usize,
         temperature: f32,
         top_k: Option<usize>,
-    ) -> MlResult<Tensor> {
+    ) -> MlResult<HostTensor> {
         info!("Starting token generation");
         debug!(
             "Parameters: max_tokens={}, temp={}, top_k={:?}",
@@ -256,7 +256,7 @@ impl GPT {
             // Optional top-k sampling
             let logits = if let Some(k) = top_k {
                 let (values, indices) = logits.topk(k, true)?;
-                let mut new_logits = Tensor::zeros(logits.shape())?;
+                let mut new_logits = HostTensor::zeros(logits.shape())?;
                 new_logits.scatter(&indices, &values, -1)?;
                 new_logits
             } else {
@@ -270,7 +270,7 @@ impl GPT {
             let next_token = probs.multinomial(1, true)?;
 
             // Append to the sequence
-            current_idx = Tensor::cat(&[&current_idx, &next_token], 1)?;
+            current_idx = HostTensor::cat(&[&current_idx, &next_token], 1)?;
         }
 
         debug!("Generation complete");
@@ -297,7 +297,7 @@ impl Block {
         })
     }
 
-    pub fn forward(&mut self, x: &Tensor) -> MlResult<Tensor> {
+    pub fn forward(&mut self, x: &HostTensor) -> MlResult<HostTensor> {
         debug!("Starting block forward pass");
         trace!("Block input shape: {:?}", x.shape());
         trace!(
@@ -349,7 +349,12 @@ impl Block {
         Ok(final_out)
     }
 
-    pub fn backward(&mut self, output: &Tensor, grad: &Tensor, learning_rate: f32) -> MlResult<()> {
+    pub fn backward(
+        &mut self,
+        output: &HostTensor,
+        grad: &HostTensor,
+        learning_rate: f32,
+    ) -> MlResult<()> {
         // Backward pass through MLP
         self.mlp.c_proj.backward(output, grad, learning_rate)?;
         self.mlp.c_fc.backward(output, grad, learning_rate)?;
@@ -365,7 +370,7 @@ impl Block {
         Ok(())
     }
 
-    pub fn get_parameters(&self) -> Vec<(Tensor, Option<Tensor>)> {
+    pub fn get_parameters(&self) -> Vec<(HostTensor, Option<HostTensor>)> {
         let mut params = Vec::new();
         params.extend(self.ln_1.get_parameters());
         params.extend(self.attn.get_parameters());
@@ -383,7 +388,7 @@ pub struct CausalSelfAttention {
     block_size: usize,
     attn_dropout: Dropout,
     resid_dropout: Dropout,
-    bias: Option<Tensor>,
+    bias: Option<HostTensor>,
 }
 
 impl CausalSelfAttention {
@@ -391,7 +396,7 @@ impl CausalSelfAttention {
         assert!(config.n_embd % config.n_head == 0);
 
         // Pre-compute the causal mask
-        let bias = Tensor::ones(&[config.block_size, config.block_size])?
+        let bias = HostTensor::ones(&[config.block_size, config.block_size])?
             .tril(0)?
             .view(&[1, 1, config.block_size as isize, config.block_size as isize])?;
 
@@ -407,7 +412,7 @@ impl CausalSelfAttention {
         })
     }
 
-    pub fn forward(&mut self, x: &Tensor) -> MlResult<Tensor> {
+    pub fn forward(&mut self, x: &HostTensor) -> MlResult<HostTensor> {
         info!("Starting causal self-attention computation");
         let shape = x.shape();
         let (b, t, c) = (shape[0], shape[1], shape[2]);
@@ -544,7 +549,7 @@ impl CausalSelfAttention {
         }
     }
 
-    pub fn get_parameters(&self) -> Vec<(Tensor, Option<Tensor>)> {
+    pub fn get_parameters(&self) -> Vec<(HostTensor, Option<HostTensor>)> {
         let mut params = Vec::new();
         params.extend(self.c_attn.get_parameters());
         params.extend(self.c_proj.get_parameters());
@@ -567,7 +572,7 @@ impl MLP {
         })
     }
 
-    pub fn forward(&mut self, x: &Tensor) -> MlResult<Tensor> {
+    pub fn forward(&mut self, x: &HostTensor) -> MlResult<HostTensor> {
         debug!("Starting MLP forward pass");
         trace!("MLP input shape: {:?}", x.shape());
         trace!(
@@ -597,7 +602,7 @@ impl MLP {
         Ok(result)
     }
 
-    pub fn get_parameters(&self) -> Vec<(Tensor, Option<Tensor>)> {
+    pub fn get_parameters(&self) -> Vec<(HostTensor, Option<HostTensor>)> {
         let mut params = Vec::new();
         params.extend(self.c_fc.get_parameters());
         params.extend(self.c_proj.get_parameters());

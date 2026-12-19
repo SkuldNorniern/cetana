@@ -1,6 +1,6 @@
 use aporia::Rng;
 use aporia::backend::Xoshiro256StarStar;
-use cetana::{MlError, MlResult, tensor::Tensor};
+use cetana::{MlError, MlResult, tensor::HostTensor};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -86,7 +86,7 @@ impl DataLoader {
         self.data.len() / self.batch_size
     }
 
-    pub fn get_batch(&mut self, batch_idx: usize) -> MlResult<(Tensor, Tensor)> {
+    pub fn get_batch(&mut self, batch_idx: usize) -> MlResult<(HostTensor, HostTensor)> {
         println!("Creating batch {}", batch_idx);
         let start_idx = batch_idx * self.batch_size;
         let end_idx = (batch_idx + 1) * self.batch_size;
@@ -118,13 +118,13 @@ impl DataLoader {
         println!("Created batch with {} sequences", input_batch.len());
 
         Ok((
-            Tensor::new(
+            HostTensor::new(
                 input_batch
                     .into_iter()
                     .map(|v| v.into_iter().map(|i| i as f32).collect())
                     .collect(),
             )?,
-            Tensor::new(
+            HostTensor::new(
                 target_batch
                     .into_iter()
                     .map(|v| v.into_iter().map(|i| i as f32).collect())
@@ -133,7 +133,7 @@ impl DataLoader {
         ))
     }
 
-    pub fn get_eval_batch(&mut self) -> MlResult<(Tensor, Tensor)> {
+    pub fn get_eval_batch(&mut self) -> MlResult<(HostTensor, HostTensor)> {
         // Get a random batch for evaluation
         let mut rng = Rng::new(Xoshiro256StarStar::new(1337));
         let rnd = rng.next_f64() as f32;
@@ -182,7 +182,7 @@ pub struct DataLoaderIterator<'a> {
 }
 
 impl<'a> Iterator for DataLoaderIterator<'a> {
-    type Item = MlResult<(Tensor, Tensor)>;
+    type Item = MlResult<(HostTensor, HostTensor)>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.current_batch >= self.loader.num_batches() {

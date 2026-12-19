@@ -12,7 +12,7 @@ use cetana::{
         activation::{Sigmoid, Swish},
     },
     serialize::{Deserialize, DeserializeComponents, Model, Serialize, SerializeComponents},
-    tensor::Tensor,
+    tensor::HostTensor,
 };
 use csv::ReaderBuilder;
 use pinax::prelude::*;
@@ -56,14 +56,14 @@ impl GenderClassifier {
         })
     }
 
-    fn forward(&mut self, x: &Tensor) -> MlResult<Tensor> {
+    fn forward(&mut self, x: &HostTensor) -> MlResult<HostTensor> {
         let hidden = self.layer1.forward(x)?;
         let activated = self.activation1.forward(&hidden)?;
         let output = self.layer2.forward(&activated)?;
         self.output_act.forward(&output)
     }
 
-    fn train_step(&mut self, x: &Tensor, y: &Tensor, learning_rate: f32) -> MlResult<f32> {
+    fn train_step(&mut self, x: &HostTensor, y: &HostTensor, learning_rate: f32) -> MlResult<f32> {
         // Forward pass
         let hidden = self.layer1.forward(x)?;
         let hidden_activated = self.activation1.forward(&hidden)?;
@@ -83,7 +83,12 @@ impl GenderClassifier {
         Ok(loss)
     }
 
-    fn evaluate(&self, x: &Tensor, y: &Tensor, threshold: Float) -> MlResult<(Float, Float)> {
+    fn evaluate(
+        &self,
+        x: &HostTensor,
+        y: &HostTensor,
+        threshold: Float,
+    ) -> MlResult<(Float, Float)> {
         let predictions = self.forward(x)?;
         let n_samples = y.data().len();
         let mut correct = 0;
@@ -127,7 +132,7 @@ impl DeserializeComponents for GenderClassifier {
 impl Model for GenderClassifier {}
 
 impl Layer for GenderClassifier {
-    fn forward(&self, x: &Tensor) -> MlResult<Tensor> {
+    fn forward(&self, x: &HostTensor) -> MlResult<HostTensor> {
         let hidden = self.layer1.forward(x)?;
         let activated = self.activation1.forward(&hidden)?;
         let output = self.layer2.forward(&activated)?;
@@ -136,10 +141,10 @@ impl Layer for GenderClassifier {
 
     fn backward(
         &mut self,
-        x: &Tensor,
-        grad_output: &Tensor,
+        x: &HostTensor,
+        grad_output: &HostTensor,
         learning_rate: f32,
-    ) -> MlResult<Tensor> {
+    ) -> MlResult<HostTensor> {
         let hidden = self.layer1.forward(x)?;
         let activated = self.activation1.forward(&hidden)?;
 
@@ -180,7 +185,7 @@ fn train_test_split(
     y_data: Vec<Vec<Float>>,
     test_ratio: f32,
     seed: u64,
-) -> (Tensor, Tensor, Tensor, Tensor) {
+) -> (HostTensor, HostTensor, HostTensor, HostTensor) {
     let mut rng = AporiaRng::new(AporiaRngBackend::new(seed));
     let n_samples = x_data.len();
     let test_size = (n_samples as f32 * test_ratio) as usize;
@@ -216,10 +221,10 @@ fn train_test_split(
 
     // Convert to tensors
     (
-        Tensor::new(x_train).unwrap(),
-        Tensor::new(y_train).unwrap(),
-        Tensor::new(x_test).unwrap(),
-        Tensor::new(y_test).unwrap(),
+        HostTensor::new(x_train).unwrap(),
+        HostTensor::new(y_train).unwrap(),
+        HostTensor::new(x_test).unwrap(),
+        HostTensor::new(y_test).unwrap(),
     )
 }
 

@@ -6,7 +6,7 @@ pub mod layernorm;
 pub mod linear;
 pub mod pooling;
 
-use crate::{MlResult, tensor::Tensor};
+use crate::{MlResult, tensor::HostTensor};
 pub use activation::{Activation, ReLU, Sigmoid, Swish, Tanh};
 pub use conv::{Conv2d, PaddingMode};
 pub use dropout::Dropout;
@@ -26,21 +26,21 @@ pub use pooling::{Pooling, PoolingType};
 //     /// * `input` - The input tensor to process
 //     ///
 //     /// # Returns
-//     /// * `MlResult<Tensor>` - The processed output tensor, or an error if the operation fails
-//     fn forward(&self, input: &Tensor) -> MlResult<Tensor>;
+//     /// * `MlResult<HostTensor>` - The processed output tensor, or an error if the operation fails
+//     fn forward(&self, input: &HostTensor) -> MlResult<HostTensor>;
 // }
 
 pub trait Layer {
     /// Performs a forward pass through the layer.
-    fn forward(&self, input: &Tensor) -> MlResult<Tensor>;
+    fn forward(&self, input: &HostTensor) -> MlResult<HostTensor>;
 
     /// Performs a backward pass through the layer.
     fn backward(
         &mut self,
-        input: &Tensor,
-        grad_output: &Tensor,
+        input: &HostTensor,
+        grad_output: &HostTensor,
         learning_rate: f32,
-    ) -> MlResult<Tensor>;
+    ) -> MlResult<HostTensor>;
 
     // Returns the parameters of the layer.
     // fn parameters(&self) -> Vec<Parameter>;

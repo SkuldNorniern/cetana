@@ -1,7 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::serialize::{Deserialize, Model, Serialize};
-use crate::{MlResult, nn::Layer, tensor::Tensor};
+use crate::{MlResult, nn::Layer, tensor::HostTensor};
 
 use aporia::{Rng, backend::Xoshiro256StarStar};
 use log::{debug, trace};
@@ -11,9 +11,9 @@ use log::{debug, trace};
 /// Applies a linear transformation to the incoming data: y = xW^T + b
 pub struct Linear {
     /// Weight matrix of shape [out_features, in_features]
-    weight: Tensor,
+    weight: HostTensor,
     /// Optional bias vector of shape [out_features]
-    bias: Option<Tensor>,
+    bias: Option<HostTensor>,
 }
 
 impl Linear {
@@ -58,7 +58,7 @@ impl Linear {
         }
 
         trace!("Initializing weights with Xavier/Glorot bounds k={}", k);
-        let weight = Tensor::new_from_vec(weight_data, &[out_features, in_features])?;
+        let weight = HostTensor::new_from_vec(weight_data, &[out_features, in_features])?;
 
         // Bias initialization
         let bias = if bias {
@@ -69,7 +69,7 @@ impl Linear {
                 let val = -k + r * (2.0 * k);
                 bias_data.push(val);
             }
-            Some(Tensor::new_from_vec(bias_data, &[out_features])?)
+            Some(HostTensor::new_from_vec(bias_data, &[out_features])?)
         } else {
             trace!("Skipping bias initialization");
             None
@@ -79,7 +79,7 @@ impl Linear {
         Ok(Self { weight, bias })
     }
 
-    pub fn get_parameters(&self) -> Vec<(Tensor, Option<Tensor>)> {
+    pub fn get_parameters(&self) -> Vec<(HostTensor, Option<HostTensor>)> {
         trace!("Getting layer parameters");
         let mut params = Vec::new();
         params.push((self.weight.clone(), None));
@@ -90,17 +90,17 @@ impl Linear {
     }
 
     // Add getter methods for testing
-    pub fn weight(&self) -> &Tensor {
+    pub fn weight(&self) -> &HostTensor {
         &self.weight
     }
 
-    pub fn bias(&self) -> Option<&Tensor> {
+    pub fn bias(&self) -> Option<&HostTensor> {
         self.bias.as_ref()
     }
 }
 
 impl Layer for Linear {
-    fn forward(&self, input: &Tensor) -> MlResult<Tensor> {
+    fn forward(&self, input: &HostTensor) -> MlResult<HostTensor> {
         debug!("Linear forward pass started");
         trace!(
             "Input shape: {:?}, Weight shape: {:?}",
@@ -161,10 +161,10 @@ impl Layer for Linear {
 
     fn backward(
         &mut self,
-        input: &Tensor,
-        grad_output: &Tensor,
+        input: &HostTensor,
+        grad_output: &HostTensor,
         learning_rate: f32,
-    ) -> MlResult<Tensor> {
+    ) -> MlResult<HostTensor> {
         debug!("Linear backward pass started");
         trace!(
             "Input shape: {:?}, grad_output shape: {:?}, learning_rate: {}",
@@ -234,7 +234,7 @@ impl Deserialize for Linear {
         cursor += 4;
 
         // Deserialize weight
-        let weight = Tensor::deserialize(&bytes[cursor..cursor + weight_size])?;
+        let weight = HostTensor::deserialize(&bytes[cursor..cursor + weight_size])?;
         cursor += weight_size;
 
         // Read bias flag
@@ -246,7 +246,7 @@ impl Deserialize for Linear {
             let bias_size =
                 u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
             cursor += 4;
-            Some(Tensor::deserialize(&bytes[cursor..cursor + bias_size])?)
+            Some(HostTensor::deserialize(&bytes[cursor..cursor + bias_size])?)
         } else {
             None
         };
@@ -275,11 +275,11 @@ mod tests {
         // Set weights and bias manually for deterministic testing
         let weight_data = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
         let bias_data = vec![0.1, 0.2];
-        linear.weight = Tensor::new_from_vec(weight_data, &[2, 3])?;
-        linear.bias = Some(Tensor::new_from_vec(bias_data, &[2])?);
+        linear.weight = HostTensor::new_from_vec(weight_data, &[2, 3])?;
+        linear.bias = Some(HostTensor::new_from_vec(bias_data, &[2])?);
 
         let input_data = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
-        let input = Tensor::new_from_vec(input_data, &[2, 3])?;
+        let input = HostTensor::new_from_vec(input_data, &[2, 3])?;
 
         let output = linear.forward(&input)?;
         let expected = vec![1.5000001, 3.4, 3.3, 7.8999996];
@@ -300,7 +300,7 @@ mod tests {
 
         // Use constant input for deterministic testing
         let input_data: Vec<f32> = vec![0.1; batch_size * seq_len * hidden_size];
-        let input = Tensor::new_from_vec(input_data, &[batch_size, seq_len, hidden_size])?;
+        let input = HostTensor::new_from_vec(input_data, &[batch_size, seq_len, hidden_size])?;
 
         let output = linear.forward(&input)?;
         assert_eq!(output.shape(), &[batch_size, seq_len, out_features]);
@@ -320,7 +320,7 @@ mod tests {
         let linear = Linear::new(hidden_size, out_features, true)?;
 
         let input_data: Vec<f32> = vec![0.1; batch_size * seq_len * hidden_size];
-        let input = Tensor::new_from_vec(input_data, &[batch_size, seq_len, hidden_size])?;
+        let input = HostTensor::new_from_vec(input_data, &[batch_size, seq_len, hidden_size])?;
 
         let output = linear.forward(&input)?;
         assert_eq!(output.shape(), &[batch_size, seq_len, out_features]);
@@ -340,7 +340,7 @@ mod tests {
         let linear = Linear::new(hidden_size, vocab_size, true)?;
 
         let input_data: Vec<f32> = vec![0.1; batch_size * seq_len * hidden_size];
-        let input = Tensor::new_from_vec(input_data, &[batch_size, seq_len, hidden_size])?;
+        let input = HostTensor::new_from_vec(input_data, &[batch_size, seq_len, hidden_size])?;
 
         let output = linear.forward(&input)?;
         assert_eq!(output.shape(), &[batch_size, seq_len, vocab_size]);
@@ -357,11 +357,11 @@ mod tests {
         // Set weights and bias manually
         let weight_data = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
         let bias_data = vec![0.1, 0.2, 0.3];
-        linear.weight = Tensor::new_from_vec(weight_data, &[3, 2])?;
-        linear.bias = Some(Tensor::new_from_vec(bias_data, &[3])?);
+        linear.weight = HostTensor::new_from_vec(weight_data, &[3, 2])?;
+        linear.bias = Some(HostTensor::new_from_vec(bias_data, &[3])?);
 
         let input_data = vec![1.0, 2.0, 3.0, 4.0];
-        let input = Tensor::new_from_vec(input_data, &[2, 2])?;
+        let input = HostTensor::new_from_vec(input_data, &[2, 2])?;
 
         let output = linear.forward(&input)?;
         let expected = vec![0.6, 1.3, 2.0, 1.2, 2.7, 4.2];
@@ -378,11 +378,11 @@ mod tests {
         // Set weights and bias manually
         let weight_data = vec![0.5, 1.0];
         let bias_data = vec![0.1, 0.2];
-        linear.weight = Tensor::new_from_vec(weight_data, &[2, 1])?;
-        linear.bias = Some(Tensor::new_from_vec(bias_data, &[2])?);
+        linear.weight = HostTensor::new_from_vec(weight_data, &[2, 1])?;
+        linear.bias = Some(HostTensor::new_from_vec(bias_data, &[2])?);
 
         let input_data = vec![1.0, 2.0, 3.0];
-        let input = Tensor::new_from_vec(input_data, &[3, 1])?;
+        let input = HostTensor::new_from_vec(input_data, &[3, 1])?;
 
         let output = linear.forward(&input)?;
         let expected = vec![0.6, 1.2, 1.1, 2.2, 1.6, 3.2];
@@ -399,11 +399,11 @@ mod tests {
         // Set weights and bias manually
         let weight_data = vec![0.5, 1.0, 1.5];
         let bias_data = vec![0.1, 0.2, 0.3];
-        linear.weight = Tensor::new_from_vec(weight_data, &[3, 1])?;
-        linear.bias = Some(Tensor::new_from_vec(bias_data, &[3])?);
+        linear.weight = HostTensor::new_from_vec(weight_data, &[3, 1])?;
+        linear.bias = Some(HostTensor::new_from_vec(bias_data, &[3])?);
 
         let input_data = vec![1.0, 2.0];
-        let input = Tensor::new_from_vec(input_data, &[2, 1])?;
+        let input = HostTensor::new_from_vec(input_data, &[2, 1])?;
 
         let output = linear.forward(&input)?;
         let expected = vec![0.6, 1.2, 1.8, 1.1, 2.2, 3.3];

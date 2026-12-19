@@ -1,8 +1,8 @@
 //! Serialization and deserialization of tensors (shape + dtype + raw bytes).
 
 use super::*;
-// Implement serialization for Tensor
-impl<T: TensorElement> Serialize for Tensor<T> {
+// Implement serialization for HostTensor
+impl<T: TensorElement> Serialize for HostTensor<T> {
     fn serialize(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
 
@@ -21,7 +21,7 @@ impl<T: TensorElement> Serialize for Tensor<T> {
     }
 }
 
-impl<T: TensorElement> Deserialize for Tensor<T> {
+impl<T: TensorElement> Deserialize for HostTensor<T> {
     fn deserialize(bytes: &[u8]) -> MlResult<Self> {
         let mut cursor = 0;
 
@@ -52,6 +52,6 @@ impl<T: TensorElement> Deserialize for Tensor<T> {
             .and_then(|array| array.to_vec::<T>())
             .map_err(|_| MlError::from("Invalid tensor data"))?;
 
-        Tensor::new_from_vec(data, &shape)
+        HostTensor::new_from_vec(data, &shape)
     }
 }

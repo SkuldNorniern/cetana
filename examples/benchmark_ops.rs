@@ -1,6 +1,6 @@
 use cetana::nn::ReLU;
 use cetana::prelude::*;
-use cetana::tensor::Tensor;
+use cetana::tensor::HostTensor;
 use std::env;
 use std::time::Instant;
 
@@ -15,10 +15,10 @@ fn print_active_feature() {
     println!("Cetana Backend Feature: Default/Unknown (likely CPU)");
 }
 
-// Helper function for benchmarking a unary operation returning a Tensor
-fn benchmark_unary_tensor_op<F>(tensor: &Tensor, op: F, num_runs: usize) -> MlResult<f64>
+// Helper function for benchmarking a unary operation returning a HostTensor
+fn benchmark_unary_tensor_op<F>(tensor: &HostTensor, op: F, num_runs: usize) -> MlResult<f64>
 where
-    F: Fn(&Tensor) -> MlResult<Tensor>,
+    F: Fn(&HostTensor) -> MlResult<HostTensor>,
 {
     // Warm-up
     let _ = op(tensor)?;
@@ -33,10 +33,15 @@ where
     Ok((total_duration.as_nanos() as f64 / num_runs as f64) / 1_000_000.0)
 }
 
-// Helper function for benchmarking a binary operation returning a Tensor
-fn benchmark_binary_tensor_op<F>(t1: &Tensor, t2: &Tensor, op: F, num_runs: usize) -> MlResult<f64>
+// Helper function for benchmarking a binary operation returning a HostTensor
+fn benchmark_binary_tensor_op<F>(
+    t1: &HostTensor,
+    t2: &HostTensor,
+    op: F,
+    num_runs: usize,
+) -> MlResult<f64>
 where
-    F: Fn(&Tensor, &Tensor) -> MlResult<Tensor>,
+    F: Fn(&HostTensor, &HostTensor) -> MlResult<HostTensor>,
 {
     // Warm-up
     let _ = op(t1, t2)?;
@@ -52,7 +57,7 @@ where
 }
 
 // Specific function for benchmarking sum_all (returns f32)
-fn benchmark_sum_all(tensor: &Tensor, num_runs: usize) -> MlResult<f64> {
+fn benchmark_sum_all(tensor: &HostTensor, num_runs: usize) -> MlResult<f64> {
     // Warm-up
     let _ = tensor.sum_all()?;
 
@@ -83,8 +88,8 @@ fn main() -> MlResult<()> {
 
     println!("Benchmarking Cetana Operations ({}x{})", dim, dim);
 
-    let a = Tensor::randn(&shape)?;
-    let b = Tensor::randn(&shape)?;
+    let a = HostTensor::randn(&shape)?;
+    let b = HostTensor::randn(&shape)?;
     // Ensure 'a' has non-negative values for log and sqrt
     let a_pos = a.abs()?.add_scalar(1e-6)?; // Add small epsilon for log(0)
     let relu_module = ReLU::new();

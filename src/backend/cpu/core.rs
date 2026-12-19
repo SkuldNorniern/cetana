@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use crate::backend::{DeviceFeatures, DeviceType};
-use crate::tensor::Tensor;
+use crate::tensor::HostTensor;
 
 #[derive(Debug)]
 pub struct CpuCore;
@@ -25,8 +25,8 @@ impl CpuCore {
         let size = 1024;
         let elements = size * size;
 
-        let a = Tensor::new_from_vec(vec![1.0; elements], &[size, size]).unwrap();
-        let b = Tensor::new_from_vec(vec![2.0; elements], &[size, size]).unwrap();
+        let a = HostTensor::new_from_vec(vec![1.0; elements], &[size, size]).unwrap();
+        let b = HostTensor::new_from_vec(vec![2.0; elements], &[size, size]).unwrap();
 
         // Measure matrix multiplication time (more compute intensive than addition)
         let start = Instant::now();

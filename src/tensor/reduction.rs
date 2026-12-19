@@ -4,7 +4,7 @@ use super::shape;
 use super::*;
 use std::ops::{Add, Div, Mul, Sub};
 
-impl<T: TensorElement> Tensor<T> {
+impl<T: TensorElement> HostTensor<T> {
     /// Sums elements across the specified dimensions.
     ///
     /// # Arguments
@@ -13,7 +13,7 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Errors
     /// Returns an error if any dimension is out of range.
-    pub fn sum(&self, dims: &[i32], keepdim: bool) -> MlResult<Tensor<T>>
+    pub fn sum(&self, dims: &[i32], keepdim: bool) -> MlResult<HostTensor<T>>
     where
         T::Accum: Add<Output = T::Accum> + Copy + Default,
     {
@@ -84,7 +84,7 @@ impl<T: TensorElement> Tensor<T> {
         }
 
         let data: Vec<T> = result.into_iter().map(T::from_accum).collect();
-        Tensor::from_vec(data, &new_shape, self.get_backend())
+        HostTensor::from_vec(data, &new_shape, self.get_backend())
     }
 
     /// Computes the mean across the specified dimensions.
@@ -95,7 +95,7 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Errors
     /// Returns an error if any dimension is out of range.
-    pub fn mean(&self, dims: &[i32], keepdim: bool) -> MlResult<Tensor<T>>
+    pub fn mean(&self, dims: &[i32], keepdim: bool) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
         T::Accum: Add<Output = T::Accum> + Div<Output = T::Accum> + Copy + Default,
@@ -171,7 +171,7 @@ impl<T: TensorElement> Tensor<T> {
             .into_iter()
             .map(|acc| T::from_accum(acc / denom))
             .collect();
-        Tensor::from_vec(data, &new_shape, self.get_backend())
+        HostTensor::from_vec(data, &new_shape, self.get_backend())
     }
 
     /// Calculates the variance across the specified dimensions.
@@ -182,7 +182,7 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Errors
     /// Returns an error if any dimension is out of range.
-    pub fn var(&self, dims: &[i32], keepdim: bool) -> MlResult<Tensor<T>>
+    pub fn var(&self, dims: &[i32], keepdim: bool) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
         T::Accum: Add<Output = T::Accum>
@@ -218,7 +218,7 @@ impl<T: TensorElement> Tensor<T> {
     ///
     /// # Errors
     /// Returns an error if any dimension is out of range.
-    pub fn norm(&self, p: f32, dim: Option<&[i32]>, keepdim: bool) -> MlResult<Tensor<T>>
+    pub fn norm(&self, p: f32, dim: Option<&[i32]>, keepdim: bool) -> MlResult<HostTensor<T>>
     where
         T: FloatElement,
         T::Accum: Add<Output = T::Accum>
@@ -275,7 +275,7 @@ impl<T: TensorElement> Tensor<T> {
             None => {
                 // Calculate norm across all dimensions
                 let result = compute_norm(self.data.as_ref());
-                Tensor::from_vec(vec![T::from_accum(result)], &[1], self.get_backend())
+                HostTensor::from_vec(vec![T::from_accum(result)], &[1], self.get_backend())
             }
             Some(dims) => {
                 let positive_dims = shape::normalize_dims(dims, &self.shape)?;
@@ -315,7 +315,7 @@ impl<T: TensorElement> Tensor<T> {
                 }
 
                 let data: Vec<T> = result.into_iter().map(T::from_accum).collect();
-                Tensor::from_vec(data, &new_shape, self.get_backend())
+                HostTensor::from_vec(data, &new_shape, self.get_backend())
             }
         }
     }

@@ -1,5 +1,5 @@
 use crate::MlResult;
-use crate::tensor::Tensor;
+use crate::tensor::HostTensor;
 use aporia::{Rng, backend::Xoshiro256StarStar};
 
 pub struct Dropout {
@@ -26,7 +26,7 @@ impl Dropout {
         }
     }
 
-    pub fn forward(&mut self, x: &Tensor) -> MlResult<Tensor> {
+    pub fn forward(&mut self, x: &HostTensor) -> MlResult<HostTensor> {
         if !self.training || self.p == 0.0 {
             return Ok(x.clone());
         }
@@ -43,7 +43,7 @@ impl Dropout {
             }
         }
 
-        let mask = Tensor::from_vec(mask_data, x.shape(), x.get_backend())?;
+        let mask = HostTensor::from_vec(mask_data, x.shape(), x.get_backend())?;
         x.mul(&mask)
     }
 
@@ -63,7 +63,7 @@ mod tests {
     #[test]
     fn test_dropout() {
         let mut dropout = Dropout::new(0.5);
-        let x = Tensor::ones(&[100]).unwrap();
+        let x = HostTensor::ones(&[100]).unwrap();
 
         // Test training mode
         let y = dropout.forward(&x).unwrap();

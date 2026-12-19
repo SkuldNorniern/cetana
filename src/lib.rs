@@ -20,10 +20,10 @@ pub use numina::{BFloat16, DType, DTypeInfo, Float16};
 use backend::BackendError;
 use loss::LossError;
 use optimizer::OptimError;
-use tensor::TensorError;
+use tensor::HostTensorError;
 #[derive(Debug)]
 pub enum MlError {
-    TensorError(TensorError),
+    HostTensorError(HostTensorError),
     LossError(LossError),
     StringError(String),
     BackendError(BackendError),
@@ -33,7 +33,7 @@ pub enum MlError {
 impl Display for MlError {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
-            MlError::TensorError(e) => write!(f, "Tensor error: {}", e),
+            MlError::HostTensorError(e) => write!(f, "Tensor error: {}", e),
             MlError::LossError(e) => write!(f, "Loss error: {}", e),
             MlError::StringError(s) => write!(f, "{}", s),
             MlError::BackendError(e) => write!(f, "Backend error: {}", e),
@@ -44,9 +44,9 @@ impl Display for MlError {
 
 impl Error for MlError {}
 
-impl From<TensorError> for MlError {
-    fn from(error: TensorError) -> Self {
-        MlError::TensorError(error)
+impl From<HostTensorError> for MlError {
+    fn from(error: HostTensorError) -> Self {
+        MlError::HostTensorError(error)
     }
 }
 
@@ -56,10 +56,10 @@ impl From<LossError> for MlError {
     }
 }
 
-impl From<MlError> for TensorError {
+impl From<MlError> for HostTensorError {
     fn from(val: MlError) -> Self {
         match val {
-            MlError::TensorError(e) => e,
+            MlError::HostTensorError(e) => e,
             _ => unreachable!(),
         }
     }

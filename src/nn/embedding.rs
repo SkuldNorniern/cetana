@@ -2,7 +2,7 @@ use std::f32::consts::PI;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::serialize::{Deserialize, Model, Serialize};
-use crate::{MlResult, nn::Layer, tensor::Tensor};
+use crate::{MlResult, nn::Layer, tensor::HostTensor};
 use aporia::{Rng, backend::Xoshiro256StarStar};
 
 /// A simple lookup table that stores embeddings of a fixed dictionary and size.
@@ -26,7 +26,7 @@ pub struct Embedding {
     /// Whether gradient w.r.t. weight matrix will be a sparse tensor
     sparse: bool,
     /// The learnable weights of the module
-    weight: Tensor,
+    weight: HostTensor,
 }
 
 impl Embedding {
@@ -84,7 +84,7 @@ impl Embedding {
             norm_type,
             scale_grad_by_freq,
             sparse,
-            weight: Tensor::new_from_vec(weight_data, &[num_embeddings, embedding_dim])?,
+            weight: HostTensor::new_from_vec(weight_data, &[num_embeddings, embedding_dim])?,
         };
 
         // Initialize padding_idx to zeros if specified
@@ -102,7 +102,7 @@ impl Embedding {
             for i in 0..self.embedding_dim {
                 weight_data[padding_idx * self.embedding_dim + i] = 0.0;
             }
-            self.weight = Tensor::from_vec(
+            self.weight = HostTensor::from_vec(
                 weight_data,
                 &[self.num_embeddings, self.embedding_dim],
                 self.weight.get_backend(),
@@ -113,7 +113,7 @@ impl Embedding {
 
     /// Creates an Embedding instance from given pretrained embeddings
     pub fn from_pretrained(
-        embeddings: Tensor,
+        embeddings: HostTensor,
         _freeze: bool,
         padding_idx: Option<usize>,
         max_norm: Option<f32>,
@@ -144,13 +144,13 @@ impl Embedding {
         Ok(embedding)
     }
 
-    pub fn weight(&self) -> &Tensor {
+    pub fn weight(&self) -> &HostTensor {
         &self.weight
     }
 }
 
 impl Layer for Embedding {
-    fn forward(&self, input: &Tensor) -> MlResult<Tensor> {
+    fn forward(&self, input: &HostTensor) -> MlResult<HostTensor> {
         // Validate input
         if !input.shape().iter().all(|&x| x > 0) {
             return Err("Input tensor must have positive dimensions".into());
@@ -180,7 +180,7 @@ impl Layer for Embedding {
         let mut output_shape = input.shape().to_vec();
         output_shape.push(self.embedding_dim);
 
-        let mut output = Tensor::from_vec(
+        let mut output = HostTensor::from_vec(
             output_data.clone(),
             &output_shape,
             self.weight.get_backend(),
@@ -218,7 +218,7 @@ impl Layer for Embedding {
             }
 
             // Recreate tensor with normalized data
-            output = Tensor::from_vec(output_data, &output_shape, self.weight.get_backend())?;
+            output = HostTensor::from_vec(output_data, &output_shape, self.weight.get_backend())?;
         }
 
         Ok(output)
@@ -226,10 +226,10 @@ impl Layer for Embedding {
 
     fn backward(
         &mut self,
-        input: &Tensor,
-        grad_output: &Tensor,
+        input: &HostTensor,
+        grad_output: &HostTensor,
         learning_rate: f32,
-    ) -> MlResult<Tensor> {
+    ) -> MlResult<HostTensor> {
         // For embedding layer, we don't compute gradients with respect to input
         // since input contains indices
         let mut grad_weight = vec![0.0; self.num_embeddings * self.embedding_dim];
@@ -269,7 +269,7 @@ impl Layer for Embedding {
         }
 
         // Update weights
-        let weight_update = Tensor::from_vec(
+        let weight_update = HostTensor::from_vec(
             grad_weight,
             &[self.num_embeddings, self.embedding_dim],
             self.weight.get_backend(),
@@ -277,7 +277,7 @@ impl Layer for Embedding {
         self.weight = self.weight.sub(&weight_update)?;
 
         // Return empty gradient for input since it's just indices
-        Tensor::zeros(input.shape())
+        HostTensor::zeros(input.shape())
     }
 }
 
@@ -360,7 +360,7 @@ impl Deserialize for Embedding {
         let weight_size =
             u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
         cursor += 4;
-        let weight = Tensor::deserialize(&bytes[cursor..cursor + weight_size])?;
+        let weight = HostTensor::deserialize(&bytes[cursor..cursor + weight_size])?;
 
         Ok(Embedding {
             num_embeddings,
@@ -391,7 +391,7 @@ mod tests {
     #[test]
     fn test_embedding_forward() -> MlResult<()> {
         let embedding = Embedding::new(10, 3, None, None, 2.0, false, false)?;
-        let input = Tensor::new_from_vec(vec![1.0, 2.0, 4.0], &[3])?;
+        let input = HostTensor::new_from_vec(vec![1.0, 2.0, 4.0], &[3])?;
         let output = embedding.forward(&input)?;
         assert_eq!(output.shape(), &[3, 3]);
         Ok(())
@@ -408,7 +408,7 @@ mod tests {
 
     #[test]
     fn test_from_pretrained() -> MlResult<()> {
-        let pretrained = Tensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3])?;
+        let pretrained = HostTensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3])?;
         let embedding =
             Embedding::from_pretrained(pretrained, true, None, None, 2.0, false, false)?;
         assert_eq!(embedding.weight().shape(), &[2, 3]);
@@ -418,7 +418,7 @@ mod tests {
     #[test]
     fn test_max_norm() -> MlResult<()> {
         let embedding = Embedding::new(10, 3, None, Some(1.0), 2.0, false, false)?;
-        let input = Tensor::new_from_vec(vec![1.0], &[1])?;
+        let input = HostTensor::new_from_vec(vec![1.0], &[1])?;
         let output = embedding.forward(&input)?;
 
         // Calculate L2 norm manually

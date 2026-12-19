@@ -2,7 +2,7 @@ use cetana::nn::{Layer, Linear};
 use cetana::serialize::{
     Deserialize, DeserializeComponents, Model, Serialize, SerializeComponents,
 };
-use cetana::tensor::Tensor;
+use cetana::tensor::HostTensor;
 use cetana::{MlError, MlResult};
 
 // Define a simple neural network
@@ -22,17 +22,17 @@ impl SimpleNetwork {
 
 // Implement required traits
 impl Layer for SimpleNetwork {
-    fn forward(&self, input: &Tensor) -> MlResult<Tensor> {
+    fn forward(&self, input: &HostTensor) -> MlResult<HostTensor> {
         let x = self.layer1.forward(input)?;
         self.layer2.forward(&x)
     }
 
     fn backward(
         &mut self,
-        input: &Tensor,
-        grad_output: &Tensor,
+        input: &HostTensor,
+        grad_output: &HostTensor,
         learning_rate: f32,
-    ) -> MlResult<Tensor> {
+    ) -> MlResult<HostTensor> {
         let x = self.layer1.forward(input)?;
         let grad_x = self.layer2.backward(&x, grad_output, learning_rate)?;
         self.layer1.backward(input, &grad_x, learning_rate)
@@ -65,7 +65,7 @@ fn main() -> MlResult<()> {
     let network = SimpleNetwork::new()?;
 
     // Create some test data
-    let input = Tensor::new_from_vec(vec![1.0, 2.0], &[1, 2])?;
+    let input = HostTensor::new_from_vec(vec![1.0, 2.0], &[1, 2])?;
 
     // Get initial prediction
     let initial_prediction = network.forward(&input)?;

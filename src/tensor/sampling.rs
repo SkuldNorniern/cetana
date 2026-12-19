@@ -5,7 +5,7 @@ use aporia::{Rng, backend::Xoshiro256StarStar};
 use std::ops::{Add, Sub};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-impl<T: FloatElement> Tensor<T>
+impl<T: FloatElement> HostTensor<T>
 where
     T::Accum: Add<Output = T::Accum> + Sub<Output = T::Accum> + PartialOrd + Default + Copy,
 {
@@ -23,13 +23,15 @@ where
     /// Returns an error if the input is not 1-D or 2-D, if probabilities are
     /// negative or do not sum to 1, or if sampling without replacement requests
     /// more samples than available non-zero probabilities.
-    pub fn multinomial(&self, num_samples: usize, replacement: bool) -> MlResult<Tensor<f32>> {
+    pub fn multinomial(&self, num_samples: usize, replacement: bool) -> MlResult<HostTensor<f32>> {
         // Validate input is 2D or 1D
         if self.shape().len() > 2 {
-            return Err(MlError::TensorError(TensorError::InvalidOperation {
-                op: "multinomial",
-                reason: "Input tensor must be 1 or 2 dimensional".to_string(),
-            }));
+            return Err(MlError::HostTensorError(
+                HostTensorError::InvalidOperation {
+                    op: "multinomial",
+                    reason: "Input tensor must be 1 or 2 dimensional".to_string(),
+                },
+            ));
         }
 
         // Convert 1D to 2D if necessary
@@ -50,28 +52,35 @@ where
             let batch_probs = &self.data()[start..end];
 
             if batch_probs.iter().any(|&p| p.to_accum() < zero) {
-                return Err(MlError::TensorError(TensorError::InvalidOperation {
-                    op: "multinomial",
-                    reason: "Probabilities must be non-negative".to_string(),
-                }));
+                return Err(MlError::HostTensorError(
+                    HostTensorError::InvalidOperation {
+                        op: "multinomial",
+                        reason: "Probabilities must be non-negative".to_string(),
+                    },
+                ));
             }
 
             let sum = batch_probs.iter().fold(zero, |acc, &p| acc + p.to_accum());
             if T::abs(sum - one) > epsilon {
-                return Err(MlError::TensorError(TensorError::InvalidOperation {
-                    op: "multinomial",
-                    reason: "Probabilities must sum to 1".to_string(),
-                }));
+                return Err(MlError::HostTensorError(
+                    HostTensorError::InvalidOperation {
+                        op: "multinomial",
+                        reason: "Probabilities must sum to 1".to_string(),
+                    },
+                ));
             }
 
             if !replacement {
                 let nonzero_count = batch_probs.iter().filter(|&&p| p.to_accum() > zero).count();
                 if num_samples > nonzero_count {
-                    return Err(MlError::TensorError(TensorError::InvalidOperation {
-                        op: "multinomial",
-                        reason: "Not enough non-zero probabilities to sample without replacement"
-                            .to_string(),
-                    }));
+                    return Err(MlError::HostTensorError(
+                        HostTensorError::InvalidOperation {
+                            op: "multinomial",
+                            reason:
+                                "Not enough non-zero probabilities to sample without replacement"
+                                    .to_string(),
+                        },
+                    ));
                 }
             }
         }
@@ -152,6 +161,6 @@ where
             vec![batch_size, num_samples]
         };
 
-        Tensor::<f32>::from_vec(result, &output_shape, self.get_backend())
+        HostTensor::<f32>::from_vec(result, &output_shape, self.get_backend())
     }
 }

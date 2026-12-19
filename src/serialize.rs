@@ -135,18 +135,19 @@ pub trait Model: Layer + Serialize + Deserialize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::Tensor;
+    use crate::tensor::HostTensor;
 
     #[test]
     fn test_tensor_serialization() {
-        let tensor = Tensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0], &[2, 2])
+        let tensor = HostTensor::new_from_vec(vec![1.0, 2.0, 3.0, 4.0], &[2, 2])
             .expect("Failed to create tensor");
 
         // Test serialization
         let serialized = tensor.serialize();
 
         // Test deserialization
-        let deserialized = Tensor::<f32>::deserialize(&serialized).expect("Failed to deserialize");
+        let deserialized =
+            HostTensor::<f32>::deserialize(&serialized).expect("Failed to deserialize");
 
         assert_eq!(tensor.shape(), deserialized.shape());
         assert_eq!(tensor.data(), deserialized.data());
@@ -158,22 +159,22 @@ mod tests {
         let temp_path = "test_tensor.spn";
 
         // Create a test tensor
-        let tensor = Tensor::new_from_vec(vec![1.0, -2.5, 3.7, 4.2], &[2, 2])
+        let tensor = HostTensor::new_from_vec(vec![1.0, -2.5, 3.7, 4.2], &[2, 2])
             .expect("Failed to create tensor");
 
         // Implement a simple struct that implements Module + Model for testing
-        struct TestModel(Tensor);
+        struct TestModel(HostTensor);
 
         impl Layer for TestModel {
-            fn forward(&self, _input: &Tensor) -> MlResult<Tensor> {
+            fn forward(&self, _input: &HostTensor) -> MlResult<HostTensor> {
                 Ok(self.0.clone())
             }
             fn backward(
                 &mut self,
-                _input: &Tensor,
-                _grad_output: &Tensor,
+                _input: &HostTensor,
+                _grad_output: &HostTensor,
                 _learning_rate: f32,
-            ) -> MlResult<Tensor> {
+            ) -> MlResult<HostTensor> {
                 Ok(self.0.clone())
             }
         }
@@ -186,7 +187,7 @@ mod tests {
 
         impl DeserializeComponents for TestModel {
             fn deserialize_components(components: Vec<Vec<u8>>) -> MlResult<Self> {
-                Ok(Self(Tensor::deserialize(components[0].as_slice())?))
+                Ok(Self(HostTensor::deserialize(components[0].as_slice())?))
             }
         }
 
@@ -219,17 +220,17 @@ mod tests {
         file.write_all(invalid_data)
             .expect("Failed to write test data");
 
-        struct TestModel(Tensor);
+        struct TestModel(HostTensor);
         impl Layer for TestModel {
-            fn forward(&self, _input: &Tensor) -> MlResult<Tensor> {
+            fn forward(&self, _input: &HostTensor) -> MlResult<HostTensor> {
                 Ok(self.0.clone())
             }
             fn backward(
                 &mut self,
-                _input: &Tensor,
-                _grad_output: &Tensor,
+                _input: &HostTensor,
+                _grad_output: &HostTensor,
                 _learning_rate: f32,
-            ) -> MlResult<Tensor> {
+            ) -> MlResult<HostTensor> {
                 Ok(self.0.clone())
             }
         }
@@ -241,7 +242,7 @@ mod tests {
         impl DeserializeComponents for TestModel {
             fn deserialize_components(_: Vec<Vec<u8>>) -> MlResult<Self> {
                 Ok(Self(
-                    Tensor::new_from_vec(vec![], &[0]).expect("Failed to create empty tensor"),
+                    HostTensor::new_from_vec(vec![], &[0]).expect("Failed to create empty tensor"),
                 ))
             }
         }
@@ -257,19 +258,19 @@ mod tests {
     #[test]
     fn test_tensor_serialization_edge_cases() {
         // Test empty tensor
-        let empty_tensor: Tensor<f32> =
-            Tensor::new_from_vec(vec![], &[0]).expect("Failed to create empty tensor");
+        let empty_tensor: HostTensor<f32> =
+            HostTensor::new_from_vec(vec![], &[0]).expect("Failed to create empty tensor");
         let serialized = empty_tensor.serialize();
-        let deserialized =
-            Tensor::<f32>::deserialize(&serialized).expect("Failed to deserialize empty tensor");
+        let deserialized = HostTensor::<f32>::deserialize(&serialized)
+            .expect("Failed to deserialize empty tensor");
         assert_eq!(empty_tensor.shape(), deserialized.shape());
         assert_eq!(empty_tensor.data(), deserialized.data());
 
         // Test single element tensor
-        let single_tensor = Tensor::new_from_vec(vec![42.0], &[1, 1])
+        let single_tensor = HostTensor::new_from_vec(vec![42.0], &[1, 1])
             .expect("Failed to create single element tensor");
         let serialized = single_tensor.serialize();
-        let deserialized = Tensor::<f32>::deserialize(&serialized)
+        let deserialized = HostTensor::<f32>::deserialize(&serialized)
             .expect("Failed to deserialize single element tensor");
         assert_eq!(single_tensor.shape(), deserialized.shape());
         assert_eq!(single_tensor.data(), deserialized.data());
