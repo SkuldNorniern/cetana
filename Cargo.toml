@@ -5,7 +5,6 @@ edition = "2024"
 description = "Yet Another Neural Network Library"
 license = "Apache-2.0"
 categories = ["science"]
-build = "build.rs"
 authors = ["Eira <eira@nornity.com>"]
 
 [lints.clippy]
@@ -45,9 +44,6 @@ pinax = "0.1.0"
 flate2 = "1.0.34"
 reqwest = { version = "0.12.9", features = ["json","blocking"] }
 tokio = { version = "1.41.0", features = ["full"] }
-
-[build-dependencies]
-cmake = "0.1"
 
 [profile.dev]
 debug = true
