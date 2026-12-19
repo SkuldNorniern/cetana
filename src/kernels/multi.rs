@@ -35,8 +35,12 @@ fn sum_sq_source(ty: &str) -> String {
     s
 }
 
-fn scale_source(ty: &str) -> String {
-    let mut s = String::from("push P { scale: f32");
+fn scale_source(ty: &str, from_device: bool) -> String {
+    let mut s = String::from(if from_device {
+        "push P { pad: u32"
+    } else {
+        "push P { scale: f32"
+    });
     for i in 0..SCALE_SLOTS {
         let _ = write!(s, ", n{i}: u32");
     }
@@ -47,15 +51,39 @@ fn scale_source(ty: &str) -> String {
             "x{i}: device buffer<{ty}>, o{i}: device mut buffer<{ty}>, "
         );
     }
+    let factor = if from_device { "s[0]" } else { "p.scale" };
+    if from_device {
+        s.push_str("s: device buffer<f32>, ");
+    }
     s.push_str("p: P, id: global_id) {\nlet t = group_id().y\nlet i = id.x\n");
     for k in 0..SCALE_SLOTS {
         let _ = writeln!(
             s,
-            "if t == {k}u32 && i < p.n{k} {{\no{k}[i] = x{k}[i] * p.scale\n}}"
+            "if t == {k}u32 && i < p.n{k} {{\no{k}[i] = x{k}[i] * {factor}\n}}"
         );
     }
     s.push_str("}\n");
     s
+}
+
+fn clip_scale_source() -> String {
+    String::from(
+        "push P { max_norm: f32, eps: f32 }
+@workgroup_size(256)
+kernel clip_scale(sumsq: device buffer<f32>, norm: device mut buffer<f32>, scale: device mut buffer<f32>, p: P, id: global_id) {
+if id.x == 0u32 {
+let n = sqrt(sumsq[0])
+let s: f32 = 1.0
+let ratio = p.max_norm / (n + p.eps)
+if n - n == 0.0 && ratio < 1.0 {
+s = ratio
+}
+norm[0] = n
+scale[0] = s
+}
+}
+",
+    )
 }
 
 fn adam_source(weight: &str, grad: &str) -> String {
@@ -90,6 +118,11 @@ w{k}[i] = wv - p.step * mn / (sqrt(vn * p.inv_bias2) + p.eps)
     }
     s.push_str("}\n");
     s
+}
+
+enum Scale<'a> {
+    Value(f32),
+    Device(&'a DeviceBuffer),
 }
 
 /// One tensor of a multi-tensor Adam launch.
@@ -150,6 +183,54 @@ impl Gpu {
         xs: &[&DeviceBuffer],
         scale: f32,
     ) -> Result<Vec<DeviceBuffer>> {
+        self.scale_group_with(xs, Scale::Value(scale))
+    }
+
+    /// Each of `xs` times the one-element `f32` buffer `scale`, as new buffers, with no
+    /// host read of the factor.
+    pub(crate) fn scale_group_by_dev(
+        &self,
+        xs: &[&DeviceBuffer],
+        scale: &DeviceBuffer,
+    ) -> Result<Vec<DeviceBuffer>> {
+        expect_dtype("scale", scale.dtype(), numina::DType::F32)?;
+        if scale.len() != 1 {
+            return Err(DeviceError::InvalidShape { op: "scale" });
+        }
+        self.scale_group_with(xs, Scale::Device(scale))
+    }
+
+    /// The L2 norm and the clipping factor `min(1, max_norm / (norm + eps))` as one-element
+    /// `f32` buffers, from the sum of squares `sumsq`. A norm that is not finite gives
+    /// factor 1.
+    pub(crate) fn clip_scale_dev(
+        &self,
+        sumsq: &DeviceBuffer,
+        max_norm: f32,
+        eps: f32,
+    ) -> Result<(DeviceBuffer, DeviceBuffer)> {
+        let op = "clip_scale";
+        expect_dtype(op, sumsq.dtype(), numina::DType::F32)?;
+        if sumsq.len() != 1 {
+            return Err(DeviceError::InvalidShape { op });
+        }
+        let norm = self.alloc_dev_dtype(1, numina::DType::F32)?;
+        let scale = self.alloc_dev_dtype(1, numina::DType::F32)?;
+        self.launch_groups(
+            "clip_scale",
+            &clip_scale_source(),
+            &[sumsq, &norm, &scale],
+            &[Scalar::F32(max_norm), Scalar::F32(eps)],
+            1,
+        )?;
+        Ok((norm, scale))
+    }
+
+    fn scale_group_with(
+        &self,
+        xs: &[&DeviceBuffer],
+        scale: Scale<'_>,
+    ) -> Result<Vec<DeviceBuffer>> {
         let op = "scale";
         let Some(first) = xs.first() else {
             return Ok(Vec::new());
@@ -169,7 +250,13 @@ impl Gpu {
             buffers.push(xs.get(i).copied().unwrap_or(first));
             buffers.push(outs.get(i).unwrap_or(&outs[0]));
         }
-        let mut scalars = vec![Scalar::F32(scale)];
+        let (mut scalars, from_device) = match scale {
+            Scale::Value(v) => (vec![Scalar::F32(v)], false),
+            Scale::Device(d) => {
+                buffers.push(d);
+                (vec![Scalar::U32(0)], true)
+            }
+        };
         let mut widest = 0;
         for i in 0..SCALE_SLOTS {
             let len = xs.get(i).map_or(0, |x| x.len());
@@ -182,8 +269,8 @@ impl Gpu {
         let blocks =
             u32::try_from(widest.div_ceil(256)).map_err(|_| DeviceError::SizeOverflow { op })?;
         self.launch_grid(
-            &format!("scale_multi_{ty}"),
-            &scale_source(ty),
+            &format!("scale_multi_{ty}_{from_device}"),
+            &scale_source(ty, from_device),
             &buffers,
             &scalars,
             [blocks, SCALE_SLOTS as u32, 1],

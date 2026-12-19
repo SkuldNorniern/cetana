@@ -7,7 +7,7 @@ use numina::{BFloat16, DType, as_bytes};
 
 use super::Gpu;
 use super::error::{DeviceError, Result};
-use super::profile::{DOWNLOAD_NS, UPLOAD_NS, prof};
+use super::profile::{DOWNLOAD_NS, UPLOAD_NS, count_download, prof};
 
 const META_CAP: usize = 4096;
 
@@ -79,6 +79,7 @@ impl Gpu {
     pub(crate) fn download(&self, buf: zengpu::BufferHandle, n: usize) -> zengpu::Result<Vec<f32>> {
         self.flush()?;
         let start = prof().then(Instant::now);
+        count_download();
         let result = self.device.read_buffer(buf, 0, (n * 4) as u64);
         if let Some(start) = start {
             DOWNLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -137,6 +138,7 @@ impl Gpu {
         let used = t.len * elem_bytes(t.dtype)?;
         self.flush()?;
         let start = prof().then(Instant::now);
+        count_download();
         let result = self.device.read_buffer(t.buf, 0, used as u64);
         if let Some(start) = start {
             DOWNLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -161,6 +163,7 @@ impl Gpu {
         }
         self.flush()?;
         let start = prof().then(Instant::now);
+        count_download();
         let result = self.device.read_buffer_into(t.buf, byte_offset as u64, dst);
         if let Some(start) = start {
             DOWNLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -233,6 +236,7 @@ impl Gpu {
         }
         self.flush()?;
         let start = prof().then(Instant::now);
+        count_download();
         let result = self.device.read_buffer(t.buf, 0, (t.len * 2) as u64);
         if let Some(start) = start {
             DOWNLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);

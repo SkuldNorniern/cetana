@@ -6,6 +6,7 @@ use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
 #[cfg(feature = "gpu")]
 use super::kernel::{buffer, dense, wrap};
+use crate::device::Device;
 #[cfg(feature = "gpu")]
 use crate::kernels::SCALE_SLOTS;
 #[cfg(feature = "gpu")]
@@ -55,6 +56,109 @@ pub fn sum_of_squares(tensors: &[Tensor]) -> TensorResult<f64> {
         total += f64::from(g.mul(&g)?.sum(&axes, false)?.item::<f32>()?);
     }
     Ok(total)
+}
+
+/// Sum of squares of every element of `tensors` as a one-element `f32` tensor on their
+/// device, with no host read.
+pub(crate) fn sum_of_squares_tensor(tensors: &[Tensor]) -> TensorResult<Tensor> {
+    #[cfg(feature = "gpu")]
+    if let Some(first) = tensors.first().filter(|t| t.on_gpu()) {
+        let same = tensors
+            .iter()
+            .all(|t| t.on_gpu() && t.same_device(first).is_ok());
+        if same && !recording() {
+            for t in tensors {
+                forbid_read("sum_of_squares", t)?;
+            }
+            let dense: Vec<Tensor> = tensors.iter().map(dense).collect::<TensorResult<_>>()?;
+            let buffers: Vec<_> = dense.iter().map(buffer).collect::<TensorResult<_>>()?;
+            let total = buffer(&dense[0])?.gpu().sum_squares_many_dev(&buffers)?;
+            return wrap(total, &[1]);
+        }
+    }
+    let total = sum_of_squares(tensors)?;
+    let device = tensors.first().map_or_else(Device::cpu, Tensor::device);
+    Tensor::from_slice(&[total as f32], &[1], &device)
+}
+
+/// The norm `sqrt(sumsq)` and the factor `min(1, max_norm / (norm + eps))` as one-element
+/// `f32` tensors on the device of `sumsq`. A norm that is not finite gives factor 1.
+pub(crate) fn clip_factor(
+    sumsq: &Tensor,
+    max_norm: f64,
+    eps: f64,
+) -> TensorResult<(Tensor, Tensor)> {
+    #[cfg(feature = "gpu")]
+    if sumsq.on_gpu() && !recording() {
+        let (norm, scale) =
+            buffer(sumsq)?
+                .gpu()
+                .clip_scale_dev(buffer(sumsq)?, max_norm as f32, eps as f32)?;
+        return Ok((wrap(norm, &[1])?, wrap(scale, &[1])?));
+    }
+    let norm = f64::from(sumsq.item::<f32>()?).sqrt() as f32;
+    let ratio = (max_norm / (f64::from(norm) + eps)) as f32;
+    let scale = if norm.is_finite() && ratio < 1.0 {
+        ratio
+    } else {
+        1.0
+    };
+    let device = sumsq.device();
+    Ok((
+        Tensor::from_slice(&[norm], &[1], &device)?,
+        Tensor::from_slice(&[scale], &[1], &device)?,
+    ))
+}
+
+/// Each of `tensors` times the one-element `f32` tensor `scale` on the same device, as new
+/// tensors. On a device the factor is read by the kernel and never copied to the host.
+pub(crate) fn scale_many_by(tensors: &[Tensor], scale: &Tensor) -> TensorResult<Vec<Tensor>> {
+    #[cfg(feature = "gpu")]
+    if !recording()
+        && scale.on_gpu()
+        && let Some(first) = tensors.first().filter(|t| t.on_gpu())
+    {
+        let same = tensors
+            .iter()
+            .all(|t| t.on_gpu() && t.same_device(first).is_ok());
+        if same {
+            return scale_many_by_device(tensors, scale);
+        }
+    }
+    tensors
+        .iter()
+        .map(|t| t.mul(&scale.to_dtype(t.dtype())?))
+        .collect()
+}
+
+#[cfg(feature = "gpu")]
+fn scale_many_by_device(tensors: &[Tensor], scale: &Tensor) -> TensorResult<Vec<Tensor>> {
+    let scale_dense = dense(scale)?;
+    let factor = buffer(&scale_dense)?;
+    let dense: Vec<Tensor> = tensors.iter().map(dense).collect::<TensorResult<_>>()?;
+    let mut out: Vec<Option<Tensor>> = vec![None; tensors.len()];
+    for dtype in [DType::F32, DType::BF16] {
+        let at: Vec<usize> = (0..dense.len())
+            .filter(|&i| dense[i].dtype() == dtype)
+            .collect();
+        for chunk in at.chunks(SCALE_SLOTS) {
+            let buffers: Vec<_> = chunk
+                .iter()
+                .map(|&i| buffer(&dense[i]))
+                .collect::<TensorResult<_>>()?;
+            let scaled = buffers[0].gpu().scale_group_by_dev(&buffers, factor)?;
+            for (&i, buf) in chunk.iter().zip(scaled) {
+                out[i] = Some(wrap(buf, tensors[i].dims())?);
+            }
+        }
+    }
+    out.into_iter()
+        .zip(tensors)
+        .map(|(done, t)| match done {
+            Some(done) => Ok(done),
+            None => t.mul(&scale.to_dtype(t.dtype())?),
+        })
+        .collect()
 }
 
 /// Each of `tensors` times `scale`, as new tensors. On a device the launches are shared

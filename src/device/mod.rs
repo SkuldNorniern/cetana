@@ -26,7 +26,7 @@ pub use error::{DeviceError, Result};
 pub use gpu::Gpu;
 pub use placement::{Device, DeviceInfo, devices};
 #[cfg(feature = "gpu")]
-pub use profile::{launches, prof_report};
+pub use profile::{downloads, launches, prof_report};
 #[cfg(feature = "gpu")]
 pub use transfer::{HostBytes, PendingDownload, PendingUpload};
 

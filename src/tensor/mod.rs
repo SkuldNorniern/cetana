@@ -27,6 +27,7 @@ pub use bytes::{PendingRead, PendingTensor, StagedBytes};
 pub use conv::Conv2dSpec;
 pub use dense::Tensor;
 pub use error::{TensorError, TensorResult};
+pub(crate) use fused::{clip_factor, scale_many_by, sum_of_squares_tensor};
 pub use fused::{scale_many, sum_of_squares};
 pub use pool::Pool2dSpec;
 pub use update::{AdamTensors, AdamUpdate, SgdUpdate, adam_update_many};
