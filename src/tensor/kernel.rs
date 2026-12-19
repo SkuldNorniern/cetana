@@ -558,6 +558,8 @@ mod tests {
                 (1usize, 37usize, 29usize, 41usize),
                 (3, 70, 65, 33),
                 (2, 5, 3, 1),
+                (24, 130, 130, 45),
+                (24, 130, 129, 48),
             ] {
                 let (a_dims, b_dims) = (vec![batch, m, k], vec![batch, k, n]);
                 let (a_store, b_store) = (vec![batch, k, m], vec![batch, n, k]);

@@ -101,10 +101,11 @@ void zsl_kernel(const float* __restrict__ A, const float* __restrict__ B,
 "#;
 
 const BF16_PRELUDE: &str = r#"
-#define BM 64
-#define BN 64
 #define BK 32
 #define PAD 8
+#define THREADS (32 * WAVES_M * WAVES_N)
+#define MI (BM / (16 * WAVES_M))
+#define NI (BN / (16 * WAVES_N))
 __device__ __forceinline__ float bf16_to_f32(unsigned short x) {
     return __uint_as_float(((unsigned int)x) << 16);
 }
@@ -117,7 +118,7 @@ __device__ __forceinline__ unsigned short f32_to_bf16(float x) {
 typedef __bf16 bf8 __attribute__((ext_vector_type(8)));
 typedef float f8 __attribute__((ext_vector_type(8)));
 #endif
-extern "C" __global__ __launch_bounds__(128)
+extern "C" __global__ __launch_bounds__(THREADS)
 void zsl_kernel(const unsigned short* __restrict__ A, const unsigned short* __restrict__ B,
                 unsigned short* __restrict__ C, unsigned int M, unsigned int N, unsigned int K) {
     __shared__ __attribute__((aligned(16))) unsigned short As[BM][BK + PAD];
@@ -131,76 +132,110 @@ void zsl_kernel(const unsigned short* __restrict__ A, const unsigned short* __re
     unsigned short* Cb = C + (size_t)batch * M * N;
 #if defined(__GFX12__)
     unsigned int wave = tid >> 5, lane = tid & 31u;
-    unsigned int wm = wave >> 1, wn = wave & 1u;
-    f8 acc[2][2];
-    for (int i = 0; i < 2; ++i)
-        for (int j = 0; j < 2; ++j)
+    unsigned int wm = wave / WAVES_N, wn = wave % WAVES_N;
+    f8 acc[MI][NI];
+    for (int i = 0; i < MI; ++i)
+        for (int j = 0; j < NI; ++j)
             for (int e = 0; e < 8; ++e) acc[i][j][e] = 0.0f;
 #else
-    float acc[32];
-    for (int e = 0; e < 32; ++e) acc[e] = 0.0f;
+    float acc[(BM * BN) / THREADS];
+    for (int e = 0; e < (BM * BN) / THREADS; ++e) acc[e] = 0.0f;
 #endif
     for (unsigned int tileK = 0; tileK < K; tileK += BK) {
-        #pragma unroll
-        for (unsigned int load = 0; load < (BM * BK) / 128; ++load) {
-            unsigned int i = tid + load * 128;
 #if TA
-            unsigned int row = i % BM;
-            unsigned int col = i / BM;
-#else
-            unsigned int row = i / BK;
-            unsigned int col = i % BK;
-#endif
-            unsigned int gr = blockRow + row;
-            unsigned int gk = tileK + col;
-#if TA
-            As[row][col] = (gr < M && gk < K) ? Ab[(size_t)gk * M + gr] : (unsigned short)0;
-#else
-            As[row][col] = (gr < M && gk < K) ? Ab[(size_t)gr * K + gk] : (unsigned short)0;
-#endif
-        }
+        const bool vecA = (M & 7u) == 0;
         #pragma unroll
-        for (unsigned int load = 0; load < (BK * BN) / 128; ++load) {
-            unsigned int i = tid + load * 128;
-#if TB
-            unsigned int k = i % BK;
-            unsigned int n = i / BK;
-#else
-            unsigned int k = i / BN;
-            unsigned int n = i % BN;
-#endif
-            unsigned int gk = tileK + k;
-            unsigned int gc = blockCol + n;
-#if TB
-            Bs[n][k] = (gk < K && gc < N) ? Bb[(size_t)gc * K + gk] : (unsigned short)0;
-#else
-            Bs[n][k] = (gk < K && gc < N) ? Bb[(size_t)gk * N + gc] : (unsigned short)0;
-#endif
+        for (unsigned int load = 0; load < (BM * BK / 8) / THREADS; ++load) {
+            unsigned int v = tid + load * THREADS;
+            unsigned int k = v / (BM / 8), m0 = (v % (BM / 8)) * 8;
+            unsigned int gk = tileK + k, gr = blockRow + m0;
+            unsigned short t[8];
+            if (gk < K && vecA && gr + 8 <= M) {
+                *(uint4*)t = *(const uint4*)&Ab[(size_t)gk * M + gr];
+            } else {
+                for (int e = 0; e < 8; ++e)
+                    t[e] = (gk < K && gr + e < M) ? Ab[(size_t)gk * M + gr + e] : (unsigned short)0;
+            }
+            for (int e = 0; e < 8; ++e) As[m0 + e][k] = t[e];
         }
+#else
+        const bool vecA = (K & 7u) == 0;
+        #pragma unroll
+        for (unsigned int load = 0; load < (BM * BK / 8) / THREADS; ++load) {
+            unsigned int v = tid + load * THREADS;
+            unsigned int row = v / (BK / 8), k0 = (v % (BK / 8)) * 8;
+            unsigned int gr = blockRow + row, gk = tileK + k0;
+            uint4 t;
+            if (gr < M && vecA && gk + 8 <= K) {
+                t = *(const uint4*)&Ab[(size_t)gr * K + gk];
+            } else {
+                unsigned short s[8];
+                for (int e = 0; e < 8; ++e)
+                    s[e] = (gr < M && gk + e < K) ? Ab[(size_t)gr * K + gk + e] : (unsigned short)0;
+                t = *(uint4*)s;
+            }
+            *(uint4*)&As[row][k0] = t;
+        }
+#endif
+#if TB
+        const bool vecB = (K & 7u) == 0;
+        #pragma unroll
+        for (unsigned int load = 0; load < (BN * BK / 8) / THREADS; ++load) {
+            unsigned int v = tid + load * THREADS;
+            unsigned int n = v / (BK / 8), k0 = (v % (BK / 8)) * 8;
+            unsigned int gc = blockCol + n, gk = tileK + k0;
+            uint4 t;
+            if (gc < N && vecB && gk + 8 <= K) {
+                t = *(const uint4*)&Bb[(size_t)gc * K + gk];
+            } else {
+                unsigned short s[8];
+                for (int e = 0; e < 8; ++e)
+                    s[e] = (gc < N && gk + e < K) ? Bb[(size_t)gc * K + gk + e] : (unsigned short)0;
+                t = *(uint4*)s;
+            }
+            *(uint4*)&Bs[n][k0] = t;
+        }
+#else
+        const bool vecB = (N & 7u) == 0;
+        #pragma unroll
+        for (unsigned int load = 0; load < (BN * BK / 8) / THREADS; ++load) {
+            unsigned int v = tid + load * THREADS;
+            unsigned int k = v / (BN / 8), n0 = (v % (BN / 8)) * 8;
+            unsigned int gk = tileK + k, gc = blockCol + n0;
+            unsigned short t[8];
+            if (gk < K && vecB && gc + 8 <= N) {
+                *(uint4*)t = *(const uint4*)&Bb[(size_t)gk * N + gc];
+            } else {
+                for (int e = 0; e < 8; ++e)
+                    t[e] = (gk < K && gc + e < N) ? Bb[(size_t)gk * N + gc + e] : (unsigned short)0;
+            }
+            for (int e = 0; e < 8; ++e) Bs[n0 + e][k] = t[e];
+        }
+#endif
         __syncthreads();
 #if defined(__GFX12__)
         #pragma unroll
         for (unsigned int kk = 0; kk < BK; kk += 16) {
-            bf8 a[2], b[2];
+            bf8 a[MI], b[NI];
             #pragma unroll
-            for (unsigned int mi = 0; mi < 2; ++mi) {
-                const uint4* src = (const uint4*)&As[wm * 32 + mi * 16 + (lane & 15u)][kk + 8u * (lane >> 4)];
+            for (unsigned int mi = 0; mi < MI; ++mi) {
+                const uint4* src = (const uint4*)&As[wm * (MI * 16) + mi * 16 + (lane & 15u)][kk + 8u * (lane >> 4)];
                 a[mi] = __builtin_bit_cast(bf8, *src);
             }
             #pragma unroll
-            for (unsigned int ni = 0; ni < 2; ++ni) {
-                const uint4* src = (const uint4*)&Bs[wn * 32 + ni * 16 + (lane & 15u)][kk + 8u * (lane >> 4)];
+            for (unsigned int ni = 0; ni < NI; ++ni) {
+                const uint4* src = (const uint4*)&Bs[wn * (NI * 16) + ni * 16 + (lane & 15u)][kk + 8u * (lane >> 4)];
                 b[ni] = __builtin_bit_cast(bf8, *src);
             }
             #pragma unroll
-            for (unsigned int mi = 0; mi < 2; ++mi)
+            for (unsigned int mi = 0; mi < MI; ++mi)
                 #pragma unroll
-                for (unsigned int ni = 0; ni < 2; ++ni)
+                for (unsigned int ni = 0; ni < NI; ++ni)
                     acc[mi][ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a[mi], b[ni], acc[mi][ni]);
         }
 #else
-        for (unsigned int e = 0; e < 32; ++e) {
-            unsigned int o = tid + e * 128;
+        for (unsigned int e = 0; e < (BM * BN) / THREADS; ++e) {
+            unsigned int o = tid + e * THREADS;
             unsigned int r = o / BN, c = o % BN;
             float s = acc[e];
             for (unsigned int q = 0; q < BK; ++q) s += bf16_to_f32(As[r][q]) * bf16_to_f32(Bs[c][q]);
@@ -211,18 +246,18 @@ void zsl_kernel(const unsigned short* __restrict__ A, const unsigned short* __re
     }
 #if defined(__GFX12__)
     #pragma unroll
-    for (unsigned int mi = 0; mi < 2; ++mi)
+    for (unsigned int mi = 0; mi < MI; ++mi)
         #pragma unroll
-        for (unsigned int ni = 0; ni < 2; ++ni)
+        for (unsigned int ni = 0; ni < NI; ++ni)
             #pragma unroll
             for (unsigned int e = 0; e < 8; ++e) {
-                unsigned int row = blockRow + wm * 32 + mi * 16 + 8u * (lane >> 4) + e;
-                unsigned int col = blockCol + wn * 32 + ni * 16 + (lane & 15u);
+                unsigned int row = blockRow + wm * (MI * 16) + mi * 16 + 8u * (lane >> 4) + e;
+                unsigned int col = blockCol + wn * (NI * 16) + ni * 16 + (lane & 15u);
                 if (row < M && col < N) Cb[(size_t)row * N + col] = f32_to_bf16(acc[mi][ni][e]);
             }
 #else
-    for (unsigned int e = 0; e < 32; ++e) {
-        unsigned int o = tid + e * 128;
+    for (unsigned int e = 0; e < (BM * BN) / THREADS; ++e) {
+        unsigned int o = tid + e * THREADS;
         unsigned int row = blockRow + o / BN, col = blockCol + o % BN;
         if (row < M && col < N) Cb[(size_t)row * N + col] = f32_to_bf16(acc[e]);
     }
@@ -230,16 +265,23 @@ void zsl_kernel(const unsigned short* __restrict__ A, const unsigned short* __re
 }
 "#;
 
-fn source(dtype: DType, ta: bool, tb: bool) -> String {
-    let prelude = if dtype == DType::BF16 {
-        BF16_PRELUDE
+/// Output tile edge of the bf16 kernel: the large tile fills the device when the product
+/// has enough tiles, the small one keeps small products spread over every core.
+fn big_tile(shape: &Gemm) -> bool {
+    shape.batch * shape.m.div_ceil(128) * shape.n.div_ceil(128) >= 96
+}
+
+fn source(dtype: DType, ta: bool, tb: bool, big: bool) -> String {
+    let defines = format!("#define TA {}\n#define TB {}\n", ta as u8, tb as u8);
+    if dtype != DType::BF16 {
+        return format!("{defines}{F32_PRELUDE}");
+    }
+    let tile = if big {
+        "#define BM 128\n#define BN 128\n#define WAVES_M 2\n#define WAVES_N 4\n"
     } else {
-        F32_PRELUDE
+        "#define BM 64\n#define BN 64\n#define WAVES_M 2\n#define WAVES_N 2\n"
     };
-    format!(
-        "#define TA {}\n#define TB {}\n{prelude}",
-        ta as u8, tb as u8
-    )
+    format!("{defines}{tile}{BF16_PRELUDE}")
 }
 
 impl Gpu {
@@ -299,15 +341,22 @@ impl Gpu {
             return Ok(c);
         }
         let tag = if dtype == DType::BF16 { "bf16" } else { "f32" };
-        let name = format!("gemm_{tag}_{}{}", ta as u8, tb as u8);
-        let block = if dtype == DType::BF16 {
-            [128, 1, 1]
-        } else {
-            [16, 16, 1]
+        let big = dtype == DType::BF16 && big_tile(&shape);
+        let name = format!(
+            "gemm_{tag}_{}{}{}",
+            ta as u8,
+            tb as u8,
+            if big { "_big" } else { "" }
+        );
+        let block = match (dtype, big) {
+            (DType::BF16, true) => [256, 1, 1],
+            (DType::BF16, false) => [128, 1, 1],
+            _ => [16, 16, 1],
         };
+        let tile = if big { 128 } else { 64 };
         let pipeline = match self.cached_pipeline(&name) {
             Some(pipeline) => pipeline,
-            None => self.pipeline_hip(&name, &source(dtype, ta, tb), block)?,
+            None => self.pipeline_hip(&name, &source(dtype, ta, tb, big), block)?,
         };
         let bindings = Bindings {
             buffers: &[a.buf.index(), b.buf.index(), c.buf.index()],
@@ -320,8 +369,8 @@ impl Gpu {
             ],
         };
         let grid = [
-            u32::try_from(n.div_ceil(64)).map_err(|_| too_big())?,
-            u32::try_from(m.div_ceil(64)).map_err(|_| too_big())?,
+            u32::try_from(n.div_ceil(tile)).map_err(|_| too_big())?,
+            u32::try_from(m.div_ceil(tile)).map_err(|_| too_big())?,
             u32::try_from(batch).map_err(|_| too_big())?,
         ];
         self.dispatch_profiled(pipeline, bindings, grid)?;
