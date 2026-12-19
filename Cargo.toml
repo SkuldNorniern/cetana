@@ -19,7 +19,7 @@ expect_used = "warn"
 [features]
 default = ["cpu"]
 cpu = []
-gpu = ["dep:zengpu", "zengpu/compute", "zengpu/hip", "zengpu/vulkan"]
+gpu = ["dep:zengpu", "zengpu/compute", "zengpu/hip", "zengpu/vulkan", "zengpu/zsl-runtime"]
 rocm = ["gpu"]
 rayon = ["dep:rayon"]
 

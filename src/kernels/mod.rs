@@ -9,3 +9,5 @@ mod matmul;
 mod norm;
 mod optim;
 mod softmax;
+mod strided;
+mod walk;

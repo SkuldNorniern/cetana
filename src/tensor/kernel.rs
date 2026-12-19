@@ -1,5 +1,5 @@
+use numina::DType;
 use numina::cpu::{BinaryOp, UnaryOp};
-use numina::{DType, NdArray};
 
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
@@ -46,32 +46,12 @@ pub(super) fn contiguous(t: &Tensor) -> TensorResult<Tensor> {
 
 fn materialize(t: &Tensor) -> TensorResult<Tensor> {
     let buf = buffer(t)?;
-    let op = "contiguous";
-    if t.dtype != DType::F32 {
-        return Err(unsupported(op, t.dtype));
-    }
-    let base = t.storage.layout();
-    let rank = t.rank();
-    let gpu = buf.gpu();
-    if rank >= 2
-        && base.rank() == rank
-        && base.transpose(rank - 2, rank - 1).ok().as_ref() == Some(&t.layout)
-    {
-        let dims = base.shape().dims();
-        let batch: usize = dims[..rank - 2].iter().product();
-        let out = gpu.transpose_last2_dev(buf, batch, dims[rank - 2], dims[rank - 1])?;
-        return wrap(out, t.dims());
-    }
-    if let ([rows, cols], [len_r, len]) = (base.shape().dims(), t.dims())
-        && rank == 2
-        && t.layout.strides() == [*cols as isize, 1]
-        && len_r == rows
-        && t.layout.offset() + len <= *cols
-    {
-        let out = gpu.slice_cols_dev(buf, *rows, *cols, *len, t.layout.offset())?;
-        return wrap(out, t.dims());
-    }
-    Err(unsupported(op, t.dtype))
+    let offset =
+        isize::try_from(t.layout.offset()).map_err(|_| unsupported("contiguous", t.dtype))?;
+    let out = buf
+        .gpu()
+        .strided_copy_dev(buf, t.dims(), t.layout.strides(), offset)?;
+    wrap(out, t.dims())
 }
 
 fn binary_name(op: BinaryOp) -> &'static str {
@@ -206,6 +186,8 @@ pub(super) fn matmul(a: &Tensor, b: &Tensor) -> TensorResult<Tensor> {
 
 #[cfg(test)]
 mod tests {
+    use numina::{Layout, Shape};
+
     use super::*;
     use crate::device::Device;
 
@@ -311,10 +293,12 @@ mod tests {
             &ca.narrow(1, 2, 3).unwrap().contiguous().unwrap(),
             0.0,
         );
-        assert!(matches!(
-            ga.narrow(0, 1, 2).unwrap().neg().map(|t| t.numel()),
-            Err(TensorError::UnsupportedOnDevice { .. })
-        ));
+        let rows = ga.narrow(0, 1, 2).unwrap();
+        close(
+            &rows.neg().unwrap(),
+            &ca.narrow(0, 1, 2).unwrap().neg().unwrap(),
+            0.0,
+        );
     }
 
     #[test]
@@ -339,6 +323,77 @@ mod tests {
         }
     }
 
+    fn view_layouts(dims: &[usize; 3]) -> Vec<Layout> {
+        let [a, b, c] = *dims;
+        let base = Layout::contiguous(Shape::try_from(&dims[..]).unwrap()).unwrap();
+        let (sa, sb) = ((b * c) as isize, c as isize);
+        let part = |shape: &[usize], strides: &[isize], offset: usize| {
+            Layout::from_parts(Shape::try_from(shape).unwrap(), strides.to_vec(), offset).unwrap()
+        };
+        vec![
+            base.clone(),
+            base.permute(&[2, 0, 1]).unwrap(),
+            base.transpose(0, 1).unwrap(),
+            base.slice(1, 1, b, 2).unwrap(),
+            base.slice(2, 1, c, 1).unwrap().transpose(0, 2).unwrap(),
+            part(&[a, b, c], &[-sa, -sb, -1], a * b * c - 1),
+            part(&[a, b, c], &[sa, -sb, 1], (b - 1) * c),
+            part(&[a, b, c], &[0, sb, 0], 0),
+            part(&[b, c], &[0, 1], c),
+            part(&[2, 2], &[-1, 2], 3),
+            part(&[], &[], 3),
+        ]
+    }
+
+    fn assert_same<T: numina::Element + PartialEq + std::fmt::Debug>(gpu: &Tensor, cpu: &Tensor) {
+        assert_eq!(gpu.dims(), cpu.dims());
+        assert_eq!(gpu.to_vec::<T>().unwrap(), cpu.to_vec::<T>().unwrap());
+    }
+
+    #[test]
+    fn strided_copy_matches_cpu_for_every_view() {
+        let Some(dev) = gpu() else { return };
+        for dims in [[4usize, 5, 6], [3, 1, 7], [2, 3, 1]] {
+            let n: usize = dims.iter().product();
+            let floats = data(n, 20);
+            let (cf, gf) = pair(&floats, &dims, &dev);
+            let ints: Vec<i64> = (0..n as i64).map(|i| i * 7 - 40).collect();
+            let ci = Tensor::from_slice(&ints, &dims, &Device::cpu()).unwrap();
+            let gi = ci.to(&dev).unwrap();
+            let flags: Vec<bool> = (0..n).map(|i| i % 3 == 0).collect();
+            let cb = Tensor::from_slice(&flags, &dims, &Device::cpu()).unwrap();
+            let gb = cb.to(&dev).unwrap();
+            for layout in view_layouts(&dims) {
+                let (view_c, view_g) = (cf.view_of(layout.clone()), gf.view_of(layout.clone()));
+                let out = view_g.contiguous().unwrap();
+                assert!(out.is_contiguous());
+                assert_same::<f32>(&out, &view_c);
+                let bf = view_g.to_dtype(DType::BF16).unwrap();
+                let bf_g = gf.to_dtype(DType::BF16).unwrap().view_of(layout.clone());
+                assert_same::<numina::BFloat16>(
+                    &bf_g.contiguous().unwrap(),
+                    &view_c.to_dtype(DType::BF16).unwrap(),
+                );
+                assert_eq!(bf.dims(), view_c.dims());
+                assert_same::<i64>(
+                    &gi.view_of(layout.clone()).contiguous().unwrap(),
+                    &ci.view_of(layout.clone()),
+                );
+                assert_same::<bool>(
+                    &gb.view_of(layout.clone()).contiguous().unwrap(),
+                    &cb.view_of(layout),
+                );
+            }
+        }
+        let (_, g) = pair(&data(12, 21), &[3, 4], &dev);
+        let empty = g.narrow(0, 1, 0).unwrap();
+        assert_eq!(empty.contiguous().unwrap().numel(), 0);
+        let wild = g.view_of(
+            Layout::from_parts(Shape::try_from([4usize, 4]).unwrap(), vec![1, 4], 5).unwrap(),
+        );
+        assert!(wild.contiguous().is_err());
+    }
+
     #[test]
     fn missing_kernels_and_mixed_devices_are_typed_errors() {
         let Some(dev) = gpu() else { return };
@@ -360,7 +415,7 @@ mod tests {
         ));
         let back = ga.to(&Device::cpu()).unwrap();
         assert_eq!(back.to_vec::<f32>().unwrap(), ca.to_vec::<f32>().unwrap());
-        let ints = Tensor::from_slice(&[1i32, 2], &[2], &dev);
-        assert!(ints.is_err());
+        let doubles = Tensor::from_slice(&[1.0f64, 2.0], &[2], &dev);
+        assert!(doubles.is_err());
     }
 }

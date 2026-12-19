@@ -46,6 +46,32 @@ impl Gpu {
         Ok(pipeline)
     }
 
+    /// Compiled pipeline for ZSL `source` built at run time, cached under `name`.
+    pub(crate) fn pipeline_text(
+        &self,
+        name: &str,
+        source: &str,
+        block: [u32; 3],
+    ) -> Result<PipelineHandle> {
+        if let Some(cached) = self.pipelines.lock().unwrap().get(name) {
+            return Ok(cached.pipeline);
+        }
+        let (sh, entry) = zengpu::shader::create_zsl(self.device.as_dyn(), source)?;
+        let pipeline = self.device.create_compute_pipeline(ComputePipelineDesc {
+            shader: sh,
+            entry: &entry,
+            block,
+        })?;
+        self.pipelines.lock().unwrap().insert(
+            name.to_owned(),
+            CachedPipeline {
+                shader: sh,
+                pipeline,
+            },
+        );
+        Ok(pipeline)
+    }
+
     /// Compiled raw HIP pipeline, building and caching it under `name` on first use.
     pub(crate) fn pipeline_hip(
         &self,

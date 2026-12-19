@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use numina::{BFloat16, DType};
+use numina::{BFloat16, DType, as_bytes};
 
 use super::Gpu;
 use super::error::{DeviceError, Result};
@@ -18,8 +18,10 @@ pub(crate) fn cast_u8(v: &[u8]) -> &[f32] {
 
 pub(crate) fn elem_bytes(dtype: DType) -> Result<usize> {
     match dtype {
-        DType::F32 => Ok(4),
+        DType::F32 | DType::I32 => Ok(4),
         DType::BF16 => Ok(2),
+        DType::I64 => Ok(8),
+        DType::Bool | DType::U8 => Ok(1),
         _ => Err(DeviceError::UnsupportedDType { dtype }),
     }
 }
@@ -122,12 +124,18 @@ impl Gpu {
     }
 
     pub fn download_dev_bytes(&self, t: &DeviceBuffer) -> Result<Vec<u8>> {
+        let used = t.len * elem_bytes(t.dtype)?;
         let start = prof().then(Instant::now);
-        let result = self.device.read_buffer(t.buf, 0, t.byte_size as u64);
+        let result = self.device.read_buffer(t.buf, 0, used as u64);
         if let Some(start) = start {
             DOWNLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         Ok(result?)
+    }
+
+    /// Upload `values` as an `i32` buffer of kernel parameters.
+    pub(crate) fn upload_meta(&self, values: &[i32]) -> Result<DeviceBuffer> {
+        self.upload_dev_bytes(DType::I32, as_bytes(values))
     }
 
     pub fn alloc_dev(&self, len: usize) -> Result<DeviceBuffer> {
@@ -137,6 +145,7 @@ impl Gpu {
     pub fn alloc_dev_dtype(&self, len: usize, dtype: DType) -> Result<DeviceBuffer> {
         let byte_size = len
             .checked_mul(elem_bytes(dtype)?)
+            .and_then(|bytes| bytes.max(1).checked_next_multiple_of(4))
             .ok_or(DeviceError::SizeOverflow {
                 op: "alloc_dev_dtype",
             })?;
