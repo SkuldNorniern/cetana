@@ -40,7 +40,7 @@ void zsl_kernel(const unsigned short* __restrict__ x, unsigned short* __restrict
 "#;
 
 impl Gpu {
-    pub fn cast_dev(&self, x: &DeviceBuffer, to: DType) -> Result<DeviceBuffer> {
+    pub(crate) fn cast_dev(&self, x: &DeviceBuffer, to: DType) -> Result<DeviceBuffer> {
         elem_bytes(to)?;
         if x.dtype == to {
             if to == DType::F32 {

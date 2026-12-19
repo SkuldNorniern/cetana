@@ -28,5 +28,3 @@ pub use profile::prof_report;
 pub(crate) use buffer::elem_bytes;
 #[cfg(feature = "gpu")]
 pub(crate) use error::{expect_dtype, expect_len};
-#[cfg(feature = "gpu")]
-pub(crate) use profile::{DISPATCH_NS, N_DISPATCH, prof};

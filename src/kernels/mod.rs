@@ -1,16 +1,9 @@
-mod activation;
 mod broadcast;
 mod cast;
-mod collective;
 mod compare;
 mod elementwise;
-mod embedding;
 mod index;
-mod layout;
-mod loss;
 mod matmul;
-mod norm;
-mod optim;
 mod reduce;
 mod softmax;
 mod strided;

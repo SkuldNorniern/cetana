@@ -1,7 +1,7 @@
 pub mod autodiff;
 pub mod device;
 #[cfg(feature = "gpu")]
-pub mod kernels;
+mod kernels;
 pub mod nn;
 pub mod optim;
 pub mod prelude;

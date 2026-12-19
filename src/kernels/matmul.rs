@@ -1,12 +1,8 @@
 use numina::DType;
-use std::sync::atomic::Ordering;
-use std::time::Instant;
 use zengpu::shader::{ZslShader, zsl};
 use zengpu::{BackendPreference, Bindings, Scalar};
 
-use crate::device::{
-    DISPATCH_NS, DeviceBuffer, DeviceError, Gpu, N_DISPATCH, Result, expect_dtype, expect_len, prof,
-};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, expect_dtype, expect_len};
 
 const TILED_SGEMM_ZSL: ZslShader = zsl!(
     push P { m: u32, n: u32, k: u32 }
@@ -46,49 +42,6 @@ const TILED_SGEMM_ZSL: ZslShader = zsl!(
         }
         if row < p.m && col < p.n {
             c[row * p.n + col] = sum
-        }
-    }
-);
-
-const SGEMM_BIAS_ZSL: ZslShader = zsl!(
-    push P { m: u32, n: u32, k: u32 }
-    @workgroup_size(16, 16)
-    kernel sgemm_bias(
-        a: device buffer<f32>,
-        b: device buffer<f32>,
-        bias: device buffer<f32>,
-        c: device mut buffer<f32>,
-        p: P,
-    ) {
-        shared as_tile: array<f32, 256>
-        shared bs_tile: array<f32, 256>
-        let lx = local_id().x
-        let ly = local_id().y
-        let row = group_id().y * 16 + ly
-        let col = group_id().x * 16 + lx
-        let sum: f32 = 0.0
-        let tile_count = (p.k + 15) / 16
-        for tile in 0..tile_count {
-            let ak = tile * 16 + lx
-            let bk = tile * 16 + ly
-            if row < p.m && ak < p.k {
-                as_tile[ly * 16 + lx] = a[row * p.k + ak]
-            } else {
-                as_tile[ly * 16 + lx] = 0.0
-            }
-            if bk < p.k && col < p.n {
-                bs_tile[ly * 16 + lx] = b[bk * p.n + col]
-            } else {
-                bs_tile[ly * 16 + lx] = 0.0
-            }
-            barrier()
-            for q in 0..16 {
-                sum = sum + as_tile[ly * 16 + q] * bs_tile[q * 16 + lx]
-            }
-            barrier()
-        }
-        if row < p.m && col < p.n {
-            c[row * p.n + col] = sum + bias[col]
         }
     }
 );
@@ -198,73 +151,6 @@ void zsl_kernel(const float* __restrict__ A, const float* __restrict__ B,
         for (unsigned int j = 0; j < TN; ++j) {
             unsigned int col = blockCol + tx + j * 16;
             if (row < M && col < N) C[(size_t)row * N + col] = acc[i][j];
-        }
-    }
-}
-"#;
-
-const SGEMM_BIAS_HIP: &str = r#"
-#define BM 64
-#define BN 64
-#define BK 16
-#define TM 4
-#define TN 4
-extern "C" __global__ __launch_bounds__(256)
-void zsl_kernel(const float* __restrict__ A, const float* __restrict__ B,
-                const float* __restrict__ bias, float* __restrict__ C,
-                unsigned int M, unsigned int N, unsigned int K) {
-    __shared__ float As[BM][BK];
-    __shared__ float Bs[BK][BN];
-    unsigned int tx = threadIdx.x, ty = threadIdx.y;
-    unsigned int tid = ty * 16 + tx;
-    unsigned int blockRow = blockIdx.y * BM;
-    unsigned int blockCol = blockIdx.x * BN;
-    float acc[TM][TN] = {{0.0f}};
-    for (unsigned int tileK = 0; tileK < K; tileK += BK) {
-        #pragma unroll
-        for (unsigned int load = 0; load < (BM * BK) / 256; ++load) {
-            unsigned int i = tid + load * 256;
-            unsigned int row = i / BK;
-            unsigned int col = i % BK;
-            unsigned int globalRow = blockRow + row;
-            unsigned int globalCol = tileK + col;
-            As[row][col] = (globalRow < M && globalCol < K)
-                ? A[(size_t)globalRow * K + globalCol] : 0.0f;
-        }
-        #pragma unroll
-        for (unsigned int load = 0; load < (BK * BN) / 256; ++load) {
-            unsigned int i = tid + load * 256;
-            unsigned int row = i / BN;
-            unsigned int col = i % BN;
-            unsigned int globalRow = tileK + row;
-            unsigned int globalCol = blockCol + col;
-            Bs[row][col] = (globalRow < K && globalCol < N)
-                ? B[(size_t)globalRow * N + globalCol] : 0.0f;
-        }
-        __syncthreads();
-        #pragma unroll
-        for (unsigned int q = 0; q < BK; ++q) {
-            float ar[TM], br[TN];
-            #pragma unroll
-            for (unsigned int i = 0; i < TM; ++i) ar[i] = As[ty + i * 16][q];
-            #pragma unroll
-            for (unsigned int j = 0; j < TN; ++j) br[j] = Bs[q][tx + j * 16];
-            #pragma unroll
-            for (unsigned int i = 0; i < TM; ++i) {
-                #pragma unroll
-                for (unsigned int j = 0; j < TN; ++j) acc[i][j] += ar[i] * br[j];
-            }
-        }
-        __syncthreads();
-    }
-    #pragma unroll
-    for (unsigned int i = 0; i < TM; ++i) {
-        unsigned int row = blockRow + ty + i * 16;
-        #pragma unroll
-        for (unsigned int j = 0; j < TN; ++j) {
-            unsigned int col = blockCol + tx + j * 16;
-            if (row < M && col < N)
-                C[(size_t)row * N + col] = acc[i][j] + bias[col];
         }
     }
 }
@@ -414,7 +300,7 @@ void zsl_kernel(const unsigned short* __restrict__ A,
 "#;
 
 impl Gpu {
-    pub fn matmul_dev(
+    pub(crate) fn matmul_dev(
         &self,
         a: &DeviceBuffer,
         b: &DeviceBuffer,
@@ -452,56 +338,8 @@ impl Gpu {
         Ok(c)
     }
 
-    pub fn matmul_bias_dev(
-        &self,
-        a: &DeviceBuffer,
-        b: &DeviceBuffer,
-        bias: &DeviceBuffer,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<DeviceBuffer> {
-        expect_dtype("matmul_bias_dev", a.dtype, DType::F32)?;
-        expect_dtype("matmul_bias_dev", b.dtype, DType::F32)?;
-        expect_dtype("matmul_bias_dev", bias.dtype, DType::F32)?;
-        expect_len("matmul_bias_dev", a.len, m * k)?;
-        expect_len("matmul_bias_dev", b.len, k * n)?;
-        expect_len("matmul_bias_dev", bias.len, n)?;
-        let c = self.alloc_dev(m * n)?;
-        let pipeline = self.kernel_pipeline(
-            "sgemm_bias",
-            &SGEMM_BIAS_ZSL,
-            Some(SGEMM_BIAS_HIP),
-            [16, 16, 1],
-        )?;
-        let bindings = Bindings {
-            buffers: &[
-                a.buf.index(),
-                b.buf.index(),
-                bias.buf.index(),
-                c.buf.index(),
-            ],
-            textures: &[],
-            images: &[],
-            scalars: &[
-                Scalar::U32(m as u32),
-                Scalar::U32(n as u32),
-                Scalar::U32(k as u32),
-            ],
-        };
-        let tile = if self.raw_hip_enabled() { 64 } else { 16 };
-        let grid = [
-            (n as u32 + tile - 1) / tile,
-            (m as u32 + tile - 1) / tile,
-            1,
-        ];
-        self.device.dispatch(pipeline, bindings, grid)?;
-        Ok(c)
-    }
-
-    /// HIP-only bf16 GEMM foundation. Inputs and output are bf16; tile loads and accumulation
     /// are f32. A portable ZSL variant can be added once ZSL has a bf16 element type.
-    pub fn matmul_bf16_dev(
+    pub(crate) fn matmul_bf16_dev(
         &self,
         a: &DeviceBuffer,
         b: &DeviceBuffer,
@@ -539,7 +377,7 @@ impl Gpu {
         Ok(c)
     }
 
-    pub fn matmul_batched_dev(
+    pub(crate) fn matmul_batched_dev(
         &self,
         a: &DeviceBuffer,
         b: &DeviceBuffer,
@@ -580,7 +418,7 @@ impl Gpu {
 
     /// HIP-only batched bf16 GEMM. Inputs and output are bf16; tile loads and
     /// accumulation are f32.
-    pub fn matmul_batched_bf16_dev(
+    pub(crate) fn matmul_batched_bf16_dev(
         &self,
         a: &DeviceBuffer,
         b: &DeviceBuffer,
@@ -617,104 +455,6 @@ impl Gpu {
             [(n as u32 + 15) / 16, (m as u32 + 15) / 16, batch as u32],
         )?;
         Ok(c)
-    }
-
-    pub fn matmul(&self, a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Result<Vec<f32>> {
-        let ba = self.upload(a)?;
-        let bb = self.upload(b)?;
-        let bc = self.alloc(m * n * 4)?;
-
-        let pipeline = self.kernel_pipeline(
-            "sgemm_tiled",
-            &TILED_SGEMM_ZSL,
-            Some(TILED_SGEMM_HIP),
-            [16, 16, 1],
-        )?;
-
-        let bindings = Bindings {
-            buffers: &[ba.index(), bb.index(), bc.index()],
-            textures: &[],
-            images: &[],
-            scalars: &[
-                Scalar::U32(m as u32),
-                Scalar::U32(n as u32),
-                Scalar::U32(k as u32),
-            ],
-        };
-        let tile = if self.raw_hip_enabled() { 64 } else { 16 };
-        let grid = [
-            (n as u32 + tile - 1) / tile,
-            (m as u32 + tile - 1) / tile,
-            1,
-        ];
-        let start = prof().then(Instant::now);
-        let result = self.device.dispatch(pipeline, bindings, grid);
-        if let Some(start) = start {
-            DISPATCH_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            N_DISPATCH.fetch_add(1, Ordering::Relaxed);
-        }
-        result?;
-
-        let out = self.download(bc, m * n)?;
-
-        self.recycle(ba, a.len() * 4);
-        self.recycle(bb, b.len() * 4);
-        self.recycle(bc, m * n * 4);
-        Ok(out)
-    }
-
-    /// Batched GEMM: `batch` back-to-back `[m,k] @ [k,n]` products in one dispatch
-    /// (grid z = batch index). `a` is `batch*m*k` elements, `b` is `batch*k*n`.
-    pub fn matmul_batched(
-        &self,
-        a: &[f32],
-        b: &[f32],
-        batch: usize,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<Vec<f32>> {
-        let ba = self.upload(a)?;
-        let bb = self.upload(b)?;
-        let bc = self.alloc(batch * m * n * 4)?;
-
-        let pipeline = self.kernel_pipeline(
-            "bgemm_tiled",
-            &TILED_BGEMM_ZSL,
-            Some(TILED_BGEMM_HIP),
-            [16, 16, 1],
-        )?;
-
-        let bindings = Bindings {
-            buffers: &[ba.index(), bb.index(), bc.index()],
-            textures: &[],
-            images: &[],
-            scalars: &[
-                Scalar::U32(m as u32),
-                Scalar::U32(n as u32),
-                Scalar::U32(k as u32),
-            ],
-        };
-        let tile = if self.raw_hip_enabled() { 64 } else { 16 };
-        let grid = [
-            (n as u32 + tile - 1) / tile,
-            (m as u32 + tile - 1) / tile,
-            batch as u32,
-        ];
-        let start = prof().then(Instant::now);
-        let result = self.device.dispatch(pipeline, bindings, grid);
-        if let Some(start) = start {
-            DISPATCH_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            N_DISPATCH.fetch_add(1, Ordering::Relaxed);
-        }
-        result?;
-
-        let out = self.download(bc, batch * m * n)?;
-
-        self.recycle(ba, a.len() * 4);
-        self.recycle(bb, b.len() * 4);
-        self.recycle(bc, batch * m * n * 4);
-        Ok(out)
     }
 }
 

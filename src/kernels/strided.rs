@@ -74,7 +74,7 @@ impl Gpu {
     }
 
     /// Row-major copy of the view `shape`/`strides`/`offset` over `x`.
-    pub fn strided_copy_dev(
+    pub(crate) fn strided_copy_dev(
         &self,
         x: &DeviceBuffer,
         shape: &[usize],
