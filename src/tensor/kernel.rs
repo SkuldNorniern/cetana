@@ -1,5 +1,5 @@
 use numina::cpu::{BinaryOp, CompareOp, UnaryOp};
-use numina::{DType, Layout, NuminaError, broadcast_shapes};
+use numina::{DType, Layout, NuminaError, Shape, broadcast_shapes};
 
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
@@ -326,6 +326,26 @@ pub(super) fn gather(src: &Tensor, axis: usize, index: &Tensor) -> TensorResult<
         .gpu()
         .gather_dev(index.dims(), oi.clone(), os, step, src.dims()[axis])?;
     wrap(out, index.dims())
+}
+
+pub(super) fn scatter_add(
+    values: &Tensor,
+    axis: usize,
+    index: &Tensor,
+    dims: &[usize],
+) -> TensorResult<Tensor> {
+    float_dtype("scatter_add", values.dtype)?;
+    let wide = values.to_dtype(DType::F32)?;
+    let out_layout = Layout::contiguous(Shape::try_from(dims)?)?;
+    let mut strides = out_layout.strides().to_vec();
+    let step = std::mem::take(&mut strides[axis]);
+    let base = Layout::from_parts(Shape::try_from(dims)?, strides, 0)?;
+    let oi = operand(index, &index.layout)?;
+    let gpu = oi.buf.gpu();
+    let out = wrap(gpu.zeros_dev(base.numel())?, dims)?;
+    let (ov, oo) = (operand(&wide, &wide.layout)?, operand(&out, &base)?);
+    gpu.scatter_add_dev(index.dims(), oi.clone(), ov, oo, step, dims[axis])?;
+    out.to_dtype(values.dtype)
 }
 
 #[cfg(test)]
@@ -1034,5 +1054,42 @@ mod tests {
         let stray = Tensor::from_slice(&[9i32, -1], &[1, 2], &dev).unwrap();
         let zero = gt.gather(1, &stray).unwrap();
         assert_eq!(zero.to_vec::<f32>().unwrap(), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn scatter_add_matches_cpu() {
+        let Some(dev) = gpu() else { return };
+        let (cv, gv) = pair(&data(6 * 5, 11), &[6, 5], &dev);
+        let idx: Vec<i32> = (0..6 * 5).map(|i| (i * 7 % 4) as i32).collect();
+        let ci = Tensor::from_slice(&idx, &[6, 5], &Device::cpu()).unwrap();
+        let gi = Tensor::from_slice(&idx, &[6, 5], &dev).unwrap();
+        close(
+            &gv.scatter_add(0, &gi, &[4, 5]).unwrap(),
+            &cv.scatter_add(0, &ci, &[4, 5]).unwrap(),
+            1e-5,
+        );
+        close(
+            &gv.scatter_add(1, &gi, &[6, 4]).unwrap(),
+            &cv.scatter_add(1, &ci, &[6, 4]).unwrap(),
+            1e-5,
+        );
+        let view = gv.transpose(0, 1).unwrap();
+        let cview = cv.transpose(0, 1).unwrap();
+        let gt = gi.transpose(0, 1).unwrap();
+        let ct = ci.transpose(0, 1).unwrap();
+        close(
+            &view.scatter_add(0, &gt, &[4, 6]).unwrap(),
+            &cview.scatter_add(0, &ct, &[4, 6]).unwrap(),
+            1e-5,
+        );
+        let bf = gv.to_dtype(DType::BF16).unwrap();
+        let wide = bf.to_dtype(DType::F32).unwrap();
+        let sum = bf.scatter_add(0, &gi, &[4, 5]).unwrap();
+        assert_eq!(sum.dtype(), DType::BF16);
+        close(
+            &sum.to_dtype(DType::F32).unwrap(),
+            &wide.scatter_add(0, &gi, &[4, 5]).unwrap(),
+            1e-2,
+        );
     }
 }

@@ -44,4 +44,39 @@ impl Gpu {
         }
         Ok(out)
     }
+
+    /// Adds `values[i]` to `out[.. index[i] ..]` in a zeroed `f32` buffer `out`, which
+    /// reads through strides that are zero along the scattered axis. Indices outside
+    /// `0..len` are skipped.
+    pub(crate) fn scatter_add_dev(
+        &self,
+        shape: &[usize],
+        index: Operand<'_>,
+        values: Operand<'_>,
+        out: Operand<'_>,
+        axis_stride: isize,
+        len: usize,
+    ) -> Result<()> {
+        let name = "scatter_add";
+        expect_dtype(name, index.buf.dtype(), DType::I32)?;
+        expect_dtype(name, values.buf.dtype(), DType::F32)?;
+        expect_dtype(name, out.buf.dtype(), DType::F32)?;
+        let walk = Walk::new(name, shape, &[index.clone(), values.clone(), out.clone()])?;
+        if walk.numel == 0 {
+            return Ok(());
+        }
+        let source = format!(
+            "push P {{ n: u32, rank: u32, stride: u32, len: u32 }}\n@workgroup_size(256)\nkernel scatter_add(meta: device buffer<i32>, idx: device buffer<i32>, g: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}let j = idx[u32(o0)]\nif j >= 0 && j < i32(p.len) {{\natomic_add(out, u32(o2 + j * bitcast_i32(p.stride)), g[u32(o1)])\n}}\n}}\n}}\n",
+            walk_source(3)
+        );
+        let scalars = [word(name, axis_stride)?, Scalar::U32(len as u32)];
+        self.launch_walk(
+            name,
+            "scatter_add_f32",
+            &source,
+            &walk,
+            &[index.buf, values.buf, out.buf],
+            &scalars,
+        )
+    }
 }

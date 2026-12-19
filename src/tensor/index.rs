@@ -114,6 +114,36 @@ impl Tensor {
         }
         from_values(out, index.dims(), self.dtype())
     }
+
+    /// Zero tensor of `dims` with each element of `self` added at `index` along `axis`.
+    ///
+    /// The inverse of [`gather`](Tensor::gather): `self` has the shape of `index`.
+    /// Index handling and dtypes follow `gather`; on a device the sum is accumulated in
+    /// `f32` with unspecified order.
+    pub fn scatter_add(&self, axis: usize, index: &Tensor, dims: &[usize]) -> TensorResult<Tensor> {
+        self.same_device(index)?;
+        check_index("scatter_add", dims, axis, index)?;
+        if self.dims() != index.dims() {
+            return Err(NuminaError::ShapeMismatch {
+                expected: index.dims().to_vec(),
+                got: self.dims().to_vec(),
+            }
+            .into());
+        }
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return super::kernel::scatter_add(self, axis, index, dims);
+        }
+        let values = float_values("scatter_add", self)?;
+        let indices = index_values(index)?;
+        let (base, step, len) = axis_offsets(dims, axis, index.dims())?;
+        let mut out = vec![0.0; dims.iter().product()];
+        for (position, (offset, &j)) in base.offsets().zip(&indices).enumerate() {
+            let j = resolve(j, len, position, index.dims(), axis)?;
+            out[offset + j * step as usize] += values[position];
+        }
+        from_values(out, dims, self.dtype())
+    }
 }
 
 #[cfg(test)]
@@ -165,5 +195,23 @@ mod tests {
         let wide = Tensor::from_slice(&[0i32; 6], &[3, 2], &cpu).unwrap();
         assert!(t.gather(1, &wide).is_err());
         assert!(t.gather(2, &bad).is_err());
+    }
+
+    #[test]
+    fn scatter_add_inverts_gather_and_accumulates() {
+        let cpu = Device::cpu();
+        let src = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], &cpu).unwrap();
+        let index = Tensor::from_slice(&[0i32, 2, 0, 1, 1, 1], &[2, 3], &cpu).unwrap();
+        let out = src.scatter_add(1, &index, &[2, 4]).unwrap();
+        assert_eq!(
+            out.to_vec::<f32>().unwrap(),
+            [4.0, 0.0, 2.0, 0.0, 0.0, 15.0, 0.0, 0.0]
+        );
+        let rows = Tensor::from_slice(&[1i32, 1], &[2, 1], &cpu).unwrap();
+        let column = Tensor::from_slice(&[1.0f32, 2.0], &[2, 1], &cpu).unwrap();
+        let out = column.scatter_add(0, &rows, &[3, 1]).unwrap();
+        assert_eq!(out.to_vec::<f32>().unwrap(), [0.0, 3.0, 0.0]);
+        assert!(src.scatter_add(1, &index, &[2, 2]).is_err());
+        assert!(column.scatter_add(1, &index, &[2, 4]).is_err());
     }
 }
