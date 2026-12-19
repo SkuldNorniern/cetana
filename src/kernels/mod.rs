@@ -1,4 +1,5 @@
 mod activation;
+mod broadcast;
 mod cast;
 mod collective;
 mod elementwise;
@@ -10,4 +11,7 @@ mod norm;
 mod optim;
 mod softmax;
 mod strided;
+mod unary;
 mod walk;
+
+pub(crate) use walk::Operand;

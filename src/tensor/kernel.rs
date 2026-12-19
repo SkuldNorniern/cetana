@@ -1,12 +1,11 @@
-use numina::DType;
 use numina::cpu::{BinaryOp, UnaryOp};
+use numina::{DType, Layout, broadcast_shapes};
 
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
-use crate::device::{DeviceBuffer, Gpu, Result as DeviceResult};
+use crate::device::DeviceBuffer;
+use crate::kernels::Operand;
 use crate::storage::Storage;
-
-type BinaryKernel = fn(&Gpu, &DeviceBuffer, &DeviceBuffer) -> DeviceResult<DeviceBuffer>;
 
 pub(super) fn unsupported(op: &'static str, dtype: DType) -> TensorError {
     TensorError::UnsupportedOnDevice { op, dtype }
@@ -66,65 +65,51 @@ fn binary_name(op: BinaryOp) -> &'static str {
     }
 }
 
-pub(super) fn binary(op: BinaryOp, a: &Tensor, b: &Tensor) -> TensorResult<Tensor> {
-    let name = binary_name(op);
-    let kernel: BinaryKernel = match op {
-        BinaryOp::Add => Gpu::add_dev,
-        BinaryOp::Sub => Gpu::sub_dev,
-        BinaryOp::Mul => Gpu::mul_dev,
-        BinaryOp::Div => Gpu::div_dev,
-        _ => return Err(unsupported(name, a.dtype)),
-    };
-    if a.dtype != DType::F32 {
-        return Err(unsupported(name, a.dtype));
-    }
-    let same = a.dims() == b.dims();
-    let bias = op == BinaryOp::Add
-        && b.rank() == 1
-        && a.dims().last() == b.dims().first()
-        && a.numel() != 0;
-    if !same && !bias {
-        return Err(unsupported(name, a.dtype));
-    }
-    let (a_dense, b_dense) = (dense(a)?, dense(b)?);
-    let (ba, bb) = (buffer(&a_dense)?, buffer(&b_dense)?);
-    let out = if same {
-        kernel(ba.gpu(), ba, bb)?
-    } else {
-        ba.gpu().bias_add_dev(ba, bb, b.numel())?
-    };
-    wrap(out, a.dims())
+fn operand<'a>(t: &'a Tensor, layout: &'a Layout) -> TensorResult<Operand<'a>> {
+    let offset = isize::try_from(layout.offset()).map_err(|_| unsupported("view", t.dtype))?;
+    Ok(Operand {
+        buf: buffer(t)?,
+        strides: layout.strides(),
+        offset,
+    })
 }
 
-fn scale(a: &Tensor, factor: f32) -> TensorResult<Tensor> {
-    let a_dense = dense(a)?;
-    let buf = buffer(&a_dense)?;
-    wrap(buf.gpu().scale_dev(buf, factor)?, a.dims())
+fn float_dtype(op: &'static str, dtype: DType) -> TensorResult<()> {
+    match dtype {
+        DType::F32 | DType::BF16 => Ok(()),
+        _ => Err(unsupported(op, dtype)),
+    }
+}
+
+pub(super) fn binary(op: BinaryOp, a: &Tensor, b: &Tensor) -> TensorResult<Tensor> {
+    let name = binary_name(op);
+    float_dtype(name, a.dtype)?;
+    let shape = broadcast_shapes(a.shape(), b.shape())?;
+    let (la, lb) = (
+        a.layout.broadcast_to(&shape)?,
+        b.layout.broadcast_to(&shape)?,
+    );
+    let (oa, ob) = (operand(a, &la)?, operand(b, &lb)?);
+    let out = oa.buf.gpu().binary_dev(op, shape.dims(), oa.clone(), ob)?;
+    wrap(out, shape.dims())
 }
 
 pub(super) fn binary_scalar(op: BinaryOp, a: &Tensor, s: f64) -> TensorResult<Tensor> {
-    if a.dtype != DType::F32 {
-        return Err(unsupported(binary_name(op), a.dtype));
-    }
-    match op {
-        BinaryOp::Mul => scale(a, s as f32),
-        BinaryOp::Div if s != 0.0 => scale(a, (1.0 / s) as f32),
-        _ => Err(unsupported(binary_name(op), a.dtype)),
-    }
+    float_dtype(binary_name(op), a.dtype)?;
+    let oa = operand(a, &a.layout)?;
+    let out = oa
+        .buf
+        .gpu()
+        .binary_scalar_dev(op, a.dims(), oa.clone(), s as f32)?;
+    wrap(out, a.dims())
 }
 
 pub(super) fn unary(op: UnaryOp, a: &Tensor) -> TensorResult<Tensor> {
-    if a.dtype != DType::F32 {
-        return Err(unsupported("unary", a.dtype));
-    }
-    match op {
-        UnaryOp::Neg => scale(a, -1.0),
-        UnaryOp::Gelu => {
-            let a_dense = dense(a)?;
-            let buf = buffer(&a_dense)?;
-            wrap(buf.gpu().gelu_dev(buf, a.numel())?, a.dims())
-        }
-        _ => Err(unsupported("unary", a.dtype)),
+    float_dtype("unary", a.dtype)?;
+    let oa = operand(a, &a.layout)?;
+    match oa.buf.gpu().unary_dev(op, a.dims(), oa.clone())? {
+        Some(out) => wrap(out, a.dims()),
+        None => Err(unsupported("unary", a.dtype)),
     }
 }
 
@@ -186,6 +171,7 @@ pub(super) fn matmul(a: &Tensor, b: &Tensor) -> TensorResult<Tensor> {
 
 #[cfg(test)]
 mod tests {
+    use numina::cpu::{BinaryOp, UnaryOp};
     use numina::{Layout, Shape};
 
     use super::*;
@@ -218,8 +204,9 @@ mod tests {
         let g = gpu.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
         let c = cpu.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
         for (i, (x, y)) in g.iter().zip(&c).enumerate() {
+            let both_nan = x.is_nan() && y.is_nan();
             assert!(
-                (x - y).abs() <= tol * (1.0 + y.abs()),
+                x == y || both_nan || (x - y).abs() <= tol * (1.0 + y.abs()),
                 "element {i}: gpu {x} cpu {y}"
             );
         }
@@ -394,6 +381,158 @@ mod tests {
         assert!(wild.contiguous().is_err());
     }
 
+    fn float_pair(values: &[f32], dims: &[usize], dtype: DType, dev: &Device) -> (Tensor, Tensor) {
+        let (c, g) = pair(values, dims, dev);
+        (c.to_dtype(dtype).unwrap(), g.to_dtype(dtype).unwrap())
+    }
+
+    fn tol(dtype: DType, f32_tol: f32) -> f32 {
+        if dtype == DType::BF16 { 1e-2 } else { f32_tol }
+    }
+
+    const BINARY_OPS: [BinaryOp; 7] = [
+        BinaryOp::Add,
+        BinaryOp::Sub,
+        BinaryOp::Mul,
+        BinaryOp::Div,
+        BinaryOp::Maximum,
+        BinaryOp::Minimum,
+        BinaryOp::Pow,
+    ];
+
+    fn positive(values: &[f32]) -> Vec<f32> {
+        values.iter().map(|v| v.abs() + 0.25).collect()
+    }
+
+    #[test]
+    fn broadcast_binary_matches_cpu() {
+        let Some(dev) = gpu() else { return };
+        let cases: [(&[usize], &[usize]); 8] = [
+            (&[4, 6], &[4, 6]),
+            (&[4, 6], &[6]),
+            (&[4, 1], &[1, 6]),
+            (&[2, 3, 4], &[3, 1]),
+            (&[5], &[1]),
+            (&[1], &[3, 4]),
+            (&[2, 1, 3, 1, 2], &[4, 1, 1, 2]),
+            (&[0, 3], &[3]),
+        ];
+        for dtype in [DType::F32, DType::BF16] {
+            for (i, (da, db)) in cases.iter().enumerate() {
+                let (na, nb) = (da.iter().product(), db.iter().product());
+                for op in BINARY_OPS {
+                    let (va, vb) = (data(na, 30 + i as u64), data(nb, 50 + i as u64));
+                    let (va, vb) = if op == BinaryOp::Pow {
+                        (positive(&va), vb)
+                    } else {
+                        (va, vb)
+                    };
+                    let (ca, ga) = float_pair(&va, da, dtype, &dev);
+                    let (cb, gb) = float_pair(&vb, db, dtype, &dev);
+                    let gpu_out = ga.binary(op, &gb).unwrap();
+                    assert_eq!(gpu_out.dtype(), dtype);
+                    close(&gpu_out, &ca.binary(op, &cb).unwrap(), tol(dtype, 1e-5));
+                }
+            }
+        }
+        let dims = [4usize, 5, 6];
+        let (ca, ga) = pair(&data(120, 60), &dims, &dev);
+        let (cb, gb) = pair(&data(30, 61), &[5, 6], &dev);
+        for layout in view_layouts(&dims) {
+            let (va, vga) = (ca.view_of(layout.clone()), ga.view_of(layout));
+            let rhs = |t: &Tensor| match t.rank() {
+                0 | 1 => t.clone(),
+                _ => t.narrow(1, 0, 1).unwrap(),
+            };
+            let (rc, rg) = (
+                rhs(&va.contiguous().unwrap())
+                    .broadcast_to(va.dims())
+                    .unwrap(),
+                rhs(&vga.contiguous().unwrap())
+                    .broadcast_to(vga.dims())
+                    .unwrap(),
+            );
+            for op in [BinaryOp::Add, BinaryOp::Maximum, BinaryOp::Mul] {
+                close(
+                    &vga.binary(op, &rg).unwrap(),
+                    &va.binary(op, &rc).unwrap(),
+                    1e-6,
+                );
+            }
+        }
+        let wide = cb.broadcast_to(&[3, 5, 6]).unwrap();
+        let wide_g = gb.broadcast_to(&[3, 5, 6]).unwrap();
+        close(&wide_g.add(&gb).unwrap(), &wide.add(&cb).unwrap(), 1e-6);
+        let nan = Tensor::from_slice(&[f32::NAN, 1.0], &[2], &Device::cpu()).unwrap();
+        let ones = Tensor::from_slice(&[1.0f32, 2.0], &[2], &Device::cpu()).unwrap();
+        for op in [BinaryOp::Maximum, BinaryOp::Minimum] {
+            close(
+                &nan.to(&dev)
+                    .unwrap()
+                    .binary(op, &ones.to(&dev).unwrap())
+                    .unwrap(),
+                &nan.binary(op, &ones).unwrap(),
+                0.0,
+            );
+        }
+    }
+
+    #[test]
+    fn scalar_and_unary_match_cpu() {
+        let Some(dev) = gpu() else { return };
+        let dims = [4usize, 5, 6];
+        for dtype in [DType::F32, DType::BF16] {
+            let values = data(120, 70);
+            let (cs, gs) = float_pair(&values, &dims, dtype, &dev);
+            let (cp, gp) = float_pair(&positive(&values), &dims, dtype, &dev);
+            for layout in view_layouts(&dims) {
+                let view = |t: &Tensor| t.view_of(layout.clone());
+                let (cv, gv) = (view(&cs), view(&gs));
+                let (cpv, gpv) = (view(&cp), view(&gp));
+                for op in BINARY_OPS {
+                    let (c, g) = if op == BinaryOp::Pow {
+                        (&cpv, &gpv)
+                    } else {
+                        (&cv, &gv)
+                    };
+                    close(
+                        &g.binary_scalar(op, 1.5).unwrap(),
+                        &c.binary_scalar(op, 1.5).unwrap(),
+                        tol(dtype, 1e-5),
+                    );
+                }
+                for op in [
+                    UnaryOp::Neg,
+                    UnaryOp::Abs,
+                    UnaryOp::Exp,
+                    UnaryOp::Tanh,
+                    UnaryOp::Sigmoid,
+                    UnaryOp::Relu,
+                    UnaryOp::Gelu,
+                    UnaryOp::Silu,
+                    UnaryOp::Sin,
+                    UnaryOp::Cos,
+                ] {
+                    close(
+                        &gv.unary(op).unwrap(),
+                        &cv.unary(op).unwrap(),
+                        tol(dtype, 1e-5),
+                    );
+                }
+                for op in [UnaryOp::Log, UnaryOp::Sqrt] {
+                    close(
+                        &gpv.unary(op).unwrap(),
+                        &cpv.unary(op).unwrap(),
+                        tol(dtype, 1e-5),
+                    );
+                }
+            }
+        }
+        let empty = Tensor::from_slice(&Vec::<f32>::new(), &[0, 3], &dev).unwrap();
+        assert_eq!(empty.exp().unwrap().dims(), [0, 3]);
+        assert_eq!(empty.add_scalar(1.0).unwrap().numel(), 0);
+    }
+
     #[test]
     fn missing_kernels_and_mixed_devices_are_typed_errors() {
         let Some(dev) = gpu() else { return };
@@ -405,8 +544,9 @@ mod tests {
                 dtype: DType::F32
             })
         ));
+        let ints = Tensor::from_slice(&[1i32, 2, 3, 4, 5, 6], &[2, 3], &dev).unwrap();
         assert!(matches!(
-            ga.maximum(&ga),
+            ints.maximum(&ints),
             Err(TensorError::UnsupportedOnDevice { op: "maximum", .. })
         ));
         assert!(matches!(

@@ -1,0 +1,94 @@
+use numina::DType;
+use numina::cpu::BinaryOp;
+use zengpu::Scalar;
+
+use super::walk::{Operand, Walk, float_buffer, walk_source};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
+
+const NAN_BITS: &str = "bitcast_f32(2143289344u32)";
+
+fn expression(op: BinaryOp) -> String {
+    match op {
+        BinaryOp::Add => "x + y".into(),
+        BinaryOp::Sub => "x - y".into(),
+        BinaryOp::Mul => "x * y".into(),
+        BinaryOp::Div => "x / y".into(),
+        BinaryOp::Pow => "pow(x, y)".into(),
+        BinaryOp::Maximum => {
+            format!("select(isnan(x) || isnan(y), {NAN_BITS}, select(x > y, x, y))")
+        }
+        BinaryOp::Minimum => {
+            format!("select(isnan(x) || isnan(y), {NAN_BITS}, select(x < y, x, y))")
+        }
+    }
+}
+
+fn source(op: BinaryOp, ty: &str, scalar: bool) -> String {
+    let (extra, rhs, buffers, walk) = if scalar {
+        (", s: f32", "p.s", "", walk_source(1))
+    } else {
+        ("", "b[u32(o1)]", "b: device buffer<{ty}>, ", walk_source(2))
+    };
+    let buffers = buffers.replace("{ty}", ty);
+    let expr = expression(op);
+    format!(
+        "push P {{ n: u32, rank: u32{extra} }}\n@workgroup_size(256)\nkernel binary(meta: device buffer<i32>, a: device buffer<{ty}>, {buffers}out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{walk}let x = a[u32(o0)]\nlet y = {rhs}\nout[i] = {expr}\n}}\n}}\n"
+    )
+}
+
+impl Gpu {
+    /// `op` over the broadcast `shape`, each side read through its own strides.
+    pub(crate) fn binary_dev(
+        &self,
+        op: BinaryOp,
+        shape: &[usize],
+        a: Operand<'_>,
+        b: Operand<'_>,
+    ) -> Result<DeviceBuffer> {
+        let name = "binary";
+        let ty = float_buffer(a.buf.dtype()).ok_or(DeviceError::UnsupportedDType {
+            dtype: a.buf.dtype(),
+        })?;
+        let walk = Walk::new(name, shape, &[a.clone(), b.clone()])?;
+        let out = self.alloc_dev_dtype(walk.numel, a.buf.dtype())?;
+        if walk.numel != 0 {
+            let key = format!("binary_{op:?}_{ty}");
+            self.launch_walk(
+                name,
+                &key,
+                &source(op, ty, false),
+                &walk,
+                &[a.buf, b.buf, &out],
+                &[],
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// `op` between each element of `a` and `scalar`.
+    pub(crate) fn binary_scalar_dev(
+        &self,
+        op: BinaryOp,
+        shape: &[usize],
+        a: Operand<'_>,
+        scalar: f32,
+    ) -> Result<DeviceBuffer> {
+        let name = "binary_scalar";
+        let dtype: DType = a.buf.dtype();
+        let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        let walk = Walk::new(name, shape, &[a.clone()])?;
+        let out = self.alloc_dev_dtype(walk.numel, dtype)?;
+        if walk.numel != 0 {
+            let key = format!("binary_scalar_{op:?}_{ty}");
+            self.launch_walk(
+                name,
+                &key,
+                &source(op, ty, true),
+                &walk,
+                &[a.buf, &out],
+                &[Scalar::F32(scalar)],
+            )?;
+        }
+        Ok(out)
+    }
+}

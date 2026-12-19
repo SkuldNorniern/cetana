@@ -1,5 +1,6 @@
 use std::fmt::Write;
 
+use numina::DType;
 use zengpu::{Bindings, Scalar};
 
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
@@ -7,7 +8,17 @@ use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
 pub(crate) const MAX_RANK: usize = 8;
 const BLOCK: u32 = 256;
 
+/// ZSL buffer element type for dtypes the float kernels compute in `f32`.
+pub(crate) fn float_buffer(dtype: DType) -> Option<&'static str> {
+    match dtype {
+        DType::F32 => Some("f32"),
+        DType::BF16 => Some("bf16"),
+        _ => None,
+    }
+}
+
 /// One strided operand of a [`Walk`]: element strides over the walk shape plus a start offset.
+#[derive(Clone)]
 pub(crate) struct Operand<'a> {
     pub buf: &'a DeviceBuffer,
     pub strides: &'a [isize],
