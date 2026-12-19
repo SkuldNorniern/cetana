@@ -7,6 +7,8 @@ mod error;
 #[cfg(feature = "gpu")]
 mod gpu;
 #[cfg(feature = "gpu")]
+mod peer;
+#[cfg(feature = "gpu")]
 mod pipeline;
 mod placement;
 #[cfg(feature = "gpu")]

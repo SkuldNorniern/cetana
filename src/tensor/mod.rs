@@ -9,6 +9,8 @@ mod index;
 mod kernel;
 mod linalg;
 mod ops;
+#[cfg(feature = "gpu")]
+mod peer;
 mod pool;
 #[cfg(feature = "gpu")]
 mod pool_kernel;
