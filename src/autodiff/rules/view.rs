@@ -1,0 +1,176 @@
+use numina::DType;
+
+use crate::autodiff::error::{AutodiffError, AutodiffResult};
+use crate::autodiff::var::Var;
+use crate::tensor::Tensor;
+
+impl Var {
+    /// View with another shape.
+    pub fn reshape(&self, shape: &[usize]) -> AutodiffResult<Var> {
+        let value = self.value().reshape(shape)?;
+        let dims = self.dims();
+        Ok(Var::from_op(value, &[self], move |g| {
+            Ok(vec![Some(g.reshape(&dims)?)])
+        }))
+    }
+
+    /// View with dimensions reordered.
+    pub fn permute(&self, perm: &[usize]) -> AutodiffResult<Var> {
+        let value = self.value().permute(perm)?;
+        let mut inverse = vec![0; perm.len()];
+        for (at, &axis) in perm.iter().enumerate() {
+            inverse[axis] = at;
+        }
+        Ok(Var::from_op(value, &[self], move |g| {
+            Ok(vec![Some(g.permute(&inverse)?)])
+        }))
+    }
+
+    /// View with two dimensions swapped.
+    pub fn transpose(&self, a: usize, b: usize) -> AutodiffResult<Var> {
+        let value = self.value().transpose(a, b)?;
+        Ok(Var::from_op(value, &[self], move |g| {
+            Ok(vec![Some(g.transpose(a, b)?)])
+        }))
+    }
+
+    /// View of `start..end` with `step` along `axis`.
+    pub fn slice(&self, axis: usize, start: usize, end: usize, step: usize) -> AutodiffResult<Var> {
+        let value = self.value().slice(axis, start, end, step)?;
+        let dims = self.dims();
+        Ok(Var::from_op(value, &[self], move |g| {
+            Ok(vec![Some(g.scatter_slice(&dims, axis, start, end, step)?)])
+        }))
+    }
+
+    /// View of `len` elements from `start` along `axis`.
+    pub fn narrow(&self, axis: usize, start: usize, len: usize) -> AutodiffResult<Var> {
+        self.slice(axis, start, start.saturating_add(len), 1)
+    }
+
+    /// View broadcast to `shape`.
+    pub fn broadcast_to(&self, shape: &[usize]) -> AutodiffResult<Var> {
+        let value = self.value().broadcast_to(shape)?;
+        Ok(Var::from_op(value, &[self], |g| Ok(vec![Some(g.clone())])))
+    }
+
+    /// View with an extent-1 dimension inserted at `axis`.
+    pub fn unsqueeze(&self, axis: usize) -> AutodiffResult<Var> {
+        let value = self.value().unsqueeze(axis)?;
+        Ok(Var::from_op(value, &[self], move |g| {
+            Ok(vec![Some(g.squeeze(axis)?)])
+        }))
+    }
+
+    /// View without the extent-1 dimension at `axis`.
+    pub fn squeeze(&self, axis: usize) -> AutodiffResult<Var> {
+        let value = self.value().squeeze(axis)?;
+        Ok(Var::from_op(value, &[self], move |g| {
+            Ok(vec![Some(g.unsqueeze(axis)?)])
+        }))
+    }
+
+    /// Row-major copy when the value has gaps or a broadcast.
+    pub fn contiguous(&self) -> AutodiffResult<Var> {
+        let value = self.value().contiguous()?;
+        Ok(Var::from_op(value, &[self], |g| Ok(vec![Some(g.clone())])))
+    }
+
+    /// Value converted to `dtype`; the gradient is converted back.
+    pub fn to_dtype(&self, dtype: DType) -> AutodiffResult<Var> {
+        let source = self.dtype();
+        if dtype == source {
+            return Ok(self.clone());
+        }
+        let float = |d: DType| matches!(d, DType::F16 | DType::BF16 | DType::F32 | DType::F64);
+        if self.requires_grad() && !(float(source) && float(dtype)) {
+            return Err(AutodiffError::NotFloat { op: "to_dtype" });
+        }
+        let value = self.value().to_dtype(dtype)?;
+        Ok(Var::from_op(value, &[self], move |g| {
+            Ok(vec![Some(g.to_dtype(source)?)])
+        }))
+    }
+
+    /// Elements `self[.., index[i, ..], ..]` along `axis`; `index` gets no gradient.
+    pub fn gather(&self, axis: usize, index: &Tensor) -> AutodiffResult<Var> {
+        let value = self.value().gather(axis, index)?;
+        let (dims, index) = (self.dims(), index.clone());
+        Ok(Var::from_op(value, &[self], move |g| {
+            Ok(vec![Some(g.scatter_add(axis, &index, &dims)?)])
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use numina::DType;
+
+    use crate::autodiff::Var;
+    use crate::autodiff::check::{check_device, check_numeric, input};
+    use crate::device::Device;
+    use crate::tensor::Tensor;
+
+    #[test]
+    fn view_rules_match_finite_differences() {
+        let x = [input(&[2, 3, 4], 31, -1.0, 1.0)];
+        check_numeric(&|v| v[0].reshape(&[6, 4])?.mul_scalar(2.0), &x, 1e-6);
+        check_numeric(&|v| v[0].permute(&[2, 0, 1])?.exp(), &x, 1e-6);
+        check_numeric(
+            &|v| v[0].transpose(0, 2)?.contiguous()?.reshape(&[4, 6]),
+            &x,
+            1e-6,
+        );
+        check_numeric(&|v| v[0].slice(2, 1, 4, 2)?.exp(), &x, 1e-6);
+        check_numeric(&|v| v[0].narrow(1, 1, 2)?.sigmoid(), &x, 1e-6);
+        check_numeric(&|v| v[0].unsqueeze(1)?.squeeze(1)?.unsqueeze(3), &x, 1e-6);
+        check_numeric(
+            &|v| {
+                v[0].narrow(0, 0, 1)?
+                    .broadcast_to(&[3, 3, 4])?
+                    .mul(&v[0].narrow(1, 0, 1)?.broadcast_to(&[3, 3, 4])?)
+            },
+            &[input(&[1, 3, 4], 32, -1.0, 1.0)],
+            1e-6,
+        );
+    }
+
+    #[test]
+    fn gather_rule_scatters_back() {
+        let cpu = Device::cpu();
+        let index = Tensor::from_slice(&[2i32, 0, 0, 1, 1, 1], &[2, 3], &cpu).unwrap();
+        check_numeric(
+            &|v| v[0].gather(1, &index)?.exp(),
+            &[input(&[2, 4], 33, -1.0, 1.0)],
+            1e-6,
+        );
+    }
+
+    #[test]
+    fn view_rules_agree_on_device() {
+        let x = [input(&[2, 3, 4], 34, -1.0, 1.0)];
+        let op = |v: &[Var]| {
+            let a = v[0].permute(&[1, 0, 2])?.slice(2, 0, 4, 2)?;
+            let b = v[0].narrow(1, 1, 2)?.transpose(0, 2)?;
+            a.reshape(&[6, 2])?.exp()?.sum(&[1], true)?.add(
+                &b.contiguous()?
+                    .reshape(&[2, 8])?
+                    .sum(&[0], true)?
+                    .sum_all()?,
+            )
+        };
+        check_device(&op, &x, DType::F32, 1e-4);
+        let mixed = |v: &[Var]| {
+            v[0].to_dtype(DType::BF16)?
+                .slice(1, 0, 3, 2)?
+                .exp()?
+                .to_dtype(DType::F32)
+        };
+        check_device(&mixed, &x, DType::F32, 2e-2);
+        let picked = |v: &[Var]| {
+            let index = Tensor::from_slice(&[2i32, 0, 0, 1, 1, 1], &[2, 3], &v[0].device())?;
+            v[0].gather(1, &index)?.mul_scalar(2.0)
+        };
+        check_device(&picked, &[input(&[2, 4], 35, -1.0, 1.0)], DType::F32, 1e-5);
+    }
+}

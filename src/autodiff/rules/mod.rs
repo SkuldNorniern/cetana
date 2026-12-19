@@ -1,6 +1,7 @@
 mod activation;
 mod elementwise;
 mod reduce;
+mod view;
 
 use super::error::AutodiffResult;
 use crate::tensor::{Tensor, TensorResult};
