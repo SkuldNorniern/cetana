@@ -3,6 +3,17 @@
 mod error;
 mod header;
 mod read;
+mod write;
 
 pub use error::{CheckpointError, CheckpointResult, Field, JsonError, JsonErrorKind};
 pub use read::{Loaded, load};
+pub use write::save;
+
+#[cfg(test)]
+use std::path::PathBuf;
+
+#[cfg(test)]
+pub(crate) fn temp_path(name: &str) -> PathBuf {
+    use std::{env, process};
+    env::temp_dir().join(format!("cetana-ckpt-{}-{name}", process::id()))
+}

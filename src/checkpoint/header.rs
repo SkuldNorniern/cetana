@@ -19,6 +19,10 @@ const DTYPES: [(&str, DType); 8] = [
     ("BOOL", DType::Bool),
 ];
 
+pub(super) fn dtype_name(dtype: DType) -> Option<&'static str> {
+    DTYPES.iter().find(|(_, d)| *d == dtype).map(|(n, _)| *n)
+}
+
 /// One tensor entry with offsets relative to the start of the data buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Entry {
