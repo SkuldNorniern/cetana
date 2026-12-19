@@ -130,12 +130,7 @@ mod tests {
             let targets = ids(&[5, 0, 2, 2], &[4], &v[0].device());
             cross_entropy(&v[0], &targets)
         };
-        check_device(
-            &loss,
-            &[crate::autodiff::check::input(&[4, 6], 75, -2.0, 2.0)],
-            DType::F32,
-            1e-4,
-        );
+        check_device(&loss, &[input(&[4, 6], 75, -2.0, 2.0)], DType::F32, 1e-4);
         check_device(&loss, &[logits], DType::BF16, 5e-2);
     }
 

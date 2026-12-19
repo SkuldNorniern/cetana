@@ -120,6 +120,7 @@ impl Var {
 mod tests {
     use numina::DType;
 
+    use crate::autodiff::Var;
     use crate::autodiff::check::{check_device, check_numeric, input};
 
     #[test]
@@ -139,7 +140,7 @@ mod tests {
     #[test]
     fn reductions_agree_on_device() {
         let x = [input(&[3, 5, 4], 22, -2.0, 2.0)];
-        let op = |v: &[crate::autodiff::Var]| {
+        let op = |v: &[Var]| {
             let soft = v[0].softmax(1)?.mul(&v[0].log_softmax(2)?)?;
             soft.max(&[1], true)?
                 .add(&v[0].mean(&[1], true)?)?
@@ -151,7 +152,6 @@ mod tests {
 
     #[test]
     fn max_splits_ties() {
-        use crate::autodiff::Var;
         use crate::device::Device;
         use crate::tensor::Tensor;
         let t = Tensor::from_slice(&[1.0f32, 3.0, 3.0, 2.0], &[4], &Device::cpu()).unwrap();

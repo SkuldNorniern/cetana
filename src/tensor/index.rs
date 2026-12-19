@@ -1,3 +1,5 @@
+use std::mem::take;
+
 use numina::{Array, DType, Layout, NuminaError, Shape, cpu};
 
 use super::dense::Tensor;
@@ -63,7 +65,7 @@ fn axis_offsets(
 ) -> TensorResult<(Layout, isize, usize)> {
     let full = Layout::contiguous(Shape::try_from(dims)?)?;
     let mut strides = full.strides().to_vec();
-    let step = std::mem::take(&mut strides[axis]);
+    let step = take(&mut strides[axis]);
     let base = Layout::from_parts(Shape::try_from(index_dims)?, strides, 0)?;
     Ok((base, step, dims[axis]))
 }

@@ -1,3 +1,5 @@
+use std::mem::take;
+
 use numina::cpu::{BinaryOp, CompareOp, UnaryOp};
 use numina::{DType, Layout, NuminaError, Shape, broadcast_shapes};
 
@@ -318,7 +320,7 @@ pub(super) fn matmul(a: &Tensor, b: &Tensor) -> TensorResult<Tensor> {
 pub(super) fn gather(src: &Tensor, axis: usize, index: &Tensor) -> TensorResult<Tensor> {
     float_dtype("gather", src.dtype)?;
     let mut strides = src.layout.strides().to_vec();
-    let step = std::mem::take(&mut strides[axis]);
+    let step = take(&mut strides[axis]);
     let base = Layout::from_parts(src.shape().clone(), strides, src.layout.offset())?;
     let (oi, os) = (operand(index, &index.layout)?, operand(src, &base)?);
     let out = oi
@@ -338,7 +340,7 @@ pub(super) fn scatter_add(
     let wide = values.to_dtype(DType::F32)?;
     let out_layout = Layout::contiguous(Shape::try_from(dims)?)?;
     let mut strides = out_layout.strides().to_vec();
-    let step = std::mem::take(&mut strides[axis]);
+    let step = take(&mut strides[axis]);
     let base = Layout::from_parts(Shape::try_from(dims)?, strides, 0)?;
     let oi = operand(index, &index.layout)?;
     let gpu = oi.buf.gpu();
@@ -1039,7 +1041,7 @@ mod tests {
     fn gather_matches_cpu() {
         let Some(dev) = gpu() else { return };
         let (ct, gt) = pair(&data(5 * 7, 10), &[5, 7], &dev);
-        let idx: Vec<i32> = (0..5 * 3).map(|i| (i * 5 % 7) as i32).collect();
+        let idx: Vec<i32> = (0..5 * 3).map(|i| i * 5 % 7).collect();
         let ci = Tensor::from_slice(&idx, &[5, 3], &Device::cpu()).unwrap();
         let gi = Tensor::from_slice(&idx, &[5, 3], &dev).unwrap();
         close(
@@ -1047,7 +1049,7 @@ mod tests {
             &ct.gather(1, &ci).unwrap(),
             0.0,
         );
-        let rows: Vec<i32> = (0..2 * 7).map(|i| (i * 3 % 5) as i32).collect();
+        let rows: Vec<i32> = (0..2 * 7).map(|i| i * 3 % 5).collect();
         let cr = Tensor::from_slice(&rows, &[2, 7], &Device::cpu()).unwrap();
         let gr = Tensor::from_slice(&rows, &[2, 7], &dev).unwrap();
         close(
@@ -1075,7 +1077,7 @@ mod tests {
     fn scatter_add_matches_cpu() {
         let Some(dev) = gpu() else { return };
         let (cv, gv) = pair(&data(6 * 5, 11), &[6, 5], &dev);
-        let idx: Vec<i32> = (0..6 * 5).map(|i| (i * 7 % 4) as i32).collect();
+        let idx: Vec<i32> = (0..6 * 5).map(|i| i * 7 % 4).collect();
         let ci = Tensor::from_slice(&idx, &[6, 5], &Device::cpu()).unwrap();
         let gi = Tensor::from_slice(&idx, &[6, 5], &dev).unwrap();
         close(

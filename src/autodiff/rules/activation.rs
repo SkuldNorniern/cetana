@@ -127,6 +127,7 @@ impl Var {
 mod tests {
     use numina::DType;
 
+    use crate::autodiff::Var;
     use crate::autodiff::check::{check_device, check_numeric, input};
 
     #[test]
@@ -148,7 +149,7 @@ mod tests {
     #[test]
     fn unary_rules_agree_on_device() {
         let y = [input(&[3, 5], 13, -2.0, 2.0)];
-        let chain = |v: &[crate::autodiff::Var]| {
+        let chain = |v: &[Var]| {
             v[0].gelu()?
                 .silu()?
                 .tanh()?
