@@ -2,16 +2,16 @@ use super::elementwise::ADD;
 use zengpu::{Bindings, Scalar};
 use numina::{DType};
 
-use crate::device::{DevTensor, DeviceError, Result, ZenEngine, elem_bytes, expect_dtype, expect_len};
+use crate::device::{DeviceBuffer, DeviceError, Result, Gpu, elem_bytes, expect_dtype, expect_len};
 
-impl ZenEngine {
+impl Gpu {
     /// Add a device-resident tensor owned by another engine into `local`.
     /// `copy_from_peer` transparently uses host staging when direct P2P is unavailable.
     pub fn reduce_add_peer(
         &self,
-        local: &DevTensor,
-        peer: &ZenEngine,
-        peer_buf: &DevTensor,
+        local: &DeviceBuffer,
+        peer: &Gpu,
+        peer_buf: &DeviceBuffer,
     ) -> Result<()> {
         expect_len("reduce_add_peer", peer_buf.len, local.len)?;
         expect_dtype("reduce_add_peer", peer_buf.dtype, local.dtype)?;
@@ -50,16 +50,16 @@ impl ZenEngine {
 mod tests {
     use zengpu::{BackendPreference};
 
-    use crate::device::{ZenEngine, Result};
+    use crate::device::{Gpu, Result};
 
     #[test]
     fn allreduce_mean_peer() -> Result<()> {
-        if ZenEngine::adapter_count() < 2 {
+        if Gpu::adapter_count() < 2 {
             println!("skipping allreduce_mean_peer: fewer than 2 GPUs");
             return Ok(());
         }
-        let engine0 = ZenEngine::with_adapter(0)?;
-        let engine1 = ZenEngine::with_adapter(1)?;
+        let engine0 = Gpu::with_adapter(0)?;
+        let engine1 = Gpu::with_adapter(1)?;
         if engine0.backend() != BackendPreference::Hip
             || engine1.backend() != BackendPreference::Hip
         {

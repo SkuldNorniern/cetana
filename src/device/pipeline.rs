@@ -4,17 +4,17 @@ use std::time::Instant;
 use zengpu::shader::ZslShader;
 use zengpu::{BackendPreference, Bindings, ComputePipelineDesc, PipelineHandle, ShaderDesc};
 
-use super::ZenEngine;
+use super::Gpu;
 use super::error::{DeviceError, Result};
 use super::profile::{DISPATCH_NS, N_DISPATCH, prof};
 
-/// A compiled kernel kept alive for the engine's lifetime.
+/// A compiled kernel kept alive for the device's lifetime.
 pub(super) struct CachedPipeline {
     pub(super) shader: zengpu::ShaderHandle,
     pub(super) pipeline: zengpu::PipelineHandle,
 }
 
-impl ZenEngine {
+impl Gpu {
     fn pick<'a>(&self, shader: &'a ZslShader) -> Result<(ShaderDesc<'a>, &'static str)> {
         shader
             .for_backend(self.backend)
@@ -90,7 +90,7 @@ impl ZenEngine {
 
     /// Select the portable ZSL kernel unless HIP has an override and it has not
     /// been disabled for parity testing. Raw and portable variants use distinct
-    /// cache keys so an engine can safely compile both.
+    /// cache keys so a Gpu can safely compile both.
     pub(crate) fn kernel_pipeline(
         &self,
         name: &'static str,

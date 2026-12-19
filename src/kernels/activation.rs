@@ -1,7 +1,7 @@
 use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
 
-use crate::device::{DevTensor, Result, ZenEngine, expect_len};
+use crate::device::{DeviceBuffer, Result, Gpu, expect_len};
 
 const GELU_FWD_ZSL: ZslShader = zsl!(
     push P { n: u32 }
@@ -63,8 +63,8 @@ void zsl_kernel(const float* __restrict__ x, const float* __restrict__ g,
 }
 "#;
 
-impl ZenEngine {
-    pub fn gelu_dev(&self, x: &DevTensor, n: usize) -> Result<DevTensor> {
+impl Gpu {
+    pub fn gelu_dev(&self, x: &DeviceBuffer, n: usize) -> Result<DeviceBuffer> {
         expect_len("gelu_dev", x.len, n)?;
         let y = self.alloc_dev(n)?;
         let pipeline = self.kernel_pipeline(
@@ -83,7 +83,7 @@ impl ZenEngine {
         Ok(y)
     }
 
-    pub fn gelu_bwd_dev(&self, x: &DevTensor, g: &DevTensor, n: usize) -> Result<DevTensor> {
+    pub fn gelu_bwd_dev(&self, x: &DeviceBuffer, g: &DeviceBuffer, n: usize) -> Result<DeviceBuffer> {
         expect_len("gelu_bwd_dev", x.len, n)?;
         expect_len("gelu_bwd_dev", g.len, n)?;
         let dx = self.alloc_dev(n)?;

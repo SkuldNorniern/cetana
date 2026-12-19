@@ -3,13 +3,13 @@ use std::time::Instant;
 
 use zengpu::{BufferDesc, BufferUsage, MemoryUsage};
 
-use super::ZenEngine;
+use super::Gpu;
 use super::profile::{ALLOC_NS, prof};
 
 /// Max recycled buffers kept per size bucket.
 const POOL_BUCKET_CAP: usize = 32;
 
-impl ZenEngine {
+impl Gpu {
     /// Take a pooled `byte_size` buffer or create one. Callers must return it
     /// with [`Self::recycle`] instead of destroying it.
     pub(crate) fn alloc(&self, byte_size: usize) -> zengpu::Result<zengpu::BufferHandle> {

@@ -4,15 +4,15 @@ use std::collections::HashMap;
 use zengpu::{BackendPreference, Instance};
 
 use super::error::{DeviceError, Result};
-use super::ZenEngine;
+use super::Gpu;
 
-impl ZenEngine {
+impl Gpu {
     pub fn new() -> Result<Self> {
         Self::with_adapter(0)
     }
 
-    /// Open the `index`-th GPU adapter. Each engine owns one device; for multi-GPU,
-    /// create one engine per adapter and drive them from separate threads.
+    /// Open the `index`-th GPU adapter. Each Gpu owns one device; for multi-GPU,
+    /// create one Gpu per adapter and drive them from separate threads.
     pub fn with_adapter(index: usize) -> Result<Self> {
         let (instance, backend) = build_instance()?;
         let adapters = instance.enumerate_adapters();

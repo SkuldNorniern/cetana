@@ -1,7 +1,7 @@
 use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
 
-use crate::device::{DevTensor, Result, ZenEngine, expect_len};
+use crate::device::{DeviceBuffer, Result, Gpu, expect_len};
 
 const SOFTMAX_FWD_ZSL: ZslShader = zsl!(
     push P { rows: u32, d: u32 }
@@ -106,8 +106,8 @@ void zsl_kernel(const float* __restrict__ y, const float* __restrict__ g,
 }
 "#;
 
-impl ZenEngine {
-    pub fn softmax_dev(&self, x: &DevTensor, rows: usize, d: usize) -> Result<DevTensor> {
+impl Gpu {
+    pub fn softmax_dev(&self, x: &DeviceBuffer, rows: usize, d: usize) -> Result<DeviceBuffer> {
         expect_len("softmax_dev", x.len, rows * d)?;
         let y = self.alloc_dev(x.len)?;
         let pipeline = self.kernel_pipeline(
@@ -133,11 +133,11 @@ impl ZenEngine {
 
     pub fn softmax_bwd_dev(
         &self,
-        y: &DevTensor,
-        g: &DevTensor,
+        y: &DeviceBuffer,
+        g: &DeviceBuffer,
         rows: usize,
         d: usize,
-    ) -> Result<DevTensor> {
+    ) -> Result<DeviceBuffer> {
         expect_len("softmax_bwd_dev", y.len, rows * d)?;
         expect_len("softmax_bwd_dev", g.len, y.len)?;
         let dx = self.alloc_dev(y.len)?;
@@ -167,14 +167,14 @@ impl ZenEngine {
 mod tests {
     use zengpu::{BackendPreference};
 
-    use crate::device::{Result, ZenEngine};
+    use crate::device::{Result, Gpu};
 
     #[test]
     fn softmax_zsl_workgroup_reduce_matches_cpu_reference() -> Result<()> {
         unsafe {
             std::env::set_var("ZEN_FORCE_ZSL", "1");
         }
-        let engine = match ZenEngine::new() {
+        let engine = match Gpu::new() {
             Ok(engine) => engine,
             Err(error) => {
                 println!("skipping softmax_zsl_workgroup_reduce_matches_cpu_reference: {error}");
@@ -232,7 +232,7 @@ mod tests {
         unsafe {
             std::env::set_var("ZEN_FORCE_ZSL", "1");
         }
-        let engine = match ZenEngine::new() {
+        let engine = match Gpu::new() {
             Ok(engine) => engine,
             Err(error) => {
                 println!(

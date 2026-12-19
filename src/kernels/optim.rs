@@ -1,7 +1,7 @@
 use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
 
-use crate::device::{DevTensor, Result, ZenEngine, expect_len};
+use crate::device::{DeviceBuffer, Result, Gpu, expect_len};
 
 const ADAM_STEP_ZSL: ZslShader = zsl!(
     push P { lr: f32, b1: f32, b2: f32, eps: f32, wd: f32, bc1: f32, bc2: f32, n: u32 }
@@ -49,14 +49,14 @@ void zsl_kernel(float* __restrict__ w, const float* __restrict__ g,
 }
 "#;
 
-impl ZenEngine {
+impl Gpu {
     #[allow(clippy::too_many_arguments)]
     pub fn adam_step_dev(
         &self,
-        w: &DevTensor,
-        g: &DevTensor,
-        m: &mut DevTensor,
-        v: &mut DevTensor,
+        w: &DeviceBuffer,
+        g: &DeviceBuffer,
+        m: &mut DeviceBuffer,
+        v: &mut DeviceBuffer,
         lr: f32,
         b1: f32,
         b2: f32,

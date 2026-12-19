@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
 
-use crate::device::{DISPATCH_NS, DevTensor, N_DISPATCH, Result, ZenEngine, expect_len, prof};
+use crate::device::{DISPATCH_NS, DeviceBuffer, N_DISPATCH, Result, Gpu, expect_len, prof};
 
 const COPY_ZSL: ZslShader = zsl!(
     push P { n: u32 }
@@ -194,14 +194,14 @@ const POW: ZslShader = zsl!(
     }
 );
 
-impl ZenEngine {
+impl Gpu {
     fn run_binary_dev(
         &self,
-        a: &DevTensor,
-        b: &DevTensor,
+        a: &DeviceBuffer,
+        b: &DeviceBuffer,
         shader: &ZslShader,
         name: &'static str,
-    ) -> Result<DevTensor> {
+    ) -> Result<DeviceBuffer> {
         expect_len(name, b.len, a.len)?;
 
         let c = self.alloc_dev(a.len)?;
@@ -220,23 +220,23 @@ impl ZenEngine {
         Ok(c)
     }
 
-    pub fn add_dev(&self, a: &DevTensor, b: &DevTensor) -> Result<DevTensor> {
+    pub fn add_dev(&self, a: &DeviceBuffer, b: &DeviceBuffer) -> Result<DeviceBuffer> {
         self.run_binary_dev(a, b, &ADD, "add")
     }
 
-    pub fn sub_dev(&self, a: &DevTensor, b: &DevTensor) -> Result<DevTensor> {
+    pub fn sub_dev(&self, a: &DeviceBuffer, b: &DeviceBuffer) -> Result<DeviceBuffer> {
         self.run_binary_dev(a, b, &SUB, "sub")
     }
 
-    pub fn mul_dev(&self, a: &DevTensor, b: &DevTensor) -> Result<DevTensor> {
+    pub fn mul_dev(&self, a: &DeviceBuffer, b: &DeviceBuffer) -> Result<DeviceBuffer> {
         self.run_binary_dev(a, b, &MUL, "mul")
     }
 
-    pub fn div_dev(&self, a: &DevTensor, b: &DevTensor) -> Result<DevTensor> {
+    pub fn div_dev(&self, a: &DeviceBuffer, b: &DeviceBuffer) -> Result<DeviceBuffer> {
         self.run_binary_dev(a, b, &DIV, "div")
     }
 
-    pub fn copy_dev(&self, x: &DevTensor) -> Result<DevTensor> {
+    pub fn copy_dev(&self, x: &DeviceBuffer) -> Result<DeviceBuffer> {
         let out = self.alloc_dev(x.len)?;
         let pipeline = self.kernel_pipeline("copy", &COPY_ZSL, Some(COPY_HIP), [256, 1, 1])?;
         let bindings = Bindings {
@@ -249,7 +249,7 @@ impl ZenEngine {
         Ok(out)
     }
 
-    pub fn scale_dev(&self, x: &DevTensor, scale: f32) -> Result<DevTensor> {
+    pub fn scale_dev(&self, x: &DeviceBuffer, scale: f32) -> Result<DeviceBuffer> {
         let out = self.alloc_dev(x.len)?;
         let pipeline = self.kernel_pipeline("scale", &SCALE_ZSL, Some(SCALE_HIP), [256, 1, 1])?;
         let bindings = Bindings {
@@ -262,7 +262,7 @@ impl ZenEngine {
         Ok(out)
     }
 
-    pub(crate) fn zero_dev(&self, out: &DevTensor) -> Result<()> {
+    pub(crate) fn zero_dev(&self, out: &DeviceBuffer) -> Result<()> {
         let pipeline = self.kernel_pipeline("zero", &ZERO_ZSL, Some(ZERO_HIP), [256, 1, 1])?;
         let bindings = Bindings {
             buffers: &[out.buf.index()],
@@ -273,7 +273,7 @@ impl ZenEngine {
         self.dispatch_profiled(pipeline, bindings, [(out.len as u32 + 255) / 256, 1, 1])
     }
 
-    pub fn zeros_dev(&self, len: usize) -> Result<DevTensor> {
+    pub fn zeros_dev(&self, len: usize) -> Result<DeviceBuffer> {
         let out = self.alloc_dev(len)?;
         if let Err(error) = self.zero_dev(&out) {
             self.free_dev(out);

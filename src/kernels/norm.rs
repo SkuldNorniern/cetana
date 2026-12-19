@@ -1,7 +1,7 @@
 use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
 
-use crate::device::{DevTensor, Result, ZenEngine, expect_len};
+use crate::device::{DeviceBuffer, Result, Gpu, expect_len};
 
 const LAYERNORM_FWD_ZSL: ZslShader = zsl!(
     push P { rows: u32, d: u32, eps: f32 }
@@ -160,16 +160,16 @@ void zsl_kernel(float* __restrict__ a, float* __restrict__ b, unsigned int N) {
 }
 "#;
 
-impl ZenEngine {
+impl Gpu {
     pub fn layernorm_dev(
         &self,
-        x: &DevTensor,
-        gamma: &DevTensor,
-        beta: &DevTensor,
+        x: &DeviceBuffer,
+        gamma: &DeviceBuffer,
+        beta: &DeviceBuffer,
         rows: usize,
         d: usize,
         eps: f32,
-    ) -> Result<(DevTensor, DevTensor, DevTensor)> {
+    ) -> Result<(DeviceBuffer, DeviceBuffer, DeviceBuffer)> {
         expect_len("layernorm_dev", x.len, rows * d)?;
         expect_len("layernorm_dev", gamma.len, d)?;
         expect_len("layernorm_dev", beta.len, d)?;
@@ -210,13 +210,13 @@ impl ZenEngine {
 
     pub fn layernorm_bwd_dev(
         &self,
-        g: &DevTensor,
-        xhat: &DevTensor,
-        invstd: &DevTensor,
-        gamma: &DevTensor,
+        g: &DeviceBuffer,
+        xhat: &DeviceBuffer,
+        invstd: &DeviceBuffer,
+        gamma: &DeviceBuffer,
         rows: usize,
         d: usize,
-    ) -> Result<(DevTensor, DevTensor, DevTensor)> {
+    ) -> Result<(DeviceBuffer, DeviceBuffer, DeviceBuffer)> {
         expect_len("layernorm_bwd_dev", g.len, rows * d)?;
         expect_len("layernorm_bwd_dev", xhat.len, g.len)?;
         expect_len("layernorm_bwd_dev", invstd.len, rows)?;
@@ -272,14 +272,14 @@ impl ZenEngine {
 mod tests {
     use zengpu::{BackendPreference};
 
-    use crate::device::{ZenEngine, Result};
+    use crate::device::{Gpu, Result};
 
     #[test]
     fn layernorm_zsl_workgroup_reduce_matches_cpu_reference() -> Result<()> {
         unsafe {
             std::env::set_var("ZEN_FORCE_ZSL", "1");
         }
-        let engine = match ZenEngine::new() {
+        let engine = match Gpu::new() {
             Ok(engine) => engine,
             Err(error) => {
                 println!("skipping layernorm_zsl_workgroup_reduce_matches_cpu_reference: {error}");
@@ -381,7 +381,7 @@ mod tests {
         unsafe {
             std::env::set_var("ZEN_FORCE_ZSL", "1");
         }
-        let engine = match ZenEngine::new() {
+        let engine = match Gpu::new() {
             Ok(engine) => engine,
             Err(error) => {
                 println!(

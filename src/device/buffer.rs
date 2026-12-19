@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 
 use numina::{BFloat16, DType};
 
-use super::ZenEngine;
+use super::Gpu;
 use super::error::{DeviceError, Result};
 use super::profile::{DOWNLOAD_NS, UPLOAD_NS, prof};
 
@@ -23,15 +23,15 @@ pub(crate) fn elem_bytes(dtype: DType) -> Result<usize> {
     }
 }
 
-/// An owned device-resident buffer. Free it with [`ZenEngine::free_dev`] (returns it to the
-/// pool) — it does NOT free on Drop (no engine handle here).
-pub struct DevTensor {
+/// An owned device-resident buffer. Free it with [`Gpu::free_dev`] (returns it to the
+/// pool) — it does NOT free on Drop (no device handle here).
+pub struct DeviceBuffer {
     pub(crate) buf: zengpu::BufferHandle,
     pub(crate) len: usize,
     pub(crate) dtype: DType,
 }
 
-impl DevTensor {
+impl DeviceBuffer {
     pub fn len(&self) -> usize {
         self.len
     }
@@ -41,7 +41,7 @@ impl DevTensor {
     }
 }
 
-impl ZenEngine {
+impl Gpu {
     pub(crate) fn upload(&self, data: &[f32]) -> zengpu::Result<zengpu::BufferHandle> {
         let buf = self.alloc(data.len() * 4)?;
         let start = prof().then(Instant::now);
@@ -63,16 +63,16 @@ impl ZenEngine {
         Ok(cast_u8(&raw).to_vec())
     }
 
-    pub fn upload_dev(&self, data: &[f32]) -> Result<DevTensor> {
+    pub fn upload_dev(&self, data: &[f32]) -> Result<DeviceBuffer> {
         let buf = self.upload(data)?;
-        Ok(DevTensor {
+        Ok(DeviceBuffer {
             buf,
             len: data.len(),
             dtype: DType::F32,
         })
     }
 
-    pub fn upload_dev_bf16(&self, data: &[f32]) -> Result<DevTensor> {
+    pub fn upload_dev_bf16(&self, data: &[f32]) -> Result<DeviceBuffer> {
         let converted: Vec<BFloat16> = data.iter().copied().map(BFloat16::from_f32).collect();
         let payload = unsafe {
             std::slice::from_raw_parts(converted.as_ptr() as *const u8, converted.len() * 2)
@@ -90,25 +90,25 @@ impl ZenEngine {
         Ok(tensor)
     }
 
-    pub fn alloc_dev(&self, len: usize) -> Result<DevTensor> {
+    pub fn alloc_dev(&self, len: usize) -> Result<DeviceBuffer> {
         self.alloc_dev_dtype(len, DType::F32)
     }
 
-    pub fn alloc_dev_dtype(&self, len: usize, dtype: DType) -> Result<DevTensor> {
+    pub fn alloc_dev_dtype(&self, len: usize, dtype: DType) -> Result<DeviceBuffer> {
         let byte_size = len
             .checked_mul(elem_bytes(dtype)?)
             .ok_or(DeviceError::SizeOverflow {
                 op: "alloc_dev_dtype",
             })?;
         let buf = self.alloc(byte_size)?;
-        Ok(DevTensor { buf, len, dtype })
+        Ok(DeviceBuffer { buf, len, dtype })
     }
 
-    pub fn download_dev(&self, t: &DevTensor) -> Result<Vec<f32>> {
+    pub fn download_dev(&self, t: &DeviceBuffer) -> Result<Vec<f32>> {
         self.download_dev_f32(t)
     }
 
-    pub fn download_dev_f32(&self, t: &DevTensor) -> Result<Vec<f32>> {
+    pub fn download_dev_f32(&self, t: &DeviceBuffer) -> Result<Vec<f32>> {
         if t.dtype == DType::F32 {
             return Ok(self.download(t.buf, t.len)?);
         }
@@ -127,8 +127,8 @@ impl ZenEngine {
             .collect())
     }
 
-    pub fn free_dev(&self, t: DevTensor) {
-        let byte_size = t.len * elem_bytes(t.dtype).expect("DevTensor has supported dtype");
+    pub fn free_dev(&self, t: DeviceBuffer) {
+        let byte_size = t.len * elem_bytes(t.dtype).expect("DeviceBuffer has supported dtype");
         self.recycle(t.buf, byte_size);
     }
 }

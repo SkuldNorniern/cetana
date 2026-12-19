@@ -1,7 +1,7 @@
 use zengpu::{BackendPreference, Bindings, Scalar};
 use numina::{DType};
 
-use crate::device::{DevTensor, DeviceError, Result, ZenEngine, elem_bytes};
+use crate::device::{DeviceBuffer, DeviceError, Result, Gpu, elem_bytes};
 
 // Raw HIP only for now: ZSL does not yet have a bf16 element type.
 const CAST_F32_TO_BF16_HIP: &str = r#"
@@ -39,8 +39,8 @@ void zsl_kernel(const unsigned short* __restrict__ x, unsigned short* __restrict
 }
 "#;
 
-impl ZenEngine {
-    pub fn cast_dev(&self, x: &DevTensor, to: DType) -> Result<DevTensor> {
+impl Gpu {
+    pub fn cast_dev(&self, x: &DeviceBuffer, to: DType) -> Result<DeviceBuffer> {
         elem_bytes(to)?;
         if x.dtype == to {
             if to == DType::F32 {

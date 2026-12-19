@@ -1,7 +1,7 @@
 use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
 
-use crate::device::{DevTensor, Result, ZenEngine, expect_len};
+use crate::device::{DeviceBuffer, Result, Gpu, expect_len};
 
 const EMB_GATHER_ZSL: ZslShader = zsl!(
     push P { n: u32, c: u32 }
@@ -65,15 +65,15 @@ void zsl_kernel(const float* __restrict__ g, const float* __restrict__ idx,
 }
 "#;
 
-impl ZenEngine {
+impl Gpu {
     pub fn embedding_dev(
         &self,
-        weight: &DevTensor,
-        idx: &DevTensor,
+        weight: &DeviceBuffer,
+        idx: &DeviceBuffer,
         vocab: usize,
         n: usize,
         c: usize,
-    ) -> Result<DevTensor> {
+    ) -> Result<DeviceBuffer> {
         expect_len("embedding_dev", weight.len, vocab * c)?;
         expect_len("embedding_dev", idx.len, n)?;
         let out = self.alloc_dev(n * c)?;
@@ -95,12 +95,12 @@ impl ZenEngine {
 
     pub fn embedding_bwd_dev(
         &self,
-        g: &DevTensor,
-        idx: &DevTensor,
+        g: &DeviceBuffer,
+        idx: &DeviceBuffer,
         vocab: usize,
         n: usize,
         c: usize,
-    ) -> Result<DevTensor> {
+    ) -> Result<DeviceBuffer> {
         expect_len("embedding_bwd_dev", g.len, n * c)?;
         expect_len("embedding_bwd_dev", idx.len, n)?;
         let dw = self.alloc_dev(vocab * c)?;

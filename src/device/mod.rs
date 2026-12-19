@@ -12,7 +12,7 @@ mod profile;
 
 use pipeline::CachedPipeline;
 
-pub use buffer::DevTensor;
+pub use buffer::DeviceBuffer;
 pub use error::{DeviceError, Result};
 pub use profile::prof_report;
 
@@ -20,7 +20,7 @@ pub(crate) use buffer::elem_bytes;
 pub(crate) use error::{expect_dtype, expect_len};
 pub(crate) use profile::{DISPATCH_NS, N_DISPATCH, prof};
 
-pub struct ZenEngine {
+pub struct Gpu {
     pub(crate) device: Arc<zengpu::Device>,
     #[allow(dead_code)]
     instance: Instance,
@@ -37,7 +37,7 @@ pub struct ZenEngine {
     pool: Mutex<HashMap<usize, Vec<zengpu::BufferHandle>>>,
 }
 
-impl ZenEngine {
+impl Gpu {
     pub fn device_name(&self) -> String {
         self.device_name.clone()
     }
@@ -51,7 +51,7 @@ impl ZenEngine {
     }
 }
 
-impl Drop for ZenEngine {
+impl Drop for Gpu {
     fn drop(&mut self) {
         let mut destroyed = HashSet::new();
         for bucket in self.pool.lock().unwrap().drain() {

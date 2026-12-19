@@ -4,7 +4,7 @@ use zengpu::{BackendPreference, Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
 use numina::{DType};
 
-use crate::device::{DISPATCH_NS, DevTensor, DeviceError, N_DISPATCH, Result, ZenEngine, expect_dtype, expect_len, prof};
+use crate::device::{DISPATCH_NS, DeviceBuffer, DeviceError, N_DISPATCH, Result, Gpu, expect_dtype, expect_len, prof};
 
 const TILED_SGEMM_ZSL: ZslShader = zsl!(
     push P { m: u32, n: u32, k: u32 }
@@ -411,15 +411,15 @@ void zsl_kernel(const unsigned short* __restrict__ A,
 }
 "#;
 
-impl ZenEngine {
+impl Gpu {
     pub fn matmul_dev(
         &self,
-        a: &DevTensor,
-        b: &DevTensor,
+        a: &DeviceBuffer,
+        b: &DeviceBuffer,
         m: usize,
         n: usize,
         k: usize,
-    ) -> Result<DevTensor> {
+    ) -> Result<DeviceBuffer> {
         let c = self.alloc_dev(m * n)?;
 
         let pipeline = self.kernel_pipeline(
@@ -450,13 +450,13 @@ impl ZenEngine {
 
     pub fn matmul_bias_dev(
         &self,
-        a: &DevTensor,
-        b: &DevTensor,
-        bias: &DevTensor,
+        a: &DeviceBuffer,
+        b: &DeviceBuffer,
+        bias: &DeviceBuffer,
         m: usize,
         n: usize,
         k: usize,
-    ) -> Result<DevTensor> {
+    ) -> Result<DeviceBuffer> {
         expect_dtype("matmul_bias_dev", a.dtype, DType::F32)?;
         expect_dtype("matmul_bias_dev", b.dtype, DType::F32)?;
         expect_dtype("matmul_bias_dev", bias.dtype, DType::F32)?;
@@ -492,12 +492,12 @@ impl ZenEngine {
     /// are f32. A portable ZSL variant can be added once ZSL has a bf16 element type.
     pub fn matmul_bf16_dev(
         &self,
-        a: &DevTensor,
-        b: &DevTensor,
+        a: &DeviceBuffer,
+        b: &DeviceBuffer,
         m: usize,
         n: usize,
         k: usize,
-    ) -> Result<DevTensor> {
+    ) -> Result<DeviceBuffer> {
         expect_dtype("matmul_bf16_dev", a.dtype, DType::BF16)?;
         expect_dtype("matmul_bf16_dev", b.dtype, DType::BF16)?;
         if self.backend != BackendPreference::Hip {
@@ -534,13 +534,13 @@ impl ZenEngine {
 
     pub fn matmul_batched_dev(
         &self,
-        a: &DevTensor,
-        b: &DevTensor,
+        a: &DeviceBuffer,
+        b: &DeviceBuffer,
         batch: usize,
         m: usize,
         n: usize,
         k: usize,
-    ) -> Result<DevTensor> {
+    ) -> Result<DeviceBuffer> {
         let c = self.alloc_dev(batch * m * n)?;
 
         let pipeline = self.kernel_pipeline(
@@ -577,13 +577,13 @@ impl ZenEngine {
     /// accumulation are f32.
     pub fn matmul_batched_bf16_dev(
         &self,
-        a: &DevTensor,
-        b: &DevTensor,
+        a: &DeviceBuffer,
+        b: &DeviceBuffer,
         batch: usize,
         m: usize,
         n: usize,
         k: usize,
-    ) -> Result<DevTensor> {
+    ) -> Result<DeviceBuffer> {
         expect_dtype("matmul_batched_bf16_dev", a.dtype, DType::BF16)?;
         expect_dtype("matmul_batched_bf16_dev", b.dtype, DType::BF16)?;
         if self.backend != BackendPreference::Hip {
@@ -720,11 +720,11 @@ mod tests {
     use zengpu::{BackendPreference};
     use numina::{DType};
 
-    use crate::device::{Result, ZenEngine};
+    use crate::device::{Result, Gpu};
 
     #[test]
     fn dev_resident_matmul() -> Result<()> {
-        let engine = match ZenEngine::new() {
+        let engine = match Gpu::new() {
             Ok(engine) => engine,
             Err(error) => {
                 println!("skipping dev_resident_matmul: {error}");
@@ -769,7 +769,7 @@ mod tests {
 
     #[test]
     fn bf16_upload_roundtrip_and_gemm() -> Result<()> {
-        let engine = match ZenEngine::new() {
+        let engine = match Gpu::new() {
             Ok(engine) => engine,
             Err(error) => {
                 println!("skipping bf16_upload_roundtrip_and_gemm: {error}");

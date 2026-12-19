@@ -1,7 +1,7 @@
 use zengpu::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl};
 
-use crate::device::{DevTensor, Result, ZenEngine, expect_len};
+use crate::device::{DeviceBuffer, Result, Gpu, expect_len};
 
 const CE_FWD_ZSL: ZslShader = zsl!(
     push P { n: u32, v: u32 }
@@ -92,14 +92,14 @@ void zsl_kernel(const float* __restrict__ probs, const float* __restrict__ tgt,
 }
 "#;
 
-impl ZenEngine {
+impl Gpu {
     pub fn cross_entropy_dev(
         &self,
-        logits: &DevTensor,
-        targets: &DevTensor,
+        logits: &DeviceBuffer,
+        targets: &DeviceBuffer,
         n: usize,
         v: usize,
-    ) -> Result<(DevTensor, DevTensor)> {
+    ) -> Result<(DeviceBuffer, DeviceBuffer)> {
         expect_len("cross_entropy_dev", logits.len, n * v)?;
         expect_len("cross_entropy_dev", targets.len, n)?;
         let probs = self.alloc_dev(logits.len)?;
@@ -123,12 +123,12 @@ impl ZenEngine {
 
     pub fn cross_entropy_bwd_dev(
         &self,
-        probs: &DevTensor,
-        targets: &DevTensor,
+        probs: &DeviceBuffer,
+        targets: &DeviceBuffer,
         n: usize,
         v: usize,
         scale: f32,
-    ) -> Result<DevTensor> {
+    ) -> Result<DeviceBuffer> {
         expect_len("cross_entropy_bwd_dev", probs.len, n * v)?;
         expect_len("cross_entropy_bwd_dev", targets.len, n)?;
         let dlogits = self.alloc_dev(probs.len)?;
