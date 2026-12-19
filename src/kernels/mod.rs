@@ -16,7 +16,7 @@ mod unary;
 mod update;
 mod walk;
 
-pub(crate) use gemm::Gemm;
+pub(crate) use gemm::{Gemm, GemmOperand};
 pub(crate) use reduce::ReduceKind;
 pub(crate) use update::{AdamScalars, SgdScalars};
 pub(crate) use walk::Operand;

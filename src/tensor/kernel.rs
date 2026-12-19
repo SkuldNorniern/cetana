@@ -6,7 +6,7 @@ use numina::{DType, Layout, NuminaError, Shape, broadcast_shapes};
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
 use crate::device::{DeviceBuffer, Gpu};
-use crate::kernels::{Gemm, Operand, ReduceKind};
+use crate::kernels::{Gemm, GemmOperand, Operand, ReduceKind};
 use crate::storage::Storage;
 
 pub(super) fn unsupported(op: &'static str, dtype: DType) -> TensorError {
@@ -357,17 +357,16 @@ pub(super) fn matmul(a: &Tensor, b: &Tensor) -> TensorResult<Tensor> {
     dims.extend([m, n]);
     let gpu = buffer(a)?.gpu();
     if gpu.gemm_reads_transposed(dtype) {
-        let (ta, a_op) = gemm_operand(a, folded)?;
-        let (tb, b_op) = gemm_operand(b, false)?;
-        let shape = Gemm {
-            batch: if folded { 1 } else { batch },
-            m: rows,
-            n,
-            k,
-            ta,
-            tb,
+        let strided = gemm_plan(a, b);
+        let out = match strided {
+            Some(shape) => gpu.gemm_dev(buffer(a)?, buffer(b)?, shape)?,
+            None => {
+                let (a_dense, b_dense) = (dense(a)?, dense(b)?);
+                let entries = if folded { 1 } else { batch };
+                let shape = Gemm::dense(entries, [rows, n, k], false, false);
+                gpu.gemm_dev(buffer(&a_dense)?, buffer(&b_dense)?, shape)?
+            }
         };
-        let out = gpu.gemm_dev(buffer(&a_op)?, buffer(&b_op)?, shape)?;
         return wrap(out, &dims);
     }
     let (a_dense, b_dense) = (dense(a)?, dense(b)?);
@@ -381,17 +380,113 @@ pub(super) fn matmul(a: &Tensor, b: &Tensor) -> TensorResult<Tensor> {
     wrap(out, &dims)
 }
 
-/// A matmul operand as `(stored_transposed, tensor)`: dense as is, dense after swapping
-/// its last two axes without a copy, or else copied dense. `flat` forbids the swap.
-fn gemm_operand(t: &Tensor, flat: bool) -> TensorResult<(bool, Tensor)> {
-    if !flat && t.rank() >= 2 && !is_dense(t, buffer(t)?) {
-        let rank = t.rank();
-        let swapped = t.transpose(rank - 2, rank - 1)?;
-        if is_dense(&swapped, buffer(&swapped)?) {
-            return Ok((true, t.clone()));
+/// Adjacent axes merged where every stride list walks them contiguously; unit axes drop.
+fn merge_axes(dims: &[usize], strides: &[&[isize]]) -> (Vec<usize>, Vec<Vec<isize>>) {
+    let mut merged: Vec<usize> = Vec::new();
+    let mut steps: Vec<Vec<isize>> = vec![Vec::new(); strides.len()];
+    for (d, &extent) in dims.iter().enumerate() {
+        if extent == 1 {
+            continue;
+        }
+        let joins = !merged.is_empty()
+            && strides
+                .iter()
+                .zip(&steps)
+                .all(|(list, step)| step.last().copied() == list[d].checked_mul(extent as isize));
+        if joins {
+            if let Some(last) = merged.last_mut() {
+                *last *= extent;
+            }
+            for (list, step) in strides.iter().zip(&mut steps) {
+                if let Some(last) = step.last_mut() {
+                    *last = list[d];
+                }
+            }
+        } else {
+            merged.push(extent);
+            for (list, step) in strides.iter().zip(&mut steps) {
+                step.push(list[d]);
+            }
         }
     }
-    Ok((false, dense(t)?))
+    (merged, steps)
+}
+
+/// `(transposed, ld)` for a `[rows, cols]` matrix with the given strides, when one axis is
+/// unit stride.
+fn orient(rows: usize, cols: usize, row: isize, col: isize) -> Option<(bool, usize)> {
+    let (row, col) = (usize::try_from(row).ok()?, usize::try_from(col).ok()?);
+    if cols == 1 || col == 1 {
+        Some((false, if rows == 1 { cols } else { row }))
+    } else if rows == 1 || row == 1 {
+        Some((true, if cols == 1 { rows } else { col }))
+    } else {
+        None
+    }
+}
+
+/// Describe `a @ b` for the strided gemm kernel without copying either operand, or `None`
+/// when their layouts need a copy first.
+fn gemm_plan(a: &Tensor, b: &Tensor) -> Option<Gemm> {
+    let (ra, rb) = (a.rank(), b.rank());
+    let (m, k) = (a.dims()[ra - 2], a.dims()[ra - 1]);
+    let n = b.dims()[rb - 1];
+    let (sa, sb) = (a.layout.strides(), b.layout.strides());
+    let (mut a_row, a_col) = (sa[ra - 2], sa[ra - 1]);
+    let (b_row, b_col) = (sb[rb - 2], sb[rb - 1]);
+    let lead = &a.dims()[..ra - 2];
+    let a_lead = &sa[..ra - 2];
+    let b_lead: Vec<isize> = if rb == 2 {
+        vec![0; ra - 2]
+    } else {
+        sb[..rb - 2].to_vec()
+    };
+    let mut rows = m;
+    let mut batch_dims: Vec<usize> = lead.to_vec();
+    if rb == 2 && !lead.is_empty() {
+        let mut dims = lead.to_vec();
+        dims.push(m);
+        let mut steps = a_lead.to_vec();
+        steps.push(a_row);
+        let (merged, merged_steps) = merge_axes(&dims, &[&steps]);
+        if merged.len() <= 1 {
+            rows = lead.iter().product::<usize>() * m;
+            a_row = merged_steps[0].last().copied().unwrap_or(a_row);
+            batch_dims.clear();
+        }
+    }
+    let (merged, steps) = merge_axes(&batch_dims, &[a_lead, &b_lead]);
+    if merged.len() > 2 || (rows != m && !merged.is_empty()) {
+        return None;
+    }
+    let mut batch = [1usize; 2];
+    let mut a_strides = [0usize; 2];
+    let mut b_strides = [0usize; 2];
+    for (i, &extent) in merged.iter().enumerate() {
+        batch[i] = extent;
+        a_strides[i] = usize::try_from(steps[0][i]).ok()?;
+        b_strides[i] = usize::try_from(steps[1][i]).ok()?;
+    }
+    let (a_transposed, a_ld) = orient(rows, k, a_row, a_col)?;
+    let (b_transposed, b_ld) = orient(k, n, b_row, b_col)?;
+    Some(Gemm {
+        batch,
+        m: rows,
+        n,
+        k,
+        a: GemmOperand {
+            offset: a.layout.offset(),
+            batch_strides: a_strides,
+            ld: a_ld,
+            transposed: a_transposed,
+        },
+        b: GemmOperand {
+            offset: b.layout.offset(),
+            batch_strides: b_strides,
+            ld: b_ld,
+            transposed: b_transposed,
+        },
+    })
 }
 
 pub(super) fn gather(src: &Tensor, axis: usize, index: &Tensor) -> TensorResult<Tensor> {
@@ -625,6 +720,63 @@ mod tests {
         }
         let ids = Tensor::ones(&[4], DType::I32, &dev).unwrap();
         assert_eq!(ids.to_vec::<i32>().unwrap(), [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn strided_gemm_reads_views_without_copies() {
+        let Some(dev) = gpu() else { return };
+        for dtype in [DType::F32, DType::BF16] {
+            let (b, t, h, d) = (3usize, 37usize, 2usize, 16usize);
+            let (cq, gq) = float_pair(&data(b * t * 3 * h * d, 80), &[b, t, 3, h, d], dtype, &dev);
+            let heads = |x: &Tensor, i: usize| {
+                x.permute(&[2, 0, 3, 1, 4])
+                    .unwrap()
+                    .narrow(0, i, 1)
+                    .unwrap()
+                    .squeeze(0)
+                    .unwrap()
+            };
+            let tol = tol(dtype, 1e-4) * 5.0;
+            for (qi, ki) in [(0usize, 1usize), (1, 2)] {
+                let scores = |x: &Tensor| {
+                    heads(x, qi)
+                        .matmul(&heads(x, ki).transpose(2, 3).unwrap())
+                        .unwrap()
+                };
+                close(&scores(&gq), &scores(&cq), tol);
+            }
+            let (cw, gw) = float_pair(&data(h * d * 40, 81), &[40, h * d], dtype, &dev);
+            let cols = |x: &Tensor| {
+                x.reshape(&[b, t, 3 * h * d])
+                    .unwrap()
+                    .narrow(2, h * d, h * d)
+                    .unwrap()
+            };
+            close(
+                &cols(&gq).matmul(&gw.transpose(0, 1).unwrap()).unwrap(),
+                &cols(&cq).matmul(&cw.transpose(0, 1).unwrap()).unwrap(),
+                tol,
+            );
+            let weights = |x: &Tensor| {
+                x.reshape(&[b * t, 3 * h * d])
+                    .unwrap()
+                    .narrow(0, 5, 20)
+                    .unwrap()
+            };
+            close(
+                &weights(&gq)
+                    .transpose(0, 1)
+                    .unwrap()
+                    .matmul(&weights(&gq))
+                    .unwrap(),
+                &weights(&cq)
+                    .transpose(0, 1)
+                    .unwrap()
+                    .matmul(&weights(&cq))
+                    .unwrap(),
+                tol * 4.0,
+            );
+        }
     }
 
     #[test]

@@ -102,14 +102,7 @@ impl Gpu {
         k: usize,
     ) -> Result<DeviceBuffer> {
         if self.raw_hip_enabled() {
-            let shape = Gemm {
-                batch: 1,
-                m,
-                n,
-                k,
-                ta: false,
-                tb: false,
-            };
+            let shape = Gemm::dense(1, [m, n, k], false, false);
             return self.gemm_dev(a, b, shape);
         }
         let c = self.alloc_dev(m * n)?;
@@ -139,14 +132,7 @@ impl Gpu {
     ) -> Result<DeviceBuffer> {
         expect_dtype("matmul_bf16_dev", a.dtype, DType::BF16)?;
         expect_dtype("matmul_bf16_dev", b.dtype, DType::BF16)?;
-        let shape = Gemm {
-            batch: 1,
-            m,
-            n,
-            k,
-            ta: false,
-            tb: false,
-        };
+        let shape = Gemm::dense(1, [m, n, k], false, false);
         self.gemm_dev(a, b, shape)
     }
 
@@ -160,14 +146,7 @@ impl Gpu {
         k: usize,
     ) -> Result<DeviceBuffer> {
         if self.raw_hip_enabled() {
-            let shape = Gemm {
-                batch,
-                m,
-                n,
-                k,
-                ta: false,
-                tb: false,
-            };
+            let shape = Gemm::dense(batch, [m, n, k], false, false);
             return self.gemm_dev(a, b, shape);
         }
         let c = self.alloc_dev(batch * m * n)?;
@@ -202,14 +181,7 @@ impl Gpu {
     ) -> Result<DeviceBuffer> {
         expect_dtype("matmul_batched_bf16_dev", a.dtype, DType::BF16)?;
         expect_dtype("matmul_batched_bf16_dev", b.dtype, DType::BF16)?;
-        let shape = Gemm {
-            batch,
-            m,
-            n,
-            k,
-            ta: false,
-            tb: false,
-        };
+        let shape = Gemm::dense(batch, [m, n, k], false, false);
         self.gemm_dev(a, b, shape)
     }
 }
