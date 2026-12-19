@@ -1,4 +1,5 @@
 mod activation;
+mod conv;
 mod elementwise;
 mod linalg;
 mod reduce;

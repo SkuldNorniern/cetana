@@ -3,13 +3,22 @@ use numina::DType;
 use super::error::{AutodiffError, AutodiffResult};
 use super::var::Var;
 use crate::device::Device;
-use crate::tensor::Tensor;
+use crate::tensor::{Conv2dSpec, Tensor};
 
 /// `x @ w^T + bias` with `w` shaped `[out, in]` and `x` shaped `[.., in]`.
 pub fn linear(x: &Var, w: &Var, bias: Option<&Var>) -> AutodiffResult<Var> {
     let y = x.matmul(&w.transpose(0, 1)?)?;
     match bias {
         Some(bias) => y.add(bias),
+        None => Ok(y),
+    }
+}
+
+/// Cross-correlation of `x` with `w`, plus `bias` per output channel when given.
+pub fn conv2d(x: &Var, w: &Var, bias: Option<&Var>, spec: &Conv2dSpec) -> AutodiffResult<Var> {
+    let y = x.conv2d(w, spec)?;
+    match bias {
+        Some(bias) => y.add(&bias.reshape(&[1, bias.value().numel(), 1, 1])?),
         None => Ok(y),
     }
 }
