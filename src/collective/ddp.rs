@@ -174,24 +174,28 @@ impl Ddp {
     /// Broadcast the parameters and buffers of `module` from rank 0 and hook its parameters
     /// for gradient reduction in buckets of about `bucket_bytes`.
     pub fn new(group: &ProcessGroup, module: &impl Module, bucket_bytes: usize) -> Result<Ddp> {
-        let params: Vec<Var> = module
-            .parameters()
-            .into_iter()
-            .map(|(_, var)| var)
-            .filter(Var::requires_grad)
-            .collect();
-        let ddp = Self::with_params(group, params, bucket_bytes);
-        ddp.sync_state(module)?;
+        let ddp = Self::from_params(group, module.parameter_vars(), bucket_bytes)?;
+        ddp.sync_buffers(module)?;
         Ok(ddp)
     }
 
-    fn with_params(group: &ProcessGroup, params: Vec<Var>, bucket_bytes: usize) -> Ddp {
+    /// Like [`new`](Self::new) for a model that is not a [`Module`]: broadcast `params` from
+    /// rank 0 and hook them. Parameters that do not require grad are left out.
+    pub fn from_params(group: &ProcessGroup, params: Vec<Var>, bucket_bytes: usize) -> Result<Ddp> {
+        let params: Vec<Var> = params.into_iter().filter(Var::requires_grad).collect();
         let buckets = plan(&params, bucket_bytes);
         let mut bucket_of = vec![0; params.len()];
         for (index, bucket) in buckets.iter().enumerate() {
             for member in &bucket.members {
                 bucket_of[member.slot] = index;
             }
+        }
+        let pending: Vec<_> = params
+            .iter()
+            .map(|var| group.broadcast_async(&var.value(), 0))
+            .collect();
+        for (var, work) in params.iter().zip(pending) {
+            var.set_value(work.wait()?)?;
         }
         let shared = Arc::new(Shared {
             group: group.clone(),
@@ -203,25 +207,16 @@ impl Ddp {
             let shared = Arc::clone(&shared);
             param.on_grad_ready(Some(Arc::new(move |leaf: &Var| shared.ready(slot, leaf))));
         }
-        Ddp { shared, params }
+        Ok(Ddp { shared, params })
     }
 
-    /// Make the parameters and buffers of `module` equal to rank 0's. Called by
-    /// [`new`](Self::new); call it again to re-sync buffers such as running statistics.
-    pub fn sync_state(&self, module: &impl Module) -> Result<()> {
-        let group = &self.shared.group;
-        let params = module.parameters();
-        let pending: Vec<_> = params
-            .iter()
-            .map(|(_, var)| group.broadcast_async(&var.value(), 0))
-            .collect();
-        for ((_, var), work) in params.iter().zip(pending) {
-            var.set_value(work.wait()?)?;
-        }
+    /// Make the buffers of `module`, such as running statistics, equal to rank 0's. Called by
+    /// [`new`](Self::new); call it again after steps that update them.
+    pub fn sync_buffers(&self, module: &impl Module) -> Result<()> {
         let buffers = module.buffers();
         let pending: Vec<_> = buffers
             .iter()
-            .map(|(_, tensor)| group.broadcast_async(tensor, 0))
+            .map(|(_, tensor)| self.shared.group.broadcast_async(tensor, 0))
             .collect();
         for ((name, _), work) in buffers.iter().zip(pending) {
             module.set_buffer(name, work.wait()?)?;
