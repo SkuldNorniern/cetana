@@ -18,6 +18,16 @@ impl Tensor {
 
     /// Elements as little-endian row-major bytes, copied to the host when needed.
     pub fn to_bytes(&self) -> TensorResult<Vec<u8>> {
+        if self.is_contiguous() {
+            if let Some(bytes) = self.storage.host_bytes() {
+                let width = self.dtype.byte_len(1)?;
+                let start = self.layout.offset() * width;
+                let len = self.dtype.byte_len(self.numel())?;
+                if let Some(slice) = bytes.get(start..start + len) {
+                    return Ok(slice.to_vec());
+                }
+            }
+        }
         let host = self.to_host_array()?;
         let len = host.dtype().byte_len(host.numel())?;
         let bytes = host.host_bytes().ok_or(TensorError::NotHostAccessible)?;
