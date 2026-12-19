@@ -206,6 +206,11 @@ impl Var {
         *self.0.grad.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
+    /// Replace the accumulated gradient, as gradient clipping does.
+    pub fn set_grad(&self, grad: Option<Tensor>) {
+        *self.0.grad.lock().unwrap_or_else(PoisonError::into_inner) = grad;
+    }
+
     pub(super) fn accumulate_grad(&self, grad: Tensor) -> AutodiffResult<()> {
         let mut slot = self.0.grad.lock().unwrap_or_else(PoisonError::into_inner);
         let next = match slot.take() {
