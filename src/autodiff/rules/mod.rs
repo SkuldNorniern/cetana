@@ -2,6 +2,7 @@ mod activation;
 mod conv;
 mod elementwise;
 mod linalg;
+mod pool;
 mod reduce;
 mod view;
 
