@@ -1,12 +1,11 @@
 <div align="center">
   <img src="assets/cetana_logo.png" alt="Cetana Logo" width="200"/>
   <h1>Cetana</h1>
-  <p><strong>An advanced machine learning library empowering developers to build intelligent applications with ease, written in Rust.</strong></p>
+  <p><strong>Tensors, autodiff, layers and optimizers in Rust, on CPU and GPU.</strong></p>
   
   <p>
-    <a href="#features">Features</a> •
-    <a href="#example-usage">Examples</a> •
-    <a href="#roadmap">Roadmap</a>
+    <a href="#quick-start">Quick Start</a> •
+    <a href="#examples">Examples</a>
   </p>
   
   <p>
@@ -21,137 +20,81 @@
 
 ---
 
-> **Cetana** (चेतन) is a Sanskrit word meaning "consciousness" or "intelligence," reflecting the library's goal of bringing machine intelligence to your applications.
+> **Cetana** (चेतन) is Sanskrit for "consciousness" or "intelligence".
 
 ## Overview
 
-Cetana is a Rust-based machine learning library designed to provide efficient and flexible machine learning operations across multiple compute platforms. It focuses on providing a clean, safe API while maintaining high performance and memory safety.
+Cetana is a Rust tensor and training library. Tensors are strided views over numina arrays, stored on the CPU or on a GPU through [ZenGPU](https://github.com/SkuldNorniern/ZenGPU). Reverse-mode autodiff, `nn` layers and optimizers are built on them.
 
-## Features
+- `tensor::Tensor`: dtype-erased tensor with views, broadcasting, reductions and matmul on CPU and GPU
+- `autodiff::Var`: tape-free reverse-mode graph nodes, `backward()`, `no_grad`
+- `nn`: `Linear`, `Embedding`, `LayerNorm`, `Dropout`, `Activation`, `Sequential`
+- `optim`: `Sgd`, `Adam`, `AdamW`, learning-rate schedules, gradient clipping
 
-<div align="center">
+Enable the GPU path with `--features gpu`. Without it everything runs on the CPU.
 
-| **Core Features** | **Neural Networks** | **Compute Backends** |
-|:-----------------:|:-------------------:|:-------------------:|
-| Type-safe Tensor Operations | Linear & Convolutional Layers | CPU (Current) |
-| Automatic Differentiation | Activation Functions | ZenGPU (HIP/ROCm) |
-| Model Serialization | Pooling Layers | CUDA, Vulkan via ZenGPU (Planned) |
-| Loss Functions | Backpropagation |  |
-
-</div>
-
-### Key Capabilities
-
-- **Type-safe Tensor Operations** - Memory-safe tensor operations with compile-time guarantees
-- **Neural Network Building Blocks** - Complete set of layers for building complex networks
-- **Automatic Differentiation** - Seamless gradient computation and backpropagation
-- **Model Serialization** - Save and load trained models with ease
-- **Multiple Activation Functions** - ReLU, Sigmoid, Tanh, and more
-- **Optimizers & Loss Functions** - MSE, Cross Entropy, Binary Cross Entropy
-- **Multi-Platform Support** - CPU backend, with GPU acceleration through ZenGPU
-
-## Example Usage
-
-### Basic Tensor Operations
-
-```rust
-use cetana::tensor::{HostTensor, Device};
-
-// Create tensors
-let a = HostTensor::new(&[1.0, 2.0, 3.0, 4.0], &[2, 2], Device::CPU)?;
-let b = HostTensor::new(&[5.0, 6.0, 7.0, 8.0], &[2, 2], Device::CPU)?;
-
-// Perform operations
-let c = a.add(&b)?;
-let d = a.matmul(&b)?;
-
-println!("Addition: {:?}", c);
-println!("Matrix multiplication: {:?}", d);
-```
-
-### Simple Neural Network
-
-```rust
-use cetana::nn::{Sequential, Linear, ReLU, MSELoss};
-use cetana::optimizer::SGD;
-
-// Create a simple neural network
-let model = Sequential::new()
-    .add(Linear::new(10, 64)?)
-    .add(ReLU::new())
-    .add(Linear::new(64, 1)?);
-
-// Define loss function and optimizer
-let loss_fn = MSELoss::new();
-let optimizer = SGD::new(0.01);
-
-// Training loop
-for epoch in 0..100 {
-    let output = model.forward(&input)?;
-    let loss = loss_fn.compute(&output, &target)?;
-    
-    model.backward(&loss)?;
-    optimizer.step(&model)?;
-}
-```
-
-### Model Serialization
-
-```rust
-use cetana::model::{save_model, load_model};
-
-// Save trained model
-save_model(&model, "my_model.cetana")?;
-
-// Load model later
-let loaded_model = load_model("my_model.cetana")?;
-```
-
-## Compute Backends
-
-| Backend | Status | Platform | Features |
-|---------|--------|----------|----------|
-| **CPU** | Active | All | Full feature set |
-| **ZenGPU (HIP/ROCm)** | Active, `rocm` feature | AMD GPUs | Resident tensors, bf16 matmul, training ops |
-| **ZenGPU (CUDA, Vulkan)** | Planned | NVIDIA, cross-platform | Through ZenGPU, no separate native backends |
-
-All GPU work goes through [ZenGPU](https://github.com/SkuldNorniern/ZenGPU). Enable it with `--features rocm`.
-
-## Roadmap
-
-Done:
-- Tensor operations, nn layers, activations, losses, model save/load
-- Reverse-mode autodiff (`Var`)
-- HIP/ROCm through ZenGPU
-
-Next:
-- Strided tensors with host or device storage, built on Numina arrays
-- One autodiff path for all layers and optimizers (SGD, Adam, AdamW, schedules)
-- CUDA and Vulkan through ZenGPU
-- Named state dicts and safetensors checkpoints
-- Function transforms: `grad`, `vmap`, `jit` with kernel fusion
-- Multi-GPU training and mixed precision
-
-## Getting Started
-
-### Installation
-
-Add Cetana to your `Cargo.toml`:
+## Quick Start
 
 ```toml
 [dependencies]
 cetana = "0.1.0"
 ```
 
-### Quick Start
-
 ```rust
-use cetana::tensor::HostTensor;
+use cetana::DType;
+use cetana::autodiff::{Var, functional};
+use cetana::device::Device;
+use cetana::nn::{Activation, Linear, Module, Sequential};
+use cetana::optim::{AdamConfig, AdamW, Optimizer};
+use cetana::tensor::Tensor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Create your first tensor
-    let tensor = HostTensor::new(&[1.0, 2.0, 3.0], &[3], cetana::tensor::Device::CPU)?;
-    println!("Hello from Cetana: {:?}", tensor);
+    let device = Device::cpu();
+
+    let mut net = Sequential::new()
+        .push(Linear::new(2, 8, true, 1, DType::F32, &device)?)
+        .push(Activation::Tanh)
+        .push(Linear::new(8, 1, true, 2, DType::F32, &device)?)
+        .push(Activation::Sigmoid);
+    net.to(&device)?;
+
+    let x = Var::new(Tensor::from_vec(
+        vec![0.0f32, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0],
+        &[4, 2],
+        &device,
+    )?);
+    let y = Var::new(Tensor::from_vec(vec![0.0f32, 1.0, 1.0, 0.0], &[4, 1], &device)?);
+
+    let mut optimizer = AdamW::new(
+        net.parameter_vars(),
+        AdamConfig { lr: 0.05, ..AdamConfig::default() },
+    )?;
+    for _ in 0..300 {
+        optimizer.zero_grad();
+        let loss = functional::mse(&net.forward(&x)?, &y)?;
+        loss.backward()?;
+        optimizer.step()?;
+    }
+    println!("{:?}", net.forward(&x)?.value().to_vec::<f32>()?);
     Ok(())
 }
 ```
+
+To train on a GPU, build the device with `Device::default_gpu()?` (or `Device::gpu(n)?`) and run with `--features gpu`. Parameters are moved with `Module::to` before the optimizer is built.
+
+## Examples
+
+```sh
+cargo run --release --example xor
+cargo run --release --example mlp_classify
+cargo run --release --example gpt2 --features gpu -- --device gpu --dtype bf16
+```
+
+`gpt2` trains a small byte-level GPT-2 on generated text, or on any file given with `--data`, and prints loss and tokens per second.
+
+## Not yet there
+
+- Convolution and pooling layers
+- Model checkpoints
+- CUDA and Vulkan paths through ZenGPU
+- Multi-GPU training
