@@ -1,3 +1,5 @@
+use std::ops::AddAssign;
+
 use numina::NuminaError;
 
 use super::error::{TensorError, TensorResult};
@@ -82,22 +84,43 @@ impl Geom {
         (at < self.size[d]).then_some(at)
     }
 
-    /// Row-major `[n, c * taps, positions]` unfolding of `[n, c, h, w]` values.
-    pub(super) fn im2col(&self, x: &[f64]) -> Vec<f64> {
+    /// Columns `lo..hi` of output axis `d` whose tap `k` reads inside the input.
+    fn valid(&self, d: usize, k: usize) -> (usize, usize) {
+        let lead = self.pad[d].saturating_sub(k * self.dilation[d]);
+        let lo = lead.div_ceil(self.stride[d]);
+        let reach = self.size[d] + self.pad[d];
+        let hi = match reach.checked_sub(k * self.dilation[d]) {
+            Some(r) if r > 0 => ((r - 1) / self.stride[d] + 1).min(self.out[d]),
+            _ => 0,
+        };
+        (lo, hi.max(lo))
+    }
+
+    /// Row-major `[c * taps, n * positions]` unfolding of `[n, c, h, w]` values, with the
+    /// columns of every image side by side so one product covers the batch.
+    pub(super) fn im2col<T: Copy + Default>(&self, x: &[T]) -> Vec<T> {
         let (h, w) = (self.size[0], self.size[1]);
         let positions = self.positions();
-        let mut cols = vec![0.0; self.n * self.c * self.taps() * positions];
-        let mut at = 0;
-        for plane in 0..self.n * self.c {
+        let width = self.n * positions;
+        let mut cols = vec![T::default(); self.c * self.taps() * width];
+        for ch in 0..self.c {
             for ky in 0..self.kernel[0] {
                 for kx in 0..self.kernel[1] {
-                    for oy in 0..self.out[0] {
-                        let row = self.source(0, oy, ky);
-                        for ox in 0..self.out[1] {
-                            if let (Some(iy), Some(ix)) = (row, self.source(1, ox, kx)) {
-                                cols[at] = x[(plane * h + iy) * w + ix];
+                    let row = (ch * self.taps() + ky * self.kernel[1] + kx) * width;
+                    let (y0, y1) = self.valid(0, ky);
+                    let (x0, x1) = self.valid(1, kx);
+                    for b in 0..self.n {
+                        let plane = (b * self.c + ch) * h * w;
+                        for oy in y0..y1 {
+                            let Some(iy) = self.source(0, oy, ky) else {
+                                continue;
+                            };
+                            let dst = row + b * positions + oy * self.out[1];
+                            let src = plane + iy * w;
+                            for ox in x0..x1 {
+                                let ix = ox * self.stride[1] + kx * self.dilation[1] - self.pad[1];
+                                cols[dst + ox] = x[src + ix];
                             }
-                            at += 1;
                         }
                     }
                 }
@@ -107,20 +130,29 @@ impl Geom {
     }
 
     /// Adjoint of [`Geom::im2col`]: sums every tap back onto its input pixel.
-    pub(super) fn col2im(&self, cols: &[f64]) -> Vec<f64> {
+    pub(super) fn col2im<T: Copy + Default + AddAssign>(&self, cols: &[T]) -> Vec<T> {
         let (h, w) = (self.size[0], self.size[1]);
-        let mut x = vec![0.0; self.n * self.c * h * w];
-        let mut at = 0;
-        for plane in 0..self.n * self.c {
+        let positions = self.positions();
+        let width = self.n * positions;
+        let mut x = vec![T::default(); self.n * self.c * h * w];
+        for ch in 0..self.c {
             for ky in 0..self.kernel[0] {
                 for kx in 0..self.kernel[1] {
-                    for oy in 0..self.out[0] {
-                        let row = self.source(0, oy, ky);
-                        for ox in 0..self.out[1] {
-                            if let (Some(iy), Some(ix)) = (row, self.source(1, ox, kx)) {
-                                x[(plane * h + iy) * w + ix] += cols[at];
+                    let row = (ch * self.taps() + ky * self.kernel[1] + kx) * width;
+                    let (y0, y1) = self.valid(0, ky);
+                    let (x0, x1) = self.valid(1, kx);
+                    for b in 0..self.n {
+                        let plane = (b * self.c + ch) * h * w;
+                        for oy in y0..y1 {
+                            let Some(iy) = self.source(0, oy, ky) else {
+                                continue;
+                            };
+                            let src = row + b * positions + oy * self.out[1];
+                            let dst = plane + iy * w;
+                            for ox in x0..x1 {
+                                let ix = ox * self.stride[1] + kx * self.dilation[1] - self.pad[1];
+                                x[dst + ix] += cols[src + ox];
                             }
-                            at += 1;
                         }
                     }
                 }

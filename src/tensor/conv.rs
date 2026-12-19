@@ -1,9 +1,9 @@
-use numina::NuminaError;
+use numina::{DType, NuminaError};
 
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
-use super::index::{float_values, from_values};
 use super::window::Geom;
+use crate::device::Device;
 
 /// Stride, zero padding, dilation and channel groups of a 2-D convolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,41 +73,150 @@ pub(super) fn expect_dims(grad: &Tensor, dims: &[usize]) -> TensorResult<()> {
     }
 }
 
-/// `[n, c * taps, positions]` unfolding of `x`.
+/// Host unfolding of `x` to `[c * taps, n * positions]`, images side by side.
 fn im2col(x: &Tensor, geom: &Geom) -> TensorResult<Tensor> {
-    #[cfg(feature = "gpu")]
-    if x.on_gpu() {
-        return super::window_kernel::im2col(x, geom);
+    let dims = [geom.c * geom.taps(), geom.n * geom.positions()];
+    let cpu = Device::cpu();
+    match x.dtype() {
+        DType::F64 => Tensor::from_vec(geom.im2col(&x.to_vec::<f64>()?), &dims, &cpu),
+        _ => Tensor::from_vec(geom.im2col(&x.to_vec::<f32>()?), &dims, &cpu),
     }
-    let values = float_values("im2col", x)?;
-    let dims = [geom.n, geom.c * geom.taps(), geom.positions()];
-    from_values(geom.im2col(&values), &dims, x.dtype())
 }
 
+/// Host adjoint of [`im2col`].
 fn col2im(cols: &Tensor, geom: &Geom) -> TensorResult<Tensor> {
-    #[cfg(feature = "gpu")]
-    if cols.on_gpu() {
-        return super::window_kernel::col2im(cols, geom);
+    let cpu = Device::cpu();
+    match cols.dtype() {
+        DType::F64 => Tensor::from_vec(
+            geom.col2im(&cols.to_vec::<f64>()?),
+            &geom.input_dims(),
+            &cpu,
+        ),
+        _ => Tensor::from_vec(
+            geom.col2im(&cols.to_vec::<f32>()?),
+            &geom.input_dims(),
+            &cpu,
+        ),
     }
-    let values = float_values("col2im", cols)?;
-    from_values(geom.col2im(&values), &geom.input_dims(), cols.dtype())
+}
+
+/// Dtype to compute a host tensor in when its own has no host loops: `f32` for the
+/// narrower floats, an error for everything that is not a float.
+fn host_compute(op: &'static str, t: &Tensor) -> TensorResult<Option<DType>> {
+    #[cfg(feature = "gpu")]
+    if t.on_gpu() {
+        return Ok(None);
+    }
+    match t.dtype() {
+        DType::F32 | DType::F64 => Ok(None),
+        _ if t.is_float() => Ok(Some(DType::F32)),
+        dtype => Err(TensorError::UnsupportedOnDevice { op, dtype }),
+    }
+}
+
+/// `[n, o, positions]` regrouped as `[groups, o / groups, n * positions]`, the layout of
+/// the column matrix.
+fn batch_flat(t: &Tensor, geom: &Geom, o: usize, groups: usize) -> TensorResult<Tensor> {
+    let flat = if geom.n == 1 {
+        t.clone()
+    } else {
+        t.reshape(&[geom.n, o, geom.positions()])?
+            .permute(&[1, 0, 2])?
+            .contiguous()?
+    };
+    flat.reshape(&[groups, o / groups, geom.n * geom.positions()])
+}
+
+/// Device path: columns stay per image, `[n, groups, depth, positions]`, and every product
+/// is one batched launch.
+#[cfg(feature = "gpu")]
+fn gpu_forward(
+    x: &Tensor,
+    weight: &Tensor,
+    geom: &Geom,
+    spec: &Conv2dSpec,
+) -> TensorResult<Tensor> {
+    let (o, groups) = (weight.dims()[0], spec.groups);
+    let depth = weight.dims()[1] * geom.taps();
+    let cols = super::window_kernel::im2col(x, geom)?.reshape(&[
+        geom.n,
+        groups,
+        depth,
+        geom.positions(),
+    ])?;
+    let w = weight
+        .reshape(&[1, groups, o / groups, depth])?
+        .broadcast_to(&[geom.n, groups, o / groups, depth])?;
+    w.matmul(&cols)?
+        .reshape(&[geom.n, o, geom.out[0], geom.out[1]])
+}
+
+#[cfg(feature = "gpu")]
+fn gpu_backward_input(
+    grad: &Tensor,
+    weight: &Tensor,
+    geom: &Geom,
+    spec: &Conv2dSpec,
+) -> TensorResult<Tensor> {
+    let (o, groups) = (weight.dims()[0], spec.groups);
+    let depth = weight.dims()[1] * geom.taps();
+    let grad = grad.reshape(&[geom.n, groups, o / groups, geom.positions()])?;
+    let w = weight
+        .reshape(&[1, groups, o / groups, depth])?
+        .transpose(2, 3)?
+        .broadcast_to(&[geom.n, groups, depth, o / groups])?;
+    let cols = w
+        .matmul(&grad)?
+        .reshape(&[geom.n, geom.c * geom.taps(), geom.positions()])?;
+    super::window_kernel::col2im(&cols, geom)
+}
+
+#[cfg(feature = "gpu")]
+fn gpu_backward_weight(
+    grad: &Tensor,
+    x: &Tensor,
+    geom: &Geom,
+    spec: &Conv2dSpec,
+    weight_dims: &[usize],
+) -> TensorResult<Tensor> {
+    let (o, groups) = (weight_dims[0], spec.groups);
+    let depth = weight_dims[1] * geom.taps();
+    let cols = super::window_kernel::im2col(x, geom)?
+        .reshape(&[geom.n, groups, depth, geom.positions()])?
+        .transpose(2, 3)?;
+    let grad = grad.reshape(&[geom.n, groups, o / groups, geom.positions()])?;
+    grad.matmul(&cols)?.sum(&[0], false)?.reshape(weight_dims)
 }
 
 impl Tensor {
     /// Cross-correlation of `[n, c, h, w]` with `[o, c / groups, kh, kw]` weights through
-    /// im2col and one batched matrix product, giving `[n, o, oh, ow]`.
+    /// im2col and one matrix product per group over the whole batch, giving
+    /// `[n, o, oh, ow]`.
     pub fn conv2d(&self, weight: &Tensor, spec: &Conv2dSpec) -> TensorResult<Tensor> {
         self.same_device(weight)?;
         self.same_dtype("conv2d", weight)?;
+        if let Some(wide) = host_compute("conv2d", self)? {
+            let out = self.to_dtype(wide)?.conv2d(&weight.to_dtype(wide)?, spec)?;
+            return out.to_dtype(self.dtype());
+        }
         let geom = conv_geom("conv2d", self.dims(), weight.dims(), spec)?;
         let (o, groups) = (weight.dims()[0], spec.groups);
         let depth = weight.dims()[1] * geom.taps();
-        let cols = im2col(self, &geom)?.reshape(&[geom.n, groups, depth, geom.positions()])?;
-        let w = weight
-            .reshape(&[1, groups, o / groups, depth])?
-            .broadcast_to(&[geom.n, groups, o / groups, depth])?;
-        w.matmul(&cols)?
-            .reshape(&[geom.n, o, geom.out[0], geom.out[1]])
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return gpu_forward(self, weight, &geom, spec);
+        }
+        let cols = im2col(self, &geom)?;
+        let (n, pos) = (geom.n, geom.positions());
+        let w = weight.reshape(&[groups, o / groups, depth])?;
+        let product = w.matmul(&cols.reshape(&[groups, depth, n * pos])?)?;
+        let out = product.reshape(&[o, n, pos])?;
+        let out = if n == 1 {
+            out
+        } else {
+            out.permute(&[1, 0, 2])?.contiguous()?
+        };
+        out.reshape(&[n, o, geom.out[0], geom.out[1]])
     }
 
     /// Gradient of [`conv2d`](Tensor::conv2d) with respect to its input, for the output
@@ -120,24 +229,34 @@ impl Tensor {
     ) -> TensorResult<Tensor> {
         self.same_device(weight)?;
         self.same_dtype("conv2d_backward_input", weight)?;
+        if let Some(wide) = host_compute("conv2d_backward_input", self)? {
+            let out = self.to_dtype(wide)?.conv2d_backward_input(
+                &weight.to_dtype(wide)?,
+                input_dims,
+                spec,
+            )?;
+            return out.to_dtype(self.dtype());
+        }
         let geom = conv_geom("conv2d_backward_input", input_dims, weight.dims(), spec)?;
         let (o, groups) = (weight.dims()[0], spec.groups);
         expect_dims(self, &[geom.n, o, geom.out[0], geom.out[1]])?;
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return gpu_backward_input(self, weight, &geom, spec);
+        }
         let depth = weight.dims()[1] * geom.taps();
-        let grad = self.reshape(&[geom.n, groups, o / groups, geom.positions()])?;
-        let w = weight
-            .reshape(&[1, groups, o / groups, depth])?
-            .transpose(2, 3)?
-            .broadcast_to(&[geom.n, groups, depth, o / groups])?;
-        let cols = w
+        let grad = batch_flat(self, &geom, o, groups)?;
+        let cols = weight
+            .reshape(&[groups, o / groups, depth])?
+            .transpose(1, 2)?
             .matmul(&grad)?
-            .reshape(&[geom.n, geom.c * geom.taps(), geom.positions()])?;
+            .reshape(&[geom.c * geom.taps(), geom.n * geom.positions()])?;
         col2im(&cols, &geom)
     }
 
     /// Gradient of [`conv2d`](Tensor::conv2d) with respect to its weights, for the output
-    /// gradient `self` and the forward input `x`: a product with the unfolded input,
-    /// summed over the batch.
+    /// gradient `self` and the forward input `x`: one product of the gradient with the
+    /// unfolded input over the whole batch.
     pub fn conv2d_backward_weight(
         &self,
         x: &Tensor,
@@ -146,15 +265,28 @@ impl Tensor {
     ) -> TensorResult<Tensor> {
         self.same_device(x)?;
         self.same_dtype("conv2d_backward_weight", x)?;
+        if let Some(wide) = host_compute("conv2d_backward_weight", self)? {
+            let out = self.to_dtype(wide)?.conv2d_backward_weight(
+                &x.to_dtype(wide)?,
+                weight_dims,
+                spec,
+            )?;
+            return out.to_dtype(self.dtype());
+        }
         let geom = conv_geom("conv2d_backward_weight", x.dims(), weight_dims, spec)?;
         let (o, groups) = (weight_dims[0], spec.groups);
         expect_dims(self, &[geom.n, o, geom.out[0], geom.out[1]])?;
         let depth = weight_dims[1] * geom.taps();
-        let cols = im2col(x, &geom)?
-            .reshape(&[geom.n, groups, depth, geom.positions()])?
-            .transpose(2, 3)?;
-        let grad = self.reshape(&[geom.n, groups, o / groups, geom.positions()])?;
-        grad.matmul(&cols)?.sum(&[0], false)?.reshape(weight_dims)
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return gpu_backward_weight(self, x, &geom, spec, weight_dims);
+        }
+        let cols = im2col(x, &geom)?;
+        let (n, pos) = (geom.n, geom.positions());
+        let cols = cols.reshape(&[groups, depth, n * pos])?;
+        batch_flat(self, &geom, o, groups)?
+            .matmul(&cols.transpose(1, 2)?)?
+            .reshape(weight_dims)
     }
 }
 
@@ -258,6 +390,29 @@ mod tests {
             for (a, b) in got.to_vec::<f32>().unwrap().iter().zip(&want) {
                 assert!((a - b).abs() < 1e-5, "case {i}: {a} vs {b}");
             }
+        }
+    }
+
+    #[test]
+    fn conv2d_bf16_host_follows_f32() {
+        use numina::DType;
+        let cpu = Device::cpu();
+        let spec = Conv2dSpec {
+            padding: [1, 1],
+            ..Conv2dSpec::default()
+        };
+        let x = Tensor::from_vec(fill(2 * 3 * 6 * 6, 1), &[2, 3, 6, 6], &cpu).unwrap();
+        let w = Tensor::from_vec(fill(4 * 3 * 9, 2), &[4, 3, 3, 3], &cpu).unwrap();
+        let want = x.conv2d(&w, &spec).unwrap().to_vec::<f32>().unwrap();
+        let (xb, wb) = (
+            x.to_dtype(DType::BF16).unwrap(),
+            w.to_dtype(DType::BF16).unwrap(),
+        );
+        let got = xb.conv2d(&wb, &spec).unwrap();
+        assert_eq!(got.dtype(), DType::BF16);
+        let got = got.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+        for (a, b) in got.iter().zip(&want) {
+            assert!((a - b).abs() < 0.1, "{a} vs {b}");
         }
     }
 
