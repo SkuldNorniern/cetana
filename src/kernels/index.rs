@@ -80,7 +80,7 @@ impl Gpu {
         )
     }
 
-    /// Writes `values` through the strided view `out` of an `f32` buffer.
+    /// Writes `values` through the strided view `out` of a buffer of the same float dtype.
     pub(crate) fn copy_into_dev(
         &self,
         shape: &[usize],
@@ -88,23 +88,18 @@ impl Gpu {
         out: Operand<'_>,
     ) -> Result<()> {
         let name = "copy_into";
-        expect_dtype(name, values.buf.dtype(), DType::F32)?;
-        expect_dtype(name, out.buf.dtype(), DType::F32)?;
+        let dtype = values.buf.dtype();
+        let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        expect_dtype(name, out.buf.dtype(), dtype)?;
         let walk = Walk::new(name, shape, &[values.clone(), out.clone()])?;
         if walk.numel == 0 {
             return Ok(());
         }
         let source = format!(
-            "push P {{ n: u32, rank: u32 }}\n@workgroup_size(256)\nkernel copy_into(meta: device buffer<i32>, g: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}out[u32(o1)] = g[u32(o0)]\n}}\n}}\n",
+            "push P {{ n: u32, rank: u32 }}\n@workgroup_size(256)\nkernel copy_into(meta: device buffer<i32>, g: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}out[u32(o1)] = g[u32(o0)]\n}}\n}}\n",
             walk_source(2)
         );
-        self.launch_walk(
-            name,
-            "copy_into_f32",
-            &source,
-            &walk,
-            &[values.buf, out.buf],
-            &[],
-        )
+        let key = format!("copy_into_{ty}");
+        self.launch_walk(name, &key, &source, &walk, &[values.buf, out.buf], &[])
     }
 }

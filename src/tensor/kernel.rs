@@ -577,13 +577,12 @@ pub(super) fn scatter_slice(
     target: &Layout,
 ) -> TensorResult<Tensor> {
     float_dtype("scatter_slice", values.dtype)?;
-    let wide = values.to_dtype(DType::F32)?;
-    let ov = operand(&wide, &wide.layout)?;
+    let ov = operand(values, &values.layout)?;
     let gpu = ov.buf.gpu();
     let numel = dims.iter().product();
-    let out = wrap(gpu.zeros_dev(numel)?, dims)?;
+    let out = wrap(gpu.fill_dev(numel, 0.0, values.dtype)?, dims)?;
     gpu.copy_into_dev(values.dims(), ov.clone(), operand(&out, target)?)?;
-    out.to_dtype(values.dtype)
+    Ok(out)
 }
 
 #[cfg(test)]
