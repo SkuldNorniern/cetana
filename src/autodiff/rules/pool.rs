@@ -46,6 +46,7 @@ mod tests {
             kernel: [3, 2],
             stride: [2, 1],
             padding: [1, 1],
+            ..Pool2dSpec::new(1)
         };
         check_numeric(&|v| v[0].max_pool2d(&spec), &x, 1e-6);
         check_numeric(&|v| v[0].max_pool2d(&Pool2dSpec::new(2)), &x, 1e-6);
@@ -55,15 +56,57 @@ mod tests {
     }
 
     #[test]
+    fn pooling_options_match_finite_differences() {
+        let x = [input(&[2, 2, 7, 6], 132, -1.0, 1.0)];
+        let ceil = Pool2dSpec {
+            ceil_mode: true,
+            ..Pool2dSpec::new(2)
+        };
+        let padded = Pool2dSpec {
+            kernel: [3, 3],
+            stride: [2, 2],
+            padding: [1, 1],
+            ceil_mode: true,
+            count_include_pad: false,
+            ..Pool2dSpec::new(1)
+        };
+        let dilated = Pool2dSpec {
+            kernel: [2, 2],
+            stride: [1, 2],
+            dilation: [2, 3],
+            ..Pool2dSpec::new(1)
+        };
+        for spec in [ceil, padded] {
+            check_numeric(&|v| v[0].avg_pool2d(&spec), &x, 1e-6);
+            check_numeric(&|v| v[0].max_pool2d(&spec), &x, 1e-6);
+        }
+        check_numeric(&|v| v[0].max_pool2d(&dilated), &x, 1e-6);
+    }
+
+    #[test]
     fn pooling_agrees_on_device() {
         let x = [input(&[2, 3, 9, 8], 131, -1.0, 1.0)];
         let spec = Pool2dSpec {
             kernel: [3, 3],
             stride: [2, 2],
             padding: [1, 1],
+            ..Pool2dSpec::new(1)
+        };
+        let odd = Pool2dSpec {
+            ceil_mode: true,
+            count_include_pad: false,
+            ..spec
+        };
+        let dilated = Pool2dSpec {
+            kernel: [2, 3],
+            stride: [1, 2],
+            dilation: [2, 1],
+            ..Pool2dSpec::new(1)
         };
         let chain = |v: &[Var]| {
-            v[0].max_pool2d(&spec)?
+            v[0].max_pool2d(&dilated)?
+                .max_pool2d(&spec)?
+                .avg_pool2d(&odd)?
                 .avg_pool2d(&Pool2dSpec::new(2))?
                 .adaptive_avg_pool2d([2, 2])
         };

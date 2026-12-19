@@ -18,9 +18,9 @@ let plane = i / (p.ow * p.oh)
 let best: f32 = bitcast_f32(4286578688u32)
 let at: u32 = 0u32
 for ky in 0..p.kh {
-let iy = i32(oy * p.sh + ky) - i32(p.ph)
+let iy = i32(oy * p.sh + ky * p.dh) - i32(p.ph)
 for kx in 0..p.kw {
-let ix = i32(ox * p.sw + kx) - i32(p.pw)
+let ix = i32(ox * p.sw + kx * p.dw) - i32(p.pw)
 if iy >= 0 && iy < i32(p.h) && ix >= 0 && ix < i32(p.w) {
 let at_in = u32(iy) * p.w + u32(ix)
 let v = x[plane * p.h * p.w + at_in]
@@ -46,9 +46,9 @@ let plane = i / (p.w * p.h)
 let here = i32(py * p.w + px)
 let acc: f32 = 0.0
 for ky in 0..p.kh {
-let ty = i32(py + p.ph) - i32(ky)
+let ty = i32(py + p.ph) - i32(ky * p.dh)
 for kx in 0..p.kw {
-let tx = i32(px + p.pw) - i32(kx)
+let tx = i32(px + p.pw) - i32(kx * p.dw)
 if ty >= 0 && tx >= 0 {
 let oy = u32(ty) / p.sh
 let ox = u32(tx) / p.sw
@@ -75,15 +75,41 @@ let oy = (i / p.ow) % p.oh
 let plane = i / (p.ow * p.oh)
 let acc: f32 = 0.0
 for ky in 0..p.kh {
-let iy = i32(oy * p.sh + ky) - i32(p.ph)
+let iy = i32(oy * p.sh + ky * p.dh) - i32(p.ph)
 for kx in 0..p.kw {
-let ix = i32(ox * p.sw + kx) - i32(p.pw)
+let ix = i32(ox * p.sw + kx * p.dw) - i32(p.pw)
 if iy >= 0 && iy < i32(p.h) && ix >= 0 && ix < i32(p.w) {
 acc = acc + x[(plane * p.h + u32(iy)) * p.w + u32(ix)]
 }
 }
 }
-out[i] = acc / f32(p.kh * p.kw)
+let hs = i32(oy * p.sh) - i32(p.ph)
+let he = hs + i32(p.kh)
+if he > i32(p.h + p.ph) {
+he = i32(p.h + p.ph)
+}
+let ws = i32(ox * p.sw) - i32(p.pw)
+let we = ws + i32(p.kw)
+if we > i32(p.w + p.pw) {
+we = i32(p.w + p.pw)
+}
+let div: f32 = f32((he - hs) * (we - ws))
+if p.ci == 0u32 {
+if hs < 0 {
+hs = 0
+}
+if ws < 0 {
+ws = 0
+}
+if he > i32(p.h) {
+he = i32(p.h)
+}
+if we > i32(p.w) {
+we = i32(p.w)
+}
+div = f32((he - hs) * (we - ws))
+}
+out[i] = acc / div
 }
 }
 ";
@@ -96,19 +122,45 @@ let py = (i / p.w) % p.h
 let plane = i / (p.w * p.h)
 let acc: f32 = 0.0
 for ky in 0..p.kh {
-let ty = i32(py + p.ph) - i32(ky)
+let ty = i32(py + p.ph) - i32(ky * p.dh)
 for kx in 0..p.kw {
-let tx = i32(px + p.pw) - i32(kx)
+let tx = i32(px + p.pw) - i32(kx * p.dw)
 if ty >= 0 && tx >= 0 {
 let oy = u32(ty) / p.sh
 let ox = u32(tx) / p.sw
 if u32(ty) % p.sh == 0u32 && u32(tx) % p.sw == 0u32 && oy < p.oh && ox < p.ow {
-acc = acc + g[(plane * p.oh + oy) * p.ow + ox]
+let hs = i32(oy * p.sh) - i32(p.ph)
+let he = hs + i32(p.kh)
+if he > i32(p.h + p.ph) {
+he = i32(p.h + p.ph)
+}
+let ws = i32(ox * p.sw) - i32(p.pw)
+let we = ws + i32(p.kw)
+if we > i32(p.w + p.pw) {
+we = i32(p.w + p.pw)
+}
+let div: f32 = f32((he - hs) * (we - ws))
+if p.ci == 0u32 {
+if hs < 0 {
+hs = 0
+}
+if ws < 0 {
+ws = 0
+}
+if he > i32(p.h) {
+he = i32(p.h)
+}
+if we > i32(p.w) {
+we = i32(p.w)
+}
+div = f32((he - hs) * (we - ws))
+}
+acc = acc + g[(plane * p.oh + oy) * p.ow + ox] / div
 }
 }
 }
 }
-out[i] = acc / f32(p.kh * p.kw)
+out[i] = acc
 }
 }
 ";

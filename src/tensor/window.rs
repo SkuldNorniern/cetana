@@ -1,4 +1,4 @@
-use std::ops::AddAssign;
+use std::ops::{AddAssign, Div};
 
 use numina::NuminaError;
 
@@ -15,14 +15,74 @@ pub(super) struct Geom {
     pub stride: [usize; 2],
     pub pad: [usize; 2],
     pub dilation: [usize; 2],
+    /// Whether averaging windows count their padding in the divisor.
+    pub count_pad: bool,
 }
 
-fn extent(size: usize, kernel: usize, stride: usize, pad: usize, dilation: usize) -> Option<usize> {
+fn extent(
+    size: usize,
+    kernel: usize,
+    stride: usize,
+    pad: usize,
+    dilation: usize,
+    ceil: bool,
+) -> Option<usize> {
     let span = dilation
         .checked_mul(kernel.checked_sub(1)?)?
         .checked_add(1)?;
     let padded = size.checked_add(pad.checked_mul(2)?)?;
-    Some(padded.checked_sub(span)? / stride + 1)
+    let room = padded.checked_sub(span)?;
+    let steps = if ceil {
+        room.div_ceil(stride)
+    } else {
+        room / stride
+    };
+    let out = steps + 1;
+    if ceil && (out - 1) * stride >= size + pad {
+        Some(out - 1)
+    } else {
+        Some(out)
+    }
+}
+
+/// Floating element a host window loop computes in.
+pub(super) trait Real:
+    Copy + Default + PartialOrd + AddAssign + Div<Output = Self> + numina::Element
+{
+    const LOWEST: Self;
+    fn from_count(count: usize) -> Self;
+}
+
+impl Real for f32 {
+    const LOWEST: f32 = f32::NEG_INFINITY;
+    fn from_count(count: usize) -> f32 {
+        count as f32
+    }
+}
+
+impl Real for f64 {
+    const LOWEST: f64 = f64::NEG_INFINITY;
+    fn from_count(count: usize) -> f64 {
+        count as f64
+    }
+}
+
+/// Dtype to compute a host tensor in when its own has no host loops: `f32` for the
+/// narrower floats, an error for everything that is not a float.
+pub(super) fn host_compute(
+    op: &'static str,
+    t: &super::dense::Tensor,
+) -> TensorResult<Option<numina::DType>> {
+    use numina::DType;
+    #[cfg(feature = "gpu")]
+    if t.on_gpu() {
+        return Ok(None);
+    }
+    match t.dtype() {
+        DType::F32 | DType::F64 => Ok(None),
+        _ if t.is_float() => Ok(Some(DType::F32)),
+        dtype => Err(TensorError::UnsupportedOnDevice { op, dtype }),
+    }
 }
 
 impl Geom {
@@ -33,6 +93,20 @@ impl Geom {
         stride: [usize; 2],
         pad: [usize; 2],
         dilation: [usize; 2],
+    ) -> TensorResult<Geom> {
+        Geom::build(op, input, kernel, stride, pad, dilation, false)
+    }
+
+    /// Like [`Geom::new`], rounding the output extent up when `ceil` and dropping a last
+    /// window that would start in the right padding.
+    pub(super) fn build(
+        op: &'static str,
+        input: &[usize],
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        pad: [usize; 2],
+        dilation: [usize; 2],
+        ceil: bool,
     ) -> TensorResult<Geom> {
         if input.len() != 4 {
             return Err(NuminaError::RankMismatch {
@@ -51,8 +125,15 @@ impl Geom {
             if kernel[d] == 0 || stride[d] == 0 || dilation[d] == 0 {
                 return Err(invalid());
             }
-            out[d] = extent(input[2 + d], kernel[d], stride[d], pad[d], dilation[d])
-                .ok_or_else(invalid)?;
+            out[d] = extent(
+                input[2 + d],
+                kernel[d],
+                stride[d],
+                pad[d],
+                dilation[d],
+                ceil,
+            )
+            .ok_or_else(invalid)?;
         }
         Ok(Geom {
             n: input[0],
@@ -63,6 +144,7 @@ impl Geom {
             stride,
             pad,
             dilation,
+            count_pad: true,
         })
     }
 

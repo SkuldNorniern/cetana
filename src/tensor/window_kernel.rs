@@ -15,6 +15,7 @@ pub(super) fn window(geom: &Geom) -> Window {
         stride: geom.stride,
         pad: geom.pad,
         dilation: geom.dilation,
+        count_pad: geom.count_pad,
     }
 }
 

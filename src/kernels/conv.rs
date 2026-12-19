@@ -15,6 +15,7 @@ pub(crate) struct Window {
     pub stride: [usize; 2],
     pub pad: [usize; 2],
     pub dilation: [usize; 2],
+    pub count_pad: bool,
 }
 
 impl Window {
@@ -45,6 +46,7 @@ impl Window {
             self.pad[1],
             self.dilation[0],
             self.dilation[1],
+            usize::from(self.count_pad),
         ]
         .into_iter()
         .map(|v| {
@@ -56,7 +58,7 @@ impl Window {
     }
 }
 
-const PUSH: &str = "push P { total: u32, h: u32, w: u32, oh: u32, ow: u32, kh: u32, kw: u32, sh: u32, sw: u32, ph: u32, pw: u32, dh: u32, dw: u32 }\n@workgroup_size(256)\n";
+const PUSH: &str = "push P { total: u32, h: u32, w: u32, oh: u32, ow: u32, kh: u32, kw: u32, sh: u32, sw: u32, ph: u32, pw: u32, dh: u32, dw: u32, ci: u32 }\n@workgroup_size(256)\n";
 
 const IM2COL: &str =
     "kernel im2col(x: device buffer<$T>, out: device mut buffer<$T>, p: P, id: global_id) {

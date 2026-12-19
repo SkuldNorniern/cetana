@@ -2,7 +2,7 @@ use numina::{DType, NuminaError};
 
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
-use super::window::Geom;
+use super::window::{Geom, host_compute};
 use crate::device::Device;
 
 /// Stride, zero padding, dilation and channel groups of a 2-D convolution.
@@ -97,20 +97,6 @@ fn col2im(cols: &Tensor, geom: &Geom) -> TensorResult<Tensor> {
             &geom.input_dims(),
             &cpu,
         ),
-    }
-}
-
-/// Dtype to compute a host tensor in when its own has no host loops: `f32` for the
-/// narrower floats, an error for everything that is not a float.
-fn host_compute(op: &'static str, t: &Tensor) -> TensorResult<Option<DType>> {
-    #[cfg(feature = "gpu")]
-    if t.on_gpu() {
-        return Ok(None);
-    }
-    match t.dtype() {
-        DType::F32 | DType::F64 => Ok(None),
-        _ if t.is_float() => Ok(Some(DType::F32)),
-        dtype => Err(TensorError::UnsupportedOnDevice { op, dtype }),
     }
 }
 

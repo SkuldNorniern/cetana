@@ -3,16 +3,23 @@ use numina::{DType, NuminaError};
 use super::conv::expect_dims;
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
-use super::index::{float_values, from_values};
-use super::window::Geom;
+use super::window::{Geom, Real, host_compute};
 use crate::device::Device;
 
-/// Window, stride and zero padding of a 2-D pooling.
+/// Window, stride, zero padding and rounding of a 2-D pooling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pool2dSpec {
     pub kernel: [usize; 2],
     pub stride: [usize; 2],
     pub padding: [usize; 2],
+    /// Gap between window taps; only max pooling accepts anything but `[1, 1]`.
+    pub dilation: [usize; 2],
+    /// Round the output extent up instead of down, as long as the last window starts
+    /// inside the input or its left padding.
+    pub ceil_mode: bool,
+    /// Whether averaging divides by the window size including zero padding (`true`) or by
+    /// the input elements it covers (`false`).
+    pub count_include_pad: bool,
 }
 
 impl Pool2dSpec {
@@ -22,6 +29,9 @@ impl Pool2dSpec {
             kernel: [kernel; 2],
             stride: [kernel; 2],
             padding: [0; 2],
+            dilation: [1; 2],
+            ceil_mode: false,
+            count_include_pad: true,
         }
     }
 }
@@ -34,7 +44,28 @@ fn pool_geom(op: &'static str, input: &[usize], spec: &Pool2dSpec) -> TensorResu
             kernel: spec.kernel.to_vec(),
         });
     }
-    Geom::new(op, input, spec.kernel, spec.stride, spec.padding, [1, 1])
+    let mut geom = Geom::build(
+        op,
+        input,
+        spec.kernel,
+        spec.stride,
+        spec.padding,
+        spec.dilation,
+        spec.ceil_mode,
+    )?;
+    geom.count_pad = spec.count_include_pad;
+    Ok(geom)
+}
+
+fn avg_geom(op: &'static str, input: &[usize], spec: &Pool2dSpec) -> TensorResult<Geom> {
+    if spec.dilation != [1, 1] {
+        return Err(TensorError::InvalidWindow {
+            op,
+            input: input.to_vec(),
+            kernel: spec.kernel.to_vec(),
+        });
+    }
+    pool_geom(op, input, spec)
 }
 
 impl Geom {
@@ -67,6 +98,7 @@ impl Geom {
             stride: [1, 1],
             pad: [0, 0],
             dilation: [1, 1],
+            count_pad: true,
         })
     }
 
@@ -76,19 +108,20 @@ impl Geom {
 
     /// Maxima over each window and the flat in-plane index of each; the first maximum
     /// wins and padding never does.
-    pub(super) fn max_pool(&self, x: &[f64]) -> (Vec<f64>, Vec<i32>) {
+    pub(super) fn max_pool<T: Real>(&self, x: &[T]) -> (Vec<T>, Vec<i32>) {
         let (h, w) = (self.size[0], self.size[1]);
         let mut values = Vec::with_capacity(self.n * self.c * self.positions());
         let mut args = Vec::with_capacity(values.capacity());
         for plane in 0..self.n * self.c {
             for oy in 0..self.out[0] {
                 for ox in 0..self.out[1] {
-                    let (mut best, mut arg) = (f64::NEG_INFINITY, 0);
+                    let (mut best, mut arg) = (T::LOWEST, 0);
                     for ky in 0..self.kernel[0] {
+                        let Some(iy) = self.source(0, oy, ky) else {
+                            continue;
+                        };
                         for kx in 0..self.kernel[1] {
-                            let (Some(iy), Some(ix)) =
-                                (self.source(0, oy, ky), self.source(1, ox, kx))
-                            else {
+                            let Some(ix) = self.source(1, ox, kx) else {
                                 continue;
                             };
                             let v = x[(plane * h + iy) * w + ix];
@@ -106,9 +139,9 @@ impl Geom {
         (values, args)
     }
 
-    pub(super) fn max_pool_backward(&self, g: &[f64], args: &[i32]) -> Vec<f64> {
+    pub(super) fn max_pool_backward<T: Real>(&self, g: &[T], args: &[i32]) -> Vec<T> {
         let plane_in = self.size[0] * self.size[1];
-        let mut x = vec![0.0; self.n * self.c * plane_in];
+        let mut x = vec![T::default(); self.n * self.c * plane_in];
         for (o, (&g, &arg)) in g.iter().zip(args).enumerate() {
             let plane = o / self.positions();
             x[plane * plane_in + arg as usize] += g;
@@ -116,44 +149,62 @@ impl Geom {
         x
     }
 
-    /// Mean over each window, with padding counted in the divisor.
-    pub(super) fn avg_pool(&self, x: &[f64]) -> Vec<f64> {
+    /// Window length along axis `d` at output `o`: the input elements it covers, plus the
+    /// padding it reaches when `count_pad`.
+    fn span(&self, d: usize, o: usize) -> usize {
+        let start = (o * self.stride[d]) as isize - self.pad[d] as isize;
+        let end = (start + self.kernel[d] as isize).min((self.size[d] + self.pad[d]) as isize);
+        if self.count_pad {
+            (end - start) as usize
+        } else {
+            (end.min(self.size[d] as isize) - start.max(0)) as usize
+        }
+    }
+
+    fn divisor(&self, oy: usize, ox: usize) -> usize {
+        self.span(0, oy) * self.span(1, ox)
+    }
+
+    /// Mean over each window; the divisor follows `count_pad`.
+    pub(super) fn avg_pool<T: Real>(&self, x: &[T]) -> Vec<T> {
         let (h, w) = (self.size[0], self.size[1]);
         let mut out = Vec::with_capacity(self.n * self.c * self.positions());
         for plane in 0..self.n * self.c {
             for oy in 0..self.out[0] {
                 for ox in 0..self.out[1] {
-                    let mut sum = 0.0;
+                    let mut sum = T::default();
                     for ky in 0..self.kernel[0] {
+                        let Some(iy) = self.source(0, oy, ky) else {
+                            continue;
+                        };
                         for kx in 0..self.kernel[1] {
-                            if let (Some(iy), Some(ix)) =
-                                (self.source(0, oy, ky), self.source(1, ox, kx))
-                            {
+                            if let Some(ix) = self.source(1, ox, kx) {
                                 sum += x[(plane * h + iy) * w + ix];
                             }
                         }
                     }
-                    out.push(sum / self.taps() as f64);
+                    out.push(sum / T::from_count(self.divisor(oy, ox)));
                 }
             }
         }
         out
     }
 
-    pub(super) fn avg_pool_backward(&self, g: &[f64]) -> Vec<f64> {
+    pub(super) fn avg_pool_backward<T: Real>(&self, g: &[T]) -> Vec<T> {
         let (h, w) = (self.size[0], self.size[1]);
-        let mut x = vec![0.0; self.n * self.c * h * w];
+        let mut x = vec![T::default(); self.n * self.c * h * w];
         let mut o = 0;
         for plane in 0..self.n * self.c {
             for oy in 0..self.out[0] {
                 for ox in 0..self.out[1] {
-                    let share = g[o] / self.taps() as f64;
+                    let share = g[o] / T::from_count(self.divisor(oy, ox));
                     o += 1;
                     for ky in 0..self.kernel[0] {
+                        let Some(iy) = self.source(0, oy, ky) else {
+                            continue;
+                        };
                         for kx in 0..self.kernel[1] {
-                            if let (Some(iy), Some(ix)) =
-                                (self.source(0, oy, ky), self.source(1, ox, kx))
-                            {
+                            if let Some(ix) = self.source(1, ox, kx) {
                                 x[(plane * h + iy) * w + ix] += share;
                             }
                         }
@@ -170,7 +221,7 @@ impl Geom {
         (o * size / out, ((o + 1) * size).div_ceil(out))
     }
 
-    pub(super) fn adaptive_pool(&self, x: &[f64]) -> Vec<f64> {
+    pub(super) fn adaptive_pool<T: Real>(&self, x: &[T]) -> Vec<T> {
         let (h, w) = (self.size[0], self.size[1]);
         let mut out = Vec::with_capacity(self.n * self.c * self.positions());
         for plane in 0..self.n * self.c {
@@ -178,29 +229,29 @@ impl Geom {
                 let (y0, y1) = self.region(0, oy);
                 for ox in 0..self.out[1] {
                     let (x0, x1) = self.region(1, ox);
-                    let mut sum = 0.0;
+                    let mut sum = T::default();
                     for iy in y0..y1 {
                         for ix in x0..x1 {
                             sum += x[(plane * h + iy) * w + ix];
                         }
                     }
-                    out.push(sum / ((y1 - y0) * (x1 - x0)) as f64);
+                    out.push(sum / T::from_count((y1 - y0) * (x1 - x0)));
                 }
             }
         }
         out
     }
 
-    pub(super) fn adaptive_pool_backward(&self, g: &[f64]) -> Vec<f64> {
+    pub(super) fn adaptive_pool_backward<T: Real>(&self, g: &[T]) -> Vec<T> {
         let (h, w) = (self.size[0], self.size[1]);
-        let mut x = vec![0.0; self.n * self.c * h * w];
+        let mut x = vec![T::default(); self.n * self.c * h * w];
         let mut o = 0;
         for plane in 0..self.n * self.c {
             for oy in 0..self.out[0] {
                 let (y0, y1) = self.region(0, oy);
                 for ox in 0..self.out[1] {
                     let (x0, x1) = self.region(1, ox);
-                    let share = g[o] / ((y1 - y0) * (x1 - x0)) as f64;
+                    let share = g[o] / T::from_count((y1 - y0) * (x1 - x0));
                     o += 1;
                     for iy in y0..y1 {
                         for ix in x0..x1 {
@@ -214,6 +265,14 @@ impl Geom {
     }
 }
 
+fn host_map<T: Real>(
+    x: &Tensor,
+    dims: &[usize],
+    f: impl FnOnce(&[T]) -> Vec<T>,
+) -> TensorResult<Tensor> {
+    Tensor::from_vec(f(&x.to_vec::<T>()?), dims, &Device::cpu())
+}
+
 impl Tensor {
     /// Maxima over windows of `[n, c, h, w]`, and the flat `h * w` index of each in an
     /// `I32` tensor for the backward pass.
@@ -223,10 +282,22 @@ impl Tensor {
         if self.on_gpu() {
             return super::pool_kernel::max_pool(self, &geom);
         }
-        let (values, args) = geom.max_pool(&float_values("max_pool2d", self)?);
+        if let Some(wide) = host_compute("max_pool2d", self)? {
+            let (values, indices) = self.to_dtype(wide)?.max_pool2d(spec)?;
+            return Ok((values.to_dtype(self.dtype())?, indices));
+        }
         let dims = geom.output_dims();
-        let indices = Tensor::from_vec(args, &dims, &Device::cpu())?;
-        Ok((from_values(values, &dims, self.dtype())?, indices))
+        let (values, args) = match self.dtype() {
+            DType::F64 => {
+                let (v, a) = geom.max_pool(&self.to_vec::<f64>()?);
+                (Tensor::from_vec(v, &dims, &Device::cpu())?, a)
+            }
+            _ => {
+                let (v, a) = geom.max_pool(&self.to_vec::<f32>()?);
+                (Tensor::from_vec(v, &dims, &Device::cpu())?, a)
+            }
+        };
+        Ok((values, Tensor::from_vec(args, &dims, &Device::cpu())?))
     }
 
     /// Gradient of [`max_pool2d`](Tensor::max_pool2d) for the output gradient `self`.
@@ -250,20 +321,39 @@ impl Tensor {
         if self.on_gpu() {
             return super::pool_kernel::max_pool_backward(self, indices, &geom);
         }
+        if let Some(wide) = host_compute("max_pool2d_backward", self)? {
+            let out = self
+                .to_dtype(wide)?
+                .max_pool2d_backward(indices, input_dims, spec)?;
+            return out.to_dtype(self.dtype());
+        }
         let args = indices.to_vec::<i32>()?;
-        let values = geom.max_pool_backward(&float_values("max_pool2d_backward", self)?, &args);
-        from_values(values, &geom.input_dims(), self.dtype())
+        let dims = geom.input_dims();
+        match self.dtype() {
+            DType::F64 => host_map(self, &dims, |g: &[f64]| geom.max_pool_backward(g, &args)),
+            _ => host_map(self, &dims, |g: &[f32]| geom.max_pool_backward(g, &args)),
+        }
     }
 
-    /// Means over windows of `[n, c, h, w]`; zero padding counts in the divisor.
+    /// Means over windows of `[n, c, h, w]`; the divisor counts zero padding unless
+    /// `count_include_pad` is off. Dilation must be `[1, 1]`.
     pub fn avg_pool2d(&self, spec: &Pool2dSpec) -> TensorResult<Tensor> {
-        let geom = pool_geom("avg_pool2d", self.dims(), spec)?;
+        let geom = avg_geom("avg_pool2d", self.dims(), spec)?;
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
             return super::pool_kernel::avg_pool(self, &geom);
         }
-        let values = geom.avg_pool(&float_values("avg_pool2d", self)?);
-        from_values(values, &geom.output_dims(), self.dtype())
+        if let Some(wide) = host_compute("avg_pool2d", self)? {
+            return self
+                .to_dtype(wide)?
+                .avg_pool2d(spec)?
+                .to_dtype(self.dtype());
+        }
+        let dims = geom.output_dims();
+        match self.dtype() {
+            DType::F64 => host_map(self, &dims, |x: &[f64]| geom.avg_pool(x)),
+            _ => host_map(self, &dims, |x: &[f32]| geom.avg_pool(x)),
+        }
     }
 
     /// Gradient of [`avg_pool2d`](Tensor::avg_pool2d) for the output gradient `self`.
@@ -272,14 +362,21 @@ impl Tensor {
         input_dims: &[usize],
         spec: &Pool2dSpec,
     ) -> TensorResult<Tensor> {
-        let geom = pool_geom("avg_pool2d_backward", input_dims, spec)?;
+        let geom = avg_geom("avg_pool2d_backward", input_dims, spec)?;
         expect_dims(self, &geom.output_dims())?;
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
             return super::pool_kernel::avg_pool_backward(self, &geom);
         }
-        let values = geom.avg_pool_backward(&float_values("avg_pool2d_backward", self)?);
-        from_values(values, &geom.input_dims(), self.dtype())
+        if let Some(wide) = host_compute("avg_pool2d_backward", self)? {
+            let out = self.to_dtype(wide)?.avg_pool2d_backward(input_dims, spec)?;
+            return out.to_dtype(self.dtype());
+        }
+        let dims = geom.input_dims();
+        match self.dtype() {
+            DType::F64 => host_map(self, &dims, |g: &[f64]| geom.avg_pool_backward(g)),
+            _ => host_map(self, &dims, |g: &[f32]| geom.avg_pool_backward(g)),
+        }
     }
 
     /// Means over the `out[0] x out[1]` regions that evenly partition each image.
@@ -289,8 +386,15 @@ impl Tensor {
         if self.on_gpu() {
             return super::pool_kernel::adaptive_pool(self, &geom);
         }
-        let values = geom.adaptive_pool(&float_values("adaptive_avg_pool2d", self)?);
-        from_values(values, &geom.output_dims(), self.dtype())
+        if let Some(wide) = host_compute("adaptive_avg_pool2d", self)? {
+            let pooled = self.to_dtype(wide)?.adaptive_avg_pool2d(out)?;
+            return pooled.to_dtype(self.dtype());
+        }
+        let dims = geom.output_dims();
+        match self.dtype() {
+            DType::F64 => host_map(self, &dims, |x: &[f64]| geom.adaptive_pool(x)),
+            _ => host_map(self, &dims, |x: &[f32]| geom.adaptive_pool(x)),
+        }
     }
 
     /// Gradient of [`adaptive_avg_pool2d`](Tensor::adaptive_avg_pool2d) for the output
@@ -313,8 +417,17 @@ impl Tensor {
         if self.on_gpu() {
             return super::pool_kernel::adaptive_pool_backward(self, &geom);
         }
-        let values = geom.adaptive_pool_backward(&float_values("adaptive_avg_pool2d", self)?);
-        from_values(values, &geom.input_dims(), self.dtype())
+        if let Some(wide) = host_compute("adaptive_avg_pool2d_backward", self)? {
+            let out = self
+                .to_dtype(wide)?
+                .adaptive_avg_pool2d_backward(input_dims)?;
+            return out.to_dtype(self.dtype());
+        }
+        let dims = geom.input_dims();
+        match self.dtype() {
+            DType::F64 => host_map(self, &dims, |g: &[f64]| geom.adaptive_pool_backward(g)),
+            _ => host_map(self, &dims, |g: &[f32]| geom.adaptive_pool_backward(g)),
+        }
     }
 }
 
@@ -326,6 +439,39 @@ mod tests {
         let n: usize = dims.iter().product();
         let data: Vec<f32> = (0..n).map(|i| ((i * 7) % 13) as f32).collect();
         Tensor::from_vec(data, dims, &Device::cpu()).unwrap()
+    }
+
+    #[test]
+    fn pooling_options_match_hand_values() {
+        let cpu = Device::cpu();
+        let x = Tensor::from_vec((1..=9).map(|v| v as f32).collect(), &[1, 1, 3, 3], &cpu).unwrap();
+        let ceil = Pool2dSpec {
+            ceil_mode: true,
+            ..Pool2dSpec::new(2)
+        };
+        let (max, _) = x.max_pool2d(&ceil).unwrap();
+        assert_eq!(max.to_vec::<f32>().unwrap(), [5.0, 6.0, 8.0, 9.0]);
+        let avg = x.avg_pool2d(&ceil).unwrap();
+        assert_eq!(avg.to_vec::<f32>().unwrap(), [3.0, 4.5, 7.5, 9.0]);
+        let padded = Pool2dSpec {
+            padding: [1, 1],
+            ..Pool2dSpec::new(2)
+        };
+        let counted = x.avg_pool2d(&padded).unwrap();
+        assert_eq!(counted.to_vec::<f32>().unwrap(), [0.25, 1.25, 2.75, 7.0]);
+        let exact = Pool2dSpec {
+            count_include_pad: false,
+            ..padded
+        };
+        let covered = x.avg_pool2d(&exact).unwrap();
+        assert_eq!(covered.to_vec::<f32>().unwrap(), [1.0, 2.5, 5.5, 7.0]);
+        let dilated = Pool2dSpec {
+            dilation: [2, 2],
+            ..Pool2dSpec::new(2)
+        };
+        let (max, _) = x.max_pool2d(&dilated).unwrap();
+        assert_eq!(max.to_vec::<f32>().unwrap(), [9.0]);
+        assert!(x.avg_pool2d(&dilated).is_err());
     }
 
     #[test]
@@ -383,6 +529,7 @@ mod tests {
             kernel: [3, 2],
             stride: [2, 1],
             padding: [1, 1],
+            ..Pool2dSpec::new(1)
         };
         let (max, idx) = x.max_pool2d(&spec).unwrap();
         let g = Tensor::from_vec(
