@@ -1,6 +1,8 @@
+mod adam;
 mod error;
 mod sgd;
 
+pub use adam::{Adam, AdamConfig, AdamW};
 pub use error::{OptimError, OptimResult};
 pub use sgd::{Sgd, SgdConfig};
 

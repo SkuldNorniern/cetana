@@ -1,0 +1,266 @@
+use numina::DType;
+
+use super::Optimizer;
+use super::error::{OptimResult, require};
+use crate::autodiff::Var;
+use crate::tensor::Tensor;
+
+/// Hyperparameters for [`Adam`] and [`AdamW`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdamConfig {
+    pub lr: f64,
+    pub beta1: f64,
+    pub beta2: f64,
+    pub eps: f64,
+    /// L2 penalty for [`Adam`]; decoupled decay for [`AdamW`].
+    pub weight_decay: f64,
+}
+
+impl Default for AdamConfig {
+    fn default() -> Self {
+        AdamConfig {
+            lr: 1e-3,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.0,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Moments {
+    m: Tensor,
+    v: Tensor,
+    steps: i32,
+}
+
+#[derive(Debug)]
+struct AdamCore {
+    params: Vec<Var>,
+    config: AdamConfig,
+    decoupled: bool,
+    state: Vec<Option<Moments>>,
+}
+
+impl AdamCore {
+    fn new(params: Vec<Var>, config: AdamConfig, decoupled: bool) -> OptimResult<AdamCore> {
+        require(config.lr >= 0.0 && config.lr.is_finite(), "lr", config.lr)?;
+        require((0.0..1.0).contains(&config.beta1), "beta1", config.beta1)?;
+        require((0.0..1.0).contains(&config.beta2), "beta2", config.beta2)?;
+        require(config.eps > 0.0, "eps", config.eps)?;
+        require(
+            config.weight_decay >= 0.0,
+            "weight_decay",
+            config.weight_decay,
+        )?;
+        let state = params.iter().map(|_| None).collect();
+        Ok(AdamCore {
+            params,
+            config,
+            decoupled,
+            state,
+        })
+    }
+
+    fn update(&mut self, index: usize, w: &Tensor, grad: &Tensor) -> OptimResult<Tensor> {
+        let c = self.config;
+        let mut g = grad.clone();
+        let mut w = w.clone();
+        if c.weight_decay != 0.0 {
+            if self.decoupled {
+                w = w.mul_scalar(1.0 - c.lr * c.weight_decay)?;
+            } else {
+                g = g.add(&w.mul_scalar(c.weight_decay)?)?;
+            }
+        }
+        let (m_prev, v_prev, steps) = match self.state[index].take() {
+            Some(s) => (s.m, s.v, s.steps),
+            None => {
+                let zeros = Tensor::zeros(g.dims(), DType::F32, &g.device())?;
+                (zeros.clone(), zeros, 0)
+            }
+        };
+        let steps = steps + 1;
+        let m = m_prev
+            .mul_scalar(c.beta1)?
+            .add(&g.mul_scalar(1.0 - c.beta1)?)?;
+        let v = v_prev
+            .mul_scalar(c.beta2)?
+            .add(&g.mul(&g)?.mul_scalar(1.0 - c.beta2)?)?;
+        let bias1 = 1.0 - c.beta1.powi(steps);
+        let bias2 = 1.0 - c.beta2.powi(steps);
+        let denom = v.div_scalar(bias2)?.sqrt()?.add_scalar(c.eps)?;
+        let step = m.div_scalar(bias1)?.div(&denom)?.mul_scalar(c.lr)?;
+        self.state[index] = Some(Moments { m, v, steps });
+        Ok(w.sub(&step)?)
+    }
+
+    fn step(&mut self) -> OptimResult<()> {
+        for index in 0..self.params.len() {
+            let param = self.params[index].clone();
+            let Some(grad) = param.grad() else { continue };
+            let w = param.value();
+            let next = self.update(index, &w.to_dtype(DType::F32)?, &grad.to_dtype(DType::F32)?)?;
+            param.set_value(next.to_dtype(w.dtype())?)?;
+        }
+        Ok(())
+    }
+}
+
+/// Adam with weight decay applied as an L2 penalty on the gradient.
+#[derive(Debug)]
+pub struct Adam(AdamCore);
+
+impl Adam {
+    /// Validates the configuration.
+    pub fn new(params: Vec<Var>, config: AdamConfig) -> OptimResult<Adam> {
+        Ok(Adam(AdamCore::new(params, config, false)?))
+    }
+}
+
+impl Optimizer for Adam {
+    fn step(&mut self) -> OptimResult<()> {
+        self.0.step()
+    }
+
+    fn zero_grad(&self) {
+        self.0.params.iter().for_each(Var::zero_grad);
+    }
+
+    fn lr(&self) -> f64 {
+        self.0.config.lr
+    }
+
+    fn set_lr(&mut self, lr: f64) {
+        self.0.config.lr = lr;
+    }
+}
+
+/// Adam with weight decay decoupled from the gradient.
+#[derive(Debug)]
+pub struct AdamW(AdamCore);
+
+impl AdamW {
+    /// Validates the configuration.
+    pub fn new(params: Vec<Var>, config: AdamConfig) -> OptimResult<AdamW> {
+        Ok(AdamW(AdamCore::new(params, config, true)?))
+    }
+}
+
+impl Optimizer for AdamW {
+    fn step(&mut self) -> OptimResult<()> {
+        self.0.step()
+    }
+
+    fn zero_grad(&self) {
+        self.0.params.iter().for_each(Var::zero_grad);
+    }
+
+    fn lr(&self) -> f64 {
+        self.0.config.lr
+    }
+
+    fn set_lr(&mut self, lr: f64) {
+        self.0.config.lr = lr;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::Device;
+
+    fn param(values: &[f32]) -> Var {
+        let w = Tensor::from_slice(values, &[values.len()], &Device::cpu()).unwrap();
+        Var::parameter(w)
+    }
+
+    fn feed(var: &Var, grad: &[f32]) {
+        let g = Tensor::from_slice(grad, &[grad.len()], &Device::cpu()).unwrap();
+        var.set_grad(Some(g));
+    }
+
+    fn read(var: &Var) -> Vec<f64> {
+        let values = var.value().to_vec::<f32>().unwrap();
+        values.into_iter().map(f64::from).collect()
+    }
+
+    fn reference(w0: f64, grads: &[f64], c: AdamConfig, decoupled: bool) -> f64 {
+        let (mut w, mut m, mut v) = (w0, 0.0, 0.0);
+        for (i, &raw) in grads.iter().enumerate() {
+            let t = (i + 1) as i32;
+            let mut g = raw;
+            if decoupled {
+                w *= 1.0 - c.lr * c.weight_decay;
+            } else {
+                g += c.weight_decay * w;
+            }
+            m = c.beta1 * m + (1.0 - c.beta1) * g;
+            v = c.beta2 * v + (1.0 - c.beta2) * g * g;
+            let mhat = m / (1.0 - c.beta1.powi(t));
+            let vhat = v / (1.0 - c.beta2.powi(t));
+            w -= c.lr * mhat / (vhat.sqrt() + c.eps);
+        }
+        w
+    }
+
+    #[test]
+    fn adam_and_adamw_match_hand_formulas_over_steps() {
+        let config = AdamConfig {
+            lr: 0.05,
+            weight_decay: 0.1,
+            ..AdamConfig::default()
+        };
+        let grads = [[0.5f32, -1.0], [0.2, 0.3], [-0.4, 2.0]];
+        for decoupled in [false, true] {
+            let w = param(&[1.0, 2.0]);
+            let mut optimizer: Box<dyn Optimizer> = if decoupled {
+                Box::new(AdamW::new(vec![w.clone()], config).unwrap())
+            } else {
+                Box::new(Adam::new(vec![w.clone()], config).unwrap())
+            };
+            for g in &grads {
+                feed(&w, g);
+                optimizer.step().unwrap();
+            }
+            let got = read(&w);
+            for (lane, start) in [1.0, 2.0].into_iter().enumerate() {
+                let history: Vec<f64> = grads.iter().map(|g| f64::from(g[lane])).collect();
+                let want = reference(start, &history, config, decoupled);
+                assert!(
+                    (got[lane] - want).abs() < 1e-5,
+                    "{decoupled} {got:?} {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn first_step_is_signed_lr_and_decay_differs() {
+        let config = AdamConfig {
+            lr: 0.01,
+            weight_decay: 0.1,
+            ..AdamConfig::default()
+        };
+        let w = param(&[1.0, 2.0]);
+        feed(&w, &[0.5, -1.0]);
+        AdamW::new(vec![w.clone()], config).unwrap().step().unwrap();
+        let got = read(&w);
+        assert!((got[0] - 0.989).abs() < 1e-6 && (got[1] - 2.008).abs() < 1e-6);
+        let w = param(&[1.0, 2.0]);
+        feed(&w, &[0.5, -1.0]);
+        Adam::new(vec![w.clone()], config).unwrap().step().unwrap();
+        let got = read(&w);
+        assert!((got[0] - 0.99).abs() < 1e-6 && (got[1] - 2.01).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rejects_bad_betas() {
+        let config = AdamConfig {
+            beta2: 1.0,
+            ..AdamConfig::default()
+        };
+        assert!(Adam::new(Vec::new(), config).is_err());
+    }
+}
