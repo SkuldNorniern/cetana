@@ -15,6 +15,8 @@ mod placement;
 mod pool;
 #[cfg(feature = "gpu")]
 mod profile;
+#[cfg(feature = "gpu")]
+mod transfer;
 
 #[cfg(feature = "gpu")]
 pub use buffer::DeviceBuffer;
@@ -25,6 +27,8 @@ pub use gpu::Gpu;
 pub use placement::{Device, DeviceInfo, devices};
 #[cfg(feature = "gpu")]
 pub use profile::{launches, prof_report};
+#[cfg(feature = "gpu")]
+pub use transfer::{HostBytes, PendingDownload, PendingUpload};
 
 #[cfg(feature = "gpu")]
 pub(crate) use buffer::elem_bytes;

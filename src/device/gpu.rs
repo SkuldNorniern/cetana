@@ -35,6 +35,8 @@ pub struct Gpu {
     pub(super) queue: Mutex<Vec<Queued>>,
     /// Host slots peer copies stage through, kept so repeated copies allocate nothing.
     pub(super) host_slots: Mutex<Vec<Vec<u8>>>,
+    /// Idle pinned host allocations keyed by exact byte size, reused by async transfers.
+    pub(super) host_pinned: Mutex<HashMap<usize, Vec<zengpu::HostBuffer>>>,
 }
 
 impl Gpu {
@@ -66,6 +68,10 @@ impl Gpu {
 impl Drop for Gpu {
     fn drop(&mut self) {
         let _ = self.synchronize();
+        self.host_pinned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         let mut destroyed = HashSet::new();
         for (_, buf) in self
             .metas
