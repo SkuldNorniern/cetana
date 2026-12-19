@@ -7,14 +7,16 @@ mod apply;
 #[cfg(test)]
 mod check;
 mod error;
+mod grad;
 mod graph;
 mod interpret;
 mod record;
 
 pub use error::{TraceError, TraceResult};
+pub use grad::{grad, value_and_grad};
 pub use graph::{Graph, Node, Op, ReduceOp, ValueId, ValueInfo};
 pub use interpret::trace;
 
-pub(crate) use record::{Tag, forbid_read, pair, record, record_many, triple};
 #[cfg(feature = "gpu")]
-pub(crate) use record::{forbid, recording};
+pub(crate) use record::forbid;
+pub(crate) use record::{Tag, forbid_read, pair, record, record_many, recording, triple};

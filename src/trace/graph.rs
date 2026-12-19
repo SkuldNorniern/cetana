@@ -73,6 +73,7 @@ pub enum Op {
     Contiguous,
     Copy,
     ToDType(DType),
+    ToDevice(Device),
     Gather(usize),
     ScatterAdd {
         axis: usize,
@@ -146,6 +147,7 @@ impl Op {
             Op::Contiguous => "contiguous",
             Op::Copy => "copy",
             Op::ToDType(_) => "to_dtype",
+            Op::ToDevice(_) => "to_device",
             Op::Gather(_) => "gather",
             Op::ScatterAdd { .. } => "scatter_add",
             Op::Cat0 => "cat0",

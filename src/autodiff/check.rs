@@ -5,10 +5,10 @@ use super::var::{Var, with_no_grad};
 use crate::device::Device;
 use crate::tensor::Tensor;
 
-pub(super) type Op<'a> = &'a dyn Fn(&[Var]) -> AutodiffResult<Var>;
+pub(crate) type Op<'a> = &'a dyn Fn(&[Var]) -> AutodiffResult<Var>;
 
 #[derive(Clone)]
-pub(super) struct Input {
+pub(crate) struct Input {
     pub values: Vec<f64>,
     pub dims: Vec<usize>,
 }
@@ -25,7 +25,7 @@ pub(crate) fn values(n: usize, seed: u64, low: f64, high: f64) -> Vec<f64> {
         .collect()
 }
 
-pub(super) fn input(dims: &[usize], seed: u64, low: f64, high: f64) -> Input {
+pub(crate) fn input(dims: &[usize], seed: u64, low: f64, high: f64) -> Input {
     let n = dims.iter().product();
     Input {
         values: values(n, seed, low, high),
@@ -33,7 +33,7 @@ pub(super) fn input(dims: &[usize], seed: u64, low: f64, high: f64) -> Input {
     }
 }
 
-pub(super) fn tensor(input: &Input, dtype: DType, device: &Device) -> Tensor {
+pub(crate) fn tensor(input: &Input, dtype: DType, device: &Device) -> Tensor {
     Tensor::from_vec(input.values.clone(), &input.dims, &Device::cpu())
         .unwrap()
         .to_dtype(dtype)
@@ -43,7 +43,7 @@ pub(super) fn tensor(input: &Input, dtype: DType, device: &Device) -> Tensor {
 }
 
 #[cfg(feature = "gpu")]
-pub(super) fn gpu() -> Option<Device> {
+pub(crate) fn gpu() -> Option<Device> {
     match Device::default_gpu() {
         Ok(device) => Some(device),
         Err(error) => {
@@ -54,11 +54,11 @@ pub(super) fn gpu() -> Option<Device> {
 }
 
 #[cfg(not(feature = "gpu"))]
-pub(super) fn gpu() -> Option<Device> {
+pub(crate) fn gpu() -> Option<Device> {
     None
 }
 
-fn weighted(op: Op<'_>, vars: &[Var]) -> AutodiffResult<Var> {
+pub(crate) fn weighted(op: Op<'_>, vars: &[Var]) -> AutodiffResult<Var> {
     let out = op(vars)?;
     let w = input(&out.dims(), 99, 0.5, 1.5);
     let w = Var::new(tensor(&w, out.dtype(), &out.device()));
@@ -80,7 +80,7 @@ fn loss_at(op: Op<'_>, inputs: &[Input], dtype: DType, device: &Device) -> f64 {
     })
 }
 
-pub(super) fn grads(
+pub(crate) fn grads(
     op: Op<'_>,
     inputs: &[Input],
     dtype: DType,

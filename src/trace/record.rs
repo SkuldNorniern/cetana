@@ -78,6 +78,11 @@ pub(crate) fn forbid_read(op: &'static str, t: &Tensor) -> TensorResult<()> {
     }
 }
 
+/// Run `f` on the active session.
+pub(crate) fn with_session<R>(f: impl FnOnce(&mut Session) -> R) -> Option<R> {
+    CURRENT.with(|cell| cell.borrow_mut().as_mut().map(f))
+}
+
 /// Run `f` with every primitive it calls unrecorded.
 pub(crate) fn unrecorded<R>(f: impl FnOnce() -> R) -> R {
     let _guard = Suspend::new();
@@ -156,6 +161,24 @@ impl Session {
         let id = ids[0];
         self.consts.insert(key, id);
         id
+    }
+
+    /// `t` carrying a tag of this session, capturing it as a constant when it has none.
+    pub(crate) fn adopt(&mut self, t: &Tensor) -> Tensor {
+        let id = self.bind(t);
+        self.tagged(id)
+    }
+
+    /// Value of the tensor `t` when this session recorded it.
+    pub(crate) fn value_of(&self, t: &Tensor) -> Option<ValueId> {
+        t.trace_tag()
+            .filter(|tag| tag.session == self.id)
+            .map(|tag| tag.value)
+    }
+
+    /// Example tensor of `id`, tagged.
+    pub(crate) fn tensor(&self, id: ValueId) -> Tensor {
+        self.tagged(id)
     }
 
     fn record(&mut self, op: Op, inputs: &[&Tensor], outs: Vec<Tensor>) -> Vec<Tensor> {

@@ -4,6 +4,7 @@ use super::error::{AutodiffError, AutodiffResult};
 use super::var::Var;
 use crate::device::Device;
 use crate::tensor::Tensor;
+use crate::trace::recording;
 
 /// How per-element losses combine into the result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +81,7 @@ fn target_weights(
     classes: usize,
     options: &NllOptions,
 ) -> AutodiffResult<(Tensor, Tensor)> {
-    if matches!(targets.device(), Device::Cpu) {
+    if matches!(targets.device(), Device::Cpu) && !recording() {
         check_targets(targets, classes, options.ignore_index)?;
     }
     let weight = match &options.weight {
@@ -163,7 +164,7 @@ pub fn cross_entropy_with(
     let flat_targets = targets.reshape(&[rows])?;
     let plain = options.ignore_index.is_none() && options.weight.is_none();
     let (safe, weights) = if plain {
-        if matches!(targets.device(), Device::Cpu) {
+        if matches!(targets.device(), Device::Cpu) && !recording() {
             check_targets(targets, classes, None)?;
         }
         (flat_targets, None)

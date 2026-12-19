@@ -7,6 +7,7 @@ use super::kernel::{buffer, dense, wrap};
 #[cfg(feature = "gpu")]
 use crate::kernels::SCALE_SLOTS;
 #[cfg(feature = "gpu")]
+#[cfg(feature = "gpu")]
 use crate::trace::recording;
 use crate::trace::{Op, forbid_read, pair, record, record_many, triple};
 

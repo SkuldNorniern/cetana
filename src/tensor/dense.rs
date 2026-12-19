@@ -181,9 +181,14 @@ impl Tensor {
         if self.device() == *device {
             return Ok(self.clone());
         }
-        forbid_read("to", self)?;
-        let host = Storage::Host(self.to_host_array()?);
-        Ok(Tensor::from_storage(host.to_device(device)?))
+        record(
+            || Op::ToDevice(device.clone()),
+            &[self],
+            || {
+                let host = Storage::Host(self.to_host_array()?);
+                Ok(Tensor::from_storage(host.to_device(device)?))
+            },
+        )
     }
 
     /// Elements in row-major order.
