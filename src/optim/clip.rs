@@ -1,19 +1,12 @@
-use numina::DType;
-
 use super::error::OptimResult;
 use crate::autodiff::Var;
+use crate::tensor::{Tensor, sum_of_squares};
 
 /// Scale all gradients so their joint L2 norm is at most `max_norm`. Returns the norm
 /// before scaling. Gradients are left alone when the norm is not finite.
 pub fn clip_grad_norm(params: &[Var], max_norm: f64) -> OptimResult<f64> {
-    let mut total = 0.0f64;
-    for param in params {
-        if let Some(grad) = param.grad() {
-            let g = grad.to_dtype(DType::F32)?;
-            let axes: Vec<usize> = (0..g.rank()).collect();
-            total += f64::from(g.mul(&g)?.sum(&axes, false)?.item::<f32>()?);
-        }
-    }
+    let grads: Vec<Tensor> = params.iter().filter_map(Var::grad).collect();
+    let total = sum_of_squares(&grads)?;
     let norm = total.sqrt();
     let scale = max_norm / (norm + 1e-6);
     if norm.is_finite() && scale < 1.0 {
@@ -40,6 +33,8 @@ pub fn clip_grad_value(params: &[Var], limit: f64) -> OptimResult<()> {
 #[cfg(test)]
 mod tests {
     use std::slice::from_ref;
+
+    use numina::DType;
 
     use super::*;
     use crate::device::Device;

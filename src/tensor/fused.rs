@@ -22,6 +22,30 @@ fn expect_features(op: &'static str, t: &Tensor, n: usize) -> TensorResult<()> {
     }
 }
 
+/// Sum of squares of every element of `tensors`, computed in `f64` from `f32` partial sums
+/// on a device.
+pub fn sum_of_squares(tensors: &[Tensor]) -> TensorResult<f64> {
+    #[cfg(feature = "gpu")]
+    if let Some(first) = tensors.first().filter(|t| t.on_gpu()) {
+        let same = tensors
+            .iter()
+            .all(|t| t.on_gpu() && t.same_device(first).is_ok());
+        if same {
+            let dense: Vec<Tensor> = tensors.iter().map(dense).collect::<TensorResult<_>>()?;
+            let buffers: Vec<_> = dense.iter().map(buffer).collect::<TensorResult<_>>()?;
+            let total = buffer(&dense[0])?.gpu().sum_squares_many_dev(&buffers)?;
+            return Ok(f64::from(wrap(total, &[1])?.item::<f32>()?));
+        }
+    }
+    let mut total = 0.0f64;
+    for t in tensors {
+        let g = t.to_dtype(DType::F32)?;
+        let axes: Vec<usize> = (0..g.rank()).collect();
+        total += f64::from(g.mul(&g)?.sum(&axes, false)?.item::<f32>()?);
+    }
+    Ok(total)
+}
+
 fn reciprocal(t: &Tensor) -> TensorResult<Tensor> {
     Tensor::ones(&[1], t.dtype(), &t.device())?.div(t)
 }
@@ -378,5 +402,27 @@ mod tests {
         let bad = Tensor::from_slice(&[1i32, 9], &[2], &dev).unwrap();
         let (loss, _) = gx.cross_entropy_rows(&bad).unwrap();
         assert_eq!(loss.to_vec::<f32>().unwrap()[1], 0.0);
+    }
+
+    #[test]
+    fn sum_of_squares_matches_cpu() {
+        let Some(dev) = gpu() else { return };
+        for dtype in [DType::F32, DType::BF16] {
+            let sizes = [1usize, 37, 4096, 70_000, 0];
+            let mut cpu = Vec::new();
+            let mut on_gpu = Vec::new();
+            for (i, &n) in sizes.iter().enumerate() {
+                let (c, g) = pair(&data(n, 20 + i as u64), &[n], dtype, &dev);
+                cpu.push(c);
+                on_gpu.push(g);
+            }
+            let want = sum_of_squares(&cpu).unwrap();
+            let got = sum_of_squares(&on_gpu).unwrap();
+            assert!(
+                (got - want).abs() <= 1e-3 * want,
+                "{dtype:?}: {got} vs {want}"
+            );
+        }
+        assert_eq!(sum_of_squares(&[]).unwrap(), 0.0);
     }
 }

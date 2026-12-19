@@ -13,4 +13,5 @@ mod view;
 
 pub use dense::Tensor;
 pub use error::{TensorError, TensorResult};
+pub use fused::sum_of_squares;
 pub use update::{AdamUpdate, SgdUpdate};
