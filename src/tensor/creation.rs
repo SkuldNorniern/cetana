@@ -30,6 +30,10 @@ impl Tensor {
 
     /// Zero-filled tensor.
     pub fn zeros(shape: &[usize], dtype: DType, device: &Device) -> TensorResult<Tensor> {
+        #[cfg(feature = "gpu")]
+        if matches!(device, Device::Gpu(_)) {
+            return Tensor::full(shape, 0.0, dtype, device);
+        }
         let array = Array::zeros(dtype, Shape::try_from(shape)?)?;
         Tensor::from_array(array).to(device)
     }
@@ -46,6 +50,13 @@ impl Tensor {
         dtype: DType,
         device: &Device,
     ) -> TensorResult<Tensor> {
+        #[cfg(feature = "gpu")]
+        if let Device::Gpu(gpu) = device {
+            Shape::try_from(shape)?;
+            if let Some(filled) = super::kernel::full(gpu, shape, value, dtype)? {
+                return Ok(filled);
+            }
+        }
         let shape = Shape::try_from(shape)?;
         let data = vec![value; shape.numel()];
         let array = Array::from_vec(shape, data)?.to_dtype(dtype)?;

@@ -5,7 +5,7 @@ use numina::{DType, Layout, NuminaError, Shape, broadcast_shapes};
 
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
-use crate::device::DeviceBuffer;
+use crate::device::{DeviceBuffer, Gpu};
 use crate::kernels::{Gemm, Operand, ReduceKind};
 use crate::storage::Storage;
 
@@ -36,6 +36,20 @@ pub(super) fn dense(t: &Tensor) -> TensorResult<Tensor> {
     } else {
         materialize(t)
     }
+}
+
+/// A tensor of `dims` filled with `value` on `gpu`, or `None` when the dtype has no fill.
+pub(super) fn full(
+    gpu: &Gpu,
+    dims: &[usize],
+    value: f64,
+    dtype: DType,
+) -> TensorResult<Option<Tensor>> {
+    if !matches!(dtype, DType::F32 | DType::BF16) {
+        return Ok(None);
+    }
+    let len = dims.iter().product();
+    wrap(gpu.fill_dev(len, value as f32, dtype)?, dims).map(Some)
 }
 
 pub(super) fn contiguous(t: &Tensor) -> TensorResult<Tensor> {
@@ -590,6 +604,27 @@ mod tests {
             &cx.matmul(&cw.transpose(0, 1).unwrap()).unwrap(),
             5e-2,
         );
+    }
+
+    #[test]
+    fn full_and_zeros_are_filled_on_device() {
+        let Some(dev) = gpu() else { return };
+        let cpu = Device::cpu();
+        for dtype in [DType::F32, DType::BF16] {
+            for dims in [&[3usize, 5][..], &[1], &[0, 4]] {
+                let want = Tensor::full(dims, -1.25, dtype, &cpu).unwrap();
+                let got = Tensor::full(dims, -1.25, dtype, &dev).unwrap();
+                assert_eq!(got.device(), dev);
+                close(&got, &want, 0.0);
+                close(
+                    &Tensor::zeros(dims, dtype, &dev).unwrap(),
+                    &Tensor::zeros(dims, dtype, &cpu).unwrap(),
+                    0.0,
+                );
+            }
+        }
+        let ids = Tensor::ones(&[4], DType::I32, &dev).unwrap();
+        assert_eq!(ids.to_vec::<i32>().unwrap(), [1, 1, 1, 1]);
     }
 
     #[test]

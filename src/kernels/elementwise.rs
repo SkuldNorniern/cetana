@@ -1,7 +1,10 @@
 use zengpu::shader::{ZslShader, zsl};
 use zengpu::{Bindings, Scalar};
 
-use crate::device::{DeviceBuffer, Gpu, Result};
+use super::launch::{count, groups_for};
+use super::walk::float_buffer;
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
+use numina::DType;
 
 const COPY_ZSL: ZslShader = zsl!(
     push P { n: u32 }
@@ -40,7 +43,40 @@ void zsl_kernel(float* __restrict__ out, unsigned int N) {
 }
 "#;
 
+fn fill_source(ty: &str) -> String {
+    format!(
+        "push P {{ n: u32, v: f32 }}
+@workgroup_size(256)
+kernel fill(out: device mut buffer<{ty}>, p: P, id: global_id) {{
+let i = id.x
+if i < p.n {{
+out[i] = p.v
+}}
+}}
+"
+    )
+}
+
 impl Gpu {
+    /// A buffer of `len` elements of `dtype` holding `value`, written by a kernel so the
+    /// host never touches the device.
+    pub(crate) fn fill_dev(&self, len: usize, value: f32, dtype: DType) -> Result<DeviceBuffer> {
+        let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        let out = self.alloc_dev_dtype(len, dtype)?;
+        if len == 0 {
+            return Ok(out);
+        }
+        let op = "fill";
+        self.launch_groups(
+            &format!("fill_{ty}"),
+            &fill_source(ty),
+            &[&out],
+            &[count(op, len)?, Scalar::F32(value)],
+            groups_for(op, len)?,
+        )?;
+        Ok(out)
+    }
+
     pub(crate) fn copy_dev(&self, x: &DeviceBuffer) -> Result<DeviceBuffer> {
         let out = self.alloc_dev(x.len)?;
         let pipeline = self.kernel_pipeline("copy", &COPY_ZSL, Some(COPY_HIP), [256, 1, 1])?;
