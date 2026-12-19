@@ -8,6 +8,10 @@
 //! sentences), `--steps`, `--batch`, `--block`, `--layers`, `--heads`, `--embd`, `--lr`,
 //! `--log-every`, `--seed`, `--bucket-mb` (gradient bucket size for `--ddp`).
 //!
+//! `--jit` traces forward and backward once into an optimised graph (elementwise chains fused
+//! into single kernels on a device) and replays it each step; the optimizer step stays eager.
+//! It does not combine with `--ddp`. The run ends with the mean kernel launches per step.
+//!
 //! Data-parallel training: `--ddp local:N` runs N ranks as threads of this process, rank `r` on
 //! `gpu:r` (or all on cpu), and `--ddp tcp` joins a group over TCP from `CETANA_MASTER_ADDR`,
 //! `CETANA_RANK`, `CETANA_WORLD_SIZE` and `CETANA_JOIN_TOKEN` (64 hex digits), one process per
@@ -23,17 +27,19 @@ use std::env;
 use std::error::Error;
 use std::process;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
 use cetana::DType;
-use cetana::autodiff::no_grad;
+use cetana::autodiff::{Var, no_grad};
 use cetana::collective::{DEFAULT_BUCKET_BYTES, Ddp, ProcessGroup, ReduceOp, TcpConfig};
 use cetana::device::Device;
 #[cfg(feature = "gpu")]
 use cetana::device::prof_report;
 use cetana::optim::{AdamConfig, AdamW, Cosine, LrSchedule, Optimizer, clip_grad_norm};
 use cetana::tensor::Tensor;
+use cetana::trace::{jit, value_and_grad};
 
 use data::Corpus;
 use model::{Config, Gpt};
@@ -86,6 +92,19 @@ fn report_profile(step: usize) {
 #[cfg(not(feature = "gpu"))]
 fn report_profile(_step: usize) {}
 
+#[cfg(feature = "gpu")]
+use cetana::device::launches;
+
+#[cfg(feature = "gpu")]
+fn launch_count() -> u64 {
+    launches()
+}
+
+#[cfg(not(feature = "gpu"))]
+fn launch_count() -> u64 {
+    0
+}
+
 struct Options {
     dtype: DType,
     steps: usize,
@@ -96,6 +115,7 @@ struct Options {
     config: Config,
     data: Option<String>,
     bucket_bytes: usize,
+    jit: bool,
 }
 
 impl Options {
@@ -125,6 +145,7 @@ impl Options {
             config,
             data: flag("--data"),
             bucket_bytes: number("--bucket-mb", DEFAULT_BUCKET_BYTES >> 20)? << 20,
+            jit: env::args().any(|a| a == "--jit"),
         })
     }
 }
@@ -215,7 +236,7 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
     let lead = rank == 0;
 
     let mut corpus = Corpus::load(options.data.as_deref(), seed)?;
-    let model = Gpt::new(config, dtype, device)?;
+    let model = Arc::new(Gpt::new(config, dtype, device)?);
     if lead {
         println!(
             "{} bytes, {} parameters, {dtype:?} on {device:?}, {world} rank(s), global batch {}",
@@ -250,11 +271,30 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
         total_steps: steps,
     };
 
+    if options.jit && ddp.is_some() {
+        return Err(Failure("--jit does not combine with --ddp".into()));
+    }
+    let compiled = options.jit.then(|| {
+        let model = Arc::clone(&model);
+        jit(move |inputs: &[Tensor]| {
+            let n = inputs.len() - 2;
+            let argnums: Vec<usize> = (0..n).collect();
+            let vg = value_and_grad(
+                |v: &[Tensor]| Ok(vec![model.loss_with(&v[..n], &v[n], &v[n + 1])?]),
+                &argnums,
+            );
+            let (mut outs, grads) = vg(inputs)?;
+            outs.extend(grads);
+            Ok(outs)
+        })
+    });
+
     let tokens_per_step = batch * world * config.block;
     let profile = env::var("ZEN_PROF").is_ok();
     let warm = (steps / 4).min(10);
     let mut window = Instant::now();
     let mut timed = Instant::now();
+    let mut launched = launch_count();
     for step in 0..steps {
         schedule.apply(&mut optimizer, step);
         let (ids, targets) = corpus.batch(batch, config.block, false, (rank, world), device)?;
@@ -262,11 +302,27 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
         if let Some(ddp) = &ddp {
             ddp.prepare();
         }
-        let loss = model.loss(&ids, &targets)?;
-        loss.backward()?;
-        if let Some(ddp) = &ddp {
-            ddp.finish()?;
-        }
+        let loss = match &compiled {
+            Some(step) => {
+                let mut inputs: Vec<Tensor> = params.iter().map(Var::value).collect();
+                inputs.push(ids);
+                inputs.push(targets);
+                let mut outs = step.call(&inputs)?;
+                let grads = outs.split_off(1);
+                for (param, grad) in params.iter().zip(grads) {
+                    param.set_grad(Some(grad));
+                }
+                outs.remove(0)
+            }
+            None => {
+                let loss = model.loss(&ids, &targets)?;
+                loss.backward()?;
+                if let Some(ddp) = &ddp {
+                    ddp.finish()?;
+                }
+                loss.value()
+            }
+        };
         clip_grad_norm(&params, 1.0)?;
         optimizer.step()?;
 
@@ -276,9 +332,10 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
 
         let logging = (step + 1) % log_every == 0 || step == 0;
         if logging || step + 1 == warm || step + 1 == steps {
-            let value = mean_across_ranks(group.as_ref(), &loss.value())?;
+            let value = mean_across_ranks(group.as_ref(), &loss)?;
             if step + 1 == warm {
                 timed = Instant::now();
+                launched = launch_count();
             }
             if logging && lead {
                 let done = if step == 0 { 1 } else { log_every };
@@ -300,6 +357,8 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
             "mean {rate:.0} tokens/s over the last {} steps",
             steps - warm
         );
+        let launches = (launch_count() - launched) as f64 / (steps - warm) as f64;
+        println!("{launches:.0} kernel launches per step");
     }
 
     let _guard = no_grad();
