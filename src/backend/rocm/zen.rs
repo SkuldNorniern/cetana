@@ -10,7 +10,7 @@ use zengpu::{
 };
 use zengpu::shader::{ZslShader, zsl};
 
-use numina::{BFloat16, DTypeId};
+use numina::{BFloat16, DType};
 
 #[derive(Debug)]
 pub enum ZenError {
@@ -63,10 +63,10 @@ fn cast_u8(v: &[u8]) -> &[f32] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const f32, v.len() / 4) }
 }
 
-fn elem_bytes(dtype: DTypeId) -> Result<usize> {
+fn elem_bytes(dtype: DType) -> Result<usize> {
     match dtype {
-        DTypeId::F32 => Ok(4),
-        DTypeId::BF16 => Ok(2),
+        DType::F32 => Ok(4),
+        DType::BF16 => Ok(2),
         _ => Err(err(format!("unsupported resident device dtype: {dtype:?}"))),
     }
 }
@@ -1396,7 +1396,7 @@ const POOL_BUCKET_CAP: usize = 32;
 pub struct DevTensor {
     pub(crate) buf: zengpu::BufferHandle,
     pub(crate) len: usize,
-    dtype: DTypeId,
+    dtype: DType,
 }
 
 impl DevTensor {
@@ -1404,7 +1404,7 @@ impl DevTensor {
         self.len
     }
 
-    pub fn dtype(&self) -> DTypeId {
+    pub fn dtype(&self) -> DType {
         self.dtype
     }
 }
@@ -1645,7 +1645,7 @@ impl ZenEngine {
         Ok(DevTensor {
             buf,
             len: data.len(),
-            dtype: DTypeId::F32,
+            dtype: DType::F32,
         })
     }
 
@@ -1654,7 +1654,7 @@ impl ZenEngine {
         let payload = unsafe {
             std::slice::from_raw_parts(converted.as_ptr() as *const u8, converted.len() * 2)
         };
-        let tensor = self.alloc_dev_dtype(data.len(), DTypeId::BF16)?;
+        let tensor = self.alloc_dev_dtype(data.len(), DType::BF16)?;
         let start = prof().then(Instant::now);
         let result = self.device.write_buffer(tensor.buf, 0, payload);
         if let Some(start) = start {
@@ -1668,10 +1668,10 @@ impl ZenEngine {
     }
 
     pub fn alloc_dev(&self, len: usize) -> Result<DevTensor> {
-        self.alloc_dev_dtype(len, DTypeId::F32)
+        self.alloc_dev_dtype(len, DType::F32)
     }
 
-    pub fn alloc_dev_dtype(&self, len: usize, dtype: DTypeId) -> Result<DevTensor> {
+    pub fn alloc_dev_dtype(&self, len: usize, dtype: DType) -> Result<DevTensor> {
         let byte_size = len
             .checked_mul(elem_bytes(dtype)?)
             .ok_or_else(|| err("device allocation size overflow"))?;
@@ -1684,10 +1684,10 @@ impl ZenEngine {
     }
 
     pub fn download_dev_f32(&self, t: &DevTensor) -> Result<Vec<f32>> {
-        if t.dtype == DTypeId::F32 {
+        if t.dtype == DType::F32 {
             return self.download(t.buf, t.len).map_err(|e| err(e.to_string()));
         }
-        if t.dtype != DTypeId::BF16 {
+        if t.dtype != DType::BF16 {
             return Err(err(format!("unsupported resident device dtype: {:?}", t.dtype)));
         }
         let start = prof().then(Instant::now);
@@ -1707,10 +1707,10 @@ impl ZenEngine {
         self.recycle(t.buf, byte_size);
     }
 
-    pub fn cast_dev(&self, x: &DevTensor, to: DTypeId) -> Result<DevTensor> {
+    pub fn cast_dev(&self, x: &DevTensor, to: DType) -> Result<DevTensor> {
         elem_bytes(to)?;
         if x.dtype == to {
-            if to == DTypeId::F32 {
+            if to == DType::F32 {
                 return self.copy_dev(x);
             }
             if self.backend != BackendPreference::Hip {
@@ -1731,8 +1731,8 @@ impl ZenEngine {
             return Err(err("bf16 device casts currently require the HIP backend"));
         }
         let (name, source) = match (x.dtype, to) {
-            (DTypeId::F32, DTypeId::BF16) => ("cast_f32_to_bf16", CAST_F32_TO_BF16_HIP),
-            (DTypeId::BF16, DTypeId::F32) => ("cast_bf16_to_f32", CAST_BF16_TO_F32_HIP),
+            (DType::F32, DType::BF16) => ("cast_f32_to_bf16", CAST_F32_TO_BF16_HIP),
+            (DType::BF16, DType::F32) => ("cast_bf16_to_f32", CAST_BF16_TO_F32_HIP),
             _ => return Err(err(format!("unsupported device cast: {:?} -> {to:?}", x.dtype))),
         };
         let out = self.alloc_dev_dtype(x.len, to)?;
@@ -1807,7 +1807,7 @@ impl ZenEngine {
         n: usize,
         k: usize,
     ) -> Result<DevTensor> {
-        if a.dtype != DTypeId::F32 || b.dtype != DTypeId::F32 || bias.dtype != DTypeId::F32 {
+        if a.dtype != DType::F32 || b.dtype != DType::F32 || bias.dtype != DType::F32 {
             return Err(err("matmul_bias_dev requires f32 operands"));
         }
         if a.len != m * k || b.len != k * n || bias.len != n {
@@ -1848,7 +1848,7 @@ impl ZenEngine {
         n: usize,
         k: usize,
     ) -> Result<DevTensor> {
-        if a.dtype != DTypeId::BF16 || b.dtype != DTypeId::BF16 {
+        if a.dtype != DType::BF16 || b.dtype != DType::BF16 {
             return Err(err("matmul_bf16_dev requires bf16 operands"));
         }
         if self.backend != BackendPreference::Hip {
@@ -1863,7 +1863,7 @@ impl ZenEngine {
                 k * n
             )));
         }
-        let c = self.alloc_dev_dtype(m * n, DTypeId::BF16)?;
+        let c = self.alloc_dev_dtype(m * n, DType::BF16)?;
         let pipeline = self.pipeline_hip(
             "sgemm_bf16_tiled",
             TILED_SGEMM_BF16_HIP,
@@ -1939,7 +1939,7 @@ impl ZenEngine {
         n: usize,
         k: usize,
     ) -> Result<DevTensor> {
-        if a.dtype != DTypeId::BF16 || b.dtype != DTypeId::BF16 {
+        if a.dtype != DType::BF16 || b.dtype != DType::BF16 {
             return Err(err("matmul_batched_bf16_dev requires bf16 operands"));
         }
         if self.backend != BackendPreference::Hip {
@@ -1954,7 +1954,7 @@ impl ZenEngine {
                 batch * k * n
             )));
         }
-        let c = self.alloc_dev_dtype(batch * m * n, DTypeId::BF16)?;
+        let c = self.alloc_dev_dtype(batch * m * n, DType::BF16)?;
         let pipeline = self.pipeline_hip(
             "bgemm_bf16_tiled",
             TILED_BGEMM_BF16_HIP,
@@ -2032,7 +2032,7 @@ impl ZenEngine {
                 local.dtype, peer_buf.dtype
             )));
         }
-        if local.dtype != DTypeId::F32 {
+        if local.dtype != DType::F32 {
             return Err(err(format!(
                 "peer reduce only supports F32, got {:?}",
                 local.dtype
@@ -3361,7 +3361,7 @@ mod tests {
 
         let roundtrip_input = [-3.1415927, -0.1251, 0.0, 0.33333334, 1.001, 127.75];
         let roundtrip_dev = engine.upload_dev_bf16(&roundtrip_input)?;
-        assert_eq!(roundtrip_dev.dtype(), DTypeId::BF16);
+        assert_eq!(roundtrip_dev.dtype(), DType::BF16);
         let roundtrip = engine.download_dev_f32(&roundtrip_dev)?;
         let roundtrip_err = roundtrip
             .iter()
@@ -3381,8 +3381,8 @@ mod tests {
         assert!(roundtrip_rel_err < 8e-3, "bf16 round-trip error {roundtrip_rel_err}");
 
         let cast_src = engine.upload_dev(&roundtrip_input)?;
-        let cast_bf16 = engine.cast_dev(&cast_src, DTypeId::BF16)?;
-        let cast_f32 = engine.cast_dev(&cast_bf16, DTypeId::F32)?;
+        let cast_bf16 = engine.cast_dev(&cast_src, DType::BF16)?;
+        let cast_f32 = engine.cast_dev(&cast_bf16, DType::F32)?;
         let cast_roundtrip = engine.download_dev_f32(&cast_f32)?;
         let cast_rel_err = cast_roundtrip
             .iter()
@@ -3417,7 +3417,7 @@ mod tests {
         let da = engine.upload_dev_bf16(&a)?;
         let db = engine.upload_dev_bf16(&b)?;
         let dc = engine.matmul_bf16_dev(&da, &db, M, N, K)?;
-        assert_eq!(dc.dtype(), DTypeId::BF16);
+        assert_eq!(dc.dtype(), DType::BF16);
         let actual = engine.download_dev_f32(&dc)?;
         let max_rel_err = actual
             .iter()

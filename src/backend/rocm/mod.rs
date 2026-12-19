@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod zen;
 
 use zen::ZenEngine;
-use numina::DTypeId;
+use numina::DType;
 use zen::DevTensor;
 
 use crate::backend::{Backend, DeviceType};
@@ -195,7 +195,7 @@ impl Backend for RocmBackend {
             .expect("resident download capture was not active")
     }
 
-    fn dev_cast(&self, id: u64, to: DTypeId) -> u64 {
+    fn dev_cast(&self, id: u64, to: DType) -> u64 {
         let tensor = {
             let residents = self.residents.lock().unwrap();
             self.engine
@@ -205,7 +205,7 @@ impl Backend for RocmBackend {
         self.store(tensor)
     }
 
-    fn dev_dtype(&self, id: u64) -> DTypeId {
+    fn dev_dtype(&self, id: u64) -> DType {
         self.residents.lock().unwrap()[&id].dtype()
     }
 

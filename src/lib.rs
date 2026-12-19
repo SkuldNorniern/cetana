@@ -11,7 +11,7 @@ pub mod prelude;
 pub mod serialize;
 pub mod tensor;
 
-pub use numina::{BFloat8, BFloat16, DType, DTypeId, DTypeInfo, Float16, QuantizedI4, QuantizedU8};
+pub use numina::{BFloat16, DType, DTypeInfo, Float16};
 
 use backend::BackendError;
 use loss::LossError;

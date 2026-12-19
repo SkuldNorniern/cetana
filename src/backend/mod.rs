@@ -2,7 +2,7 @@
 
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 
-use numina::DTypeId;
+use numina::DType;
 
 #[cfg(feature = "cpu")]
 mod cpu;
@@ -89,10 +89,10 @@ pub trait Backend: Debug + Send + Sync {
     fn dev_end_download_capture(&self) -> Vec<u64> {
         unreachable!()
     }
-    fn dev_cast(&self, _id: u64, _to: DTypeId) -> u64 {
+    fn dev_cast(&self, _id: u64, _to: DType) -> u64 {
         unreachable!()
     }
-    fn dev_dtype(&self, _id: u64) -> DTypeId {
+    fn dev_dtype(&self, _id: u64) -> DType {
         unreachable!()
     }
     fn dev_free(&self, _id: u64) {}

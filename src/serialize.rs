@@ -146,7 +146,7 @@ mod tests {
         let serialized = tensor.serialize();
 
         // Test deserialization
-        let deserialized = Tensor::deserialize(&serialized).expect("Failed to deserialize");
+        let deserialized = Tensor::<f32>::deserialize(&serialized).expect("Failed to deserialize");
 
         assert_eq!(tensor.shape(), deserialized.shape());
         assert_eq!(tensor.data(), deserialized.data());
@@ -261,7 +261,7 @@ mod tests {
             Tensor::new_from_vec(vec![], &[0]).expect("Failed to create empty tensor");
         let serialized = empty_tensor.serialize();
         let deserialized =
-            Tensor::deserialize(&serialized).expect("Failed to deserialize empty tensor");
+            Tensor::<f32>::deserialize(&serialized).expect("Failed to deserialize empty tensor");
         assert_eq!(empty_tensor.shape(), deserialized.shape());
         assert_eq!(empty_tensor.data(), deserialized.data());
 
@@ -270,7 +270,7 @@ mod tests {
             .expect("Failed to create single element tensor");
         let serialized = single_tensor.serialize();
         let deserialized =
-            Tensor::deserialize(&serialized).expect("Failed to deserialize single element tensor");
+            Tensor::<f32>::deserialize(&serialized).expect("Failed to deserialize single element tensor");
         assert_eq!(single_tensor.shape(), deserialized.shape());
         assert_eq!(single_tensor.data(), deserialized.data());
     }

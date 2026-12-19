@@ -21,10 +21,8 @@ mod shape;
 
 // pub use builder::*;
 
-use numina::dtype::{DTypeElement, DTypeValue};
-pub use numina::{
-    BFloat8, BFloat16, DType, DTypeId, DTypeInfo, Float16, Float32, QuantizedI4, QuantizedU8,
-};
+use numina::Element;
+pub use numina::{BFloat16, DType, DTypeInfo, Float16};
 
 #[cfg(feature = "cpu")]
 use crate::backend::CpuBackend;
@@ -107,7 +105,7 @@ impl Display for TensorError {
 /// Core scalar element type for `Tensor` storage.
 ///
 /// `Accum` is the accumulator type used for intermediate math.
-pub trait TensorElement: DTypeElement {
+pub trait TensorElement: Element + Default {
     type Accum: Copy + Default + Send + Sync + 'static;
     fn zero() -> Self;
     fn one() -> Self;
@@ -146,52 +144,6 @@ impl TensorElement for f32 {
 }
 
 impl FloatElement for f32 {
-    fn exp(acc: Self::Accum) -> Self::Accum {
-        acc.exp()
-    }
-
-    fn ln(acc: Self::Accum) -> Self::Accum {
-        acc.ln()
-    }
-
-    fn sqrt(acc: Self::Accum) -> Self::Accum {
-        acc.sqrt()
-    }
-
-    fn abs(acc: Self::Accum) -> Self::Accum {
-        acc.abs()
-    }
-
-    fn powf(acc: Self::Accum, power: f32) -> Self::Accum {
-        acc.powf(power)
-    }
-
-    fn accum_from_f32(value: f32) -> Self::Accum {
-        value
-    }
-}
-
-impl TensorElement for Float32 {
-    type Accum = f32;
-
-    fn zero() -> Self {
-        Float32::from_f32(0.0)
-    }
-
-    fn one() -> Self {
-        Float32::from_f32(1.0)
-    }
-
-    fn to_accum(self) -> Self::Accum {
-        self.to_f32()
-    }
-
-    fn from_accum(acc: Self::Accum) -> Self {
-        Float32::from_f32(acc)
-    }
-}
-
-impl FloatElement for Float32 {
     fn exp(acc: Self::Accum) -> Self::Accum {
         acc.exp()
     }
@@ -330,52 +282,6 @@ impl TensorElement for BFloat16 {
 }
 
 impl FloatElement for BFloat16 {
-    fn exp(acc: Self::Accum) -> Self::Accum {
-        acc.exp()
-    }
-
-    fn ln(acc: Self::Accum) -> Self::Accum {
-        acc.ln()
-    }
-
-    fn sqrt(acc: Self::Accum) -> Self::Accum {
-        acc.sqrt()
-    }
-
-    fn abs(acc: Self::Accum) -> Self::Accum {
-        acc.abs()
-    }
-
-    fn powf(acc: Self::Accum, power: f32) -> Self::Accum {
-        acc.powf(power)
-    }
-
-    fn accum_from_f32(value: f32) -> Self::Accum {
-        value
-    }
-}
-
-impl TensorElement for BFloat8 {
-    type Accum = f32;
-
-    fn zero() -> Self {
-        BFloat8::from_f32(0.0)
-    }
-
-    fn one() -> Self {
-        BFloat8::from_f32(1.0)
-    }
-
-    fn to_accum(self) -> Self::Accum {
-        self.to_f32()
-    }
-
-    fn from_accum(acc: Self::Accum) -> Self {
-        BFloat8::from_f32(acc)
-    }
-}
-
-impl FloatElement for BFloat8 {
     fn exp(acc: Self::Accum) -> Self::Accum {
         acc.exp()
     }
@@ -597,17 +503,12 @@ impl<T: TensorElement> Tensor<T> {
     }
 
     pub fn dtype(&self) -> DType {
-        <T as DTypeValue>::DTYPE
+        T::DTYPE
     }
 
     /// Returns the tensor data serialized with its dtype layout.
     pub fn data_bytes(&self) -> Vec<u8> {
-        let mut bytes =
-            Vec::with_capacity(self.data.len() * <T as DTypeValue>::DTYPE.info().byte_size);
-        for value in self.data.as_ref() {
-            (*value).write_bytes(&mut bytes);
-        }
-        bytes
+        numina::as_bytes(self.data.as_ref()).to_vec()
     }
 
     /// Builds a tensor that shares this tensor's backend.

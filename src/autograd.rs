@@ -16,7 +16,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
 
-use numina::DTypeId;
+use numina::DType;
 
 use crate::MlResult;
 use crate::backend::{Backend, DeviceType};
@@ -572,10 +572,10 @@ fn navi_bf16() -> bool {
 }
 
 fn bf16_operand(id: u64, backend: &Arc<dyn Backend>) -> (u64, bool) {
-    if backend.dev_dtype(id) == DTypeId::BF16 {
+    if backend.dev_dtype(id) == DType::BF16 {
         (id, false)
     } else {
-        (backend.dev_cast(id, DTypeId::BF16), true)
+        (backend.dev_cast(id, DType::BF16), true)
     }
 }
 
@@ -599,7 +599,7 @@ fn dev_matmul_selected(
     if free_b {
         backend.dev_free(b_bf16);
     }
-    let out = backend.dev_cast(out_bf16, DTypeId::F32);
+    let out = backend.dev_cast(out_bf16, DType::F32);
     backend.dev_free(out_bf16);
     out
 }
@@ -626,7 +626,7 @@ fn dev_matmul_batched_selected(
     if free_b {
         backend.dev_free(b_bf16);
     }
-    let out = backend.dev_cast(out_bf16, DTypeId::F32);
+    let out = backend.dev_cast(out_bf16, DType::F32);
     backend.dev_free(out_bf16);
     out
 }
