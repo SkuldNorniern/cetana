@@ -102,6 +102,34 @@ impl Gpu {
         Ok(tensor)
     }
 
+    pub fn upload_dev_bytes(&self, dtype: DType, bytes: &[u8]) -> Result<DeviceBuffer> {
+        let width = elem_bytes(dtype)?;
+        if bytes.len() % width != 0 {
+            return Err(DeviceError::LengthMismatch {
+                op: "upload_dev_bytes",
+                expected: bytes.len() / width * width,
+                got: bytes.len(),
+            });
+        }
+        let tensor = self.alloc_dev_dtype(bytes.len() / width, dtype)?;
+        let start = prof().then(Instant::now);
+        let result = self.device.write_buffer(tensor.buf, 0, bytes);
+        if let Some(start) = start {
+            UPLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        result?;
+        Ok(tensor)
+    }
+
+    pub fn download_dev_bytes(&self, t: &DeviceBuffer) -> Result<Vec<u8>> {
+        let start = prof().then(Instant::now);
+        let result = self.device.read_buffer(t.buf, 0, t.byte_size as u64);
+        if let Some(start) = start {
+            DOWNLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        Ok(result?)
+    }
+
     pub fn alloc_dev(&self, len: usize) -> Result<DeviceBuffer> {
         self.alloc_dev_dtype(len, DType::F32)
     }
