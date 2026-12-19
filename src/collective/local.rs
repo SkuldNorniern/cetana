@@ -132,12 +132,14 @@ impl LocalLink {
         Ok((work.contiguous()?.reshape(&[t.numel()])?, t.dtype()))
     }
 
-    fn finish(&self, flat: Tensor, dtype: DType, op: ReduceOp, dims: &[usize]) -> Result<Tensor> {
-        let flat = if op == ReduceOp::Mean {
-            flat.div_scalar(self.world_size as f64)?
-        } else {
-            flat
-        };
+    fn scale_own(&self, chunks: &mut [Tensor], op: ReduceOp) -> Result<()> {
+        if op == ReduceOp::Mean && chunks[self.rank].numel() > 0 {
+            chunks[self.rank] = chunks[self.rank].div_scalar(self.world_size as f64)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&self, flat: Tensor, dtype: DType, dims: &[usize]) -> Result<Tensor> {
         Ok(flat.to_dtype(dtype)?.reshape(dims)?)
     }
 
@@ -146,10 +148,10 @@ impl LocalLink {
         let device = t.device();
         let mut chunks = self.chunks(&flat, self.world_size)?;
         self.reduce_scatter_phase(&mut chunks, op, &device)?;
+        self.scale_own(&mut chunks, op)?;
         self.all_gather_phase(&mut chunks, &device)?;
-        let bounds = |i: usize| chunk_bounds(flat.numel(), self.world_size, i);
-        let joined = assemble(&chunks, flat.numel(), &bounds, &device)?;
-        self.finish(joined, dtype, op, t.dims())
+        let joined = join(&chunks, &device)?;
+        self.finish(joined, dtype, t.dims())
     }
 
     pub(super) fn reduce_scatter(&self, t: &Tensor, op: ReduceOp) -> Result<Tensor> {
@@ -157,9 +159,10 @@ impl LocalLink {
         let device = t.device();
         let mut chunks = self.chunks(&flat, self.world_size)?;
         self.reduce_scatter_phase(&mut chunks, op, &device)?;
+        self.scale_own(&mut chunks, op)?;
         let mine = chunks.swap_remove(self.rank);
         let len = mine.numel();
-        self.finish(mine, dtype, op, &[len])
+        self.finish(mine, dtype, &[len])
     }
 
     pub(super) fn all_gather(&self, t: &Tensor) -> Result<Tensor> {
@@ -170,8 +173,7 @@ impl LocalLink {
         let mut chunks: Vec<Tensor> = (0..self.world_size).map(|_| flat.clone()).collect();
         chunks[self.rank] = flat;
         self.all_gather_phase(&mut chunks, &device)?;
-        let bounds = |i: usize| (i * per, (i + 1) * per);
-        let joined = assemble(&chunks, per * self.world_size, &bounds, &device)?;
+        let joined = join(&chunks, &device)?;
         let mut dims = t.dims().to_vec();
         match dims.first_mut() {
             Some(first) => *first *= self.world_size,
@@ -224,38 +226,10 @@ impl LocalLink {
     }
 }
 
-/// Concatenate flat `chunks` whose element ranges are `bounds` into one tensor of `total` elements.
-fn assemble(
-    chunks: &[Tensor],
-    total: usize,
-    bounds: &dyn Fn(usize) -> (usize, usize),
-    device: &Device,
-) -> Result<Tensor> {
-    let Some(first) = chunks.first() else {
-        return Ok(Tensor::zeros(&[0], DType::F32, device)?);
-    };
-    let dtype = first.dtype();
-    if device.is_cpu() {
-        let mut bytes = Vec::new();
-        for chunk in chunks {
-            bytes.extend_from_slice(&chunk.to_bytes()?);
-        }
-        return Ok(Tensor::from_bytes(dtype, &[total], &bytes, device)?);
+fn join(chunks: &[Tensor], device: &Device) -> Result<Tensor> {
+    if chunks.iter().all(|chunk| chunk.numel() == 0) {
+        let dtype = chunks.first().map_or(DType::F32, Tensor::dtype);
+        return Ok(Tensor::zeros(&[0], dtype, device)?);
     }
-    let mut out: Option<Tensor> = None;
-    for (index, chunk) in chunks.iter().enumerate() {
-        let (start, end) = bounds(index);
-        if start == end {
-            continue;
-        }
-        let placed = chunk.scatter_slice(&[total], 0, start, end, 1)?;
-        out = Some(match out {
-            Some(acc) => acc.add(&placed)?,
-            None => placed,
-        });
-    }
-    match out {
-        Some(joined) => Ok(joined),
-        None => Ok(Tensor::zeros(&[0], dtype, device)?),
-    }
+    Ok(Tensor::cat0(chunks)?)
 }
