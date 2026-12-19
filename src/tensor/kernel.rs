@@ -315,6 +315,19 @@ pub(super) fn matmul(a: &Tensor, b: &Tensor) -> TensorResult<Tensor> {
     wrap(out, &dims)
 }
 
+pub(super) fn gather(src: &Tensor, axis: usize, index: &Tensor) -> TensorResult<Tensor> {
+    float_dtype("gather", src.dtype)?;
+    let mut strides = src.layout.strides().to_vec();
+    let step = std::mem::take(&mut strides[axis]);
+    let base = Layout::from_parts(src.shape().clone(), strides, src.layout.offset())?;
+    let (oi, os) = (operand(index, &index.layout)?, operand(src, &base)?);
+    let out = oi
+        .buf
+        .gpu()
+        .gather_dev(index.dims(), oi.clone(), os, step, src.dims()[axis])?;
+    wrap(out, index.dims())
+}
+
 #[cfg(test)]
 mod tests {
     use numina::cpu::{BinaryOp, CompareOp, UnaryOp};
@@ -985,5 +998,41 @@ mod tests {
         assert_eq!(back.to_vec::<f32>().unwrap(), ca.to_vec::<f32>().unwrap());
         let doubles = Tensor::from_slice(&[1.0f64, 2.0], &[2], &dev);
         assert!(doubles.is_err());
+    }
+
+    #[test]
+    fn gather_matches_cpu() {
+        let Some(dev) = gpu() else { return };
+        let (ct, gt) = pair(&data(5 * 7, 10), &[5, 7], &dev);
+        let idx: Vec<i32> = (0..5 * 3).map(|i| (i * 5 % 7) as i32).collect();
+        let ci = Tensor::from_slice(&idx, &[5, 3], &Device::cpu()).unwrap();
+        let gi = Tensor::from_slice(&idx, &[5, 3], &dev).unwrap();
+        close(
+            &gt.gather(1, &gi).unwrap(),
+            &ct.gather(1, &ci).unwrap(),
+            0.0,
+        );
+        let rows: Vec<i32> = (0..2 * 7).map(|i| (i * 3 % 5) as i32).collect();
+        let cr = Tensor::from_slice(&rows, &[2, 7], &Device::cpu()).unwrap();
+        let gr = Tensor::from_slice(&rows, &[2, 7], &dev).unwrap();
+        close(
+            &gt.gather(0, &gr).unwrap(),
+            &ct.gather(0, &cr).unwrap(),
+            0.0,
+        );
+        let view = gt.transpose(0, 1).unwrap();
+        let cview = ct.transpose(0, 1).unwrap();
+        close(
+            &view.gather(1, &gr.transpose(0, 1).unwrap()).unwrap(),
+            &cview.gather(1, &cr.transpose(0, 1).unwrap()).unwrap(),
+            0.0,
+        );
+        let bf = gt.to_dtype(DType::BF16).unwrap();
+        let cbf = bf.gather(1, &gi).unwrap().to_dtype(DType::F32).unwrap();
+        let expect = gt.gather(1, &gi).unwrap().to_dtype(DType::BF16).unwrap();
+        close(&cbf, &expect.to_dtype(DType::F32).unwrap(), 0.0);
+        let stray = Tensor::from_slice(&[9i32, -1], &[1, 2], &dev).unwrap();
+        let zero = gt.gather(1, &stray).unwrap();
+        assert_eq!(zero.to_vec::<f32>().unwrap(), [0.0, 0.0]);
     }
 }

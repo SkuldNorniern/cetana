@@ -1,0 +1,169 @@
+use numina::{Array, DType, Layout, NuminaError, Shape, cpu};
+
+use super::dense::Tensor;
+use super::error::{TensorError, TensorResult};
+
+fn check_index(op: &'static str, dims: &[usize], axis: usize, index: &Tensor) -> TensorResult<()> {
+    let rank = dims.len();
+    if axis >= rank {
+        return Err(NuminaError::AxisOutOfRange { axis, rank }.into());
+    }
+    if index.rank() != rank {
+        return Err(NuminaError::RankMismatch {
+            expected: rank,
+            got: index.rank(),
+        }
+        .into());
+    }
+    if !matches!(index.dtype(), DType::I32 | DType::I64 | DType::U32) {
+        return Err(TensorError::IndexDType {
+            op,
+            dtype: index.dtype(),
+        });
+    }
+    let fits = (0..rank).all(|d| d == axis || index.dims()[d] <= dims[d]);
+    if fits {
+        Ok(())
+    } else {
+        Err(NuminaError::ShapeMismatch {
+            expected: dims.to_vec(),
+            got: index.dims().to_vec(),
+        }
+        .into())
+    }
+}
+
+fn index_values(index: &Tensor) -> TensorResult<Vec<i64>> {
+    Ok(match index.dtype() {
+        DType::I32 => index.to_vec::<i32>()?.into_iter().map(i64::from).collect(),
+        DType::U32 => index.to_vec::<u32>()?.into_iter().map(i64::from).collect(),
+        _ => index.to_vec::<i64>()?,
+    })
+}
+
+fn float_values(op: &'static str, t: &Tensor) -> TensorResult<Vec<f64>> {
+    if !t.is_float() {
+        return Err(TensorError::UnsupportedOnDevice {
+            op,
+            dtype: t.dtype(),
+        });
+    }
+    Ok(cpu::cast(t, DType::F64)?.to_vec::<f64>()?)
+}
+
+fn from_values(values: Vec<f64>, dims: &[usize], dtype: DType) -> TensorResult<Tensor> {
+    let array = Array::from_vec(Shape::try_from(dims)?, values)?.to_dtype(dtype)?;
+    Ok(Tensor::from_array(array))
+}
+
+fn axis_offsets(
+    dims: &[usize],
+    axis: usize,
+    index_dims: &[usize],
+) -> TensorResult<(Layout, isize, usize)> {
+    let full = Layout::contiguous(Shape::try_from(dims)?)?;
+    let mut strides = full.strides().to_vec();
+    let step = std::mem::take(&mut strides[axis]);
+    let base = Layout::from_parts(Shape::try_from(index_dims)?, strides, 0)?;
+    Ok((base, step, dims[axis]))
+}
+
+fn resolve(
+    j: i64,
+    len: usize,
+    position: usize,
+    index_dims: &[usize],
+    axis: usize,
+) -> TensorResult<usize> {
+    usize::try_from(j).ok().filter(|&j| j < len).ok_or_else(|| {
+        let mut at = vec![0; index_dims.len()];
+        let mut rest = position;
+        for d in (0..index_dims.len()).rev() {
+            at[d] = rest % index_dims[d].max(1);
+            rest /= index_dims[d].max(1);
+        }
+        at[axis] = j.unsigned_abs() as usize;
+        NuminaError::IndexOutOfRange {
+            index: at,
+            shape: index_dims.to_vec(),
+        }
+        .into()
+    })
+}
+
+impl Tensor {
+    /// Elements `self[.., index[i, ..], ..]` along `axis` with the shape of `index`.
+    ///
+    /// `index` has the rank of `self` and extents no larger than `self` off `axis`. On
+    /// the host an index outside the axis is an error; on a device it reads zero. Device
+    /// tensors need `I32` indices.
+    pub fn gather(&self, axis: usize, index: &Tensor) -> TensorResult<Tensor> {
+        self.same_device(index)?;
+        check_index("gather", self.dims(), axis, index)?;
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return super::kernel::gather(self, axis, index);
+        }
+        let values = float_values("gather", self)?;
+        let indices = index_values(index)?;
+        let (base, step, len) = axis_offsets(self.dims(), axis, index.dims())?;
+        let mut out = Vec::with_capacity(indices.len());
+        for (position, (offset, &j)) in base.offsets().zip(&indices).enumerate() {
+            let j = resolve(j, len, position, index.dims(), axis)?;
+            out.push(values[offset + j * step as usize]);
+        }
+        from_values(out, index.dims(), self.dtype())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::Device;
+
+    fn iota(dims: &[usize]) -> Tensor {
+        let n: usize = dims.iter().product();
+        let data: Vec<f32> = (0..n).map(|i| i as f32).collect();
+        Tensor::from_vec(data, dims, &Device::cpu()).unwrap()
+    }
+
+    #[test]
+    fn gather_picks_along_axis() {
+        let cpu = Device::cpu();
+        let t = iota(&[3, 4]);
+        let rows = Tensor::from_slice(&[2i32, 0, 2, 1, 1, 1], &[3, 2], &cpu).unwrap();
+        let by_col = t.gather(1, &rows).unwrap();
+        assert_eq!(by_col.dims(), [3, 2]);
+        assert_eq!(
+            by_col.to_vec::<f32>().unwrap(),
+            [2.0, 0.0, 6.0, 5.0, 9.0, 9.0]
+        );
+        let down = Tensor::from_slice(&[2i64, 0, 1, 1], &[2, 2], &cpu).unwrap();
+        let by_row = t.gather(0, &down).unwrap();
+        assert_eq!(by_row.to_vec::<f32>().unwrap(), [8.0, 1.0, 4.0, 5.0]);
+        let view = t.transpose(0, 1).unwrap();
+        let picked = view.gather(0, &Tensor::from_slice(&[1i32, 3], &[1, 2], &cpu).unwrap());
+        assert_eq!(picked.unwrap().to_vec::<f32>().unwrap(), [1.0, 7.0]);
+    }
+
+    #[test]
+    fn gather_rejects_bad_indices() {
+        let cpu = Device::cpu();
+        let t = iota(&[2, 3]);
+        let bad = Tensor::from_slice(&[0i32, 3], &[1, 2], &cpu).unwrap();
+        assert!(matches!(
+            t.gather(1, &bad),
+            Err(TensorError::Numina(NuminaError::IndexOutOfRange { .. }))
+        ));
+        let negative = Tensor::from_slice(&[-1i32, 0], &[1, 2], &cpu).unwrap();
+        assert!(t.gather(1, &negative).is_err());
+        let floats = Tensor::from_slice(&[0.0f32, 1.0], &[1, 2], &cpu).unwrap();
+        assert!(matches!(
+            t.gather(1, &floats),
+            Err(TensorError::IndexDType { .. })
+        ));
+        let wide = Tensor::from_slice(&[0i32; 6], &[3, 2], &cpu).unwrap();
+        assert!(t.gather(1, &wide).is_err());
+        assert!(t.gather(2, &bad).is_err());
+    }
+}

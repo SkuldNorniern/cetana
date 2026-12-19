@@ -27,6 +27,10 @@ pub enum TensorError {
         op: &'static str,
         dtype: DType,
     },
+    IndexDType {
+        op: &'static str,
+        dtype: DType,
+    },
     NotHostAccessible,
     NotDeviceResident,
     ItemNotScalar {
@@ -61,6 +65,9 @@ impl Display for TensorError {
             }
             TensorError::UnsupportedOnDevice { op, dtype } => {
                 write!(f, "{op} on {dtype:?} has no kernel for this device")
+            }
+            TensorError::IndexDType { op, dtype } => {
+                write!(f, "{op} cannot index with {dtype:?}")
             }
             TensorError::NotHostAccessible => write!(f, "tensor data is not host accessible"),
             TensorError::NotDeviceResident => write!(f, "tensor data is not device resident"),

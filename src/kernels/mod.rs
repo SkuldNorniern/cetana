@@ -5,6 +5,7 @@ mod collective;
 mod compare;
 mod elementwise;
 mod embedding;
+mod index;
 mod layout;
 mod loss;
 mod matmul;
