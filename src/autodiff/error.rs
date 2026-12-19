@@ -18,6 +18,9 @@ pub enum AutodiffError {
     NotFloat {
         op: &'static str,
     },
+    InvalidProbability {
+        p: f64,
+    },
 }
 
 impl Display for AutodiffError {
@@ -32,6 +35,9 @@ impl Display for AutodiffError {
                 write!(f, "expected shape {expected:?}, got {got:?}")
             }
             AutodiffError::NotFloat { op } => write!(f, "{op} is only differentiable on floats"),
+            AutodiffError::InvalidProbability { p } => {
+                write!(f, "probability {p} is outside [0, 1)")
+            }
         }
     }
 }

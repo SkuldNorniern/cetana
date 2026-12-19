@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod check;
 mod error;
+pub mod functional;
 mod graph;
 mod rules;
 mod var;

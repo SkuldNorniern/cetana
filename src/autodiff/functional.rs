@@ -1,0 +1,245 @@
+use numina::DType;
+
+use super::error::{AutodiffError, AutodiffResult};
+use super::var::Var;
+use crate::device::Device;
+use crate::tensor::Tensor;
+
+/// `x @ w^T + bias` with `w` shaped `[out, in]` and `x` shaped `[.., in]`.
+pub fn linear(x: &Var, w: &Var, bias: Option<&Var>) -> AutodiffResult<Var> {
+    let y = x.matmul(&w.transpose(0, 1)?)?;
+    match bias {
+        Some(bias) => y.add(bias),
+        None => Ok(y),
+    }
+}
+
+/// Normalise over the last axis, then scale by `gamma` and shift by `beta`.
+pub fn layer_norm(x: &Var, gamma: &Var, beta: &Var, eps: f64) -> AutodiffResult<Var> {
+    let last = [x.dims().len().saturating_sub(1)];
+    let centered = x.sub(&x.mean(&last, true)?)?;
+    let variance = centered.mul(&centered)?.mean(&last, true)?;
+    let scale = variance.add_scalar(eps)?.sqrt()?;
+    centered.div(&scale)?.mul(gamma)?.add(beta)
+}
+
+/// Rows of `weight` selected by `ids`, shaped `ids.dims() + [dim]`.
+///
+/// `ids` is an `I32` tensor on the device of `weight`.
+pub fn embedding(weight: &Var, ids: &Tensor) -> AutodiffResult<Var> {
+    let dims = weight.dims();
+    let dim = dims.last().copied().unwrap_or(1);
+    let flat = ids.reshape(&[ids.numel(), 1])?;
+    let index = flat.broadcast_to(&[ids.numel(), dim])?;
+    let mut shape = ids.dims().to_vec();
+    shape.push(dim);
+    weight.gather(0, &index)?.reshape(&shape)
+}
+
+/// Mean negative log-likelihood of integer `targets` under the softmax of `logits`
+/// over its last axis, computed through a stable log-softmax.
+pub fn cross_entropy(logits: &Var, targets: &Tensor) -> AutodiffResult<Var> {
+    let dims = logits.dims();
+    let classes = dims.last().copied().unwrap_or(1);
+    let rows = targets.numel();
+    let flat = logits.reshape(&[rows, classes])?;
+    let index = targets.reshape(&[rows, 1])?;
+    flat.log_softmax(1)?.gather(1, &index)?.mean_all()?.neg()
+}
+
+/// Mean of squared differences.
+pub fn mse(prediction: &Var, target: &Var) -> AutodiffResult<Var> {
+    let diff = prediction.sub(target)?;
+    diff.mul(&diff)?.mean_all()
+}
+
+/// Zero each element with probability `p` and scale the rest by `1 / (1 - p)`, using a
+/// mask drawn from `seed`. Returns `x` unchanged when not `training`.
+pub fn dropout(x: &Var, p: f64, seed: u64, training: bool) -> AutodiffResult<Var> {
+    if !(0.0..1.0).contains(&p) {
+        return Err(AutodiffError::InvalidProbability { p });
+    }
+    if !training || p == 0.0 {
+        return Ok(x.clone());
+    }
+    let cpu = Device::cpu();
+    let draw = Tensor::rand_uniform(&x.dims(), DType::F32, seed, &cpu)?;
+    let keep = draw.ge(&Tensor::full(&[1], p, DType::F32, &cpu)?)?;
+    let kept = Tensor::full(&[1], 1.0 / (1.0 - p), DType::F32, &cpu)?;
+    let mask = keep
+        .where_(&kept, &Tensor::zeros(&[1], DType::F32, &cpu)?)?
+        .to_dtype(x.dtype())?
+        .to(&x.device())?;
+    x.mul(&Var::new(mask))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::autodiff::check::{check_device, check_numeric, gpu, input, values};
+    use crate::autodiff::with_no_grad;
+
+    fn ids(data: &[i32], dims: &[usize], device: &Device) -> Tensor {
+        Tensor::from_slice(data, dims, device).unwrap()
+    }
+
+    #[test]
+    fn composites_match_finite_differences() {
+        let x = input(&[3, 5], 61, -1.0, 1.0);
+        let gamma = input(&[5], 62, 0.5, 1.5);
+        let beta = input(&[5], 63, -0.5, 0.5);
+        check_numeric(
+            &|v| layer_norm(&v[0], &v[1], &v[2], 1e-5),
+            &[x, gamma, beta],
+            1e-5,
+        );
+        let w = input(&[4, 5], 64, -1.0, 1.0);
+        let b = input(&[4], 65, -1.0, 1.0);
+        let x = input(&[2, 3, 5], 66, -1.0, 1.0);
+        check_numeric(&|v| linear(&v[0], &v[1], Some(&v[2])), &[x, w, b], 1e-6);
+        let table = input(&[6, 3], 67, -1.0, 1.0);
+        let cpu = Device::cpu();
+        let tokens = ids(&[5, 0, 5, 2], &[2, 2], &cpu);
+        check_numeric(&|v| embedding(&v[0], &tokens), &[table], 1e-6);
+        let logits = input(&[2, 3, 4], 68, -2.0, 2.0);
+        let targets = ids(&[1, 0, 3, 3, 2, 1], &[2, 3], &cpu);
+        check_numeric(&|v| cross_entropy(&v[0], &targets), &[logits], 1e-6);
+        let (p, t) = (input(&[3, 2], 69, -1.0, 1.0), input(&[3, 2], 70, -1.0, 1.0));
+        check_numeric(&|v| mse(&v[0], &v[1]), &[p, t], 1e-6);
+    }
+
+    #[test]
+    fn composites_agree_on_device() {
+        let x = input(&[2, 3, 5], 71, -1.0, 1.0);
+        let gamma = input(&[5], 72, 0.5, 1.5);
+        let beta = input(&[5], 73, -0.5, 0.5);
+        check_device(
+            &|v| layer_norm(&v[0], &v[1], &v[2], 1e-5),
+            &[x, gamma, beta],
+            DType::F32,
+            1e-3,
+        );
+        let table = input(&[7, 4], 74, -1.0, 1.0);
+        let lookup = |v: &[Var]| {
+            let tokens = ids(&[6, 1, 1, 0, 3, 6], &[2, 3], &v[0].device());
+            embedding(&v[0], &tokens)?.gelu()
+        };
+        check_device(&lookup, &[table], DType::F32, 1e-4);
+        let logits = input(&[4, 6], 75, -2.0, 2.0);
+        let loss = |v: &[Var]| {
+            let targets = ids(&[5, 0, 2, 2], &[4], &v[0].device());
+            cross_entropy(&v[0], &targets)
+        };
+        check_device(
+            &loss,
+            &[crate::autodiff::check::input(&[4, 6], 75, -2.0, 2.0)],
+            DType::F32,
+            1e-4,
+        );
+        check_device(&loss, &[logits], DType::BF16, 5e-2);
+    }
+
+    #[test]
+    fn dropout_is_seeded_and_scales() {
+        let cpu = Device::cpu();
+        let x = Var::parameter(Tensor::ones(&[1000], DType::F32, &cpu).unwrap());
+        let a = dropout(&x, 0.25, 7, true).unwrap();
+        let b = dropout(&x, 0.25, 7, true).unwrap();
+        let c = dropout(&x, 0.25, 8, true).unwrap();
+        let (va, vb, vc) = (
+            a.value().to_vec::<f32>().unwrap(),
+            b.value().to_vec::<f32>().unwrap(),
+            c.value().to_vec::<f32>().unwrap(),
+        );
+        assert_eq!(va, vb);
+        assert_ne!(va, vc);
+        assert!(va.iter().all(|&v| v == 0.0 || (v - 4.0 / 3.0).abs() < 1e-6));
+        let kept = va.iter().filter(|&&v| v != 0.0).count();
+        assert!((650..850).contains(&kept));
+        a.sum_all().unwrap().backward().unwrap();
+        assert_eq!(x.grad().unwrap().to_vec::<f32>().unwrap(), va);
+        assert!(dropout(&x, 0.5, 1, false).unwrap().ptr_eq(&x));
+        assert!(dropout(&x, 1.0, 1, true).is_err());
+    }
+
+    struct Mlp {
+        params: Vec<Var>,
+    }
+
+    impl Mlp {
+        fn new(device: &Device) -> Mlp {
+            let shapes: [&[usize]; 4] = [&[16, 6], &[16], &[3, 16], &[3]];
+            let params = shapes
+                .iter()
+                .enumerate()
+                .map(|(i, dims)| {
+                    let scale = if dims.len() == 2 { 0.4 } else { 0.0 };
+                    let n = dims.iter().product();
+                    let data: Vec<f64> = values(n, 80 + i as u64, -scale, scale);
+                    let t = Tensor::from_vec(data, dims, &Device::cpu()).unwrap();
+                    Var::parameter(t.to_dtype(DType::F32).unwrap().to(device).unwrap())
+                })
+                .collect();
+            Mlp { params }
+        }
+
+        fn loss(&self, x: &Var, targets: &Tensor) -> Var {
+            let p = &self.params;
+            let hidden = linear(x, &p[0], Some(&p[1])).unwrap().gelu().unwrap();
+            let logits = linear(&hidden, &p[2], Some(&p[3])).unwrap();
+            cross_entropy(&logits, targets).unwrap()
+        }
+
+        fn sgd(&self, lr: f64) {
+            for param in &self.params {
+                let grad = param.grad().unwrap();
+                let next = with_no_grad(|| param.value().sub(&grad.mul_scalar(lr).unwrap()));
+                param.set_value(next.unwrap()).unwrap();
+                param.zero_grad();
+            }
+        }
+    }
+
+    fn train(device: &Device) -> Vec<f32> {
+        let rows = 48;
+        let features = values(rows * 6, 90, -1.0, 1.0);
+        let classes: Vec<i32> = features
+            .chunks(6)
+            .map(|r| {
+                if r[0] + r[1] > 0.4 {
+                    0
+                } else if r[2] - r[3] > 0.0 {
+                    1
+                } else {
+                    2
+                }
+            })
+            .collect();
+        let x = Tensor::from_vec(features, &[rows, 6], &Device::cpu()).unwrap();
+        let x = Var::new(x.to_dtype(DType::F32).unwrap().to(device).unwrap());
+        let targets = ids(&classes, &[rows], device);
+        let net = Mlp::new(device);
+        let mut losses = Vec::new();
+        for _ in 0..40 {
+            let loss = net.loss(&x, &targets);
+            losses.push(loss.value().item::<f32>().unwrap());
+            loss.backward().unwrap();
+            net.sgd(0.5);
+        }
+        losses
+    }
+
+    #[test]
+    fn mlp_loss_decreases_on_host_and_device() {
+        let host = train(&Device::cpu());
+        println!("mlp cpu loss {} -> {}", host[0], host[host.len() - 1]);
+        assert!(host[host.len() - 1] < 0.5 * host[0]);
+        assert!(host.windows(2).filter(|w| w[1] > w[0]).count() < 4);
+        let Some(device) = gpu() else { return };
+        let dev = train(&device);
+        println!("mlp gpu loss {} -> {}", dev[0], dev[dev.len() - 1]);
+        assert!(dev[dev.len() - 1] < 0.5 * dev[0]);
+        assert!((dev[0] - host[0]).abs() < 1e-4);
+        assert!((dev[dev.len() - 1] - host[host.len() - 1]).abs() < 5e-2);
+    }
+}
