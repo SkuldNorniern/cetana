@@ -41,7 +41,7 @@ pub(super) fn take_buffer(
             got: tensor.dtype(),
         });
     }
-    Ok(tensor.to(&param.device())?)
+    Ok(tensor.to(&param.device())?.copy()?)
 }
 
 pub(super) fn step_tensor(steps: i32) -> OptimResult<Tensor> {

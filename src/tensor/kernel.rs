@@ -59,6 +59,13 @@ pub(super) fn contiguous(t: &Tensor) -> TensorResult<Tensor> {
     materialize(t)
 }
 
+pub(super) fn copy(t: &Tensor) -> TensorResult<Tensor> {
+    if t.numel() == 0 {
+        return Ok(t.clone());
+    }
+    materialize(t)
+}
+
 fn materialize(t: &Tensor) -> TensorResult<Tensor> {
     let buf = buffer(t)?;
     let offset =

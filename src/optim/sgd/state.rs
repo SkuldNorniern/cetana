@@ -16,7 +16,7 @@ impl Sgd {
         let mut out = BTreeMap::new();
         for (name, buffer) in names.iter().zip(&self.buffers) {
             if let Some(buffer) = buffer {
-                out.insert(format!("{BUFFER}.{name}"), buffer.clone());
+                out.insert(format!("{BUFFER}.{name}"), buffer.copy()?);
             }
         }
         Ok(out)
@@ -82,7 +82,7 @@ mod tests {
         let state = a.state_dict(&names).unwrap();
         assert!(state.contains_key("momentum_buffer.w"));
 
-        let b_param = Var::parameter(a_param.value());
+        let b_param = Var::parameter(a_param.value().copy().unwrap());
         let mut b = Sgd::new(vec![b_param.clone()], config).unwrap();
         b.load_state_dict(&names, &state).unwrap();
         feed(&a_param, 2);

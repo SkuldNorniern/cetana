@@ -15,8 +15,8 @@ impl AdamCore {
         let mut out = BTreeMap::new();
         for (name, moments) in names.iter().zip(&self.state) {
             let Some(moments) = moments else { continue };
-            out.insert(format!("{EXP_AVG}.{name}"), moments.m.clone());
-            out.insert(format!("{EXP_AVG_SQ}.{name}"), moments.v.clone());
+            out.insert(format!("{EXP_AVG}.{name}"), moments.m.copy()?);
+            out.insert(format!("{EXP_AVG_SQ}.{name}"), moments.v.copy()?);
             out.insert(format!("{STEP}.{name}"), step_tensor(moments.steps)?);
         }
         Ok(out)
@@ -102,6 +102,7 @@ mod tests {
     use crate::device::Device;
     use crate::nn::gpu_device;
     use crate::optim::{AdamConfig, OptimError, Optimizer};
+    use numina::DType;
 
     fn params(device: &Device) -> Vec<Var> {
         let t = |v: &[f32], dims: &[usize]| Tensor::from_slice(v, dims, device).unwrap();
@@ -129,6 +130,13 @@ mod tests {
             .collect()
     }
 
+    fn copies(params: &[Var]) -> Vec<Var> {
+        params
+            .iter()
+            .map(|p| Var::parameter(p.value().copy().unwrap()))
+            .collect()
+    }
+
     fn names() -> Vec<String> {
         vec!["w".to_owned(), "layer.b".to_owned()]
     }
@@ -146,9 +154,15 @@ mod tests {
             a.step().unwrap();
         }
         let path = temp_path(label);
-        checkpoint::save(&path, &a.state_dict(&names()).unwrap(), None).unwrap();
+        let saved = a.state_dict(&names()).unwrap();
+        checkpoint::save(&path, &saved, None).unwrap();
+        let before: Vec<Vec<f32>> = saved
+            .values()
+            .filter(|t| t.dtype() == DType::F32)
+            .map(|t| t.to_vec().unwrap())
+            .collect();
 
-        let b_params: Vec<Var> = a_params.iter().map(|p| Var::parameter(p.value())).collect();
+        let b_params = copies(&a_params);
         let mut b = AdamCore::new(b_params.clone(), config, decoupled).unwrap();
         let (state, _) = checkpoint::load(&path, device).unwrap();
         let _ = fs::remove_file(&path);
@@ -160,13 +174,19 @@ mod tests {
             b.step().unwrap();
             assert_eq!(values(&a_params), values(&b_params));
         }
-        let fresh_params: Vec<Var> = a_params.iter().map(|p| Var::parameter(p.value())).collect();
+        let fresh_params = copies(&a_params);
         let mut fresh = AdamCore::new(fresh_params.clone(), config, decoupled).unwrap();
         feed(&a_params, 6);
         feed(&fresh_params, 6);
         a.step().unwrap();
         fresh.step().unwrap();
         assert_ne!(values(&a_params), values(&fresh_params));
+        let after: Vec<Vec<f32>> = saved
+            .values()
+            .filter(|t| t.dtype() == DType::F32)
+            .map(|t| t.to_vec().unwrap())
+            .collect();
+        assert_eq!(before, after);
     }
 
     #[test]

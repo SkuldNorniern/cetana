@@ -98,6 +98,15 @@ impl Tensor {
         }
         Ok(Tensor::from_array(self.to_host_array()?))
     }
+
+    /// Contiguous copy with its own storage, on the same device.
+    pub fn copy(&self) -> TensorResult<Tensor> {
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return super::kernel::copy(self);
+        }
+        Ok(Tensor::from_array(self.to_host_array()?))
+    }
 }
 
 #[cfg(test)]
