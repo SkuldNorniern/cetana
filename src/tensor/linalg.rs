@@ -1,0 +1,52 @@
+use numina::{DType, cpu};
+
+use super::dense::Tensor;
+use super::error::TensorResult;
+
+impl Tensor {
+    /// Matrix product over the last two dimensions with batch broadcasting.
+    pub fn matmul(&self, rhs: &Tensor) -> TensorResult<Tensor> {
+        self.same_device(rhs)?;
+        self.same_dtype("matmul", rhs)?;
+        Ok(Tensor::from_array(cpu::matmul(self, rhs)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::Device;
+
+    #[test]
+    fn matmul_broadcasts_batches() {
+        let cpu = Device::cpu();
+        let a = Tensor::from_slice(
+            &[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+            &[2, 2, 2],
+            &cpu,
+        )
+        .unwrap();
+        let eye = Tensor::from_slice(&[0.0f32, 1.0, 1.0, 0.0], &[2, 2], &cpu).unwrap();
+        let out = a.matmul(&eye).unwrap();
+        assert_eq!(out.dims(), [2, 2, 2]);
+        assert_eq!(
+            out.to_vec::<f32>().unwrap(),
+            [2.0, 1.0, 4.0, 3.0, 6.0, 5.0, 8.0, 7.0]
+        );
+        let b = Tensor::from_slice(&[1.0f32, 0.0, 0.0, 2.0], &[1, 2, 2], &cpu).unwrap();
+        let out = a.matmul(&b).unwrap();
+        assert_eq!(
+            out.to_vec::<f32>().unwrap(),
+            [1.0, 4.0, 3.0, 8.0, 5.0, 12.0, 7.0, 16.0]
+        );
+        let direct = numina::cpu::matmul(&a, &b)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        assert_eq!(out.to_vec::<f32>().unwrap(), direct);
+        assert!(
+            a.matmul(&Tensor::zeros(&[3, 2], DType::F32, &cpu).unwrap())
+                .is_err()
+        );
+    }
+}

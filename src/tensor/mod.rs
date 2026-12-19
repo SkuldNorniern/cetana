@@ -2,7 +2,9 @@ mod creation;
 mod dense;
 mod error;
 mod host;
+mod linalg;
 mod ops;
+mod reduce;
 mod view;
 
 pub use dense::Tensor;
