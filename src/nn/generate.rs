@@ -7,6 +7,10 @@ use crate::device::Device;
 use crate::tensor::{SampleParams, Tensor};
 use crate::trace::capture;
 
+/// Fewest positions a replayed decoding step attends over; windows double from here so a
+/// step never attends over more than twice the positions it needs.
+const MIN_WINDOW: usize = 8;
+
 /// A decoder that predicts the next token of every position and keeps the keys and values
 /// of the positions it has seen in a [`KvCache`].
 pub trait CausalLm {
@@ -81,17 +85,30 @@ pub fn generate(
     let mut step = 1;
     if device != Device::cpu() && cache.fix_positions().is_ok() {
         let cache = &cache;
-        let fixed = capture(|inputs: &[Tensor]| -> NnResult<Vec<Tensor>> {
+        let forward = |inputs: &[Tensor]| -> NnResult<Vec<Tensor>> {
             Ok(vec![
                 model.forward_at(&inputs[0], &inputs[1], cache)?.value(),
             ])
-        });
+        };
+        let mut steps = Vec::new();
         while step < new_tokens {
-            let at =
-                i32::try_from(prompt.len() + step - 1).map_err(|_| NnError::SequenceTooLong {
-                    len: wanted,
-                    max: cache.max_seq(),
-                })?;
+            let at = prompt.len() + step - 1;
+            let window = (at + 1)
+                .next_power_of_two()
+                .max(MIN_WINDOW)
+                .min(cache.max_seq());
+            cache.set_window(window)?;
+            let fixed = match steps.iter().position(|(width, _)| *width == window) {
+                Some(found) => &steps[found].1,
+                None => {
+                    steps.push((window, capture(forward)));
+                    &steps[steps.len() - 1].1
+                }
+            };
+            let at = i32::try_from(at).map_err(|_| NnError::SequenceTooLong {
+                len: wanted,
+                max: cache.max_seq(),
+            })?;
             let pos = Tensor::from_slice(&[at], &[1], &device)?;
             let logits = match fixed.call(&[ids.clone(), pos]) {
                 Ok(mut outputs) => outputs.swap_remove(0),

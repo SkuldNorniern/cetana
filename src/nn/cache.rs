@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use numina::DType;
 
 use super::error::{NnError, NnResult};
@@ -26,6 +28,8 @@ pub struct KvCache {
     in_place: bool,
     /// Additive attention bias over all positions once fixed: zero where cached.
     bias: Option<Tensor>,
+    /// Leading positions fixed-position steps attend over.
+    window: AtomicUsize,
 }
 
 impl KvCache {
@@ -62,6 +66,7 @@ impl KvCache {
             dtype,
             in_place: on_device,
             bias: None,
+            window: AtomicUsize::new(max_seq),
         })
     }
 
@@ -172,12 +177,32 @@ impl KvCache {
             bias.write_slice_(&Tensor::zeros(&[1, self.len], self.dtype, &device)?, 1, 0)?;
         }
         self.bias = Some(bias);
+        self.window.store(self.max_seq, Ordering::Relaxed);
         Ok(())
     }
 
+    /// Attend over only the first `positions` positions in fixed-position steps, which must
+    /// cover every position written so far. Steps made under different windows have
+    /// different shapes.
+    pub fn set_window(&self, positions: usize) -> NnResult<()> {
+        if positions == 0 || positions > self.max_seq {
+            return Err(NnError::SequenceTooLong {
+                len: positions,
+                max: self.max_seq,
+            });
+        }
+        self.window.store(positions, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Positions fixed-position steps attend over.
+    pub fn window(&self) -> usize {
+        self.window.load(Ordering::Relaxed)
+    }
+
     /// Store the `[batch, heads, 1, head_dim]` key and value of `layer` at the position held
-    /// in the `I32` tensor `pos`; gives every key and value of the layer, all `max_seq`
-    /// positions, for attention under [`bias_at`](KvCache::bias_at).
+    /// in the `I32` tensor `pos`; gives the keys and values of the layer over the
+    /// [`window`](KvCache::window), for attention under [`bias_at`](KvCache::bias_at).
     pub fn write_at(
         &self,
         layer: usize,
@@ -206,15 +231,21 @@ impl KvCache {
         };
         held_k.write_slice_at_(k, 2, pos)?;
         held_v.write_slice_at_(v, 2, pos)?;
-        Ok((held_k, held_v))
+        let window = self.window();
+        Ok((held_k.narrow(2, 0, window)?, held_v.narrow(2, 0, window)?))
     }
 
-    /// Make the position held in `pos` visible and give the `[1, max_seq]` attention bias:
-    /// zero up to and including it, a large negative number after.
+    /// Make the position held in `pos` visible and give the attention bias over the
+    /// [`window`](KvCache::window), `[1, window]`: zero up to and including it, a large
+    /// negative number after.
     pub fn bias_at(&self, pos: &Tensor) -> NnResult<Tensor> {
         let bias = self.bias.as_ref().ok_or(NnError::CacheNotFixed)?;
         let open = Tensor::zeros(&[1, 1], self.dtype, &bias.device())?;
         bias.write_slice_at_(&open, 1, pos)?;
-        Ok(bias.clone())
+        let window = self.window();
+        if window == self.max_seq {
+            return Ok(bias.clone());
+        }
+        Ok(bias.narrow(1, 0, window)?.copy()?)
     }
 }
