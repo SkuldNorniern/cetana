@@ -18,6 +18,7 @@ mod rope;
 mod sequential;
 mod swiglu;
 mod transformer;
+mod upsample;
 
 #[cfg(test)]
 use crate::autodiff::{AutodiffResult, Var};
@@ -46,6 +47,7 @@ pub use rope::{Rope, RopeAngles, RopeScaling};
 pub use sequential::Sequential;
 pub use swiglu::SwiGlu;
 pub use transformer::{BlockNorm, CausalSelfAttention, TransformerBlock};
+pub use upsample::{Upsample, UpsampleMode, UpsampleSize};
 
 #[cfg(test)]
 pub(crate) fn gpu_device() -> Option<Device> {
