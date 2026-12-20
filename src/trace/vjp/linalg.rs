@@ -28,7 +28,7 @@ fn weight_grad(a: &Tensor, b: &Tensor, g: &Tensor) -> TensorResult<Tensor> {
 }
 
 /// Gradients of `a.matmul(b)` with respect to both operands.
-pub(crate) fn matmul_vjp(
+pub(super) fn matmul_vjp(
     a: &Tensor,
     b: &Tensor,
     g: &Tensor,

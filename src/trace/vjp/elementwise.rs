@@ -13,7 +13,7 @@ fn pick_share(grad: &Tensor, wins: &Tensor, ties: &Tensor) -> TensorResult<Tenso
 
 /// Gradients of `op(a, b)` with respect to `a` and `b` given the output gradient `g`;
 /// `out` is the forward result.
-pub(crate) fn binary_vjp(
+pub(super) fn binary_vjp(
     op: BinaryOp,
     a: &Tensor,
     b: &Tensor,
@@ -53,7 +53,7 @@ pub(crate) fn binary_vjp(
 }
 
 /// Gradient of `op(a, s)` with respect to `a`.
-pub(crate) fn binary_scalar_vjp(
+pub(super) fn binary_scalar_vjp(
     op: BinaryOp,
     a: &Tensor,
     s: f64,
@@ -79,7 +79,7 @@ pub(crate) fn binary_scalar_vjp(
 }
 
 /// Gradients of `mask.where_(on_true, on_false)` with respect to the two branches.
-pub(crate) fn where_vjp(
+pub(super) fn where_vjp(
     mask: &Tensor,
     g: &Tensor,
     need: [bool; 2],

@@ -1,11 +1,11 @@
 //! The gradient rule of every [`Op`], shared by eager autodiff and traced `grad`.
 
-pub(crate) mod activation;
-pub(crate) mod conv;
-pub(crate) mod elementwise;
-pub(crate) mod linalg;
-pub(crate) mod reduce;
-pub(crate) mod view;
+mod activation;
+mod conv;
+mod elementwise;
+mod linalg;
+mod reduce;
+mod view;
 
 use numina::NuminaError;
 

@@ -11,7 +11,7 @@ fn silu_slope(x: &Tensor) -> TensorResult<Tensor> {
 
 /// Gradient of `op(x)` with respect to `x` given the output gradient `g`; `out` is the
 /// forward result.
-pub(crate) fn unary_vjp(op: UnaryOp, x: &Tensor, out: &Tensor, g: &Tensor) -> TensorResult<Tensor> {
+pub(super) fn unary_vjp(op: UnaryOp, x: &Tensor, out: &Tensor, g: &Tensor) -> TensorResult<Tensor> {
     match op {
         UnaryOp::Neg => g.neg(),
         UnaryOp::Abs => {

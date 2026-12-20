@@ -14,7 +14,7 @@ mod interpret;
 mod jit;
 mod optimize;
 mod record;
-pub(crate) mod vjp;
+mod vjp;
 mod vmap;
 
 pub use error::{TraceError, TraceResult};

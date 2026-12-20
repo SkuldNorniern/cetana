@@ -2,7 +2,7 @@ use super::when;
 use crate::tensor::{Conv2dSpec, Tensor, TensorResult};
 
 /// Gradients of `x.conv2d(w, spec)` with respect to the input and the weights.
-pub(crate) fn conv2d_vjp(
+pub(super) fn conv2d_vjp(
     x: &Tensor,
     w: &Tensor,
     g: &Tensor,

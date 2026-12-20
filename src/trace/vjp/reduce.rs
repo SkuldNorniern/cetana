@@ -3,7 +3,7 @@ use crate::tensor::{Tensor, TensorResult};
 use crate::trace::ReduceOp;
 
 /// Gradient of a reduction over `axes` spread back to the input shape.
-pub(crate) fn expand_reduced(
+pub(super) fn expand_reduced(
     grad: &Tensor,
     dims: &[usize],
     axes: &[usize],
@@ -39,7 +39,7 @@ fn extremum_grad(
 }
 
 /// Gradient of reducing `x` to `out` over `axes` with `kind`, given the output gradient `g`.
-pub(crate) fn reduce_vjp(
+pub(super) fn reduce_vjp(
     kind: ReduceOp,
     x: &Tensor,
     out: &Tensor,
@@ -62,6 +62,6 @@ pub(crate) fn reduce_vjp(
 
 /// Gradient of softmax, or of log-softmax when `log`, along `axis` given the forward
 /// output `y`.
-pub(crate) fn softmax_vjp(y: &Tensor, g: &Tensor, axis: usize, log: bool) -> TensorResult<Tensor> {
+pub(super) fn softmax_vjp(y: &Tensor, g: &Tensor, axis: usize, log: bool) -> TensorResult<Tensor> {
     y.softmax_backward(g, axis, log)
 }

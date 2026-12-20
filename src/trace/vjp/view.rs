@@ -1,12 +1,12 @@
 use crate::tensor::{Tensor, TensorResult};
 
 /// Gradient of `reshape` for an input of `dims`.
-pub(crate) fn reshape_vjp(g: &Tensor, dims: &[usize]) -> TensorResult<Tensor> {
+pub(super) fn reshape_vjp(g: &Tensor, dims: &[usize]) -> TensorResult<Tensor> {
     g.reshape(dims)
 }
 
 /// Gradient of `permute(perm)`.
-pub(crate) fn permute_vjp(g: &Tensor, perm: &[usize]) -> TensorResult<Tensor> {
+pub(super) fn permute_vjp(g: &Tensor, perm: &[usize]) -> TensorResult<Tensor> {
     let mut inverse = vec![0; perm.len()];
     for (at, &axis) in perm.iter().enumerate() {
         inverse[axis] = at;
@@ -15,7 +15,7 @@ pub(crate) fn permute_vjp(g: &Tensor, perm: &[usize]) -> TensorResult<Tensor> {
 }
 
 /// Gradient of `slice` for an input of `dims`.
-pub(crate) fn slice_vjp(
+pub(super) fn slice_vjp(
     g: &Tensor,
     dims: &[usize],
     axis: usize,
@@ -27,7 +27,7 @@ pub(crate) fn slice_vjp(
 }
 
 /// Gradient of `gather` for a source of `dims`.
-pub(crate) fn gather_vjp(
+pub(super) fn gather_vjp(
     g: &Tensor,
     axis: usize,
     index: &Tensor,
