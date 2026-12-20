@@ -1,6 +1,7 @@
 use numina::DType;
-use zengpu::{BackendPreference, Bindings, Scalar};
+use zengpu::{BackendPreference, Bindings};
 
+use super::launch::{count, groups_for};
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, elem_bytes};
 
 // Raw HIP only for now: ZSL does not yet have a bf16 element type.
@@ -58,9 +59,9 @@ impl Gpu {
                 buffers: &[x.buf.index(), out.buf.index()],
                 textures: &[],
                 images: &[],
-                scalars: &[Scalar::U32(x.len as u32)],
+                scalars: &[count("cast_dev", x.len)?],
             };
-            self.dispatch_profiled(pipeline, bindings, [(x.len as u32).div_ceil(256), 1, 1])?;
+            self.dispatch_profiled(pipeline, bindings, [groups_for("cast_dev", x.len)?, 1, 1])?;
             return Ok(out);
         }
         if self.backend != BackendPreference::Hip {
@@ -82,9 +83,9 @@ impl Gpu {
             buffers: &[x.buf.index(), out.buf.index()],
             textures: &[],
             images: &[],
-            scalars: &[Scalar::U32(x.len as u32)],
+            scalars: &[count("cast_dev", x.len)?],
         };
-        self.dispatch_profiled(pipeline, bindings, [(x.len as u32).div_ceil(256), 1, 1])?;
+        self.dispatch_profiled(pipeline, bindings, [groups_for("cast_dev", x.len)?, 1, 1])?;
         Ok(out)
     }
 }

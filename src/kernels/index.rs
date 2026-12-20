@@ -1,6 +1,7 @@
 use numina::DType;
 use zengpu::Scalar;
 
+use super::launch::count;
 use super::walk::{Operand, Walk, float_buffer, walk_source};
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, expect_dtype};
 
@@ -32,7 +33,7 @@ impl Gpu {
                 walk_source(2)
             );
             let key = format!("gather_{ty}");
-            let scalars = [word(name, axis_stride)?, Scalar::U32(len as u32)];
+            let scalars = [word(name, axis_stride)?, count(name, len)?];
             self.launch_walk(
                 name,
                 &key,
@@ -69,7 +70,7 @@ impl Gpu {
             "push P {{ n: u32, rank: u32, stride: u32, len: u32 }}\n@workgroup_size(256)\nkernel scatter_add(meta: device buffer<i32>, idx: device buffer<i32>, g: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}let j = idx[u32(o0)]\nif j >= 0 && j < i32(p.len) {{\natomic_add(out, u32(o2 + j * bitcast_i32(p.stride)), g[u32(o1)])\n}}\n}}\n}}\n",
             walk_source(3)
         );
-        let scalars = [word(name, axis_stride)?, Scalar::U32(len as u32)];
+        let scalars = [word(name, axis_stride)?, count(name, len)?];
         self.launch_walk(
             name,
             "scatter_add_f32",

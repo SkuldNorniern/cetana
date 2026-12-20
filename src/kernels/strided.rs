@@ -2,6 +2,7 @@ use numina::DType;
 
 use zengpu::{Bindings, Scalar};
 
+use super::launch::count;
 use super::walk::{Operand, Tiled, Walk, walk_source};
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
 
@@ -40,6 +41,7 @@ impl Gpu {
             DType::BF16 => ("bf16", "f32"),
             _ => return Ok(None),
         };
+        let op = "strided_copy";
         let tiles = |n: usize| n.div_ceil(TILE);
         let groups = tiled
             .batch
@@ -55,10 +57,10 @@ impl Gpu {
         let pipeline = self.pipeline_text(&name, &tiled_source(ty, shared), [256, 1, 1])?;
         let indices = [x.buf.index(), out.buf.index()];
         let scalars = [
-            Scalar::U32(tiled.rows as u32),
-            Scalar::U32(tiled.cols as u32),
-            Scalar::U32(tiles(tiled.rows) as u32),
-            Scalar::U32(tiles(tiled.cols) as u32),
+            count(op, tiled.rows)?,
+            count(op, tiled.cols)?,
+            count(op, tiles(tiled.rows))?,
+            count(op, tiles(tiled.cols))?,
             Scalar::U32(fit(tiled.offset)? as u32),
             Scalar::U32(fit(tiled.batch_stride)? as u32),
             Scalar::U32(fit(tiled.col_stride)? as u32),

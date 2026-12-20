@@ -127,9 +127,9 @@ impl Gpu {
             buffers: &[x.buf.index(), out.buf.index()],
             textures: &[],
             images: &[],
-            scalars: &[Scalar::U32(x.len as u32)],
+            scalars: &[count("copy", x.len)?],
         };
-        self.dispatch_profiled(pipeline, bindings, [(x.len as u32).div_ceil(256), 1, 1])?;
+        self.dispatch_profiled(pipeline, bindings, [groups_for("copy", x.len)?, 1, 1])?;
         Ok(out)
     }
 
@@ -139,9 +139,9 @@ impl Gpu {
             buffers: &[out.buf.index()],
             textures: &[],
             images: &[],
-            scalars: &[Scalar::U32(out.len as u32)],
+            scalars: &[count("zero", out.len)?],
         };
-        self.dispatch_profiled(pipeline, bindings, [(out.len as u32).div_ceil(256), 1, 1])
+        self.dispatch_profiled(pipeline, bindings, [groups_for("zero", out.len)?, 1, 1])
     }
 
     pub(crate) fn zeros_dev(&self, len: usize) -> Result<DeviceBuffer> {

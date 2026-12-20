@@ -3,6 +3,7 @@ use std::fmt::Write;
 use numina::DType;
 use zengpu::{Bindings, Scalar};
 
+use super::launch::{count, groups_for};
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
 
 pub(crate) const MAX_RANK: usize = 8;
@@ -201,7 +202,7 @@ impl Gpu {
         let (meta, _keep) = self.meta_buffer(&walk.meta(op)?)?;
         let mut indices = vec![meta.index()];
         indices.extend(buffers.iter().map(|b| b.buf.index()));
-        let mut push = vec![Scalar::U32(walk.numel as u32), Scalar::U32(walk.rank())];
+        let mut push = vec![count(op, walk.numel)?, Scalar::U32(walk.rank())];
         push.extend_from_slice(scalars);
         let pipeline = self.pipeline_text(name, source, [BLOCK, 1, 1])?;
         let bindings = Bindings {
@@ -210,7 +211,7 @@ impl Gpu {
             images: &[],
             scalars: &push,
         };
-        let grid = (walk.numel as u32).div_ceil(BLOCK);
+        let grid = groups_for(op, walk.numel)?;
         self.dispatch_profiled(pipeline, bindings, [grid, 1, 1])
     }
 }

@@ -180,6 +180,7 @@ impl Gpu {
         expect_len(op, x.len(), rows * n)?;
         expect_len(op, lse.len(), rows)?;
         expect_len(op, g.len(), rows)?;
+        count(op, rows.saturating_mul(n))?;
         let out = self.alloc_dev_dtype(rows * n, dtype)?;
         if rows * n == 0 {
             return Ok(out);
@@ -188,7 +189,7 @@ impl Gpu {
             &format!("cross_entropy_backward_{ty}"),
             &backward_source(ty),
             &[x, targets, lse, g, &out],
-            &[Scalar::U32(n as u32)],
+            &[count(op, n)?],
             u32::try_from(rows).map_err(|_| DeviceError::SizeOverflow { op })?,
         )?;
         Ok(out)

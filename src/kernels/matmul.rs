@@ -1,9 +1,10 @@
 use numina::DType;
+use zengpu::Bindings;
 use zengpu::shader::{ZslShader, zsl};
-use zengpu::{Bindings, Scalar};
 
 use super::Gemm;
-use crate::device::{DeviceBuffer, Gpu, Result, expect_dtype};
+use super::launch::count;
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, expect_dtype};
 
 const TILED_SGEMM_ZSL: ZslShader = zsl!(
     push P { m: u32, n: u32, k: u32 }
@@ -92,6 +93,10 @@ const TILED_BGEMM_ZSL: ZslShader = zsl!(
     }
 );
 
+fn tiles(op: &'static str, n: usize) -> Result<u32> {
+    u32::try_from(n.div_ceil(16)).map_err(|_| DeviceError::SizeOverflow { op })
+}
+
 impl Gpu {
     pub(crate) fn matmul_dev(
         &self,
@@ -105,19 +110,16 @@ impl Gpu {
             let shape = Gemm::dense(1, [m, n, k], false, false);
             return self.gemm_dev(a, b, shape);
         }
+        let op = "matmul";
         let c = self.alloc_dev(m * n)?;
         let pipeline = self.pipeline_for(&TILED_SGEMM_ZSL, "sgemm_tiled_zsl", [16, 16, 1])?;
         let bindings = Bindings {
             buffers: &[a.buf.index(), b.buf.index(), c.buf.index()],
             textures: &[],
             images: &[],
-            scalars: &[
-                Scalar::U32(m as u32),
-                Scalar::U32(n as u32),
-                Scalar::U32(k as u32),
-            ],
+            scalars: &[count(op, m)?, count(op, n)?, count(op, k)?],
         };
-        let grid = [(n as u32).div_ceil(16), (m as u32).div_ceil(16), 1];
+        let grid = [tiles(op, n)?, tiles(op, m)?, 1];
         self.dispatch_profiled(pipeline, bindings, grid)?;
         Ok(c)
     }
@@ -149,22 +151,19 @@ impl Gpu {
             let shape = Gemm::dense(batch, [m, n, k], false, false);
             return self.gemm_dev(a, b, shape);
         }
+        let op = "matmul_batched";
         let c = self.alloc_dev(batch * m * n)?;
         let pipeline = self.pipeline_for(&TILED_BGEMM_ZSL, "bgemm_tiled_zsl", [16, 16, 1])?;
         let bindings = Bindings {
             buffers: &[a.buf.index(), b.buf.index(), c.buf.index()],
             textures: &[],
             images: &[],
-            scalars: &[
-                Scalar::U32(m as u32),
-                Scalar::U32(n as u32),
-                Scalar::U32(k as u32),
-            ],
+            scalars: &[count(op, m)?, count(op, n)?, count(op, k)?],
         };
         let grid = [
-            (n as u32).div_ceil(16),
-            (m as u32).div_ceil(16),
-            batch as u32,
+            tiles(op, n)?,
+            tiles(op, m)?,
+            u32::try_from(batch).map_err(|_| DeviceError::SizeOverflow { op })?,
         ];
         self.dispatch_profiled(pipeline, bindings, grid)?;
         Ok(c)
