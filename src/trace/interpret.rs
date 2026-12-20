@@ -1,7 +1,7 @@
 use super::apply::apply;
 use super::error::{TraceError, TraceResult};
 use super::graph::{Graph, Op, ValueId};
-use super::record::{abort, begin, finish};
+use super::record::Recording;
 use crate::tensor::{Tensor, TensorError};
 
 impl Graph {
@@ -106,22 +106,16 @@ pub fn trace(
     f: impl Fn(&[Tensor]) -> TraceResult<Vec<Tensor>>,
     inputs: &[Tensor],
 ) -> TraceResult<(Graph, Vec<Tensor>)> {
-    let placeholders = begin(inputs);
-    match f(&placeholders) {
-        Ok(outputs) => {
-            let graph = finish(&outputs);
-            let untagged = outputs.iter().map(Tensor::detached).collect();
-            Ok((graph, untagged))
-        }
-        Err(error) => {
-            abort();
-            Err(error)
-        }
-    }
+    let (recording, placeholders) = Recording::begin(inputs);
+    let outputs = f(&placeholders)?;
+    let graph = recording.finish(&outputs);
+    let untagged = outputs.iter().map(Tensor::detached).collect();
+    Ok((graph, untagged))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::slice::from_ref;
 
     use numina::DType;
@@ -130,6 +124,7 @@ mod tests {
     use crate::device::Device;
     use crate::tensor::{Conv2dSpec, Pool2dSpec, TensorError};
     use crate::trace::check::{assert_close, gpu, rand};
+    use crate::trace::record::tracing;
 
     fn mixed(inputs: &[Tensor]) -> TraceResult<Vec<Tensor>> {
         let (x, w, b) = (&inputs[0], &inputs[1], &inputs[2]);
@@ -272,5 +267,17 @@ mod tests {
         ));
         assert!(matches!(graph.run(&[]), Err(TraceError::Arity { .. })));
         assert_eq!(x.to_vec::<f32>().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn panic_inside_trace_leaves_eager_ops_working() {
+        let cpu = Device::cpu();
+        let x = rand(&[3], 1, &cpu);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = trace(|_| panic!("boom"), from_ref(&x));
+        }));
+        assert!(panicked.is_err());
+        assert!(!tracing());
+        assert_eq!(x.exp().unwrap().to_vec::<f32>().unwrap().len(), 3);
     }
 }

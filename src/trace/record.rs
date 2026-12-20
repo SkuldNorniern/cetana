@@ -195,7 +195,7 @@ impl Session {
 }
 
 /// Begin a session whose inputs are `examples`; returns them tagged.
-pub(crate) fn begin(examples: &[Tensor]) -> Vec<Tensor> {
+fn begin(examples: &[Tensor]) -> Vec<Tensor> {
     let mut session = Session::new();
     let mut ids = Vec::with_capacity(examples.len());
     for (index, example) in examples.iter().enumerate() {
@@ -209,7 +209,7 @@ pub(crate) fn begin(examples: &[Tensor]) -> Vec<Tensor> {
 }
 
 /// End the session, marking `outputs` as the graph results.
-pub(crate) fn finish(outputs: &[Tensor]) -> Graph {
+fn finish(outputs: &[Tensor]) -> Graph {
     let session = CURRENT.with(|cell| cell.borrow_mut().pop());
     ACTIVE.with(|depth| depth.set(depth.get().saturating_sub(1)));
     let Some(mut session) = session else {
@@ -220,9 +220,34 @@ pub(crate) fn finish(outputs: &[Tensor]) -> Graph {
 }
 
 /// End the session without a result.
-pub(crate) fn abort() {
+fn abort() {
     CURRENT.with(|cell| cell.borrow_mut().pop());
     ACTIVE.with(|depth| depth.set(depth.get().saturating_sub(1)));
+}
+
+/// An open recording session that is aborted on drop unless it was finished.
+pub(crate) struct Recording {
+    open: bool,
+}
+
+impl Recording {
+    pub(crate) fn begin(examples: &[Tensor]) -> (Recording, Vec<Tensor>) {
+        let inputs = begin(examples);
+        (Recording { open: true }, inputs)
+    }
+
+    pub(crate) fn finish(mut self, outputs: &[Tensor]) -> Graph {
+        self.open = false;
+        finish(outputs)
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        if self.open {
+            abort();
+        }
+    }
 }
 
 /// The two results of a recorded primitive.

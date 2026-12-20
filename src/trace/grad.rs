@@ -4,7 +4,7 @@ use numina::DType;
 
 use super::error::{TraceError, TraceResult};
 use super::graph::{Node, Op, ValueId};
-use super::record::{abort, begin, finish, tracing, unrecorded, with_session};
+use super::record::{Recording, tracing, unrecorded, with_session};
 use crate::autodiff::rules::activation::unary_vjp;
 use crate::autodiff::rules::conv::conv2d_vjp;
 use crate::autodiff::rules::elementwise::{binary_scalar_vjp, binary_vjp, where_vjp};
@@ -245,10 +245,13 @@ where
         }
     }
     let own = !tracing();
-    let placeholders = if own {
-        begin(inputs)
+    let (recording, placeholders) = if own {
+        let (recording, placeholders) = Recording::begin(inputs);
+        (Some(recording), placeholders)
     } else {
-        with_session(|s| inputs.iter().map(|t| s.adopt(t)).collect()).unwrap_or_default()
+        let placeholders =
+            with_session(|s| inputs.iter().map(|t| s.adopt(t)).collect()).unwrap_or_default();
+        (None, placeholders)
     };
     let start = with_session(|s| s.graph.nodes.len()).unwrap_or(0);
     let result = (|| {
@@ -270,20 +273,15 @@ where
         };
         Ok((outs, grads))
     })();
+    let (outs, grads) = result?;
+    if let Some(recording) = recording {
+        recording.finish(&[]);
+    }
     if !own {
-        return result;
+        return Ok((outs, grads));
     }
-    match result {
-        Ok((outs, grads)) => {
-            finish(&[]);
-            let strip = |ts: Vec<Tensor>| ts.iter().map(Tensor::detached).collect();
-            Ok((strip(outs), strip(grads)))
-        }
-        Err(error) => {
-            abort();
-            Err(error)
-        }
-    }
+    let strip = |ts: Vec<Tensor>| ts.iter().map(Tensor::detached).collect();
+    Ok((strip(outs), strip(grads)))
 }
 
 /// Function computing `f` and the gradient of its first output, which must have one
