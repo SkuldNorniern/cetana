@@ -193,6 +193,14 @@ fn backward(start: usize, root: &Tensor, wrt: &[Tensor]) -> TraceResult<Vec<Tens
         let seed = Tensor::ones(root.dims(), root.dtype(), &root.device())?;
         grads.insert(root_id, seed);
         for ((node, ins), outs) in tape.nodes.iter().zip(&tape.ins).zip(&tape.outs).rev() {
+            for id in node.outputs.iter().skip(1) {
+                if grads.remove(id).is_some() {
+                    return Err(TensorError::NotDifferentiable {
+                        op: "secondary output",
+                    }
+                    .into());
+                }
+            }
             let Some(g) = node.outputs.first().and_then(|id| grads.remove(id)) else {
                 continue;
             };
@@ -675,6 +683,17 @@ mod tests {
         assert!(matches!(
             grad(f, &[2])(&[x.clone(), y.clone()]),
             Err(TraceError::ArgNumOutOfRange { .. })
+        ));
+        let gamma = Tensor::ones(&[3], DType::F32, &cpu).unwrap();
+        let beta = Tensor::zeros(&[3], DType::F32, &cpu).unwrap();
+        let stats = |v: &[Tensor]| {
+            let x = v[0].reshape(&[1, 3])?;
+            let (_, mean, _) = x.layer_norm(&gamma, &beta, 1e-5)?;
+            Ok(vec![mean.sum(&[0], false)?])
+        };
+        assert!(matches!(
+            grad(stats, &[0])(from_ref(&x)),
+            Err(TraceError::Tensor(TensorError::NotDifferentiable { .. }))
         ));
         let ids = Tensor::from_slice(&[1i32, 2], &[2], &cpu).unwrap();
         let int = |v: &[Tensor]| Ok(vec![v[0].to_dtype(DType::F32)?.sum(&[0], false)?]);
