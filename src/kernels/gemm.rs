@@ -194,6 +194,38 @@ if gk < p.k && gr + {e}u32 < {row_limit} {{
     }
 }
 
+fn stage_b_kn(bn: usize, threads: usize) -> String {
+    let pitch = bn + 8;
+    let per = bn / 8;
+    let loads = WMMA_BK * per / threads;
+    let mut out = format!(
+        "for l in 0..{loads}u32 {{
+let v = tid + l * {threads}u32
+let k = v / {per}u32
+let c0 = (v % {per}u32) * 8u32
+let gk = t * {WMMA_BK}u32 + k
+let gc = block_col + c0
+if gk < p.k && gc + 8u32 <= p.n && b_vec == 0u32 {{
+b_s4[(k * {pitch}u32 + c0) / 8u32] = b4[(b_base + gk * p.b_ld + gc) / 8u32]
+}} else {{
+"
+    );
+    for e in 0..8 {
+        {
+            out.push_str(&format!(
+                "let bv{e}: f32 = 0.0
+if gk < p.k && gc + {e}u32 < p.n {{
+bv{e} = b[b_base + gk * p.b_ld + gc + {e}u32]
+}}
+b_s[k * {pitch}u32 + c0 + {e}u32] = bv{e}
+"
+            ));
+        }
+    }
+    out.push_str("}\n}\n");
+    out
+}
+
 fn wmma_source(ta: bool, tb: bool, tile: &WmmaTile, bias: bool) -> String {
     let (bm, bn) = (tile.bm, tile.bn);
     let threads = tile.threads();
@@ -216,16 +248,22 @@ fn wmma_source(ta: bool, tb: bool, tile: &WmmaTile, bias: bool) -> String {
         row_limit: "p.m",
     }
     .source();
-    let stage_b = WmmaStage {
-        x: "b",
-        dst: "b_s",
-        k_major: tb,
-        rows: bn,
-        threads,
-        block: "block_col",
-        row_limit: "p.n",
-    }
-    .source();
+    let stage_b = if tb {
+        WmmaStage {
+            x: "b",
+            dst: "b_s",
+            k_major: true,
+            rows: bn,
+            threads,
+            block: "block_col",
+            row_limit: "p.n",
+        }
+        .source()
+    } else {
+        stage_b_kn(bn, threads)
+    };
+    let pitch_b = bn + 8;
+    let b_len = if tb { bn * pitch } else { WMMA_BK * pitch_b };
     let mut zero = String::new();
     for i in 0..mi {
         for j in 0..ni {
@@ -243,10 +281,17 @@ fn wmma_source(ta: bool, tb: bool, tile: &WmmaTile, bias: bool) -> String {
             ));
         }
         for j in 0..ni {
-            steps.push_str(&format!(
-                "let fb{j}_{kk}: frag<bf16, 16, 16, b> = frag_load_b_t(b_s, (wave_col + {}u32) * {pitch}u32 + {kk}u32, {pitch}u32)\n",
-                j * 16
-            ));
+            if tb {
+                steps.push_str(&format!(
+                    "let fb{j}_{kk}: frag<bf16, 16, 16, b> = frag_load_b_t(b_s, (wave_col + {}u32) * {pitch}u32 + {kk}u32, {pitch}u32)\n",
+                    j * 16
+                ));
+            } else {
+                steps.push_str(&format!(
+                    "let fb{j}_{kk}: frag<bf16, 16, 16, b> = frag_load_b(b_s, {kk}u32 * {pitch_b}u32 + wave_col + {}u32, {pitch_b}u32)\n",
+                    j * 16
+                ));
+            }
         }
         for i in 0..mi {
             for j in 0..ni {
@@ -303,7 +348,7 @@ for t in 0..tiles {{
 {store}}}
 ",
         bm * pitch,
-        bn * pitch,
+        b_len,
         tile.waves_n,
         mi * 16,
         tile.waves_n,
