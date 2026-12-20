@@ -845,21 +845,48 @@ mod tests {
             let want: Vec<f32> = (0..world).flat_map(|r| f32_data(r, n * 2)).collect();
             assert_eq!(gathered.to_vec::<f32>().unwrap(), want);
         }
-        let n = 10;
-        let own = Tensor::from_vec(f32_data(rank, n), &[n], &cpu).unwrap();
-        let sum = reference(world, n, f32_data, |a, b| a + b);
-        for op in [ReduceOp::Sum, ReduceOp::Max] {
-            let want = match op {
-                ReduceOp::Sum => sum.clone(),
-                _ => reference(world, n, f32_data, f32::max),
-            };
-            let got = group
-                .reduce_scatter(&own, op)
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap();
+        for n in [0usize, 3, 10, 301] {
+            let own = Tensor::from_vec(f32_data(rank, n), &[n], &cpu).unwrap();
             let (a, b) = super::chunk_bounds(n, world, rank);
-            close(&got, &want[a..b]);
+            for op in OPS {
+                let want: Vec<f32> = match op {
+                    ReduceOp::Sum => reference(world, n, f32_data, |a, b| a + b),
+                    ReduceOp::Mean => reference(world, n, f32_data, |a, b| a + b)
+                        .into_iter()
+                        .map(|v| v / world as f32)
+                        .collect(),
+                    ReduceOp::Max => reference(world, n, f32_data, f32::max),
+                    ReduceOp::Min => reference(world, n, f32_data, f32::min),
+                };
+                let got = group
+                    .reduce_scatter(&own, op)
+                    .unwrap()
+                    .to_vec::<f32>()
+                    .unwrap();
+                close(&got, &want[a..b]);
+            }
+            let half = own.to_dtype(DType::BF16).unwrap();
+            let gathered = group.all_gather(&half).unwrap();
+            let want: Vec<f32> = (0..world)
+                .flat_map(|r| {
+                    Tensor::from_vec(f32_data(r, n), &[n], &cpu)
+                        .unwrap()
+                        .to_dtype(DType::BF16)
+                        .unwrap()
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .to_vec::<f32>()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(
+                gathered
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .to_vec::<f32>()
+                    .unwrap(),
+                want
+            );
         }
         group.barrier().unwrap();
     }
@@ -1092,6 +1119,44 @@ mod tests {
             close(&got[1], &sum.iter().map(|v| v / 2.0).collect::<Vec<_>>());
             close(&got[2], &reference(2, n, f32_data, f32::max));
             close(&got[3], &reference(2, n, f32_data, f32::min));
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn local_two_gpu_scatter_and_gather_match_cpu() {
+        let Some((a, b)) = gpu_pair() else { return };
+        let devices = [a, b];
+        let n = 100_003;
+        let results = run_local(2, |group| {
+            let device = &devices[group.rank()];
+            let x = Tensor::from_vec(f32_data(group.rank(), n), &[n], device).unwrap();
+            let shard = group.reduce_scatter(&x, ReduceOp::Mean).unwrap();
+            assert_eq!(shard.device(), *device);
+            let whole = group
+                .all_gather(&shard.narrow(0, 0, 50_000).unwrap())
+                .unwrap();
+            assert_eq!(whole.device(), *device);
+            (
+                shard.to_vec::<f32>().unwrap(),
+                whole.to_vec::<f32>().unwrap(),
+            )
+        });
+        let mean: Vec<f32> = reference(2, n, f32_data, |a, b| a + b)
+            .into_iter()
+            .map(|v| v / 2.0)
+            .collect();
+        let (a0, b0) = super::chunk_bounds(n, 2, 0);
+        let (a1, b1) = super::chunk_bounds(n, 2, 1);
+        close(&results[0].0, &mean[a0..b0]);
+        close(&results[1].0, &mean[a1..b1]);
+        let want: Vec<f32> = mean[a0..a0 + 50_000]
+            .iter()
+            .chain(&mean[a1..a1 + 50_000])
+            .copied()
+            .collect();
+        for (_, whole) in &results {
+            close(whole, &want);
         }
     }
 
