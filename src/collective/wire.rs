@@ -1,10 +1,11 @@
 use std::io::{Error as IoError, Read, Write};
 use std::net::TcpStream;
 
+use aes_gcm::Aes256Gcm;
+use aes_gcm::aead::{AeadInOut, KeyInit, Nonce, Tag};
 use numina::DType;
 
 use super::error::{CollectiveError, IoContext, Result};
-use super::sha256::hmac_sha256;
 
 pub(super) const FRAME_MAGIC: [u8; 4] = *b"CTNF";
 pub(super) const HEADER_LEN: usize = 20;
@@ -13,22 +14,53 @@ pub(super) const FRAME_CAP: usize = 4 << 20;
 /// Payload size the sender splits chunks into so receive, reduce and send overlap.
 pub(super) const PIECE: usize = 1 << 20;
 
-/// Bytes of authentication tag that follow every frame payload.
+/// Bytes of authentication tag that follow every sealed frame payload.
 pub(super) const TAG_LEN: usize = 16;
 
-/// Key authenticating the frames of one direction of one link.
-pub(super) struct FrameKey([u8; 32]);
+/// AES-256-GCM state for the frames of one direction of one stream. The nonce is the
+/// frame's sequence number, which both ends count, so a key never sees a nonce twice and
+/// a replayed or reordered frame fails to open.
+pub(super) struct FrameCipher(Box<Aes256Gcm>);
 
-impl FrameKey {
-    pub(super) fn new(bytes: [u8; 32]) -> Self {
-        Self(bytes)
+fn frame_nonce(seq: u64) -> Nonce<Aes256Gcm> {
+    let mut out = [0u8; 12];
+    out[..8].copy_from_slice(&seq.to_le_bytes());
+    Nonce::<Aes256Gcm>::from(out)
+}
+
+impl FrameCipher {
+    pub(super) fn new(key: [u8; 32]) -> Self {
+        Self(Box::new(Aes256Gcm::new(&key.into())))
     }
 
-    pub(super) fn tag(&self, header: &[u8], payload: &[u8]) -> [u8; TAG_LEN] {
-        let mac = hmac_sha256(&self.0, &[header, payload]);
+    /// Encrypt `payload` in place, binding `header`, and return the tag.
+    pub(super) fn seal(
+        &self,
+        seq: u64,
+        header: &[u8],
+        payload: &mut [u8],
+    ) -> Result<[u8; TAG_LEN]> {
+        let len = payload.len();
+        let tag = self
+            .0
+            .encrypt_inout_detached(&frame_nonce(seq), header, payload.into())
+            .map_err(|_| CollectiveError::FrameTooLarge {
+                len,
+                cap: FRAME_CAP,
+            })?;
         let mut out = [0u8; TAG_LEN];
-        out.copy_from_slice(&mac[..TAG_LEN]);
-        out
+        out.copy_from_slice(&tag);
+        Ok(out)
+    }
+
+    /// Decrypt `payload` in place if `tag` matches; false leaves it unusable.
+    pub(super) fn open(&self, seq: u64, header: &[u8], payload: &mut [u8], tag: &[u8]) -> bool {
+        let Ok(tag) = Tag::<Aes256Gcm>::try_from(tag) else {
+            return false;
+        };
+        self.0
+            .decrypt_inout_detached(&frame_nonce(seq), header, payload.into(), &tag)
+            .is_ok()
     }
 }
 

@@ -13,10 +13,9 @@ use super::handshake::{
     Purpose, TcpConfig, arm, connect_handshake, encode_table, read_table, serve_handshakes,
 };
 use super::ring::RingLink;
-use super::sha256::ct_eq;
 use super::wire::{
-    FrameKey, HEADER_LEN, Kind, PIECE, TAG_LEN, decode_header, encode_header, map_io, read_exact,
-    write_all,
+    FrameCipher, HEADER_LEN, Kind, PIECE, TAG_LEN, decode_header, encode_header, map_io,
+    read_exact, write_all,
 };
 
 enum Command {
@@ -46,7 +45,7 @@ pub(super) struct TcpLink {
     pub(super) next: usize,
     reader: TcpStream,
     shutdown: TcpStream,
-    recv_key: Option<FrameKey>,
+    recv_cipher: Option<FrameCipher>,
     scratch: Vec<u8>,
     commands: Option<Sender<Command>>,
     failure: ErrorSlot,
@@ -71,7 +70,7 @@ fn run_writer(
     spare: Sender<Vec<u8>>,
     failure: ErrorSlot,
     peer: usize,
-    key: Option<FrameKey>,
+    cipher: Option<FrameCipher>,
 ) {
     let mut seq = 0u64;
     let mut failed = false;
@@ -87,12 +86,15 @@ fn run_writer(
                 }
                 let mut payload = payload;
                 let header = encode_header(kind, dtype, seq, payload.len());
+                let sealed = match &cipher {
+                    Some(cipher) => cipher
+                        .seal(seq, &header, &mut payload)
+                        .map(|tag| payload.extend_from_slice(&tag)),
+                    None => Ok(()),
+                };
                 seq += 1;
-                if let Some(key) = &key {
-                    let tag = key.tag(&header, &payload);
-                    payload.extend_from_slice(&tag);
-                }
-                let result = write_all(&mut stream, &header, IoContext::WriteFrame, peer)
+                let result = sealed
+                    .and_then(|()| write_all(&mut stream, &header, IoContext::WriteFrame, peer))
                     .and_then(|()| write_all(&mut stream, &payload, IoContext::WriteFrame, peer));
                 if let Err(error) = result {
                     failed = true;
@@ -115,8 +117,8 @@ impl TcpLink {
         world_size: usize,
         to_next: TcpStream,
         from_prev: TcpStream,
-        send_key: Option<FrameKey>,
-        recv_key: Option<FrameKey>,
+        send_cipher: Option<FrameCipher>,
+        recv_cipher: Option<FrameCipher>,
     ) -> Result<Self> {
         let prev = (rank + world_size - 1) % world_size;
         let next = (rank + 1) % world_size;
@@ -129,7 +131,7 @@ impl TcpLink {
             .name(format!("cetana-tcp-writer-{rank}"))
             .spawn({
                 let failure = Arc::clone(&failure);
-                move || run_writer(to_next, rx, spare_tx, failure, next, send_key)
+                move || run_writer(to_next, rx, spare_tx, failure, next, send_cipher)
             })
             .map_err(io)?;
         Ok(Self {
@@ -139,7 +141,7 @@ impl TcpLink {
             next,
             reader: from_prev,
             shutdown,
-            recv_key,
+            recv_cipher,
             scratch: Vec::new(),
             commands: Some(tx),
             failure,
@@ -193,7 +195,10 @@ impl TcpLink {
 
     /// A frame payload holding `piece`, reusing a buffer the writer finished with.
     pub(super) fn frame_from(&self, piece: &[u8]) -> Vec<u8> {
-        let mut payload = self.spare.try_recv().unwrap_or_default();
+        let mut payload = self
+            .spare
+            .try_recv()
+            .unwrap_or_else(|_| Vec::with_capacity(PIECE + TAG_LEN));
         payload.extend_from_slice(piece);
         payload
     }
@@ -222,7 +227,11 @@ impl TcpLink {
                 got: header.len,
             });
         }
-        let tag_len = if self.recv_key.is_some() { TAG_LEN } else { 0 };
+        let tag_len = if self.recv_cipher.is_some() {
+            TAG_LEN
+        } else {
+            0
+        };
         self.scratch.resize(header.len + tag_len, 0);
         read_exact(
             &mut self.reader,
@@ -230,9 +239,9 @@ impl TcpLink {
             IoContext::ReadFrame,
             self.prev,
         )?;
-        if let Some(key) = &self.recv_key {
-            let (payload, tag) = self.scratch.split_at(header.len);
-            if !ct_eq(&key.tag(&raw, payload), tag) {
+        if let Some(cipher) = &self.recv_cipher {
+            let (payload, tag) = self.scratch.split_at_mut(header.len);
+            if !cipher.open(self.recv_seq, &raw, payload, tag) {
                 return Err(CollectiveError::FrameAuthFailed { peer: self.prev });
             }
         }
@@ -350,11 +359,11 @@ pub(super) fn connect(config: &TcpConfig) -> Result<TcpLink> {
             .map_err(|_| CollectiveError::WorkerPanicked)?;
         Ok((outgoing?, incoming?))
     })?;
-    let ((to_next, send_key), (from_prev, recv_key)) = accepted;
+    let ((to_next, send_cipher), (from_prev, recv_cipher)) = accepted;
     for stream in [&to_next, &from_prev] {
         arm(stream, config.collective_timeout)?;
     }
-    TcpLink::new(rank, world, to_next, from_prev, send_key, recv_key)
+    TcpLink::new(rank, world, to_next, from_prev, send_cipher, recv_cipher)
 }
 
 fn rendezvous_master(
@@ -404,7 +413,7 @@ fn rendezvous_master(
     Ok(addrs)
 }
 
-type Authed = (TcpStream, Option<FrameKey>);
+type Authed = (TcpStream, Option<FrameCipher>);
 type Ring = (Authed, Authed);
 
 fn accept_ring(
@@ -416,7 +425,7 @@ fn accept_ring(
     let mut found = None;
     serve_handshakes(listener, config, deadline, &|| prev, &mut |peer, _| {
         if peer.purpose == Purpose::Ring && peer.rank == prev {
-            found = Some((peer.stream, peer.key));
+            found = Some((peer.stream, peer.cipher));
             return true;
         }
         warn!("rank {} sent an unexpected ring request", peer.rank);
@@ -471,50 +480,64 @@ mod tests {
         from_prev
             .set_read_timeout(Some(Duration::from_millis(300)))
             .unwrap();
-        let key = FrameKey::new([3; 32]);
+        let cipher = FrameCipher::new([3; 32]);
         (
-            TcpLink::new(0, 2, to_next, from_prev, None, Some(key)).unwrap(),
+            TcpLink::new(0, 2, to_next, from_prev, None, Some(cipher)).unwrap(),
             feeder,
         )
     }
 
-    fn feed_tagged(stream: &mut TcpStream, seq: u64, payload: &[u8], corrupt: Option<usize>) {
+    fn sealed(key: u8, seq: u64, payload: &[u8]) -> Vec<u8> {
         let header = encode_header(Kind::AllGather, DType::F32, seq, payload.len());
+        let mut body = payload.to_vec();
+        let tag = FrameCipher::new([key; 32])
+            .seal(seq, &header, &mut body)
+            .unwrap();
         let mut raw = header.to_vec();
-        let tag = FrameKey::new([3; 32]).tag(&header, payload);
-        raw.extend_from_slice(payload);
+        raw.extend_from_slice(&body);
         raw.extend_from_slice(&tag);
-        if let Some(at) = corrupt {
-            raw[at] ^= 1;
-        }
-        stream.write_all(&raw).unwrap();
+        raw
+    }
+
+    fn rejected(link: &mut TcpLink) -> bool {
+        matches!(
+            link.recv_frame(Kind::AllGather, DType::F32, 4),
+            Err(CollectiveError::FrameAuthFailed { peer: 1 })
+        )
     }
 
     #[test]
-    fn authenticated_frames_reject_tampering_and_replay() {
+    fn sealed_frames_round_trip_and_reject_tampering_replay_reorder_and_wrong_key() {
         let (mut link, mut feeder) = keyed_link();
-        feed_tagged(&mut feeder, 0, &[1, 2, 3, 4], None);
+        let first = sealed(3, 0, &[1, 2, 3, 4]);
+        assert_ne!(first[HEADER_LEN..HEADER_LEN + 4], [1, 2, 3, 4]);
+        feeder.write_all(&first).unwrap();
+        feeder.write_all(&sealed(3, 1, &[5, 6, 7, 8])).unwrap();
         assert_eq!(
             link.recv_frame(Kind::AllGather, DType::F32, 4).unwrap(),
             [1, 2, 3, 4]
         );
-        feed_tagged(&mut feeder, 0, &[1, 2, 3, 4], None);
-        assert!(matches!(
-            link.recv_frame(Kind::AllGather, DType::F32, 4),
-            Err(CollectiveError::UnexpectedFrame {
-                expected_seq: 1,
-                got_seq: 0,
-                ..
-            })
-        ));
+        assert_eq!(
+            link.recv_frame(Kind::AllGather, DType::F32, 4).unwrap(),
+            [5, 6, 7, 8]
+        );
+        feeder.write_all(&first).unwrap();
+        assert!(rejected(&mut link));
+
+        let (mut link, mut feeder) = keyed_link();
+        feeder.write_all(&sealed(3, 1, &[5, 6, 7, 8])).unwrap();
+        assert!(rejected(&mut link));
+
+        let (mut link, mut feeder) = keyed_link();
+        feeder.write_all(&sealed(4, 0, &[1, 2, 3, 4])).unwrap();
+        assert!(rejected(&mut link));
 
         for at in [8, HEADER_LEN + 1, HEADER_LEN + 4 + 3] {
             let (mut link, mut feeder) = keyed_link();
-            feed_tagged(&mut feeder, 0, &[1, 2, 3, 4], Some(at));
-            assert!(matches!(
-                link.recv_frame(Kind::AllGather, DType::F32, 4),
-                Err(CollectiveError::FrameAuthFailed { peer: 1 })
-            ));
+            let mut raw = sealed(3, 0, &[1, 2, 3, 4]);
+            raw[at] ^= 1;
+            feeder.write_all(&raw).unwrap();
+            assert!(rejected(&mut link));
         }
     }
 

@@ -101,7 +101,7 @@ CETANA_RANK=0 cargo run --release --example gpt2 --features gpu -- --ddp tcp
 CETANA_RANK=1 cargo run --release --example gpt2 --features gpu -- --ddp tcp   # other node
 ```
 
-TCP frames are HMAC-tagged (tampering and replay rejected) but **not encrypted**. Tags cost about 38% on gpt2; `CETANA_AUTHENTICATE_FRAMES=0` on every rank turns them off for a private network.
+TCP frames are sealed with AES-256-GCM (encrypted; tampering and replay rejected). That costs about 30% on gpt2 over loopback; `CETANA_SECURE_FRAMES=0` on every rank turns it off for a private network.
 
 ## Examples
 

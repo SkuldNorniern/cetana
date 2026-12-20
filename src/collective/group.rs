@@ -114,13 +114,11 @@ impl ProcessGroup {
 
     /// Join a group of processes over TCP. Blocks until all ranks have joined or `config.connect_timeout` passes.
     ///
-    /// Ranks prove knowledge of the shared token when they join, and every frame carries a
-    /// truncated HMAC-SHA256 tag keyed per link from that token and the handshake nonces, so
-    /// a modified, replayed, reordered or injected frame is rejected. Nothing is encrypted:
-    /// gradients and parameters cross the network in the clear, so use a private network or a
-    /// tunnel when the traffic must stay secret. `TcpConfig::authenticate_frames` turns the
-    /// tags off for networks no one else can reach; they cost about 38% of gpt2 bf16
-    /// two-process throughput on loopback.
+    /// Ranks prove knowledge of the shared token when they join, and every frame is sealed
+    /// with AES-256-GCM under a key derived per connection from that token and the handshake
+    /// nonces, so payloads stay secret and a modified, replayed, reordered or injected frame
+    /// is rejected. `TcpConfig::secure_frames` turns sealing off for networks no one else
+    /// can reach.
     pub fn tcp(config: &TcpConfig) -> Result<Self> {
         config.validate()?;
         if config.world_size == 1 {
