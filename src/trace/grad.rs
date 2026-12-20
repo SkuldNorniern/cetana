@@ -125,8 +125,7 @@ pub(crate) fn pull<E: From<TraceError>>(
         let (session, placeholders) = Recording::begin(inputs);
         (Some(session), placeholders)
     } else {
-        let placeholders =
-            with_session(|s| inputs.iter().map(|t| s.adopt(t)).collect()).unwrap_or_default();
+        let placeholders = with_session(|s| s.adopt_distinct(inputs)).unwrap_or_default();
         (None, placeholders)
     };
     let start = with_session(|s| s.graph.nodes.len()).unwrap_or(0);

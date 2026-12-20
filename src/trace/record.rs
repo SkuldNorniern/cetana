@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use numina::Layout;
@@ -163,10 +163,23 @@ impl Session {
         id
     }
 
-    /// `t` carrying a tag of this session, capturing it as a constant when it has none.
-    pub(crate) fn adopt(&mut self, t: &Tensor) -> Tensor {
-        let id = self.bind(t);
-        self.tagged(id)
+    /// `ts` carrying tags of this session, each position its own value: a tensor that
+    /// appears twice gets a free reshape the second time, so transforms can tell the
+    /// positions apart.
+    pub(crate) fn adopt_distinct(&mut self, ts: &[Tensor]) -> Vec<Tensor> {
+        let mut seen = HashSet::new();
+        ts.iter()
+            .map(|t| {
+                let id = self.bind(t);
+                if seen.insert(id) {
+                    return self.tagged(id);
+                }
+                let value = self.values[id.index()].clone();
+                let alias = self.add(Op::Reshape(t.dims().to_vec()), vec![id], vec![value]);
+                seen.insert(alias[0]);
+                self.tagged(alias[0])
+            })
+            .collect()
     }
 
     /// Value of the tensor `t` when this session recorded it.
