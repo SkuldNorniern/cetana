@@ -30,6 +30,8 @@ pub struct KvCache {
     bias: Option<Tensor>,
     /// Leading positions fixed-position steps attend over.
     window: AtomicUsize,
+    device: Device,
+    pad: Vec<usize>,
 }
 
 impl KvCache {
@@ -67,6 +69,8 @@ impl KvCache {
             in_place: on_device,
             bias: None,
             window: AtomicUsize::new(max_seq),
+            device: device.clone(),
+            pad: vec![0; batch],
         })
     }
 
@@ -90,10 +94,68 @@ impl KvCache {
         self.layers.len()
     }
 
-    /// Forget every position; device storage is kept.
+    /// Number of sequences.
+    pub fn batch(&self) -> usize {
+        self.shape[0]
+    }
+
+    /// Left padding of each sequence: its first `pad[row]` positions are filler that no
+    /// position attends to, and its real positions count from zero after them.
+    pub fn set_padding(&mut self, pad: &[usize]) -> NnResult<()> {
+        if pad.len() != self.batch() {
+            return Err(NnError::PaddingRows {
+                rows: pad.len(),
+                batch: self.batch(),
+            });
+        }
+        self.pad = pad.to_vec();
+        Ok(())
+    }
+
+    /// Left padding of each sequence.
+    pub fn padding(&self) -> &[usize] {
+        &self.pad
+    }
+
+    /// `I32` positions `[batch, t]` of the next `t` positions of each sequence, counted
+    /// from its first real one.
+    pub fn positions(&self, t: usize) -> NnResult<Tensor> {
+        let mut ids = Vec::with_capacity(self.batch() * t);
+        for &pad in &self.pad {
+            for i in 0..t {
+                let at = (self.len + i).saturating_sub(pad);
+                ids.push(i32::try_from(at).map_err(|_| NnError::SequenceTooLong {
+                    len: at,
+                    max: self.max_seq,
+                })?);
+            }
+        }
+        Ok(Tensor::from_slice(&ids, &[self.batch(), t], &self.device)?)
+    }
+
+    /// Additive mask `[batch, t, len + t]` hiding the padding of each sequence from the
+    /// next `t` positions, or `None` when nothing is padded.
+    pub fn padding_mask(&self, t: usize) -> NnResult<Option<Tensor>> {
+        if self.pad.iter().all(|&p| p == 0) {
+            return Ok(None);
+        }
+        let keys = self.len + t;
+        let mut mask = vec![0.0f32; self.batch() * t * keys];
+        for (row, &pad) in self.pad.iter().enumerate() {
+            for i in 0..t {
+                let start = (row * t + i) * keys;
+                mask[start..start + pad.min(keys)].fill(MASKED as f32);
+            }
+        }
+        let mask = Tensor::from_vec(mask, &[self.batch(), t, keys], &Device::cpu())?;
+        Ok(Some(mask.to_dtype(self.dtype)?.to(&self.device)?))
+    }
+
+    /// Forget every position and the padding; device storage is kept.
     pub fn clear(&mut self) {
         self.len = 0;
         self.bias = None;
+        self.pad.fill(0);
         if !self.in_place {
             for layer in &mut self.layers {
                 layer.k = None;
