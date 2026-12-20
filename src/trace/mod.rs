@@ -9,11 +9,14 @@ mod capture;
 mod check;
 mod decompose;
 mod error;
+mod forward;
 mod fuse;
 mod grad;
 mod graph;
 mod interpret;
+mod jacobian;
 mod jit;
+mod jvp;
 mod optimize;
 mod record;
 mod vjp;
@@ -21,10 +24,12 @@ mod vmap;
 
 pub use capture::{Capture, capture};
 pub use error::{TraceError, TraceResult};
+pub use forward::{Linearized, jvp, linearize};
 pub use fuse::{Fused, Step};
 pub use grad::{grad, value_and_grad, vjp};
 pub use graph::{Graph, Node, Op, ReduceOp, ValueId, ValueInfo};
 pub use interpret::trace;
+pub use jacobian::{jacfwd, jacrev};
 pub use jit::{Jit, jit};
 pub use vmap::vmap;
 

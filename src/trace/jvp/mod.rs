@@ -1,0 +1,253 @@
+//! The tangent rule of every [`Op`], for forward-mode differentiation.
+
+use super::apply::apply;
+use super::decompose::decompose;
+use super::error::TraceResult;
+use super::forward::push;
+use super::grad::is_float;
+use super::graph::{Op, ReduceOp};
+use super::vjp::{
+    atan2_vjp, binary_scalar_vjp, binary_vjp, expand_reduced, math_vjp, reduce_vjp, scalar_like,
+    unary_vjp,
+};
+use crate::tensor::ScanOp;
+use crate::tensor::{Tensor, TensorError, TensorResult};
+
+fn arg(items: &[Tensor], at: usize) -> TensorResult<&Tensor> {
+    items
+        .get(at)
+        .ok_or(TensorError::NotDifferentiable { op: "graph node" })
+}
+
+fn plus(total: Option<Tensor>, term: Option<Tensor>) -> TensorResult<Option<Tensor>> {
+    Ok(match (total, term) {
+        (Some(a), Some(b)) => Some(a.add(&b)?),
+        (a, b) => a.or(b),
+    })
+}
+
+fn zeros_like(t: &Tensor) -> TensorResult<Tensor> {
+    Tensor::zeros(t.dims(), t.dtype(), &t.device())
+}
+
+/// Tangents of `ins` with zeros where an input has none and the value itself where it is
+/// not floating point, for operations linear in their float inputs.
+fn filled(ins: &[Tensor], ts: &[Option<Tensor>]) -> TensorResult<Vec<Tensor>> {
+    ins.iter()
+        .enumerate()
+        .map(|(i, x)| match ts.get(i).cloned().flatten() {
+            Some(t) => Ok(t),
+            None if is_float(x.dtype()) => zeros_like(x),
+            None => Ok(x.clone()),
+        })
+        .collect()
+}
+
+/// `op` applied to the tangents of its inputs: the rule of every operation that is
+/// linear in its float inputs.
+fn linear(op: &Op, ins: &[Tensor], ts: &[Option<Tensor>]) -> TensorResult<Vec<Option<Tensor>>> {
+    let args = filled(ins, ts)?;
+    let refs: Vec<&Tensor> = args.iter().collect();
+    Ok(apply(op, &refs)?
+        .into_iter()
+        .map(|t| is_float(t.dtype()).then_some(t))
+        .collect())
+}
+
+/// Sum of the two partial products of a bilinear `f(a, b)` for tangents `ta` and `tb`.
+fn bilinear(
+    ts: &[Option<Tensor>],
+    ins: &[Tensor],
+    f: impl Fn(&Tensor, &Tensor) -> TensorResult<Tensor>,
+) -> TensorResult<Vec<Option<Tensor>>> {
+    let left = ts
+        .first()
+        .cloned()
+        .flatten()
+        .map(|ta| f(&ta, &ins[1]))
+        .transpose()?;
+    let right = ts
+        .get(1)
+        .cloned()
+        .flatten()
+        .map(|tb| f(&ins[0], &tb))
+        .transpose()?;
+    Ok(vec![plus(left, right)?])
+}
+
+fn decomposed(op: &Op, ins: &[Tensor], ts: &[Option<Tensor>]) -> TraceResult<Vec<Option<Tensor>>> {
+    let (_, tangents) = push(|xs: &[Tensor]| decompose(op, xs), ins, ts)?;
+    Ok(tangents)
+}
+
+/// Tangents of every output of `op` given a tangent per input, `None` where an input
+/// has none, from the forward values `ins` and `outs`.
+pub(crate) fn jvp_rule(
+    op: &Op,
+    ins: &[Tensor],
+    outs: &[Tensor],
+    ts: &[Option<Tensor>],
+) -> TraceResult<Vec<Option<Tensor>>> {
+    let t = |at: usize| ts.get(at).cloned().flatten();
+    let one = |r: TensorResult<Tensor>| r.map(|t| vec![Some(t)]);
+    Ok(match op {
+        Op::Input(_)
+        | Op::Const(_)
+        | Op::Random { .. }
+        | Op::Compare(_)
+        | Op::Classify(_)
+        | Op::ArgReduce { .. }
+        | Op::TargetWeights { .. } => vec![None; outs.len()],
+        Op::Binary(kind) => {
+            let (a, b, out) = (arg(ins, 0)?, arg(ins, 1)?, arg(outs, 0)?);
+            let left = match t(0) {
+                Some(ta) => binary_vjp(*kind, a, b, out, &ta, [true, false])?.remove(0),
+                None => None,
+            };
+            let right = match t(1) {
+                Some(tb) => binary_vjp(*kind, a, b, out, &tb, [false, true])?.remove(1),
+                None => None,
+            };
+            vec![plus(left, right)?]
+        }
+        Op::BinaryScalar(kind, s) => match t(0) {
+            Some(ta) => one(binary_scalar_vjp(*kind, arg(ins, 0)?, *s, &ta))?,
+            None => vec![None],
+        },
+        Op::Unary(kind) => match t(0) {
+            Some(tx) => one(unary_vjp(*kind, arg(ins, 0)?, arg(outs, 0)?, &tx))?,
+            None => vec![None],
+        },
+        Op::Math(kind) => match t(0) {
+            Some(tx) => one(math_vjp(*kind, arg(ins, 0)?, arg(outs, 0)?, &tx))?,
+            None => vec![None],
+        },
+        Op::Atan2 => {
+            let (y, x) = (arg(ins, 0)?, arg(ins, 1)?);
+            let left = match t(0) {
+                Some(ty) => atan2_vjp(y, x, &ty, [true, false])?.remove(0),
+                None => None,
+            };
+            let right = match t(1) {
+                Some(tx) => atan2_vjp(y, x, &tx, [false, true])?.remove(1),
+                None => None,
+            };
+            vec![plus(left, right)?]
+        }
+        Op::Reduce {
+            kind: ReduceOp::Prod,
+            axes,
+            keepdim,
+        } => {
+            let (x, out) = (arg(ins, 0)?, arg(outs, 0)?);
+            let Some(tx) = t(0) else {
+                return Ok(vec![None]);
+            };
+            let ones = scalar_like(out, 1.0)?.broadcast_to(out.dims())?;
+            let slopes = reduce_vjp(ReduceOp::Prod, x, out, &ones, axes, *keepdim)?;
+            one(tx.mul(&slopes)?.sum(axes, *keepdim))?
+        }
+        Op::Scan {
+            kind: ScanOp::Prod,
+            axis,
+        } => {
+            let (x, out) = (arg(ins, 0)?, arg(outs, 0)?);
+            let Some(tx) = t(0) else {
+                return Ok(vec![None]);
+            };
+            one(out.mul(&tx.div(x)?.cumsum(*axis)?))?
+        }
+        Op::Sort { axis, .. } => {
+            let Some(tx) = t(0) else {
+                return Ok(vec![None, None]);
+            };
+            vec![Some(tx.gather(*axis, arg(outs, 1)?)?), None]
+        }
+        Op::Where => {
+            let zero = scalar_like(arg(outs, 0)?, 0.0)?;
+            let on = t(1).unwrap_or_else(|| zero.clone());
+            let off = t(2).unwrap_or(zero);
+            one(arg(ins, 0)?.where_(&on, &off))?
+        }
+        Op::Reduce {
+            kind: ReduceOp::Max | ReduceOp::Min,
+            axes,
+            keepdim,
+        } => {
+            let (x, out) = (arg(ins, 0)?, arg(outs, 0)?);
+            let Some(tx) = t(0) else {
+                return Ok(vec![None]);
+            };
+            let picked = expand_reduced(out, x.dims(), axes, *keepdim)?;
+            let (one_, zero) = (scalar_like(x, 1.0)?, scalar_like(x, 0.0)?);
+            let share = x.eq(&picked)?.where_(&one_, &zero)?;
+            let count = share.sum(axes, *keepdim)?;
+            one(tx.mul(&share)?.sum(axes, *keepdim)?.div(&count))?
+        }
+        Op::Softmax { axis, log } => {
+            let (y, Some(tx)) = (arg(outs, 0)?, t(0)) else {
+                return Ok(vec![None]);
+            };
+            if *log {
+                one(tx.sub(&y.exp()?.mul(&tx)?.sum(&[*axis], true)?))?
+            } else {
+                one(y.softmax_backward(&tx, *axis, false))?
+            }
+        }
+        Op::Matmul => bilinear(ts, ins, |a, b| a.matmul(b))?,
+        Op::MatmulBias => {
+            let mut product = bilinear(ts, ins, |a, b| a.matmul(b))?;
+            vec![plus(product.remove(0), t(2))?]
+        }
+        Op::Conv2d(spec) => bilinear(ts, ins, |x, w| x.conv2d(w, spec))?,
+        Op::Conv2dBackwardInput { input_dims, spec } => {
+            bilinear(ts, ins, |g, w| g.conv2d_backward_input(w, input_dims, spec))?
+        }
+        Op::Conv2dBackwardWeight { weight_dims, spec } => bilinear(ts, ins, |g, x| {
+            g.conv2d_backward_weight(x, weight_dims, spec)
+        })?,
+        Op::MaxPool2d(_) => {
+            let (out, indices) = (arg(outs, 0)?, arg(outs, 1)?);
+            let Some(tx) = t(0) else {
+                return Ok(vec![None, None]);
+            };
+            let d = out.dims();
+            let plane = |x: &Tensor| x.reshape(&[d[0], d[1], x.numel() / (d[0] * d[1]).max(1)]);
+            let picked = plane(&tx)?.gather(2, &plane(indices)?)?.reshape(d)?;
+            vec![Some(picked), None]
+        }
+        Op::Reduce { .. }
+        | Op::Reshape(_)
+        | Op::Permute(_)
+        | Op::Transpose(..)
+        | Op::Flip(_)
+        | Op::Scan { .. }
+        | Op::Slice { .. }
+        | Op::BroadcastTo(_)
+        | Op::Unsqueeze(_)
+        | Op::Squeeze(_)
+        | Op::ScatterSlice { .. }
+        | Op::ScatterSlices { .. }
+        | Op::Contiguous
+        | Op::Copy
+        | Op::ToDType(_)
+        | Op::ToDevice(_)
+        | Op::Gather(_)
+        | Op::ScatterAdd { .. }
+        | Op::Cat0
+        | Op::MaxPool2dBackward { .. }
+        | Op::AvgPool2d(_)
+        | Op::AvgPool2dBackward { .. }
+        | Op::AdaptiveAvgPool2d(_)
+        | Op::AdaptiveAvgPool2dBackward { .. } => linear(op, ins, ts)?,
+        Op::LayerNorm { .. }
+        | Op::LayerNormBackward
+        | Op::Attention { .. }
+        | Op::AttentionBackward { .. }
+        | Op::GeluBackward
+        | Op::SoftmaxBackward { .. }
+        | Op::CrossEntropyRows
+        | Op::CrossEntropyBackward
+        | Op::Fused(_) => return decomposed(op, ins, ts),
+    })
+}

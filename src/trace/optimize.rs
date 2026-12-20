@@ -90,6 +90,12 @@ fn merge_pair(
 impl Graph {
     /// Evaluate nodes whose inputs are all constants and replace them by constants.
     pub fn fold_constants(&self) -> TraceResult<Graph> {
+        self.fold_up_to(FOLD_LIMIT)
+    }
+
+    /// Like [`fold_constants`](Graph::fold_constants) for results of at most `limit`
+    /// elements.
+    pub(crate) fn fold_up_to(&self, limit: usize) -> TraceResult<Graph> {
         let mut known: HashMap<ValueId, Tensor> = HashMap::new();
         let mut nodes = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
@@ -104,7 +110,7 @@ impl Graph {
                 && node
                     .outputs
                     .iter()
-                    .all(|&id| self.info(id).dims.iter().product::<usize>() <= FOLD_LIMIT);
+                    .all(|&id| self.info(id).dims.iter().product::<usize>() <= limit);
             if !foldable {
                 nodes.push(node.clone());
                 continue;

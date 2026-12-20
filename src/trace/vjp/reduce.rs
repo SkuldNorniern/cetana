@@ -3,7 +3,7 @@ use crate::tensor::{ScanOp, Tensor, TensorResult};
 use crate::trace::ReduceOp;
 
 /// Gradient of a reduction over `axes` spread back to the input shape.
-pub(super) fn expand_reduced(
+pub(crate) fn expand_reduced(
     grad: &Tensor,
     dims: &[usize],
     axes: &[usize],
@@ -39,7 +39,7 @@ fn extremum_grad(
 }
 
 /// Gradient of reducing `x` to `out` over `axes` with `kind`, given the output gradient `g`.
-pub(super) fn reduce_vjp(
+pub(crate) fn reduce_vjp(
     kind: ReduceOp,
     x: &Tensor,
     out: &Tensor,

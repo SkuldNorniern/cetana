@@ -13,7 +13,7 @@ fn silu_slope(x: &Tensor) -> TensorResult<Tensor> {
 
 /// Gradient of `op(x)` with respect to `x` given the output gradient `g`; `out` is the
 /// forward result.
-pub(super) fn unary_vjp(op: UnaryOp, x: &Tensor, out: &Tensor, g: &Tensor) -> TensorResult<Tensor> {
+pub(crate) fn unary_vjp(op: UnaryOp, x: &Tensor, out: &Tensor, g: &Tensor) -> TensorResult<Tensor> {
     match op {
         UnaryOp::Neg => g.neg(),
         UnaryOp::Abs => {
@@ -40,7 +40,7 @@ pub(super) fn unary_vjp(op: UnaryOp, x: &Tensor, out: &Tensor, g: &Tensor) -> Te
 }
 
 /// Gradient of `x.math(op)` with respect to `x`.
-pub(super) fn math_vjp(op: MathOp, x: &Tensor, out: &Tensor, g: &Tensor) -> TensorResult<Tensor> {
+pub(crate) fn math_vjp(op: MathOp, x: &Tensor, out: &Tensor, g: &Tensor) -> TensorResult<Tensor> {
     let bell = |scale: f64| x.mul(x)?.mul_scalar(-scale)?.exp();
     match op {
         MathOp::Erf => g.mul(&bell(1.0)?.mul_scalar(FRAC_2_SQRT_PI)?),
@@ -59,7 +59,7 @@ pub(super) fn math_vjp(op: MathOp, x: &Tensor, out: &Tensor, g: &Tensor) -> Tens
 }
 
 /// Gradients of `y.atan2(x)` with respect to `y` and `x`.
-pub(super) fn atan2_vjp(
+pub(crate) fn atan2_vjp(
     y: &Tensor,
     x: &Tensor,
     g: &Tensor,

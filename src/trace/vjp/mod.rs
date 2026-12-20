@@ -14,11 +14,14 @@ use super::error::TraceResult;
 use super::grad::{is_float, pull};
 use super::graph::Op;
 use crate::tensor::{Tensor, TensorError, TensorResult};
-use activation::{atan2_vjp, math_vjp, unary_vjp};
+pub(crate) use activation::{atan2_vjp, math_vjp, unary_vjp};
 use conv::conv2d_vjp;
-use elementwise::{binary_scalar_vjp, binary_vjp, where_vjp};
+use elementwise::where_vjp;
+pub(crate) use elementwise::{binary_scalar_vjp, binary_vjp};
 use linalg::matmul_vjp;
-use reduce::{reduce_vjp, scan_vjp, softmax_vjp};
+pub(crate) use reduce::expand_reduced;
+pub(crate) use reduce::reduce_vjp;
+use reduce::{scan_vjp, softmax_vjp};
 use view::{gather_vjp, permute_vjp, reshape_vjp, slice_vjp};
 
 pub(crate) fn when(
