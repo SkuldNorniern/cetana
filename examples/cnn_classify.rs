@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use cetana::DType;
 use cetana::autodiff::{Var, functional};
+use cetana::data::{DataLoader, ShuffledSampler, TensorDataset};
 use cetana::device::Device;
 use cetana::nn::{
     Activation, AdaptiveAvgPool2d, BatchNorm2d, Conv2d, Conv2dConfig, Flatten, Linear, MaxPool2d,
@@ -92,33 +93,27 @@ fn image(class: usize, rng: &mut Lcg) -> Vec<f32> {
     pixels
 }
 
-struct Batch {
-    x: Var,
-    y: Tensor,
-    labels: Vec<i32>,
+fn dataset(count: usize, seed: u64) -> Result<TensorDataset, Failure> {
+    let mut rng = Lcg(seed);
+    let mut pixels = Vec::with_capacity(count * SIZE * SIZE);
+    let mut labels = Vec::with_capacity(count);
+    for _ in 0..count {
+        let class = (rng.next() * CLASSES as f32) as usize % CLASSES;
+        pixels.extend(image(class, &mut rng));
+        labels.push(class as i32);
+    }
+    let cpu = Device::cpu();
+    Ok(TensorDataset::new(&[
+        Tensor::from_vec(pixels, &[count, 1, SIZE, SIZE], &cpu)?,
+        Tensor::from_vec(labels, &[count], &cpu)?,
+    ])?)
 }
 
-fn dataset(count: usize, batch: usize, seed: u64, device: &Device) -> Result<Vec<Batch>, Failure> {
-    let mut rng = Lcg(seed);
-    let mut batches = Vec::new();
-    let mut done = 0;
-    while done + batch <= count {
-        let mut pixels = Vec::with_capacity(batch * SIZE * SIZE);
-        let mut labels = Vec::with_capacity(batch);
-        for _ in 0..batch {
-            let class = (rng.next() * CLASSES as f32) as usize % CLASSES;
-            pixels.extend(image(class, &mut rng));
-            labels.push(class as i32);
-        }
-        let x = Tensor::from_vec(pixels, &[batch, 1, SIZE, SIZE], device)?;
-        batches.push(Batch {
-            x: Var::new(x),
-            y: Tensor::from_vec(labels.clone(), &[batch], device)?,
-            labels,
-        });
-        done += batch;
-    }
-    Ok(batches)
+fn loader(count: usize, batch: usize, seed: u64, device: &Device) -> Result<DataLoader, Failure> {
+    Ok(DataLoader::new(dataset(count, seed)?, batch, device)?
+        .sampler(ShuffledSampler::new(seed))
+        .drop_last(true)
+        .workers(1))
 }
 
 fn conv(inputs: usize, outputs: usize, seed: u64, cpu: &Device) -> Result<Conv2d, Failure> {
@@ -135,11 +130,12 @@ fn conv(inputs: usize, outputs: usize, seed: u64, cpu: &Device) -> Result<Conv2d
     Ok(Conv2d::new(&config, seed, DType::F32, cpu)?)
 }
 
-fn hits(logits: &Tensor, labels: &[i32]) -> Result<usize, Failure> {
+fn hits(logits: &Tensor, labels: &Tensor) -> Result<usize, Failure> {
     let predicted = logits.argmax(1, false)?.to_vec::<i64>()?;
+    let labels = labels.to_vec::<i32>()?;
     Ok(predicted
         .iter()
-        .zip(labels)
+        .zip(&labels)
         .filter(|(p, l)| **p == i64::from(**l))
         .count())
 }
@@ -158,8 +154,8 @@ fn run() -> Result<(), Failure> {
     let batch = number("--batch", 64);
     let train_count = number("--train", 2048);
 
-    let train = dataset(train_count, batch, 1, &device)?;
-    let test = dataset(512, batch, 2, &device)?;
+    let train = loader(train_count, batch, 1, &device)?;
+    let test = loader(512, batch, 2, &device)?;
     let seen = train.len() * batch;
 
     let mut net = Sequential::new()
@@ -190,22 +186,21 @@ fn run() -> Result<(), Failure> {
     let mut steady = (0.0f64, 0usize);
     for epoch in 0..epochs {
         let start = Instant::now();
-        let mut losses = Vec::new();
-        let mut outputs = Vec::new();
-        for b in &train {
+        let mut results = Vec::new();
+        for b in train.iter(epoch as u64) {
+            let [x, y] = b?.into_array()?;
             optimizer.zero_grad();
-            let logits = net.forward(&b.x)?;
-            let loss = functional::cross_entropy(&logits, &b.y)?;
+            let logits = net.forward(&Var::new(x))?;
+            let loss = functional::cross_entropy(&logits, &y)?;
             loss.backward()?;
             optimizer.step()?;
-            losses.push(loss.value());
-            outputs.push(logits.value());
+            results.push((loss.value(), logits.value(), y));
         }
         let mut loss_sum = 0.0;
         let mut correct = 0;
-        for ((loss, logits), b) in losses.iter().zip(&outputs).zip(&train) {
+        for (loss, logits, y) in &results {
             loss_sum += loss.item::<f32>()?;
-            correct += hits(logits, &b.labels)?;
+            correct += hits(logits, y)?;
         }
         let seconds = start.elapsed().as_secs_f64();
         let rate = seen as f64 / seconds;
@@ -221,8 +216,9 @@ fn run() -> Result<(), Failure> {
 
     net.train(false);
     let mut correct = 0;
-    for b in &test {
-        correct += hits(&net.forward(&b.x)?.value(), &b.labels)?;
+    for b in test.iter(0) {
+        let [x, y] = b?.into_array()?;
+        correct += hits(&net.forward(&Var::new(x))?.value(), &y)?;
     }
     println!(
         "test acc {:.3}  mean {:.0} imgs/s after warmup",
