@@ -1,15 +1,13 @@
 # Cetana
 
-Cetana is a Rust library for training and running neural networks. Tensors are strided views over numina arrays, on the CPU or on a GPU through ZenGPU. Autodiff, `nn` layers, optimizers, safetensors checkpoints and data-parallel training are built on them. `grad`, `vmap` and `jit` work on traced pure functions, in the style of JAX.
+Rust library for training and running neural networks. PyTorch-like eager API, and JAX-style `grad`, `vmap` and `jit` over traced pure functions. CPU, or GPU through ZenGPU (HIP and Vulkan).
 
 ## Build
 
 ```sh
 cargo build --release                  # cpu only
-cargo build --release --features gpu   # ZenGPU: HIP and Vulkan
+cargo build --release --features gpu   # HIP (ROCm 7.x) and Vulkan
 ```
-
-The default feature is `cpu`. The `gpu` feature pulls in ZenGPU from its `dev` branch. For HIP you need ROCm installed (7.x is what it is tested on) and `/opt/rocm` visible to the build; Vulkan needs a working driver. Without `gpu` every `Device::gpu(..)` call returns an error and everything runs on the CPU.
 
 ```toml
 [dependencies]
@@ -58,11 +56,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Move a module to its device with `Module::to` before building the optimizer. `clip_grad_norm` runs on the device and returns the norm as a tensor; it never reads anything back to the host. Call `.item::<f32>()` on it when you want the number, and expect a sync at that point.
+Call `Module::to` before building the optimizer. `clip_grad_norm` stays on the device; `.item()` on its result syncs.
 
 ## Transforms
-
-`grad`, `vmap` and `jit` take a function from `&[Tensor]` to `Vec<Tensor>`. The function is traced once per input signature and the graph is replayed. On a device, `jit` fuses chains of elementwise ops into single kernels.
 
 ```rust
 use cetana::device::Device;
@@ -74,82 +70,53 @@ fn square_sum(v: &[Tensor]) -> TraceResult<Vec<Tensor>> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let device = Device::cpu();
-    let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], &[3], &device)?;
-
+    let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], &[3], &Device::cpu())?;
     let dx = grad(square_sum, &[0])(&[x.clone()])?;
-    assert_eq!(dx[0].to_vec::<f32>()?, vec![2.0, 4.0, 6.0]);
-
-    let fast = jit(square_sum);
-    assert_eq!(fast.call(&[x])?[0].item::<f32>()?, 14.0);
-
-    let rows = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], &[2, 2], &device)?;
+    let y = jit(square_sum).call(&[x])?;
     let per_row = vmap(square_sum, &[Some(0)], &[0]);
-    assert_eq!(per_row(&[rows])?[0].to_vec::<f32>()?, vec![5.0, 25.0]);
     Ok(())
 }
 ```
 
-## Checkpoints
+Traced once per input signature, then replayed. `jit` fuses elementwise chains on the GPU.
 
-Safetensors files, with optional string metadata. `save_module` and `load_module` use the dotted parameter names; loading checks every name, shape and dtype and leaves the module untouched on error. Checkpoint files are treated as untrusted input.
+## Also in the box
 
-```rust
-use cetana::checkpoint::{load_module, save_module};
-use cetana::device::Device;
-use cetana::nn::Linear;
-use cetana::DType;
+- `checkpoint`: safetensors, `save_module` / `load_module`. Files are treated as untrusted input.
+- `data`: `Dataset`, samplers (shuffled, distributed), `DataLoader` with worker threads and device prefetch.
+- `optim`: SGD, Adam, AdamW, param groups, opt-in f32 master weights, `GradScaler`.
+- `collective`: all-reduce and friends over threads (`ProcessGroup::local`) or TCP (`ProcessGroup::tcp`), and `Ddp` with bucketed gradient all-reduce and `no_sync`.
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let device = Device::cpu();
-    let layer = Linear::new(4, 4, true, 1, DType::F32, &device)?;
-    let path = std::env::temp_dir().join("cetana-readme.safetensors");
-    save_module(&path, &layer, None)?;
-    load_module(&path, &layer, &device)?;
-    Ok(())
-}
-```
-
-`checkpoint::save` and `checkpoint::load` work on plain name to tensor maps.
-
-## Distributed training
-
-`collective::ProcessGroup` has all-reduce, broadcast, all-gather, reduce-scatter and barrier, with async variants that return a `Work` handle. `collective::Ddp` wraps a module: it broadcasts the parameters from rank 0, then all-reduces gradients in buckets while backward is still running. A step is `prepare`, forward, `backward`, `finish`, optimizer step.
-
-Groups come from `ProcessGroup::local(n)` (n threads in one process, ring over memory), `ProcessGroup::tcp(&TcpConfig)` (one process per rank, over the network) or `ProcessGroup::solo()`.
-
-The gpt2 example runs both:
+## Distributed
 
 ```sh
-# two ranks as threads, gpu:0 and gpu:1
+# two ranks as threads
 cargo run --release --example gpt2 --features gpu -- --ddp local:2 --dtype bf16
 
 # one process per node
-export CETANA_MASTER_ADDR=192.168.0.10:29500   # rank 0 listens here
+export CETANA_MASTER_ADDR=192.168.0.10:29500
 export CETANA_WORLD_SIZE=2
 export CETANA_JOIN_TOKEN=$(head -c 32 /dev/urandom | xxd -p -c 64)   # same on every node
-CETANA_RANK=0 cargo run --release --example gpt2 --features gpu -- --ddp tcp --device gpu:0
-CETANA_RANK=1 cargo run --release --example gpt2 --features gpu -- --ddp tcp --device gpu:0   # on the other node
+CETANA_RANK=0 cargo run --release --example gpt2 --features gpu -- --ddp tcp
+CETANA_RANK=1 cargo run --release --example gpt2 --features gpu -- --ddp tcp   # other node
 ```
 
-`--batch` is per rank. For gradient accumulation, run all but the last micro-batch under `Ddp::no_sync()` and divide each loss by the micro-batch count. The TCP transport checks the join token when a rank connects and tags every frame with a keyed HMAC, so tampering, replay and reordering are rejected. It does not encrypt: traffic is readable on the wire. The tags cost about 38% of two-process gpt2 bf16 throughput on loopback (145k to 90k tokens/s); `CETANA_AUTHENTICATE_FRAMES=0` (on every rank) drops them on a network nobody else can reach. `CETANA_CONNECT_TIMEOUT_SECS`, `CETANA_COLLECTIVE_TIMEOUT_SECS` and `CETANA_HANDSHAKE_TIMEOUT_SECS` set the join, per-collective and per-connection handshake bounds.
+TCP frames are HMAC-tagged (tampering and replay rejected) but **not encrypted**. Tags cost about 38% on gpt2; `CETANA_AUTHENTICATE_FRAMES=0` on every rank turns them off for a private network.
 
 ## Examples
 
 ```sh
-cargo run --release --example xor -- [--device cpu|gpu] [--steps N] [--load PATH] [--save PATH]
-cargo run --release --example mlp_classify -- [--device cpu|gpu] [--steps N]
-cargo run --release --example cnn_classify -- [--device cpu|gpu] [--epochs N] [--batch N] [--train N]
+cargo run --release --example xor
+cargo run --release --example mlp_classify
+cargo run --release --example cnn_classify
 cargo run --release --example gpt2 --features gpu -- --device gpu --dtype bf16
 ```
 
-`gpt2` trains a byte-level GPT-2 on generated sentences or on any file given with `--data`. Flags: `--device cpu|gpu|gpu:N`, `--dtype f32|bf16`, `--steps`, `--batch`, `--block`, `--layers`, `--heads`, `--embd`, `--lr`, `--log-every`, `--seed`, `--jit` (trace forward and backward once, replay each step), `--ddp local:N|tcp`, `--bucket-mb`.
+gpt2 trains a byte-level model on generated text or `--data FILE`. See `examples/gpt2/main.rs` for flags.
 
-## Status and limits
+## Limits
 
-- Data-parallel scaling is about 1.5x on two RX 9060 XT without peer to peer access (gpt2 6 layers 384 wide bf16: 103k tokens/s on one GPU, about 150k with two local ranks or two processes over TCP). Gradients go through pinned host memory on a separate copy stream. In-process ranks on ROCm need `AMD_DIRECT_DISPATCH=0`; the gpt2 example sets it.
-- The CPU path is a reference. It is correct and tested against the GPU kernels, and slow.
-- Every operator has a CPU version; GPU kernels are checked against it at a stated tolerance. Mixed precision is opt-in (`--dtype bf16`).
-- The `gpu` feature enables only the HIP and Vulkan backends. CUDA and Metal are not built or tested here.
-- `--jit` in the gpt2 example does not combine with `--ddp`.
-- The TCP group has no encryption, no reconnect, and a lost rank ends the run.
+- gpt2 6x384 bf16 on one RX 9060 XT: ~100k tokens/s, ~150k on two (no peer to peer).
+- CPU path is the reference: correct, slow.
+- Only HIP and Vulkan are built and tested; CUDA and Metal not yet.
+- `--jit` does not combine with `--ddp`. TCP has no reconnect; a lost rank ends the run.
