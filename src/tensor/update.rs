@@ -5,7 +5,7 @@ use super::error::TensorResult;
 #[cfg(feature = "gpu")]
 use super::gpu::{buffer, dense};
 #[cfg(feature = "gpu")]
-use crate::kernels::{ADAM_SLOTS, AdamScalars, AdamSlot, SgdScalars};
+use crate::kernels::{AdamScalars, AdamSlot, SgdScalars, adam_slots};
 #[cfg(feature = "gpu")]
 use crate::trace::forbid;
 
@@ -22,13 +22,15 @@ pub struct AdamUpdate {
 }
 
 /// A parameter with its gradient and `f32` moments, and its one-based step count for bias
-/// correction.
+/// correction. With a `master` copy in `f32` the update reads and writes that and the
+/// weight takes its rounded value.
 #[derive(Debug, Clone, Copy)]
 pub struct AdamTensors<'a> {
     pub weight: &'a Tensor,
     pub grad: &'a Tensor,
     pub m: &'a Tensor,
     pub v: &'a Tensor,
+    pub master: Option<&'a Tensor>,
     pub step: i32,
 }
 
@@ -76,13 +78,14 @@ impl Tensor {
 }
 
 /// Update every `items` weight in place, sharing launches between tensors with equal
-/// dtypes and step counts. Moments are updated too; storage is shared with clones and views.
+/// dtypes, master copies and step counts. Moments are updated too; storage is shared with clones and views.
 #[cfg(feature = "gpu")]
 pub fn adam_update_many(items: &[AdamTensors<'_>], update: &AdamUpdate) -> TensorResult<()> {
     forbid("adam_update_many")?;
     let mut dense_parts = Vec::with_capacity(items.len());
     for item in items {
-        dense_parts.push((dense(item.grad)?, dense(item.m)?, dense(item.v)?));
+        let master = item.master.map(dense).transpose()?;
+        dense_parts.push((dense(item.grad)?, dense(item.m)?, dense(item.v)?, master));
     }
     let mut done = vec![false; items.len()];
     for first in 0..items.len() {
@@ -93,6 +96,7 @@ pub fn adam_update_many(items: &[AdamTensors<'_>], update: &AdamUpdate) -> Tenso
             (
                 items[i].weight.dtype(),
                 dense_parts[i].0.dtype(),
+                dense_parts[i].3.is_some(),
                 items[i].step,
             )
         };
@@ -115,11 +119,12 @@ pub fn adam_update_many(items: &[AdamTensors<'_>], update: &AdamUpdate) -> Tenso
             bias1: (1.0 - update.beta1.powi(step)) as f32,
             bias2: (1.0 - update.beta2.powi(step)) as f32,
         };
-        for chunk in group.chunks(ADAM_SLOTS) {
+        for chunk in group.chunks(adam_slots(dense_parts[first].3.is_some())) {
             let mut slots = Vec::with_capacity(chunk.len());
             for &i in chunk {
-                let (grad, m, v) = &dense_parts[i];
+                let (grad, m, v, master) = &dense_parts[i];
                 slots.push(AdamSlot {
+                    master: master.as_ref().map(buffer).transpose()?,
                     weight: buffer(items[i].weight)?,
                     grad: buffer(grad)?,
                     m: buffer(m)?,

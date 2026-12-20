@@ -37,7 +37,12 @@ mod state;
 struct Moments {
     m: Tensor,
     v: Tensor,
+    master: Option<Tensor>,
     steps: i32,
+}
+
+fn is_half(dtype: DType) -> bool {
+    matches!(dtype, DType::BF16 | DType::F16)
 }
 
 #[derive(Debug)]
@@ -46,6 +51,7 @@ struct AdamCore {
     hyper: Vec<Hyper>,
     config: AdamConfig,
     decoupled: bool,
+    master_weights: bool,
     state: Vec<Option<Moments>>,
 }
 
@@ -85,6 +91,7 @@ impl AdamCore {
             hyper,
             config,
             decoupled,
+            master_weights: false,
             state,
         })
     }
@@ -102,11 +109,11 @@ impl AdamCore {
                 g = g.add(&w.mul_scalar(decay)?)?;
             }
         }
-        let (m_prev, v_prev, steps) = match self.state[index].as_ref() {
-            Some(s) => (s.m.clone(), s.v.clone(), s.steps),
+        let (m_prev, v_prev, master, steps) = match self.state[index].as_ref() {
+            Some(s) => (s.m.clone(), s.v.clone(), s.master.clone(), s.steps),
             None => {
                 let zeros = Tensor::zeros(g.dims(), DType::F32, &g.device())?;
-                (zeros.clone(), zeros, 0)
+                (zeros.clone(), zeros, None, 0)
             }
         };
         let steps = steps + 1;
@@ -120,8 +127,15 @@ impl AdamCore {
         let bias2 = 1.0 - c.beta2.powi(steps);
         let denom = v.div_scalar(bias2)?.sqrt()?.add_scalar(c.eps)?;
         let step = m.div_scalar(bias1)?.div(&denom)?.mul_scalar(lr)?;
-        self.state[index] = Some(Moments { m, v, steps });
-        Ok(w.sub(&step)?)
+        let next = w.sub(&step)?;
+        let master = master.map(|_| next.clone());
+        self.state[index] = Some(Moments {
+            m,
+            v,
+            master,
+            steps,
+        });
+        Ok(next)
     }
 
     fn collect(
@@ -133,14 +147,20 @@ impl AdamCore {
             let param = self.params[index].clone();
             let Some(grad) = param.grad() else { continue };
             let w = param.value();
+            let keeps_master = self.master_weights && is_half(w.dtype());
             if w.updates_in_place() && grad.device() == w.device() && grad.dims() == w.dims() {
-                let (m, v, steps) = match self.state[index].take() {
-                    Some(s) => (s.m, s.v, s.steps),
+                let (m, v, master, steps) = match self.state[index].take() {
+                    Some(s) => (s.m, s.v, s.master, s.steps),
                     None => {
                         let m = Tensor::zeros(w.dims(), DType::F32, &w.device())?;
                         let v = Tensor::zeros(w.dims(), DType::F32, &w.device())?;
-                        (m, v, 0)
+                        (m, v, None, 0)
                     }
+                };
+                let master = match master {
+                    Some(master) => Some(master),
+                    None if keeps_master => Some(w.to_dtype(DType::F32)?.copy()?),
+                    None => None,
                 };
                 fused.push((
                     w,
@@ -148,13 +168,21 @@ impl AdamCore {
                     Moments {
                         m,
                         v,
+                        master,
                         steps: steps + 1,
                     },
                 ));
                 fused_at.push(index);
                 continue;
             }
-            let next = self.update(index, &w.to_dtype(DType::F32)?, &grad.to_dtype(DType::F32)?)?;
+            let mut start = w.to_dtype(DType::F32)?;
+            if keeps_master {
+                match self.state[index].as_ref().and_then(|s| s.master.clone()) {
+                    Some(master) => start = master,
+                    None => self.seed_master(index, &start)?,
+                }
+            }
+            let next = self.update(index, &start, &grad.to_dtype(DType::F32)?)?;
             param.set_value(next.to_dtype(w.dtype())?)?;
         }
         Ok(())
@@ -197,6 +225,7 @@ impl AdamCore {
                     grad,
                     m: &s.m,
                     v: &s.v,
+                    master: s.master.as_ref(),
                     step: s.steps,
                 })
                 .collect();
@@ -212,6 +241,18 @@ impl AdamCore {
             self.state[index] = Some(moments);
         }
         Ok(result?)
+    }
+
+    fn seed_master(&mut self, index: usize, w: &Tensor) -> OptimResult<()> {
+        let zeros = Tensor::zeros(w.dims(), DType::F32, &w.device())?;
+        let state = self.state[index].get_or_insert_with(|| Moments {
+            m: zeros.clone(),
+            v: zeros,
+            master: None,
+            steps: 0,
+        });
+        state.master = Some(w.clone());
+        Ok(())
     }
 
     fn restore(&mut self, at: Vec<usize>, taken: Vec<(Tensor, Tensor, Moments)>, undo: i32) {
@@ -236,6 +277,16 @@ impl Adam {
     /// and the learning rate scaled by each group's `lr_scale`.
     pub fn with_groups(groups: Vec<ParamGroup>, config: AdamConfig) -> OptimResult<Adam> {
         Ok(Adam(AdamCore::grouped(groups, config, false)?))
+    }
+
+    /// Keep an `f32` master copy of every bf16 and f16 parameter: the update is computed
+    /// and accumulated in `f32` and the parameter takes its rounded value, so small steps
+    /// are not lost to rounding. Costs 4 bytes per element of those parameters and is
+    /// included in the state dict. The copy is made at a parameter's first step, so set
+    /// parameter values before stepping or restore the optimizer state afterwards.
+    pub fn with_master_weights(mut self) -> Adam {
+        self.0.master_weights = true;
+        self
     }
 }
 
@@ -283,6 +334,16 @@ impl AdamW {
     /// and the learning rate scaled by each group's `lr_scale`.
     pub fn with_groups(groups: Vec<ParamGroup>, config: AdamConfig) -> OptimResult<AdamW> {
         Ok(AdamW(AdamCore::grouped(groups, config, true)?))
+    }
+
+    /// Keep an `f32` master copy of every bf16 and f16 parameter: the update is computed
+    /// and accumulated in `f32` and the parameter takes its rounded value, so small steps
+    /// are not lost to rounding. Costs 4 bytes per element of those parameters and is
+    /// included in the state dict. The copy is made at a parameter's first step, so set
+    /// parameter values before stepping or restore the optimizer state afterwards.
+    pub fn with_master_weights(mut self) -> AdamW {
+        self.0.master_weights = true;
+        self
     }
 }
 
@@ -552,6 +613,93 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn master_weights_track_the_f32_trajectory() {
+        let mut devices = vec![Device::cpu()];
+        devices.extend(gpu_device());
+        let config = AdamConfig {
+            lr: 1e-4,
+            weight_decay: 0.01,
+            ..AdamConfig::default()
+        };
+        let n = 40;
+        let start: Vec<f32> = (0..n)
+            .map(|i| 1.0 + (i as f32 * 0.37).sin() * 0.25)
+            .collect();
+        let grads: Vec<f32> = (0..n).map(|i| (i as f32 * 0.91).cos() + 0.1).collect();
+        for device in &devices {
+            let bf16 = |values: &[f32]| {
+                let t = Tensor::from_slice(values, &[n], &Device::cpu()).unwrap();
+                t.to_dtype(DType::BF16).unwrap().to(device).unwrap()
+            };
+            let rounded = bf16(&start)
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap();
+            let run = |master: bool| {
+                let w = Var::parameter(bf16(&start));
+                let mut opt = AdamW::new(vec![w.clone()], config).unwrap();
+                if master {
+                    opt = opt.with_master_weights();
+                }
+                for _ in 0..100 {
+                    w.set_grad(Some(bf16(&grads)));
+                    opt.step().unwrap();
+                }
+                let names = ["w".to_string()];
+                (w, opt.state_dict(&names).unwrap())
+            };
+            let host = |t: &Tensor| {
+                t.to(&Device::cpu())
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .to_vec::<f32>()
+                    .unwrap()
+            };
+            let (with, state) = run(true);
+            let (without, plain) = run(false);
+            assert!(!plain.contains_key("master.w"));
+            let master = host(&state["master.w"]);
+            let (mut worst_with, mut worst_without) = (0.0f64, 0.0f64);
+            let (with, without) = (host(&with.value()), host(&without.value()));
+            for lane in 0..n {
+                let history = vec![
+                    f64::from(
+                        bf16(&grads)
+                            .to_dtype(DType::F32)
+                            .unwrap()
+                            .to_vec::<f32>()
+                            .unwrap()[lane]
+                    );
+                    100
+                ];
+                let want = reference(f64::from(rounded[lane]), &history, config, true);
+                assert!(
+                    (f64::from(master[lane]) - want).abs() < 1e-5,
+                    "{device:?} {lane}"
+                );
+                worst_with = worst_with.max((f64::from(with[lane]) - want).abs());
+                worst_without = worst_without.max((f64::from(without[lane]) - want).abs());
+            }
+            assert!(
+                worst_with <= 0.004 && worst_without > 0.005,
+                "{device:?} {worst_with} {worst_without}"
+            );
+            let mut again = AdamW::new(Vec::new(), config)
+                .unwrap()
+                .with_master_weights();
+            assert!(again.load_state_dict(&[], &BTreeMap::new()).is_ok());
+            let mut fresh = AdamW::new(vec![Var::parameter(bf16(&start))], config)
+                .unwrap()
+                .with_master_weights();
+            fresh.load_state_dict(&["w".to_string()], &state).unwrap();
+            let kept = fresh.state_dict(&["w".to_string()]).unwrap();
+            assert_eq!(host(&kept["master.w"]), master);
         }
     }
 }

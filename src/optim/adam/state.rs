@@ -8,6 +8,7 @@ use crate::tensor::Tensor;
 const EXP_AVG: &str = "exp_avg";
 const EXP_AVG_SQ: &str = "exp_avg_sq";
 const STEP: &str = "step";
+const MASTER: &str = "master";
 
 impl AdamCore {
     fn state_dict(&self, names: &[String]) -> OptimResult<BTreeMap<String, Tensor>> {
@@ -18,6 +19,9 @@ impl AdamCore {
             out.insert(format!("{EXP_AVG}.{name}"), moments.m.copy()?);
             out.insert(format!("{EXP_AVG_SQ}.{name}"), moments.v.copy()?);
             out.insert(format!("{STEP}.{name}"), step_tensor(moments.steps)?);
+            if let Some(master) = &moments.master {
+                out.insert(format!("{MASTER}.{name}"), master.copy()?);
+            }
         }
         Ok(out)
     }
@@ -34,12 +38,21 @@ impl AdamCore {
             let keys = [EXP_AVG, EXP_AVG_SQ, STEP].map(|kind| format!("{kind}.{name}"));
             let present = keys.iter().filter(|key| state.contains_key(*key)).count();
             known.extend(keys.iter().cloned());
+            let master_key = format!("{MASTER}.{name}");
+            if self.master_weights {
+                known.push(master_key.clone());
+            }
             next.push(if present == 0 {
                 None
             } else {
                 Some(Moments {
                     m: take_buffer(state, &keys[0], param)?,
                     v: take_buffer(state, &keys[1], param)?,
+                    master: if self.master_weights && state.contains_key(&master_key) {
+                        Some(take_buffer(state, &master_key, param)?)
+                    } else {
+                        None
+                    },
                     steps: take_step(state, &keys[2])?,
                 })
             });
@@ -52,7 +65,8 @@ impl AdamCore {
 
 impl Adam {
     /// Moments as `exp_avg.<name>` and `exp_avg_sq.<name>` plus an i32 scalar
-    /// `step.<name>` for every parameter that has been stepped. `names` pairs with the
+    /// `step.<name>` for every parameter that has been stepped, and the `f32` master copy
+    /// as `master.<name>` where the optimizer keeps one. `names` pairs with the
     /// parameters the optimizer was built from, for example from `Module::parameters`.
     /// Hyperparameters and the learning rate are not stored.
     pub fn state_dict(&self, names: &[String]) -> OptimResult<BTreeMap<String, Tensor>> {
@@ -73,7 +87,8 @@ impl Adam {
 
 impl AdamW {
     /// Moments as `exp_avg.<name>` and `exp_avg_sq.<name>` plus an i32 scalar
-    /// `step.<name>` for every parameter that has been stepped. `names` pairs with the
+    /// `step.<name>` for every parameter that has been stepped, and the `f32` master copy
+    /// as `master.<name>` where the optimizer keeps one. `names` pairs with the
     /// parameters the optimizer was built from, for example from `Module::parameters`.
     /// Hyperparameters and the learning rate are not stored.
     pub fn state_dict(&self, names: &[String]) -> OptimResult<BTreeMap<String, Tensor>> {

@@ -21,7 +21,7 @@ mod walk;
 
 pub(crate) use conv::Window;
 pub(crate) use gemm::{Gemm, GemmOperand};
-pub(crate) use multi::{ADAM_SLOTS, AdamSlot, SCALE_SLOTS, SUM_SQ_SLOTS};
+pub(crate) use multi::{AdamSlot, SCALE_SLOTS, SUM_SQ_SLOTS, adam_slots};
 pub(crate) use reduce::ReduceKind;
 pub(crate) use update::{AdamScalars, SgdScalars};
 pub(crate) use walk::Operand;

@@ -10,7 +10,17 @@ use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, expect_dtype};
 /// Tensors one multi-tensor launch can take: a kernel gets at most 32 parameters.
 pub(crate) const SUM_SQ_SLOTS: usize = 15;
 pub(crate) const SCALE_SLOTS: usize = 10;
-pub(crate) const ADAM_SLOTS: usize = 5;
+const ADAM_SLOTS: usize = 5;
+const ADAM_MASTER_SLOTS: usize = 4;
+
+/// Tensors one Adam launch takes; the master copies leave room for fewer.
+pub(crate) fn adam_slots(master: bool) -> usize {
+    if master {
+        ADAM_MASTER_SLOTS
+    } else {
+        ADAM_SLOTS
+    }
+}
 const SUM_SQ_GROUPS: usize = 64;
 
 fn sum_sq_source(ty: &str) -> String {
@@ -86,32 +96,42 @@ scale[0] = s
     )
 }
 
-fn adam_source(weight: &str, grad: &str) -> String {
+fn adam_source(weight: &str, grad: &str, master: bool) -> String {
+    let slots = adam_slots(master);
     let mut s = String::from(
         "push P { step: f32, b1: f32, b2: f32, eps: f32, l2: f32, keep: f32, inv_bias2: f32",
     );
-    for i in 0..ADAM_SLOTS {
+    for i in 0..slots {
         let _ = write!(s, ", n{i}: u32");
     }
     s.push_str(" }\n@workgroup_size(256)\nkernel adam(");
-    for i in 0..ADAM_SLOTS {
+    for i in 0..slots {
         let _ = write!(
             s,
             "w{i}: device mut buffer<{weight}>, g{i}: device buffer<{grad}>, m{i}: device mut buffer<f32>, v{i}: device mut buffer<f32>, "
         );
+        if master {
+            let _ = write!(s, "s{i}: device mut buffer<f32>, ");
+        }
     }
     s.push_str("p: P, id: global_id) {\nlet t = group_id().y\nlet i = id.x\n");
-    for k in 0..ADAM_SLOTS {
+    for k in 0..slots {
+        let (read, write) = if master {
+            (format!("s{k}[i]"), format!("s{k}[i] = nw\nw{k}[i] = nw"))
+        } else {
+            (format!("w{k}[i]"), format!("w{k}[i] = nw"))
+        };
         let _ = write!(
             s,
             "if t == {k}u32 && i < p.n{k} {{
-let wv = w{k}[i] * p.keep
+let wv = {read} * p.keep
 let gv = g{k}[i] + p.l2 * wv
 let mn = p.b1 * m{k}[i] + (1.0 - p.b1) * gv
 let vn = p.b2 * v{k}[i] + (1.0 - p.b2) * gv * gv
 m{k}[i] = mn
 v{k}[i] = vn
-w{k}[i] = wv - p.step * mn / (sqrt(vn * p.inv_bias2) + p.eps)
+let nw = wv - p.step * mn / (sqrt(vn * p.inv_bias2) + p.eps)
+{write}
 }}
 "
         );
@@ -131,6 +151,9 @@ pub(crate) struct AdamSlot<'a> {
     pub grad: &'a DeviceBuffer,
     pub m: &'a DeviceBuffer,
     pub v: &'a DeviceBuffer,
+    /// `f32` copy of the weight that the update reads and writes, the weight then taking
+    /// its rounded value. Every slot of one launch has one or none.
+    pub master: Option<&'a DeviceBuffer>,
 }
 
 impl Gpu {
@@ -279,16 +302,18 @@ impl Gpu {
     }
 
     /// One Adam step on every slot in place. `slots` must hold at most [`ADAM_SLOTS`]
-    /// entries that share weight and gradient dtypes.
+    /// entries that share weight and gradient dtypes and all have a master copy or none do.
     pub(crate) fn adam_group_dev(&self, slots: &[AdamSlot<'_>], s: AdamScalars) -> Result<()> {
         let op = "adam_update";
         let Some(first) = slots.first() else {
             return Ok(());
         };
+        let with_master = first.master.is_some();
+        let slot_count = adam_slots(with_master);
         let (wd, gd) = (first.weight.dtype(), first.grad.dtype());
         let wt = float_buffer(wd).ok_or(DeviceError::UnsupportedDType { dtype: wd })?;
         let gt = float_buffer(gd).ok_or(DeviceError::UnsupportedDType { dtype: gd })?;
-        if slots.len() > ADAM_SLOTS {
+        if slots.len() > slot_count {
             return Err(DeviceError::InvalidShape { op });
         }
         let mut buffers: Vec<&DeviceBuffer> = Vec::new();
@@ -302,7 +327,7 @@ impl Gpu {
             Scalar::F32(1.0 / s.bias2),
         ];
         let mut widest = 0;
-        for i in 0..ADAM_SLOTS {
+        for i in 0..slot_count {
             let slot = slots.get(i).unwrap_or(first);
             if i < slots.len() {
                 expect_dtype(op, slot.weight.dtype(), wd)?;
@@ -312,6 +337,16 @@ impl Gpu {
                 super::update::expect_same_len(op, slot.weight, [slot.grad, slot.m, slot.v])?;
             }
             buffers.extend([slot.weight, slot.grad, slot.m, slot.v]);
+            if with_master {
+                let master = slot.master.ok_or(DeviceError::InvalidShape { op })?;
+                if i < slots.len() {
+                    expect_dtype(op, master.dtype(), numina::DType::F32)?;
+                    super::update::expect_same_len(op, slot.weight, [master])?;
+                }
+                buffers.push(master);
+            } else if slot.master.is_some() {
+                return Err(DeviceError::InvalidShape { op });
+            }
             let len = if i < slots.len() {
                 slot.weight.len()
             } else {
@@ -326,11 +361,11 @@ impl Gpu {
         let blocks =
             u32::try_from(widest.div_ceil(256)).map_err(|_| DeviceError::SizeOverflow { op })?;
         self.launch_grid(
-            &format!("adam_multi_{wt}_{gt}"),
-            &adam_source(wt, gt),
+            &format!("adam_multi_{wt}_{gt}_{with_master}"),
+            &adam_source(wt, gt, with_master),
             &buffers,
             &scalars,
-            [blocks, ADAM_SLOTS as u32, 1],
+            [blocks, slot_count as u32, 1],
         )
     }
 }

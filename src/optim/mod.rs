@@ -20,8 +20,9 @@ pub use sgd::{Sgd, SgdConfig};
 /// Updates parameters from their accumulated gradients.
 ///
 /// State is kept in f32 on each parameter's device and parameters are updated in their
-/// own dtype, so bf16 and f16 parameters round after every step and have no master copy.
-/// Parameters without a gradient are skipped.
+/// own dtype, so bf16 and f16 parameters round after every step unless the optimizer is
+/// built with master weights, which keep an f32 copy to accumulate in. Parameters without
+/// a gradient are skipped.
 pub trait Optimizer {
     /// Apply one update to every parameter that has a gradient.
     fn step(&mut self) -> OptimResult<()>;
