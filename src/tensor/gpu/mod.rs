@@ -1,3 +1,4 @@
+mod cache;
 mod copy;
 mod elementwise;
 mod index;
@@ -14,6 +15,7 @@ use crate::kernels::Operand;
 use crate::storage::Storage;
 use crate::tensor::{Tensor, TensorError, TensorResult};
 
+pub(super) use cache::write_slice;
 pub(super) use copy::{cat0, contiguous, copy, full};
 pub(super) use elementwise::{binary, binary_scalar, cast, compare, fused, select, unary};
 pub(super) use index::{gather, scatter_add, scatter_slice, scatter_slices};
