@@ -76,11 +76,21 @@ struct LlamaAttention {
 }
 
 impl LlamaAttention {
-    fn split(&self, y: Var, heads: usize, norm: Option<&RMSNorm>) -> NnResult<Var> {
+    fn split(
+        &self,
+        y: Var,
+        heads: usize,
+        norm: Option<&RMSNorm>,
+        rope: Option<&Pass<'_, '_>>,
+    ) -> NnResult<Var> {
         let dims = y.dims();
         let y = y.reshape(&[dims[0], dims[1], heads, self.head_dim])?;
         let y = match norm {
             Some(norm) => norm.forward(&y)?,
+            None => y,
+        };
+        let y = match rope {
+            Some(pass) => pass.rope.rotate(&y, &pass.angles)?,
             None => y,
         };
         Ok(y.permute(&[0, 2, 1, 3])?)
@@ -88,15 +98,11 @@ impl LlamaAttention {
 
     fn forward(&self, x: &Var, pass: &mut Pass<'_, '_>, layer: usize) -> NnResult<Var> {
         let dims = x.dims();
-        let q = self.split(
-            self.q_proj.module().forward(x)?,
-            self.heads,
-            self.q_norm.as_ref(),
-        )?;
-        let k = self.split(self.k_proj.forward(x)?, self.kv_heads, self.k_norm.as_ref())?;
-        let v = self.split(self.v_proj.module().forward(x)?, self.kv_heads, None)?;
-        let q = pass.rope.rotate(&q, &pass.angles)?;
-        let k = pass.rope.rotate(&k, &pass.angles)?;
+        let q = self.q_proj.module().forward(x)?;
+        let q = self.split(q, self.heads, self.q_norm.as_ref(), Some(pass))?;
+        let k = self.k_proj.forward(x)?;
+        let k = self.split(k, self.kv_heads, self.k_norm.as_ref(), Some(pass))?;
+        let v = self.split(self.v_proj.module().forward(x)?, self.kv_heads, None, None)?;
         let (k, v) = match pass.cache.as_deref_mut() {
             Some(cache) => {
                 let (keys, values) = cache.append(layer, &k.value(), &v.value())?;
