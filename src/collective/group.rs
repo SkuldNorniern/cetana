@@ -119,7 +119,7 @@ impl ProcessGroup {
     /// a modified, replayed, reordered or injected frame is rejected. Nothing is encrypted:
     /// gradients and parameters cross the network in the clear, so use a private network or a
     /// tunnel when the traffic must stay secret. `TcpConfig::authenticate_frames` turns the
-    /// tags off for networks no one else can reach; they cost roughly a third of gpt2 bf16
+    /// tags off for networks no one else can reach; they cost about 38% of gpt2 bf16
     /// two-process throughput on loopback.
     pub fn tcp(config: &TcpConfig) -> Result<Self> {
         config.validate()?;
