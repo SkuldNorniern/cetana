@@ -1,0 +1,300 @@
+use numina::DType;
+
+use super::activation::Activation;
+use super::error::{NnError, NnResult};
+use super::linear::Linear;
+use super::module::Module;
+use super::norm::{LayerNorm, RMSNorm};
+use crate::autodiff::Var;
+use crate::device::Device;
+use crate::tensor::Tensor;
+
+const MASKED: f64 = -1e9;
+
+/// Multi-head scaled dot-product self-attention over `[batch, time, embd]` with one fused
+/// query-key-value projection. [`forward`](Module::forward) lets each position attend to
+/// itself and earlier ones; [`forward_with_mask`](CausalSelfAttention::forward_with_mask)
+/// takes any additive mask.
+#[derive(Debug)]
+pub struct CausalSelfAttention {
+    qkv: Linear,
+    proj: Linear,
+    heads: usize,
+    mask: Var,
+    max_seq: usize,
+}
+
+impl CausalSelfAttention {
+    /// Attention of `heads` heads over `embd` features for sequences up to `max_seq`
+    /// long. `embd` must be a multiple of `heads`. Seeds `seed` and `seed + 2` initialise
+    /// the two projections.
+    pub fn new(
+        embd: usize,
+        heads: usize,
+        max_seq: usize,
+        seed: u64,
+        dtype: DType,
+        device: &Device,
+    ) -> NnResult<CausalSelfAttention> {
+        if heads == 0 || embd % heads != 0 {
+            return Err(NnError::HeadsDoNotDivide { embd, heads });
+        }
+        let future = Tensor::triangle_mask(max_seq, max_seq, 1, false, device)?;
+        let zeros = Tensor::zeros(&[max_seq, max_seq], dtype, device)?;
+        Ok(CausalSelfAttention {
+            qkv: Linear::new(embd, 3 * embd, true, seed, dtype, device)?,
+            proj: Linear::new(embd, embd, true, seed + 2, dtype, device)?,
+            heads,
+            mask: Var::new(future.masked_fill(&zeros, MASKED)?),
+            max_seq,
+        })
+    }
+
+    /// Attention with `mask` added to the scores before the softmax; it broadcasts against
+    /// `[batch, heads, time, time]`.
+    pub fn forward_with_mask(&self, x: &Var, mask: &Var) -> NnResult<Var> {
+        self.attend(x, Some(mask))
+    }
+
+    fn attend(&self, x: &Var, mask: Option<&Var>) -> NnResult<Var> {
+        let dims = x.dims();
+        let (b, t, c) = (dims[0], dims[1], dims[2]);
+        let head_dim = c / self.heads;
+        let qkv = self
+            .qkv
+            .forward(x)?
+            .reshape(&[b, t, 3, self.heads, head_dim])?
+            .permute(&[2, 0, 3, 1, 4])?;
+        let split = |i: usize| -> NnResult<Var> { Ok(qkv.narrow(0, i, 1)?.squeeze(0)?) };
+        let (q, k, v) = (split(0)?, split(1)?, split(2)?);
+        let scores = q
+            .matmul(&k.transpose(2, 3)?)?
+            .mul_scalar(1.0 / (head_dim as f64).sqrt())?;
+        let scores = match mask {
+            Some(mask) => scores.add(mask)?,
+            None => {
+                if t > self.max_seq {
+                    return Err(NnError::SequenceTooLong {
+                        len: t,
+                        max: self.max_seq,
+                    });
+                }
+                scores.add(&self.mask.narrow(0, 0, t)?.narrow(1, 0, t)?)?
+            }
+        };
+        let merged = scores
+            .softmax(3)?
+            .matmul(&v)?
+            .permute(&[0, 2, 1, 3])?
+            .contiguous()?
+            .reshape(&[b, t, c])?;
+        self.proj.forward(&merged)
+    }
+}
+
+impl Module for CausalSelfAttention {
+    fn forward(&self, x: &Var) -> NnResult<Var> {
+        self.attend(x, None)
+    }
+
+    fn children(&self) -> Vec<(String, &dyn Module)> {
+        vec![
+            ("qkv".to_string(), &self.qkv),
+            ("proj".to_string(), &self.proj),
+        ]
+    }
+
+    fn children_mut(&mut self) -> Vec<(String, &mut dyn Module)> {
+        vec![
+            ("qkv".to_string(), &mut self.qkv),
+            ("proj".to_string(), &mut self.proj),
+        ]
+    }
+
+    fn to(&mut self, device: &Device) -> NnResult<()> {
+        self.qkv.to(device)?;
+        self.proj.to(device)?;
+        self.mask = Var::new(self.mask.value().to(device)?);
+        Ok(())
+    }
+}
+
+/// Which normalisation a [`TransformerBlock`] applies before attention and the MLP.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BlockNorm {
+    /// [`LayerNorm`] with the given epsilon.
+    Layer(f64),
+    /// [`RMSNorm`] with the given epsilon.
+    Rms(f64),
+}
+
+impl BlockNorm {
+    fn build(self, dim: usize, dtype: DType, device: &Device) -> NnResult<Box<dyn Module>> {
+        Ok(match self {
+            BlockNorm::Layer(eps) => Box::new(LayerNorm::new(dim, eps, dtype, device)?),
+            BlockNorm::Rms(eps) => Box::new(RMSNorm::new(dim, eps, dtype, device)?),
+        })
+    }
+}
+
+/// Pre-norm transformer block: `x + attn(norm1(x))`, then `x + down(gelu(up(norm2(x))))`
+/// with a hidden width of four times `embd`.
+pub struct TransformerBlock {
+    ln1: Box<dyn Module>,
+    attn: CausalSelfAttention,
+    ln2: Box<dyn Module>,
+    up: Linear,
+    down: Linear,
+}
+
+impl TransformerBlock {
+    /// Block over `embd` features with `heads` attention heads and sequences up to
+    /// `max_seq`. The linear layers are seeded with `seed`, `seed + 2`, `seed + 4` and
+    /// `seed + 6`.
+    pub fn new(
+        embd: usize,
+        heads: usize,
+        max_seq: usize,
+        norm: BlockNorm,
+        seed: u64,
+        dtype: DType,
+        device: &Device,
+    ) -> NnResult<TransformerBlock> {
+        Ok(TransformerBlock {
+            ln1: norm.build(embd, dtype, device)?,
+            attn: CausalSelfAttention::new(embd, heads, max_seq, seed, dtype, device)?,
+            ln2: norm.build(embd, dtype, device)?,
+            up: Linear::new(embd, 4 * embd, true, seed + 4, dtype, device)?,
+            down: Linear::new(4 * embd, embd, true, seed + 6, dtype, device)?,
+        })
+    }
+}
+
+impl Module for TransformerBlock {
+    fn forward(&self, x: &Var) -> NnResult<Var> {
+        let x = x.add(&self.attn.forward(&self.ln1.forward(x)?)?)?;
+        let hidden = Activation::Gelu.forward(&self.up.forward(&self.ln2.forward(&x)?)?)?;
+        Ok(x.add(&self.down.forward(&hidden)?)?)
+    }
+
+    fn children(&self) -> Vec<(String, &dyn Module)> {
+        vec![
+            ("ln1".to_string(), self.ln1.as_ref()),
+            ("attn".to_string(), &self.attn),
+            ("ln2".to_string(), self.ln2.as_ref()),
+            ("up".to_string(), &self.up),
+            ("down".to_string(), &self.down),
+        ]
+    }
+
+    fn children_mut(&mut self) -> Vec<(String, &mut dyn Module)> {
+        vec![
+            ("ln1".to_string(), &mut *self.ln1),
+            ("attn".to_string(), &mut self.attn),
+            ("ln2".to_string(), &mut *self.ln2),
+            ("up".to_string(), &mut self.up),
+            ("down".to_string(), &mut self.down),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::autodiff::check::values;
+    use crate::nn::{ModuleList, gpu_device};
+
+    fn input(seed: u64, t: usize, embd: usize, device: &Device) -> Var {
+        let values = values(2 * t * embd, seed, -1.0, 1.0);
+        let tensor = Tensor::from_vec(
+            values.iter().map(|&v| v as f32).collect(),
+            &[2, t, embd],
+            device,
+        );
+        Var::new(tensor.unwrap())
+    }
+
+    fn host(var: &Var) -> Vec<f32> {
+        var.value().to_vec::<f32>().unwrap()
+    }
+
+    #[test]
+    fn attention_is_causal_and_accepts_a_mask() {
+        let cpu = Device::cpu();
+        let attn = CausalSelfAttention::new(8, 2, 6, 1, DType::F32, &cpu).unwrap();
+        let x = input(1, 5, 8, &cpu);
+        let mut changed = host(&x);
+        let last = changed.len() / 2;
+        changed[last - 1] += 1.0;
+        changed[2 * last - 1] += 1.0;
+        let y = Var::new(Tensor::from_vec(changed, &[2, 5, 8], &cpu).unwrap());
+        let (a, b) = (
+            host(&attn.forward(&x).unwrap()),
+            host(&attn.forward(&y).unwrap()),
+        );
+        let head = 4 * 8;
+        assert_eq!(a[..head], b[..head]);
+        assert_ne!(a[head..last], b[head..last]);
+
+        let open = Var::new(Tensor::zeros(&[5, 5], DType::F32, &cpu).unwrap());
+        let free = host(&attn.forward_with_mask(&x, &open).unwrap());
+        assert_ne!(free[..head], a[..head]);
+        let long = input(2, 7, 8, &cpu);
+        assert!(matches!(
+            attn.forward(&long),
+            Err(NnError::SequenceTooLong { len: 7, max: 6 })
+        ));
+        assert!(matches!(
+            CausalSelfAttention::new(8, 3, 6, 1, DType::F32, &cpu),
+            Err(NnError::HeadsDoNotDivide { .. })
+        ));
+    }
+
+    #[test]
+    fn blocks_compose_into_one_state_dict_and_train() {
+        let cpu = Device::cpu();
+        let mut stack: ModuleList<TransformerBlock> = (0..2)
+            .map(|i| TransformerBlock::new(8, 2, 6, BlockNorm::Rms(1e-5), 10 * i, DType::F32, &cpu))
+            .collect::<NnResult<_>>()
+            .unwrap();
+        let names: Vec<String> = stack.parameters().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names.len(), 2 * 10);
+        assert_eq!(names[0], "0.ln1.weight");
+        assert_eq!(names[1], "0.attn.qkv.weight");
+        assert_eq!(names[9], "0.down.bias");
+        assert_eq!(stack.state_dict().len(), names.len());
+
+        let x = input(3, 5, 8, &cpu);
+        let out = stack.forward(&x).unwrap();
+        out.sum_all().unwrap().backward().unwrap();
+        assert!(stack.parameter_vars().iter().all(|p| p.grad().is_some()));
+
+        let other: ModuleList<TransformerBlock> = (0..2)
+            .map(|i| TransformerBlock::new(8, 2, 6, BlockNorm::Rms(1e-5), 50 + i, DType::F32, &cpu))
+            .collect::<NnResult<_>>()
+            .unwrap();
+        other.load_state_dict(&stack.state_dict()).unwrap();
+        assert_eq!(host(&other.forward(&x).unwrap()), host(&out));
+        stack.train(false);
+        if let Some(gpu) = gpu_device() {
+            stack.to(&gpu).unwrap();
+            let moved = input(3, 5, 8, &gpu);
+            let got = host(&Var::new(
+                stack.forward(&moved).unwrap().value().to(&cpu).unwrap(),
+            ));
+            let want = host(&out);
+            assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-3));
+        }
+    }
+
+    #[test]
+    fn rms_norm_matches_the_formula() {
+        let cpu = Device::cpu();
+        let norm = RMSNorm::new(4, 1e-6, DType::F32, &cpu).unwrap();
+        let x = Var::new(Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], &[1, 4], &cpu).unwrap());
+        let scale = (7.5f32 + 1e-6).sqrt().recip();
+        let want: Vec<f32> = [1.0f32, 2.0, 3.0, 4.0].iter().map(|v| v * scale).collect();
+        let got = host(&norm.forward(&x).unwrap());
+        assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-5));
+    }
+}

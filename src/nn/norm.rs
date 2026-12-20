@@ -54,6 +54,43 @@ impl Module for LayerNorm {
     }
 }
 
+/// Root-mean-square normalisation over the last axis with a learned scale, computed in the
+/// dtype of the input.
+#[derive(Debug)]
+pub struct RMSNorm {
+    gamma: Var,
+    eps: f64,
+}
+
+impl RMSNorm {
+    /// Scale one.
+    pub fn new(dim: usize, eps: f64, dtype: DType, device: &Device) -> NnResult<RMSNorm> {
+        let gamma = Init::Ones.tensor(&[dim], dtype, 0, device)?;
+        Ok(RMSNorm {
+            gamma: Var::parameter(gamma),
+            eps,
+        })
+    }
+}
+
+impl Module for RMSNorm {
+    fn forward(&self, x: &Var) -> NnResult<Var> {
+        let last = x.dims().len().saturating_sub(1);
+        let mean_square = x.mul(x)?.mean(&[last], true)?;
+        let scale = mean_square.add_scalar(self.eps)?.rsqrt()?;
+        Ok(x.mul(&scale)?.mul(&self.gamma)?)
+    }
+
+    fn parameters(&self) -> Vec<(String, Var)> {
+        vec![("weight".to_string(), self.gamma.clone())]
+    }
+
+    fn to(&mut self, device: &Device) -> NnResult<()> {
+        self.gamma = moved(&self.gamma, device)?;
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct RunningStats {
     mean: Tensor,

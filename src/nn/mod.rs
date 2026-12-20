@@ -6,9 +6,11 @@ mod error;
 mod init;
 mod linear;
 mod module;
+mod module_list;
 mod norm;
 mod pool;
 mod sequential;
+mod transformer;
 
 #[cfg(test)]
 use crate::device::Device;
@@ -21,9 +23,11 @@ pub use error::{NnError, NnResult};
 pub use init::Init;
 pub use linear::Linear;
 pub use module::Module;
-pub use norm::{BatchNorm2d, LayerNorm};
+pub use module_list::ModuleList;
+pub use norm::{BatchNorm2d, LayerNorm, RMSNorm};
 pub use pool::{AdaptiveAvgPool2d, AvgPool2d, Flatten, MaxPool2d};
 pub use sequential::Sequential;
+pub use transformer::{BlockNorm, CausalSelfAttention, TransformerBlock};
 
 #[cfg(test)]
 pub(crate) fn gpu_device() -> Option<Device> {

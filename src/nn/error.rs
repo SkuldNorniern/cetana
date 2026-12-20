@@ -27,6 +27,14 @@ pub enum NnError {
         expected: DType,
         got: DType,
     },
+    HeadsDoNotDivide {
+        embd: usize,
+        heads: usize,
+    },
+    SequenceTooLong {
+        len: usize,
+        max: usize,
+    },
 }
 
 impl Display for NnError {
@@ -48,6 +56,12 @@ impl Display for NnError {
                 expected,
                 got,
             } => write!(f, "{name} has dtype {got:?}, expected {expected:?}"),
+            NnError::HeadsDoNotDivide { embd, heads } => {
+                write!(f, "{heads} heads do not divide the embedding width {embd}")
+            }
+            NnError::SequenceTooLong { len, max } => {
+                write!(f, "sequence of {len} exceeds the attention window of {max}")
+            }
         }
     }
 }
