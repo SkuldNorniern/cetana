@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
+
 use numina::DType;
 
 use super::Optimizer;
 use super::clip::clip_grad_norm;
-use super::error::{OptimResult, require};
+use super::error::{OptimError, OptimResult, require};
 use crate::autodiff::Var;
 use crate::device::Device;
 use crate::tensor::{Tensor, scale_many_by, sum_of_squares_tensor};
@@ -153,6 +155,65 @@ impl GradScaler {
         Ok(())
     }
 
+    /// The scale and the count of clean steps since it last changed, as one-element `f32`
+    /// tensors named `scale` and `growth_tracker`.
+    pub fn state_dict(&self) -> OptimResult<BTreeMap<String, Tensor>> {
+        Ok(BTreeMap::from([
+            ("scale".to_owned(), self.scale.copy()?),
+            ("growth_tracker".to_owned(), self.tracker.copy()?),
+        ]))
+    }
+
+    /// Replace the scale and tracker from a [`state_dict`](GradScaler::state_dict), moving
+    /// them to the scaler's device. The scale must be positive and finite and the tracker
+    /// below the growth interval; the scaler is untouched on error.
+    pub fn load_state_dict(&mut self, state: &BTreeMap<String, Tensor>) -> OptimResult<()> {
+        let take = |key: &str| -> OptimResult<(Tensor, f32)> {
+            let tensor = state.get(key).ok_or_else(|| OptimError::StateMissing {
+                key: key.to_owned(),
+            })?;
+            if tensor.dims() != [1] {
+                return Err(OptimError::StateShape {
+                    key: key.to_owned(),
+                    expected: vec![1],
+                    got: tensor.dims().to_vec(),
+                });
+            }
+            if tensor.dtype() != DType::F32 {
+                return Err(OptimError::StateDType {
+                    key: key.to_owned(),
+                    expected: DType::F32,
+                    got: tensor.dtype(),
+                });
+            }
+            let value = tensor.to(&Device::cpu())?.item::<f32>()?;
+            Ok((tensor.to(&self.scale.device())?.copy()?, value))
+        };
+        let (scale, scale_value) = take("scale")?;
+        let (tracker, tracker_value) = take("growth_tracker")?;
+        if let Some(key) = state
+            .keys()
+            .find(|key| !["scale", "growth_tracker"].contains(&key.as_str()))
+        {
+            return Err(OptimError::StateUnexpected { key: key.clone() });
+        }
+        require(
+            scale_value > 0.0 && scale_value.is_finite(),
+            "scale",
+            f64::from(scale_value),
+        )?;
+        require(
+            tracker_value >= 0.0
+                && f64::from(tracker_value) < f64::from(self.config.growth_interval),
+            "growth_tracker",
+            f64::from(tracker_value),
+        )?;
+        self.scale = scale;
+        self.tracker = tracker;
+        self.unscaled = false;
+        Ok(())
+    }
+
     /// The overflow flag of the last unscale as a one-element `f32` tensor, zero when
     /// every gradient was finite.
     pub fn found_inf(&self) -> &Tensor {
@@ -279,5 +340,38 @@ mod tests {
             ..ScalerConfig::default()
         };
         assert!(GradScaler::new(bad, &cpu).is_err());
+    }
+
+    #[test]
+    fn state_round_trips_and_bad_state_changes_nothing() {
+        let cpu = Device::cpu();
+        let config = ScalerConfig {
+            init_scale: 8.0,
+            growth_interval: 3,
+            ..ScalerConfig::default()
+        };
+        let mut a = GradScaler::new(config, &cpu).unwrap();
+        a.found_inf = Tensor::full(&[1], 1.0, DType::F32, &cpu).unwrap();
+        a.update().unwrap();
+        let state = a.state_dict().unwrap();
+        let mut b = GradScaler::new(config, &cpu).unwrap();
+        b.load_state_dict(&state).unwrap();
+        assert_eq!(b.scale_value().unwrap(), a.scale_value().unwrap());
+        let mut bad = state.clone();
+        bad.insert(
+            "scale".to_owned(),
+            Tensor::full(&[1], f64::NAN, DType::F32, &cpu).unwrap(),
+        );
+        assert!(b.load_state_dict(&bad).is_err());
+        let mut stray = state.clone();
+        stray.insert("x".to_owned(), state["scale"].clone());
+        assert!(b.load_state_dict(&stray).is_err());
+        let mut long = state;
+        long.insert(
+            "growth_tracker".to_owned(),
+            Tensor::full(&[1], 3.0, DType::F32, &cpu).unwrap(),
+        );
+        assert!(b.load_state_dict(&long).is_err());
+        assert_eq!(b.scale_value().unwrap(), a.scale_value().unwrap());
     }
 }
