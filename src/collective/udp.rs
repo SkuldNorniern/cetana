@@ -4,7 +4,7 @@ use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use numina::DType;
@@ -107,6 +107,7 @@ pub(super) struct UdpLink {
     early: Vec<VecDeque<Piece>>,
     timeout: Duration,
     closing: Arc<AtomicBool>,
+    receivers: Vec<JoinHandle<()>>,
     staging: Staging,
 }
 
@@ -114,6 +115,9 @@ impl Drop for UdpLink {
     fn drop(&mut self) {
         self.closing.store(true, Ordering::Relaxed);
         self.writers.commands.clear();
+        for receiver in self.receivers.drain(..) {
+            let _ = receiver.join();
+        }
     }
 }
 
@@ -147,15 +151,17 @@ impl UdpLink {
 
         let (arrivals_tx, arrivals) = channel();
         let mut returns = Vec::with_capacity(from_prev.len());
+        let mut receivers = Vec::with_capacity(from_prev.len());
         for (index, lane) in from_prev.into_iter().enumerate() {
             let (return_tx, return_rx) = channel();
             let arrivals_tx = arrivals_tx.clone();
             let incoming = Incoming::new(index, lane, prev);
             let closing = Arc::clone(&closing);
-            thread::Builder::new()
+            let receiver = thread::Builder::new()
                 .name(format!("cetana-udp-recv-{rank}.{index}"))
                 .spawn(move || incoming.run(return_rx, arrivals_tx, closing))
                 .map_err(io)?;
+            receivers.push(receiver);
             returns.push(return_tx);
         }
         let early = (0..returns.len()).map(|_| VecDeque::new()).collect();
@@ -170,6 +176,7 @@ impl UdpLink {
             early,
             timeout,
             closing,
+            receivers,
             staging: Staging::default(),
         })
     }

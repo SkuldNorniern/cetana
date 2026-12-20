@@ -50,8 +50,9 @@ const MAX_RTO: Duration = Duration::from_millis(500);
 const FIRST_RTO: Duration = Duration::from_millis(50);
 pub(super) const TICK: Duration = Duration::from_millis(1);
 const IDLE_TICK: Duration = Duration::from_millis(50);
-/// How long a dropped link keeps acknowledging retransmits of data it already has.
-const LINGER: Duration = Duration::from_millis(200);
+/// The longest a dropped link keeps acknowledging retransmits of data it already has while
+/// it waits for the peer's sender to finish and close its control connection.
+const LINGER: Duration = Duration::from_secs(2);
 
 fn le64(raw: &[u8], at: usize) -> u64 {
     let mut out = [0u8; 8];
@@ -646,7 +647,7 @@ impl Outgoing {
     ) {
         let mut failed = false;
         loop {
-            if self.closing.load(Ordering::Relaxed) {
+            if self.closing.load(Ordering::Relaxed) && (failed || self.una == self.end) {
                 break;
             }
             if failed || self.una == self.end {
@@ -943,7 +944,10 @@ impl Incoming {
                     {
                         break Err(error);
                     }
-                    if linger.is_none() && !control_open(&self.lane.control) {
+                    if !control_open(&self.lane.control) {
+                        if linger.is_some() {
+                            break Ok(());
+                        }
                         break Err(CollectiveError::PeerClosed { peer: self.peer });
                     }
                 }
