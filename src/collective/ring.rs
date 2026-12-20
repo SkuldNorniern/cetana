@@ -87,43 +87,26 @@ pub(super) fn broadcast(
 ) -> Result<()> {
     if link.rank == root {
         link.send_chunk(Kind::Broadcast, dtype, buf)?;
-        return link.flush();
-    }
-    let forward = link.next != root;
-    let len = buf.len();
-    let mut offset = 0;
-    loop {
-        let take = super::wire::PIECE.min(len - offset);
-        let piece = link.recv_frame(Kind::Broadcast, dtype, take)?;
-        buf[offset..offset + take].copy_from_slice(piece);
-        if forward {
-            link.send_frame(
-                Kind::Broadcast,
-                dtype,
-                link.frame_from(&buf[offset..offset + take]),
-            )?;
-        }
-        offset += take;
-        if offset >= len {
-            break;
-        }
+    } else {
+        let forward = link.next != root;
+        link.relay(Kind::Broadcast, dtype, buf, forward)?;
     }
     link.flush()
 }
 
 /// Two token laps around the ring: all arrived, then all released.
-pub(super) fn barrier(link: &mut TcpLink) -> Result<()> {
+pub(super) fn barrier(link: &mut impl RingLink) -> Result<()> {
     let dtype = DType::F32;
-    if link.rank == 0 {
-        link.send_frame(Kind::Barrier, dtype, Vec::new())?;
-        link.recv_frame(Kind::Barrier, dtype, 0)?;
-        link.send_frame(Kind::Barrier, dtype, Vec::new())?;
-        link.recv_frame(Kind::Barrier, dtype, 0)?;
+    if link.rank() == 0 {
+        for _ in 0..2 {
+            link.send_bytes(Kind::Barrier, dtype, &[])?;
+            link.recv_bytes(Kind::Barrier, dtype, 0, &mut |_, _| Ok(()))?;
+        }
     } else {
         for _ in 0..2 {
-            link.recv_frame(Kind::Barrier, dtype, 0)?;
-            link.send_frame(Kind::Barrier, dtype, Vec::new())?;
+            link.recv_bytes(Kind::Barrier, dtype, 0, &mut |_, _| Ok(()))?;
+            link.send_bytes(Kind::Barrier, dtype, &[])?;
         }
     }
-    link.flush()
+    link.flush_sent()
 }

@@ -101,7 +101,7 @@ CETANA_RANK=0 cargo run --release --example gpt2 --features gpu -- --ddp tcp
 CETANA_RANK=1 cargo run --release --example gpt2 --features gpu -- --ddp tcp   # other node
 ```
 
-TCP frames are sealed with AES-256-GCM (encrypted; tampering and replay rejected). That costs about 30% on gpt2 over loopback; `CETANA_SECURE_FRAMES=0` on every rank turns it off for a private network.
+TCP frames are sealed with AES-256-GCM (encrypted; tampering and replay rejected). That costs about 30% on gpt2 over loopback; `CETANA_SECURE_FRAMES=0` on every rank turns it off for a private network. `CETANA_TCP_STREAMS=N` (1 to 16, same on every rank) opens N connections per link and seals them in parallel; 2 to 4 win back most of the cost.
 
 ## Examples
 

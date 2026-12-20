@@ -527,13 +527,25 @@ mod tests {
     }
 
     fn run_tcp<T: Send>(world: usize, body: impl Fn(ProcessGroup) -> T + Sync) -> Vec<T> {
+        run_tcp_streams(world, 1, body)
+    }
+
+    fn run_tcp_streams<T: Send>(
+        world: usize,
+        streams: usize,
+        body: impl Fn(ProcessGroup) -> T + Sync,
+    ) -> Vec<T> {
         let master = free_addr();
         thread::scope(|scope| {
             let handles: Vec<_> = (0..world)
                 .map(|rank| {
                     let body = &body;
                     scope.spawn(move || {
-                        body(ProcessGroup::tcp(&config(master, rank, world)).unwrap())
+                        let config = TcpConfig {
+                            streams,
+                            ..config(master, rank, world)
+                        };
+                        body(ProcessGroup::tcp(&config).unwrap())
                     })
                 })
                 .collect();
@@ -647,6 +659,32 @@ mod tests {
                 .unwrap();
             close(&got, &reference(2, n, f32_data, |a, b| a + b));
         });
+    }
+
+    #[test]
+    fn tcp_streams_match_local_transport() {
+        let collectives = |group: ProcessGroup| {
+            let cpu = Device::cpu();
+            let mut out = Vec::new();
+            for n in [0, 1, 5, 100_003] {
+                let x = Tensor::from_vec(f32_data(group.rank(), n), &[n], &cpu).unwrap();
+                let sum = group.all_reduce(&x, ReduceOp::Sum).unwrap();
+                out.push(sum.to_vec::<f32>().unwrap());
+                let b = x.to_dtype(DType::BF16).unwrap();
+                let sum = group.all_reduce(&b, ReduceOp::Sum).unwrap();
+                out.push(sum.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap());
+                let root = group.broadcast(&x, group.world_size() - 1).unwrap();
+                out.push(root.to_vec::<f32>().unwrap());
+            }
+            group.barrier().unwrap();
+            out
+        };
+        for world in [2, 3] {
+            let want = run_local(world, collectives);
+            for streams in [1, 4] {
+                assert!(run_tcp_streams(world, streams, collectives) == want);
+            }
+        }
     }
 
     fn check_other_collectives(group: &ProcessGroup) {

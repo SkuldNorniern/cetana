@@ -99,6 +99,14 @@ pub enum CollectiveError {
     BadWorldSize {
         world_size: usize,
     },
+    BadStreamCount {
+        streams: usize,
+        max: usize,
+    },
+    StreamCountMismatch {
+        ours: usize,
+        theirs: usize,
+    },
     BadPeerTable {
         peers: usize,
         world_size: usize,
@@ -186,6 +194,12 @@ impl Display for CollectiveError {
                 write!(f, "rank {rank} is outside world of {world_size}")
             }
             Self::BadWorldSize { world_size } => write!(f, "invalid world size {world_size}"),
+            Self::BadStreamCount { streams, max } => {
+                write!(f, "{streams} tcp streams requested, 1 to {max} allowed")
+            }
+            Self::StreamCountMismatch { ours, theirs } => {
+                write!(f, "{ours} tcp streams per link here, {theirs} on the peer")
+            }
             Self::BadPeerTable { peers, world_size } => {
                 write!(
                     f,
