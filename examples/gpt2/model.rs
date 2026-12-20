@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use cetana::DType;
 use cetana::autodiff::{AutodiffError, Var, functional, with_no_grad};
+use cetana::collective::{FsdpUnit, UnitFn, ZeroError};
 use cetana::device::Device;
 use cetana::nn::{
     BlockNorm, CausalLm, Embedding, KvCache, LayerNorm, Linear, Module, ModuleList, NnError,
@@ -69,6 +72,65 @@ impl Gpt {
             .add(&self.positions.lookup(&pos)?)?;
         self.head
             .forward(&self.ln_f.forward(&self.blocks.forward(&x)?)?)
+    }
+
+    /// Parameters of each unit run by [`loss_sharded`](Self::loss_sharded): the embeddings,
+    /// every block, then the final norm and head.
+    pub fn sharded_units(&self) -> Vec<Vec<Var>> {
+        let mut units = vec![self.tokens.parameter_vars()];
+        units[0].extend(self.positions.parameter_vars());
+        units.extend(self.blocks.iter().map(Module::parameter_vars));
+        let mut last = self.ln_f.parameter_vars();
+        last.extend(self.head.parameter_vars());
+        units.push(last);
+        units
+    }
+
+    /// [`loss`](Self::loss) with each of the [`sharded_units`](Self::sharded_units) run
+    /// through its [`FsdpUnit`], which gathers the unit's parameters only while it runs.
+    pub fn loss_sharded(
+        self: &Arc<Self>,
+        units: &[Arc<FsdpUnit>],
+        ids: &Tensor,
+        targets: &Tensor,
+    ) -> Result<Var, ZeroError> {
+        let model = Arc::clone(self);
+        let ids = ids.clone();
+        let embed: UnitFn = Arc::new(move |_| {
+            let t = ids.dims()[1];
+            let pos: Vec<i32> = (0..t as i32).collect();
+            let pos = Tensor::from_vec(pos, &[1, t], &model.device)?;
+            model
+                .tokens
+                .lookup(&ids)?
+                .add(&model.positions.lookup(&pos)?)
+                .map_err(NnError::from)
+        });
+        let mut x = units[0].run(&[], embed)?;
+        for (index, unit) in units[1..=self.config.layers].iter().enumerate() {
+            let model = Arc::clone(self);
+            let block: UnitFn = Arc::new(move |xs| match model.blocks.get(index) {
+                Some(block) => block.forward(&xs[0]),
+                None => Err(NnError::MissingParameter {
+                    name: format!("blocks.{index}"),
+                }),
+            });
+            x = unit.run(&[x], block)?;
+        }
+        let model = Arc::clone(self);
+        let targets = targets.clone();
+        let head: UnitFn = Arc::new(move |xs| {
+            let logits = model
+                .head
+                .forward(&model.ln_f.forward(&xs[0])?)?
+                .to_dtype(DType::F32)?;
+            Ok(functional::cross_entropy(&logits, &targets)?)
+        });
+        units[self.config.layers + 1].run(&[x], head)
+    }
+
+    pub fn layers(&self) -> usize {
+        self.config.layers
     }
 
     pub fn param_count(&self) -> usize {

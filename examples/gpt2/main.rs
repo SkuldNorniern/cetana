@@ -28,6 +28,12 @@
 //! joins the same way but carries gradients in sealed UDP datagrams (`CETANA_UDP_SOCKETS`,
 //! `CETANA_UDP_PAYLOAD`, `CETANA_UDP_WINDOW`), and `--ddp shm` through shared memory between
 //! processes on one machine (`CETANA_SHM_SLOTS`, `CETANA_SHM_SLOT_BYTES`).
+//!
+//! `--zero 1|2|3` shards memory across the ranks of a `--ddp` group: 1 keeps only a slice of
+//! the AdamW state per rank, 2 also reduce-scatters gradients so a rank holds a slice of
+//! them, and 3 also keeps parameters as slices, gathering each transformer block only while
+//! it runs. The loss curve matches plain `--ddp`. It does not combine with `--jit` or
+//! `--grad-scaler`.
 
 mod data;
 mod model;
@@ -46,7 +52,8 @@ use cetana::DType;
 use cetana::autodiff::{Var, no_grad};
 use cetana::checkpoint::{load_module, save_module};
 use cetana::collective::{
-    DEFAULT_BUCKET_BYTES, Ddp, ProcessGroup, ReduceOp, ShmConfig, TcpConfig, UdpConfig,
+    DEFAULT_BUCKET_BYTES, Ddp, Fsdp, ProcessGroup, ReduceOp, ShmConfig, TcpConfig, UdpConfig, Zero,
+    ZeroStage,
 };
 use cetana::data::{DataLoader, DistributedSampler, TokenBuffer, TokenDataset, TokenWidth};
 use cetana::device::Device;
@@ -54,8 +61,8 @@ use cetana::device::Device;
 use cetana::device::prof_report;
 use cetana::nn::{Module, generate};
 use cetana::optim::{
-    AdamConfig, AdamW, Cosine, GradScaler, LrSchedule, Optimizer, ParamGroup, ScalerConfig,
-    clip_grad_norm,
+    AdamConfig, AdamW, Cosine, GradScaler, LrSchedule, OptimResult, Optimizer, ParamGroup,
+    ScalerConfig, clip_grad_norm,
 };
 use cetana::tensor::{SampleParams, Tensor};
 use cetana::trace::{TraceError, jit, value_and_grad};
@@ -135,6 +142,7 @@ struct Options {
     bucket_bytes: usize,
     jit: bool,
     master_weights: bool,
+    zero: Option<u8>,
     grad_scaler: bool,
     save: Option<String>,
     load: Option<String>,
@@ -174,6 +182,13 @@ impl Options {
             bucket_bytes: number("--bucket-mb", DEFAULT_BUCKET_BYTES >> 20)? << 20,
             jit: env::args().any(|a| a == "--jit"),
             master_weights: env::args().any(|a| a == "--master-weights"),
+            zero: match flag("--zero").as_deref() {
+                None => None,
+                Some("1") => Some(1),
+                Some("2") => Some(2),
+                Some("3") => Some(3),
+                Some(other) => return Err(Failure(format!("bad --zero value {other}"))),
+            },
             grad_scaler: env::args().any(|a| a == "--grad-scaler"),
             save: flag("--save"),
             load,
@@ -276,6 +291,30 @@ fn rank_device(_on_gpu: bool, _rank: usize) -> Result<Device, Failure> {
     Ok(Device::cpu())
 }
 
+enum Engine {
+    Plain(AdamW),
+    Zero(Zero<AdamW>),
+    Fsdp(Fsdp<AdamW>),
+}
+
+impl Engine {
+    fn optimizer_mut(&mut self) -> &mut AdamW {
+        match self {
+            Engine::Plain(optimizer) => optimizer,
+            Engine::Zero(zero) => zero.optimizer_mut(),
+            Engine::Fsdp(fsdp) => fsdp.optimizer_mut(),
+        }
+    }
+
+    fn zero_grad(&self) {
+        match self {
+            Engine::Plain(optimizer) => optimizer.zero_grad(),
+            Engine::Zero(zero) => zero.zero_grad(),
+            Engine::Fsdp(fsdp) => fsdp.zero_grad(),
+        }
+    }
+}
+
 fn mean_across_ranks(group: Option<&ProcessGroup>, value: &Tensor) -> Result<f32, Failure> {
     match group {
         Some(group) => Ok(group.all_reduce(value, ReduceOp::Mean)?.item::<f32>()?),
@@ -328,30 +367,64 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
     }
 
     let params = model.parameter_vars();
+    let sharding = match (options.zero, &group) {
+        (Some(_), Some(group)) => Some(group),
+        (Some(_), None) => return Err(Failure("--zero needs --ddp".into())),
+        (None, _) => None,
+    };
     let ddp = match &group {
-        Some(group) if world > 1 => Some(Ddp::new(group, &*model, options.bucket_bytes)?),
+        Some(group) if world > 1 && sharding.is_none() => {
+            Some(Ddp::new(group, &*model, options.bucket_bytes)?)
+        }
         _ => None,
     };
-    let (matrices, vectors): (Vec<_>, Vec<_>) = model
-        .parameters()
-        .into_iter()
-        .map(|(_, var)| var)
-        .partition(|var| var.dims().len() >= 2);
-    let optimizer = AdamW::with_groups(
+    let config_adam = AdamConfig {
+        lr,
+        beta2: 0.99,
+        ..AdamConfig::default()
+    };
+    let master = options.master_weights;
+    let make = move |groups: Vec<ParamGroup>| -> OptimResult<AdamW> {
+        let optimizer = AdamW::with_groups(groups, config_adam)?;
+        Ok(if master {
+            optimizer.with_master_weights()
+        } else {
+            optimizer
+        })
+    };
+    let split = |vars: Vec<Var>| -> Vec<ParamGroup> {
+        let (matrices, vectors): (Vec<_>, Vec<_>) =
+            vars.into_iter().partition(|var| var.dims().len() >= 2);
         vec![
             ParamGroup::new(matrices, 0.01),
             ParamGroup::new(vectors, 0.0),
-        ],
-        AdamConfig {
-            lr,
-            beta2: 0.99,
-            ..AdamConfig::default()
-        },
-    )?;
-    let mut optimizer = if options.master_weights {
-        optimizer.with_master_weights()
-    } else {
-        optimizer
+        ]
+    };
+    let mut engine = match (options.zero, sharding) {
+        (Some(3), Some(group)) => Engine::Fsdp(Fsdp::new(
+            group,
+            model.sharded_units().into_iter().map(&split).collect(),
+            make,
+        )?),
+        (Some(stage), Some(group)) => {
+            let stage = if stage == 1 {
+                ZeroStage::Optimizer
+            } else {
+                ZeroStage::Gradients
+            };
+            let vars = model.parameters().into_iter().map(|(_, var)| var).collect();
+            Engine::Zero(Zero::new(
+                group,
+                split(vars),
+                stage,
+                options.bucket_bytes,
+                make,
+            )?)
+        }
+        _ => {
+            let vars = model.parameters().into_iter().map(|(_, var)| var).collect();
+            Engine::Plain(make(split(vars))?)
+        }
     };
     let mut scaler = options
         .grad_scaler
@@ -364,8 +437,11 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
         total_steps: steps,
     };
 
-    if options.jit && ddp.is_some() {
+    if options.jit && (ddp.is_some() || sharding.is_some()) {
         return Err(Failure("--jit does not combine with --ddp".into()));
+    }
+    if sharding.is_some() && scaler.is_some() {
+        return Err(Failure("--grad-scaler does not combine with --zero".into()));
     }
     if options.jit && scaler.is_some() {
         return Err(Failure("--jit does not combine with --grad-scaler".into()));
@@ -396,14 +472,17 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
     let mut timed = Instant::now();
     let mut launched = launch_count();
     for step in 0..steps {
-        schedule.apply(&mut optimizer, step);
+        schedule.apply(engine.optimizer_mut(), step);
         let [ids, targets] = batches
             .next()
             .ok_or(Failure("training data ran out".into()))??
             .into_array()?;
-        optimizer.zero_grad();
+        engine.zero_grad();
         if let Some(ddp) = &ddp {
             ddp.prepare();
+        }
+        if let Engine::Zero(zero) = &engine {
+            zero.prepare();
         }
         let loss = match &compiled {
             Some(step) => {
@@ -417,27 +496,50 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
                 }
                 outs.remove(0)
             }
-            None => {
-                let loss = model.loss(&ids, &targets)?;
-                match &scaler {
-                    Some(scaler) => scaler.scale(&loss)?.backward()?,
-                    None => loss.backward()?,
+            None => match &engine {
+                Engine::Fsdp(fsdp) => {
+                    let units: Vec<_> = (0..model.layers() + 2)
+                        .map(|i| Arc::clone(fsdp.unit(i)))
+                        .collect();
+                    let loss = model.loss_sharded(&units, &ids, &targets)?;
+                    fsdp.backward(&loss)?;
+                    loss.value()
                 }
-                if let Some(ddp) = &ddp {
-                    ddp.finish()?;
+                _ => {
+                    let loss = model.loss(&ids, &targets)?;
+                    match &scaler {
+                        Some(scaler) => scaler.scale(&loss)?.backward()?,
+                        None => loss.backward()?,
+                    }
+                    if let Some(ddp) = &ddp {
+                        ddp.finish()?;
+                    }
+                    if let Engine::Zero(zero) = &engine {
+                        zero.finish()?;
+                    }
+                    loss.value()
                 }
-                loss.value()
-            }
+            },
         };
-        match &mut scaler {
-            Some(scaler) => {
-                scaler.clip_grad_norm(&params, 1.0)?;
-                scaler.step(&mut optimizer, &params)?;
-                scaler.update()?;
+        match &mut engine {
+            Engine::Plain(optimizer) => match &mut scaler {
+                Some(scaler) => {
+                    scaler.clip_grad_norm(&params, 1.0)?;
+                    scaler.step(optimizer, &params)?;
+                    scaler.update()?;
+                }
+                None => {
+                    clip_grad_norm(&params, 1.0)?;
+                    optimizer.step()?;
+                }
+            },
+            Engine::Zero(zero) => {
+                zero.clip_grad_norm(1.0)?;
+                zero.step()?;
             }
-            None => {
-                clip_grad_norm(&params, 1.0)?;
-                optimizer.step()?;
+            Engine::Fsdp(fsdp) => {
+                fsdp.clip_grad_norm(1.0)?;
+                fsdp.step()?;
             }
         }
 
@@ -458,7 +560,7 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
                 println!(
                     "step {:5}  loss {value:.4}  lr {:.2e}  {rate:.0} tokens/s",
                     step + 1,
-                    optimizer.lr()
+                    engine.optimizer_mut().lr()
                 );
             }
             if logging {
@@ -476,6 +578,9 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
         println!("{launches:.0} kernel launches per step");
     }
 
+    if let Engine::Fsdp(fsdp) = &engine {
+        fsdp.gather_all()?;
+    }
     let _guard = no_grad();
     let mut total = 0.0;
     for held_out in validation.iter(0) {
