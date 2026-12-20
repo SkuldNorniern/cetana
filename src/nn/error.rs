@@ -70,6 +70,9 @@ pub enum NnError {
         pad: usize,
         len: usize,
     },
+    NotStandalone {
+        module: &'static str,
+    },
 }
 
 impl Display for NnError {
@@ -121,6 +124,9 @@ impl Display for NnError {
             }
             NnError::PaddingRows { rows, batch } => {
                 write!(f, "padding given for {rows} rows of a batch of {batch}")
+            }
+            NnError::NotStandalone { module } => {
+                write!(f, "{module} runs only inside the model that owns it")
             }
             NnError::PaddingTooLong { pad, len } => {
                 write!(f, "padding of {pad} positions leaves nothing of {len}")

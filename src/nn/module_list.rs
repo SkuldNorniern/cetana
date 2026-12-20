@@ -1,4 +1,4 @@
-use std::slice::Iter;
+use std::slice::{Iter, IterMut};
 
 use super::error::NnResult;
 use super::module::Module;
@@ -41,6 +41,11 @@ impl<M> ModuleList<M> {
     /// The modules in order.
     pub fn iter(&self) -> Iter<'_, M> {
         self.items.iter()
+    }
+
+    /// The modules in order, mutably.
+    pub fn iter_mut(&mut self) -> IterMut<'_, M> {
+        self.items.iter_mut()
     }
 }
 
