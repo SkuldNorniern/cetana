@@ -300,8 +300,17 @@ fn rule(
     }
 }
 
+static WARNED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
 /// Slow path: run `node` once per example and stack the results.
 fn per_example(node: &Node, args: &[Batched], size: usize) -> TraceResult<Vec<Batched>> {
+    let name = node.op.name();
+    let mut warned = WARNED.lock().unwrap_or_else(PoisonError::into_inner);
+    if !warned.contains(&name) {
+        warned.push(name);
+        log::warn!("vmap has no batching rule for {name}; it runs once per example");
+    }
+    drop(warned);
     let mut stacks: Vec<Vec<Tensor>> = Vec::new();
     for b in 0..size {
         let picked = args
