@@ -35,7 +35,7 @@ pub use grad::{grad, value_and_grad, vjp};
 pub use graph::{Body, Graph, Node, Op, ReduceOp, ValueId, ValueInfo};
 pub use interpret::trace;
 pub use jacobian::{jacfwd, jacrev};
-pub use jit::{Jit, jit};
+pub use jit::{Jit, JitStatic, jit, jit_static};
 pub use remat::checkpoint;
 pub use vmap::vmap;
 

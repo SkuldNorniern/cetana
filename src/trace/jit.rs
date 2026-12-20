@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -9,7 +10,7 @@ use super::interpret::trace;
 use crate::device::Device;
 use crate::tensor::Tensor;
 
-type Function<E> = dyn Fn(&[Tensor]) -> Result<Vec<Tensor>, E> + Send + Sync;
+type Function<S, E> = dyn Fn(&S, &[Tensor]) -> Result<Vec<Tensor>, E> + Send + Sync;
 
 /// Compiled form of a function: one optimised graph per input signature.
 ///
@@ -20,24 +21,39 @@ type Function<E> = dyn Fn(&[Tensor]) -> Result<Vec<Tensor>, E> + Send + Sync;
 ///
 /// On a device the launches of the first run of each graph are recorded and later calls
 /// with the same input layouts replay them, as [`capture`](super::capture) does.
-pub struct Jit<E = TraceError> {
-    f: Box<Function<E>>,
-    cache: Mutex<HashMap<String, Arc<Graph>>>,
+pub struct Jit<E = TraceError>(JitStatic<(), E>);
+
+/// Like [`Jit`] for a function that also reads a plain value `S`, such as a flag or a
+/// size, that steers the trace: each distinct value compiles graphs of its own.
+pub struct JitStatic<S, E = TraceError> {
+    f: Box<Function<S, E>>,
+    cache: Mutex<HashMap<(S, String), Arc<Graph>>>,
+    replays: Mutex<HashMap<S, Arc<Replays>>>,
     compiles: AtomicUsize,
     hits: AtomicUsize,
-    replays: Replays,
 }
 
 /// Compile `f` for repeated calls.
 pub fn jit<E: From<TraceError>>(
     f: impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E> + Send + Sync + 'static,
 ) -> Jit<E> {
-    Jit {
+    Jit(jit_static(move |_: &(), inputs: &[Tensor]| f(inputs)))
+}
+
+/// Compile `f`, whose first argument is static, for repeated calls.
+pub fn jit_static<S, E>(
+    f: impl Fn(&S, &[Tensor]) -> Result<Vec<Tensor>, E> + Send + Sync + 'static,
+) -> JitStatic<S, E>
+where
+    S: Hash + Eq + Clone,
+    E: From<TraceError>,
+{
+    JitStatic {
         f: Box::new(f),
         cache: Mutex::new(HashMap::new()),
+        replays: Mutex::new(HashMap::new()),
         compiles: AtomicUsize::new(0),
         hits: AtomicUsize::new(0),
-        replays: Replays::default(),
     }
 }
 
@@ -51,10 +67,31 @@ fn signature(inputs: &[Tensor]) -> String {
     )
 }
 
-impl<E: From<TraceError>> Jit<E> {
-    /// The optimised graph for the signature of `inputs`, compiling it on first use.
-    pub fn graph(&self, inputs: &[Tensor]) -> Result<Arc<Graph>, E> {
-        let key = signature(inputs);
+/// `traced` optimised, and fused into device kernels when it runs on a device.
+fn compile(traced: &Graph) -> Result<Graph, TraceError> {
+    let optimized = traced.optimize()?;
+    let on_device = optimized
+        .values()
+        .iter()
+        .any(|info| !matches!(info.device, Device::Cpu));
+    Ok(if on_device {
+        optimized
+            .map_bodies(&|body| body.fuse_elementwise())
+            .fuse_elementwise()
+    } else {
+        optimized
+    })
+}
+
+impl<S, E> JitStatic<S, E>
+where
+    S: Hash + Eq + Clone,
+    E: From<TraceError>,
+{
+    /// The optimised graph for `statics` and the signature of `inputs`, compiling it on
+    /// first use.
+    pub fn graph(&self, statics: &S, inputs: &[Tensor]) -> Result<Arc<Graph>, E> {
+        let key = (statics.clone(), signature(inputs));
         let cached = self
             .cache
             .lock()
@@ -65,46 +102,74 @@ impl<E: From<TraceError>> Jit<E> {
             self.hits.fetch_add(1, Ordering::Relaxed);
             return Ok(graph);
         }
-        let (traced, _) = trace(&self.f, inputs)?;
-        let optimized = traced.optimize().map_err(E::from)?;
-        let on_device = optimized
-            .values()
-            .iter()
-            .any(|info| !matches!(info.device, Device::Cpu));
-        let graph = Arc::new(if on_device {
-            optimized
-                .map_bodies(&|body| body.fuse_elementwise())
-                .fuse_elementwise()
-        } else {
-            optimized
-        });
+        let (traced, _) = trace(|v: &[Tensor]| (self.f)(statics, v), inputs)?;
+        let graph = Arc::new(compile(&traced)?);
         self.compiles.fetch_add(1, Ordering::Relaxed);
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(Arc::clone(cache.entry(key).or_insert(graph)))
     }
 
-    /// Run the compiled function on `inputs`.
-    pub fn call(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>, E> {
-        self.replays.call(
+    /// Run the compiled function on `statics` and `inputs`.
+    pub fn call(&self, statics: &S, inputs: &[Tensor]) -> Result<Vec<Tensor>, E> {
+        let replays = Arc::clone(
+            self.replays
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(statics.clone())
+                .or_default(),
+        );
+        replays.call(
             inputs,
-            || self.graph(inputs),
+            || self.graph(statics, inputs),
             |graph, inputs| Ok(graph.run(inputs)?),
         )
     }
 
-    /// Number of signatures compiled so far.
+    /// Number of graphs compiled so far.
     pub fn compiles(&self) -> usize {
         self.compiles.load(Ordering::Relaxed)
     }
 
     /// Number of calls served from the cache, replays included.
     pub fn hits(&self) -> usize {
-        self.hits.load(Ordering::Relaxed) + self.replays.replayed()
+        self.hits.load(Ordering::Relaxed) + self.replays()
     }
 
     /// Number of calls served by replaying recorded launches.
     pub fn replays(&self) -> usize {
-        self.replays.replayed()
+        self.replays
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .map(|r| r.replayed())
+            .sum()
+    }
+}
+
+impl<E: From<TraceError>> Jit<E> {
+    /// The optimised graph for the signature of `inputs`, compiling it on first use.
+    pub fn graph(&self, inputs: &[Tensor]) -> Result<Arc<Graph>, E> {
+        self.0.graph(&(), inputs)
+    }
+
+    /// Run the compiled function on `inputs`.
+    pub fn call(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>, E> {
+        self.0.call(&(), inputs)
+    }
+
+    /// Number of signatures compiled so far.
+    pub fn compiles(&self) -> usize {
+        self.0.compiles()
+    }
+
+    /// Number of calls served from the cache, replays included.
+    pub fn hits(&self) -> usize {
+        self.0.hits()
+    }
+
+    /// Number of calls served by replaying recorded launches.
+    pub fn replays(&self) -> usize {
+        self.0.replays()
     }
 }
 
@@ -179,6 +244,52 @@ mod tests {
         cast.call(from_ref(&ints)).unwrap();
         cast.call(&[rand(&[2], 1, &cpu)]).unwrap();
         assert_eq!(cast.compiles(), 2);
+    }
+
+    #[test]
+    fn static_arguments_steer_the_trace_and_the_cache() {
+        let cpu = Device::cpu();
+        let compiled = jit_static(|&(power, negate): &(usize, bool), v: &[Tensor]| {
+            let mut y = v[0].clone();
+            for _ in 1..power {
+                y = y.mul(&v[0])?;
+            }
+            Ok::<_, TraceError>(vec![if negate { y.neg()? } else { y }])
+        });
+        let x = rand(&[3], 1, &cpu);
+        let cube = x.mul(&x).unwrap().mul(&x).unwrap();
+        assert_close(
+            &compiled.call(&(3, false), from_ref(&x)).unwrap(),
+            from_ref(&cube),
+            0.0,
+        );
+        assert_close(
+            &compiled.call(&(3, true), from_ref(&x)).unwrap(),
+            &[cube.neg().unwrap()],
+            0.0,
+        );
+        assert_close(
+            &compiled.call(&(1, false), from_ref(&x)).unwrap(),
+            from_ref(&x),
+            0.0,
+        );
+        compiled.call(&(3, false), &[rand(&[3], 2, &cpu)]).unwrap();
+        assert_eq!((compiled.compiles(), compiled.hits()), (3, 1));
+        let Some(device) = gpu() else { return };
+        let before = compiled.compiles();
+        for seed in 0..3 {
+            for statics in [(3, false), (2, true)] {
+                let x = rand(&[3], 10 + seed, &device);
+                let (power, negate) = statics;
+                let mut want = x.clone();
+                for _ in 1..power {
+                    want = want.mul(&x).unwrap();
+                }
+                let want = if negate { want.neg().unwrap() } else { want };
+                assert_close(&compiled.call(&statics, &[x]).unwrap(), &[want], 0.0);
+            }
+        }
+        assert_eq!((compiled.compiles() - before, compiled.replays()), (2, 4));
     }
 
     #[test]
