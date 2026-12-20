@@ -1,7 +1,7 @@
 use super::error::{AutodiffError, AutodiffResult};
 pub use super::loss::{
-    NllOptions, Reduction, bce, bce_with_logits, check_targets, cross_entropy_with, l1, nll,
-    nll_with, smooth_l1,
+    NllOptions, Reduction, bce, bce_with_logits, check_targets, cross_entropy_smoothed,
+    cross_entropy_with, huber, kl_div, l1, mse_loss, nll, nll_with, smooth_l1,
 };
 use super::var::{Var, with_no_grad};
 use crate::tensor::{Conv2dSpec, RandomKind, Tensor};

@@ -29,6 +29,9 @@ pub enum AutodiffError {
     InvalidBeta {
         beta: f64,
     },
+    InvalidLabelSmoothing {
+        epsilon: f64,
+    },
     TargetOutOfRange {
         at: usize,
         target: i32,
@@ -64,6 +67,9 @@ impl Display for AutodiffError {
                 classes,
             } => write!(f, "target {target} at {at} is outside {classes} classes"),
             AutodiffError::CustomBackward => write!(f, "a custom gradient rule failed"),
+            AutodiffError::InvalidLabelSmoothing { epsilon } => {
+                write!(f, "label smoothing {epsilon} is outside [0, 1]")
+            }
             AutodiffError::InvalidBeta { beta } => {
                 write!(f, "smooth l1 beta {beta} is negative or not a number")
             }
