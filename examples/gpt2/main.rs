@@ -39,7 +39,7 @@ use cetana::device::Device;
 #[cfg(feature = "gpu")]
 use cetana::device::prof_report;
 use cetana::nn::Module;
-use cetana::optim::{AdamConfig, AdamW, Cosine, LrSchedule, Optimizer, clip_grad_norm};
+use cetana::optim::{AdamConfig, AdamW, Cosine, LrSchedule, Optimizer, ParamGroup, clip_grad_norm};
 use cetana::tensor::Tensor;
 use cetana::trace::{jit, value_and_grad};
 
@@ -262,11 +262,18 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
         Some(group) if world > 1 => Some(Ddp::new(group, &*model, options.bucket_bytes)?),
         _ => None,
     };
-    let mut optimizer = AdamW::new(
-        params.clone(),
+    let (matrices, vectors): (Vec<_>, Vec<_>) = model
+        .parameters()
+        .into_iter()
+        .map(|(_, var)| var)
+        .partition(|var| var.dims().len() >= 2);
+    let mut optimizer = AdamW::with_groups(
+        vec![
+            ParamGroup::new(matrices, 0.01),
+            ParamGroup::new(vectors, 0.0),
+        ],
         AdamConfig {
             lr,
-            weight_decay: 0.01,
             beta2: 0.99,
             ..AdamConfig::default()
         },

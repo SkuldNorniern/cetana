@@ -1,7 +1,10 @@
+use std::collections::BTreeMap;
+
 use numina::DType;
 
 use super::Optimizer;
 use super::error::{OptimResult, require};
+use super::group::{ParamGroup, flatten};
 use crate::autodiff::Var;
 use crate::tensor::{SgdUpdate, Tensor};
 
@@ -32,6 +35,7 @@ mod state;
 #[derive(Debug)]
 pub struct Sgd {
     params: Vec<Var>,
+    decay: Vec<f64>,
     config: SgdConfig,
     buffers: Vec<Option<Tensor>>,
 }
@@ -39,6 +43,17 @@ pub struct Sgd {
 impl Sgd {
     /// Validates the configuration.
     pub fn new(params: Vec<Var>, config: SgdConfig) -> OptimResult<Sgd> {
+        let decay = vec![config.weight_decay; params.len()];
+        Sgd::build(params, decay, config)
+    }
+
+    /// Like `new` with the weight decay of each group in place of `config.weight_decay`.
+    pub fn with_groups(groups: Vec<ParamGroup>, config: SgdConfig) -> OptimResult<Sgd> {
+        let (params, decay) = flatten(groups)?;
+        Sgd::build(params, decay, config)
+    }
+
+    fn build(params: Vec<Var>, decay: Vec<f64>, config: SgdConfig) -> OptimResult<Sgd> {
         require(config.lr >= 0.0 && config.lr.is_finite(), "lr", config.lr)?;
         require(config.momentum >= 0.0, "momentum", config.momentum)?;
         require(
@@ -54,6 +69,7 @@ impl Sgd {
         let buffers = vec![None; params.len()];
         Ok(Sgd {
             params,
+            decay,
             config,
             buffers,
         })
@@ -62,8 +78,9 @@ impl Sgd {
     fn update(&mut self, index: usize, w: &Tensor, grad: &Tensor) -> OptimResult<Tensor> {
         let config = self.config;
         let mut g = grad.clone();
-        if config.weight_decay != 0.0 {
-            g = g.add(&w.mul_scalar(config.weight_decay)?)?;
+        let decay = self.decay[index];
+        if decay != 0.0 {
+            g = g.add(&w.mul_scalar(decay)?)?;
         }
         if config.momentum != 0.0 {
             let buffer = match &self.buffers[index] {
@@ -93,7 +110,7 @@ impl Sgd {
             lr: config.lr,
             momentum: config.momentum,
             nesterov: config.nesterov,
-            weight_decay: config.weight_decay,
+            weight_decay: self.decay[index],
             first,
         };
         let result = w.sgd_update_(grad, &buffer, &update);
@@ -134,6 +151,18 @@ impl Optimizer for Sgd {
 
     fn set_lr(&mut self, lr: f64) {
         self.config.lr = lr;
+    }
+
+    fn state_dict(&self, names: &[String]) -> OptimResult<BTreeMap<String, Tensor>> {
+        Sgd::state_dict(self, names)
+    }
+
+    fn load_state_dict(
+        &mut self,
+        names: &[String],
+        state: &BTreeMap<String, Tensor>,
+    ) -> OptimResult<()> {
+        Sgd::load_state_dict(self, names, state)
     }
 }
 
@@ -185,6 +214,30 @@ mod tests {
         close(&read(&w), &[0.94, 2.08], 1e-6);
         sgd.step().unwrap();
         close(&read(&w), &[0.8266, 2.2312], 1e-5);
+    }
+
+    #[test]
+    fn groups_decay_separately_and_state_travels_through_the_trait() {
+        let decayed = param(&[1.0, 2.0], &[0.5, -1.0], DType::F32);
+        let plain = param(&[1.0, 2.0], &[0.5, -1.0], DType::F32);
+        let config = SgdConfig {
+            lr: 0.1,
+            momentum: 0.9,
+            ..SgdConfig::default()
+        };
+        let groups = vec![
+            ParamGroup::new(vec![decayed.clone()], 0.1),
+            ParamGroup::new(vec![plain.clone()], 0.0),
+        ];
+        let mut sgd = Sgd::with_groups(groups, config).unwrap();
+        sgd.step().unwrap();
+        close(&read(&decayed), &[0.94, 2.08], 1e-6);
+        close(&read(&plain), &[0.95, 2.1], 1e-6);
+        let names = ["a".to_string(), "b".to_string()];
+        let optimizer: &mut dyn Optimizer = &mut sgd;
+        let state = optimizer.state_dict(&names).unwrap();
+        assert_eq!(state.len(), 2);
+        optimizer.load_state_dict(&names, &state).unwrap();
     }
 
     #[test]

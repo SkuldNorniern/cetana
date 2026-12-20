@@ -1,6 +1,11 @@
+use std::collections::BTreeMap;
+
+use crate::tensor::Tensor;
+
 mod adam;
 mod clip;
 mod error;
+mod group;
 mod schedule;
 mod sgd;
 mod state;
@@ -8,6 +13,7 @@ mod state;
 pub use adam::{Adam, AdamConfig, AdamW};
 pub use clip::{clip_grad_norm, clip_grad_value};
 pub use error::{OptimError, OptimResult};
+pub use group::ParamGroup;
 pub use schedule::{Constant, Cosine, LinearWarmup, LrSchedule, StepDecay};
 pub use sgd::{Sgd, SgdConfig};
 
@@ -28,6 +34,19 @@ pub trait Optimizer {
 
     /// Replace the learning rate.
     fn set_lr(&mut self, lr: f64);
+
+    /// Per-parameter state keyed by kind and name, `names` pairing with the parameters the
+    /// optimizer was built from, for example from `Module::parameters`. Hyperparameters and
+    /// the learning rate are not stored.
+    fn state_dict(&self, names: &[String]) -> OptimResult<BTreeMap<String, Tensor>>;
+
+    /// Replace the per-parameter state from a [`state_dict`](Optimizer::state_dict); the
+    /// optimizer is untouched on error.
+    fn load_state_dict(
+        &mut self,
+        names: &[String],
+        state: &BTreeMap<String, Tensor>,
+    ) -> OptimResult<()>;
 }
 
 #[cfg(test)]
