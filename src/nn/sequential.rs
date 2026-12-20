@@ -1,8 +1,6 @@
-use super::error::{NnError, NnResult};
-use super::module::{Module, prefixed, prefixed_buffers};
+use super::error::NnResult;
+use super::module::Module;
 use crate::autodiff::Var;
-use crate::device::Device;
-use crate::tensor::Tensor;
 
 /// Modules applied in order; parameters are named by position, such as `0.weight`.
 pub struct Sequential {
@@ -51,33 +49,23 @@ impl Module for Sequential {
         Ok(current)
     }
 
-    fn parameters(&self) -> Vec<(String, Var)> {
+    fn children(&self) -> Vec<(String, &dyn Module)> {
         self.layers
             .iter()
             .enumerate()
-            .flat_map(|(index, layer)| prefixed(&index.to_string(), layer.parameters()))
+            .map(|(index, layer)| (index.to_string(), layer.as_ref()))
             .collect()
     }
 
-    fn buffers(&self) -> Vec<(String, Tensor)> {
+    fn children_mut(&mut self) -> Vec<(String, &mut dyn Module)> {
         self.layers
-            .iter()
+            .iter_mut()
             .enumerate()
-            .flat_map(|(index, layer)| prefixed_buffers(&index.to_string(), layer.buffers()))
+            .map(|(index, layer)| {
+                let layer: &mut dyn Module = &mut **layer;
+                (index.to_string(), layer)
+            })
             .collect()
-    }
-
-    fn set_buffer(&self, name: &str, value: Tensor) -> NnResult<()> {
-        let unexpected = || NnError::UnexpectedParameter {
-            name: name.to_string(),
-        };
-        let (index, rest) = name.split_once('.').ok_or_else(unexpected)?;
-        let layer = index
-            .parse::<usize>()
-            .ok()
-            .and_then(|index| self.layers.get(index))
-            .ok_or_else(unexpected)?;
-        layer.set_buffer(rest, value)
     }
 
     fn train(&mut self, training: bool) {
@@ -90,13 +78,6 @@ impl Module for Sequential {
     fn is_training(&self) -> bool {
         self.training
     }
-
-    fn to(&mut self, device: &Device) -> NnResult<()> {
-        for layer in &mut self.layers {
-            layer.to(device)?;
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -104,6 +85,7 @@ mod tests {
     use numina::DType;
 
     use super::*;
+    use crate::device::Device;
     use crate::nn::{Activation, BatchNorm2d, Dropout, Embedding, LayerNorm, Linear, NnError};
     use crate::tensor::Tensor;
 

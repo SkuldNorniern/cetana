@@ -12,20 +12,50 @@ pub trait Module {
     /// Apply the module to `x`.
     fn forward(&self, x: &Var) -> NnResult<Var>;
 
-    /// Parameters with dotted names such as `0.weight`.
-    fn parameters(&self) -> Vec<(String, Var)>;
-
-    /// Switch between training and evaluation behaviour; a no-op for stateless layers.
-    fn train(&mut self, _training: bool) {}
-
-    /// True while in training mode; layers without a mode report true.
-    fn is_training(&self) -> bool {
-        true
+    /// Named submodules. A module made of other modules lists them here and gets
+    /// [`parameters`](Module::parameters), [`buffers`](Module::buffers),
+    /// [`train`](Module::train), [`to`](Module::to) and the state dict from the defaults;
+    /// a layer that owns parameters directly overrides those instead. Names must not
+    /// contain a dot.
+    fn children(&self) -> Vec<(String, &dyn Module)> {
+        Vec::new()
     }
 
-    /// Move parameters to `device`. This replaces the parameter nodes, so call it before
-    /// building an optimizer.
-    fn to(&mut self, device: &Device) -> NnResult<()>;
+    /// The submodules of [`children`](Module::children), mutably and in the same order.
+    fn children_mut(&mut self) -> Vec<(String, &mut dyn Module)> {
+        Vec::new()
+    }
+
+    /// Parameters with dotted names such as `0.weight`; by default those of the children
+    /// prefixed with the child's name.
+    fn parameters(&self) -> Vec<(String, Var)> {
+        self.children()
+            .into_iter()
+            .flat_map(|(name, child)| prefixed(&name, child.parameters()))
+            .collect()
+    }
+
+    /// Switch between training and evaluation behaviour, by default in every child.
+    fn train(&mut self, training: bool) {
+        for (_, child) in self.children_mut() {
+            child.train(training);
+        }
+    }
+
+    /// True while in training mode; by default true when every child is, so layers
+    /// without a mode report true.
+    fn is_training(&self) -> bool {
+        self.children().iter().all(|(_, child)| child.is_training())
+    }
+
+    /// Move parameters to `device`, by default in every child. This replaces the parameter
+    /// nodes, so call it before building an optimizer.
+    fn to(&mut self, device: &Device) -> NnResult<()> {
+        for (_, child) in self.children_mut() {
+            child.to(device)?;
+        }
+        Ok(())
+    }
 
     /// Parameter nodes without names, in the order of [`parameters`](Module::parameters).
     fn parameter_vars(&self) -> Vec<Var> {
@@ -35,14 +65,26 @@ pub trait Module {
     /// Non-trainable state with dotted names, such as running statistics. Optimizers never
     /// see these; they are saved and loaded with the parameters.
     fn buffers(&self) -> Vec<(String, Tensor)> {
-        Vec::new()
+        self.children()
+            .into_iter()
+            .flat_map(|(name, child)| prefixed_buffers(&name, child.buffers()))
+            .collect()
     }
 
     /// Replace the buffer `name`. Shape, dtype and device were checked by the caller.
-    fn set_buffer(&self, name: &str, _value: Tensor) -> NnResult<()> {
-        Err(NnError::UnexpectedParameter {
-            name: name.to_string(),
-        })
+    fn set_buffer(&self, name: &str, value: Tensor) -> NnResult<()> {
+        let child = name.split_once('.').and_then(|(head, rest)| {
+            self.children()
+                .into_iter()
+                .find(|(own, _)| own == head)
+                .map(|(_, child)| (child, rest))
+        });
+        match child {
+            Some((child, rest)) => child.set_buffer(rest, value),
+            None => Err(NnError::UnexpectedParameter {
+                name: name.to_string(),
+            }),
+        }
     }
 
     /// Snapshot of parameter and buffer values by name. Values are shared with the module,
