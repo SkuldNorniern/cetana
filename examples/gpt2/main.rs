@@ -5,7 +5,7 @@
 //! ```
 //!
 //! Flags: `--device cpu|gpu|gpu:N`, `--dtype f32|bf16`, `--data FILE` (default: generated
-//! sentences), `--steps`, `--batch`, `--block`, `--layers`, `--heads`, `--embd`, `--lr`,
+//! sentences), `--save FILE` (checkpoint written after training), `--steps`, `--batch`, `--block`, `--layers`, `--heads`, `--embd`, `--lr`,
 //! `--log-every`, `--seed`, `--bucket-mb` (gradient bucket size for `--ddp`).
 //!
 //! `--jit` traces forward and backward once into an optimised graph (elementwise chains fused
@@ -33,10 +33,12 @@ use std::time::Instant;
 
 use cetana::DType;
 use cetana::autodiff::{Var, no_grad};
+use cetana::checkpoint::save_module;
 use cetana::collective::{DEFAULT_BUCKET_BYTES, Ddp, ProcessGroup, ReduceOp, TcpConfig};
 use cetana::device::Device;
 #[cfg(feature = "gpu")]
 use cetana::device::prof_report;
+use cetana::nn::Module;
 use cetana::optim::{AdamConfig, AdamW, Cosine, LrSchedule, Optimizer, clip_grad_norm};
 use cetana::tensor::Tensor;
 use cetana::trace::{jit, value_and_grad};
@@ -116,6 +118,7 @@ struct Options {
     data: Option<String>,
     bucket_bytes: usize,
     jit: bool,
+    save: Option<String>,
 }
 
 impl Options {
@@ -146,6 +149,7 @@ impl Options {
             data: flag("--data"),
             bucket_bytes: number("--bucket-mb", DEFAULT_BUCKET_BYTES >> 20)? << 20,
             jit: env::args().any(|a| a == "--jit"),
+            save: flag("--save"),
         })
     }
 }
@@ -253,13 +257,9 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
         );
     }
 
-    let params = model.parameters();
+    let params = model.parameter_vars();
     let ddp = match &group {
-        Some(group) if world > 1 => Some(Ddp::from_params(
-            group,
-            params.clone(),
-            options.bucket_bytes,
-        )?),
+        Some(group) if world > 1 => Some(Ddp::new(group, &*model, options.bucket_bytes)?),
         _ => None,
     };
     let mut optimizer = AdamW::new(
@@ -377,6 +377,10 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
     }
     if lead {
         println!("validation loss {:.4}", total / 10.0);
+        if let Some(path) = &options.save {
+            save_module(path, &*model, None)?;
+            println!("saved {path}");
+        }
     }
     Ok(())
 }

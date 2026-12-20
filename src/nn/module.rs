@@ -8,7 +8,7 @@ use crate::device::Device;
 use crate::tensor::Tensor;
 
 /// A differentiable function with named parameters.
-pub trait Module {
+pub trait Module: Send + Sync {
     /// Apply the module to `x`.
     fn forward(&self, x: &Var) -> NnResult<Var>;
 
