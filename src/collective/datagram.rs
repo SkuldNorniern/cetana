@@ -77,7 +77,7 @@ fn transient(error: &IoError) -> bool {
 
 /// Whether the TCP connection kept beside a lane is still open; the peer never writes to
 /// it, so end of stream or a reset means the peer process is gone.
-fn control_open(control: &TcpStream) -> bool {
+pub(super) fn control_open(control: &TcpStream) -> bool {
     match control.peek(&mut [0u8; 1]) {
         Ok(0) => false,
         Ok(_) => true,

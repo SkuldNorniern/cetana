@@ -15,6 +15,7 @@ use super::reduce::{
     wire_dtype,
 };
 use super::ring::{self, RingLink, StagedLink};
+use super::shm::{self, ShmLink};
 use super::tcp::{self, TcpLink};
 use super::udp::{self, UdpLink};
 use super::work::Work;
@@ -27,6 +28,7 @@ enum Transport {
     Local(LocalLink),
     Tcp(TcpLink),
     Udp(UdpLink),
+    Shm(ShmLink),
 }
 
 /// A transport plus the first fault that left it out of step; once set, every collective
@@ -124,15 +126,17 @@ impl ProcessGroup {
     /// can reach.
     ///
     /// With `config.udp` set, ranks still join over TCP but collective data travels in
-    /// sealed UDP datagrams, retransmitted until acknowledged.
+    /// sealed UDP datagrams, retransmitted until acknowledged. With `config.shm` set, every
+    /// rank must be on this machine and data moves through shared-memory rings.
     pub fn tcp(config: &TcpConfig) -> Result<Self> {
         config.validate()?;
         if config.world_size == 1 {
             return Self::solo();
         }
-        let transport = match config.udp {
-            Some(settings) => Transport::Udp(udp::connect(config, settings)?),
-            None => Transport::Tcp(tcp::connect(config)?),
+        let transport = match (config.udp, config.shm) {
+            (Some(settings), _) => Transport::Udp(udp::connect(config, settings)?),
+            (None, Some(settings)) => Transport::Shm(shm::connect(config, settings)?),
+            (None, None) => Transport::Tcp(tcp::connect(config)?),
         };
         Self::start(config.rank, config.world_size, transport)
     }
@@ -419,6 +423,7 @@ impl Transport {
             }
             Transport::Tcp(link) => staged_all_reduce(link, t, read?, op),
             Transport::Udp(link) => staged_all_reduce(link, t, read?, op),
+            Transport::Shm(link) => staged_all_reduce(link, t, read?, op),
         }
     }
 
@@ -429,6 +434,7 @@ impl Transport {
             Transport::Local(link) => link.reduce_scatter(t, op),
             Transport::Tcp(link) => staged_reduce_scatter(link, t, op),
             Transport::Udp(link) => staged_reduce_scatter(link, t, op),
+            Transport::Shm(link) => staged_reduce_scatter(link, t, op),
         }
     }
 
@@ -439,6 +445,7 @@ impl Transport {
             Transport::Local(link) => link.all_gather(t),
             Transport::Tcp(link) => staged_all_gather(link, t),
             Transport::Udp(link) => staged_all_gather(link, t),
+            Transport::Shm(link) => staged_all_gather(link, t),
         }
     }
 
@@ -449,6 +456,7 @@ impl Transport {
             Transport::Local(link) => link.broadcast(t, root),
             Transport::Tcp(link) => staged_broadcast(link, t, root),
             Transport::Udp(link) => staged_broadcast(link, t, root),
+            Transport::Shm(link) => staged_broadcast(link, t, root),
         }
     }
 
@@ -458,6 +466,7 @@ impl Transport {
             Transport::Local(link) => link.barrier(),
             Transport::Tcp(link) => ring::barrier(link),
             Transport::Udp(link) => ring::barrier(link),
+            Transport::Shm(link) => ring::barrier(link),
         }
     }
 }
@@ -506,8 +515,8 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::collective::UdpConfig;
     use crate::collective::udp::Chaos;
+    use crate::collective::{ShmConfig, UdpConfig};
     use crate::device::Device;
     #[cfg(feature = "gpu")]
     use crate::device::devices;
@@ -612,6 +621,29 @@ mod tests {
                             }
                         };
                         body(group)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    }
+
+    fn run_shm<T: Send>(
+        world: usize,
+        settings: ShmConfig,
+        body: impl Fn(ProcessGroup) -> T + Sync,
+    ) -> Vec<T> {
+        let master = free_addr();
+        thread::scope(|scope| {
+            let handles: Vec<_> = (0..world)
+                .map(|rank| {
+                    let body = &body;
+                    scope.spawn(move || {
+                        let config = TcpConfig {
+                            shm: Some(settings),
+                            ..config(master, rank, world)
+                        };
+                        body(ProcessGroup::tcp(&config).unwrap())
                     })
                 })
                 .collect();
@@ -758,6 +790,21 @@ mod tests {
                 };
                 assert!(run_udp(world, settings, chaos, collectives) == want);
             }
+        }
+    }
+
+    #[test]
+    fn shm_matches_local_transport() {
+        let small = ShmConfig {
+            slots: 3,
+            slot_bytes: 16 << 10,
+        };
+        for world in [2, 3] {
+            let want = run_local(world, collectives);
+            for settings in [ShmConfig::default(), small] {
+                assert!(run_shm(world, settings, collectives) == want);
+            }
+            run_shm(world, small, |group| check_other_collectives(&group));
         }
     }
 

@@ -28,6 +28,11 @@ log = "0.4"
 numina = { git = "https://github.com/SkuldNorniern/numina", branch = "main" }
 zengpu = { git = "https://github.com/SkuldNorniern/ZenGPU", branch = "dev", default-features = false, optional = true }
 
+# std has no shm_open, mmap or futex; rustix makes them as raw syscalls behind a safe API,
+# so the shared-memory transport needs little unsafe and no libc.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "mm", "shm", "process", "thread"] }
+
 [profile.dev]
 debug = true
 

@@ -17,6 +17,19 @@ pub enum IoContext {
     ReadFrame,
     WriteFrame,
     Configure,
+    SharedMemory,
+}
+
+/// Part of a shared-memory segment that held a value no well-behaved peer writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShmField {
+    Name,
+    Magic,
+    Layout,
+    Size,
+    Owner,
+    Counter,
+    Length,
 }
 
 /// Why a link stopped being usable.
@@ -113,6 +126,21 @@ pub enum CollectiveError {
         min: usize,
         max: usize,
     },
+    BadShmLayout {
+        slots: usize,
+        slot_bytes: usize,
+    },
+    /// More than one data transport was asked for.
+    TransportConflict,
+    /// The peer runs on another machine, so shared memory cannot reach it.
+    NotSameHost {
+        peer: usize,
+    },
+    /// Shared memory is not available on this platform.
+    ShmUnsupported,
+    ShmCorrupt {
+        field: ShmField,
+    },
     StreamCountMismatch {
         ours: usize,
         theirs: usize,
@@ -149,9 +177,10 @@ impl CollectiveError {
             Self::LengthMismatch { .. } => Some(LinkFault::LengthMismatch),
             Self::DTypeMismatch { .. } => Some(LinkFault::DTypeMismatch),
             Self::ShapeMismatch { .. } => Some(LinkFault::ShapeMismatch),
-            Self::BadMagic { .. } | Self::FrameTooLarge { .. } | Self::UnknownFrameKind { .. } => {
-                Some(LinkFault::Malformed)
-            }
+            Self::BadMagic { .. }
+            | Self::FrameTooLarge { .. }
+            | Self::UnknownFrameKind { .. }
+            | Self::ShmCorrupt { .. } => Some(LinkFault::Malformed),
             Self::FrameAuthFailed { .. } => Some(LinkFault::Unauthenticated),
             Self::Io { .. } => Some(LinkFault::Io),
             _ => None,
@@ -218,6 +247,21 @@ impl Display for CollectiveError {
                     f,
                     "udp window of {window} datagrams, {min} to {max} allowed"
                 )
+            }
+            Self::BadShmLayout { slots, slot_bytes } => write!(
+                f,
+                "shared memory ring of {slots} slots of {slot_bytes} bytes; 2 to 64 slots of 4 KiB to 64 MiB in whole pages allowed"
+            ),
+            Self::TransportConflict => write!(f, "udp and shared memory both requested"),
+            Self::NotSameHost { peer } => {
+                write!(
+                    f,
+                    "rank {peer} is on another host; shared memory needs one machine"
+                )
+            }
+            Self::ShmUnsupported => write!(f, "shared memory is not supported on this platform"),
+            Self::ShmCorrupt { field } => {
+                write!(f, "shared memory segment holds a bad {field:?}")
             }
             Self::StreamCountMismatch { ours, theirs } => {
                 write!(f, "{ours} streams per link here, {theirs} on the peer")
