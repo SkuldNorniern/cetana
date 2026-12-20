@@ -8,6 +8,7 @@ use super::module::{Module, moved};
 use crate::autodiff::{Var, functional, with_no_grad};
 use crate::device::Device;
 use crate::tensor::Tensor;
+use crate::trace::recording;
 
 /// Normalisation over the last axis with learned scale and shift.
 #[derive(Debug)]
@@ -80,7 +81,8 @@ impl RMSNorm {
     }
 
     /// Mixed precision: normalise in `f32` and cast back to the input dtype before the
-    /// scale, as Hugging Face Llama models do.
+    /// scale, as Hugging Face Llama models do. Where nothing needs gradients on a device,
+    /// one fused kernel applies the scale in `f32` too and rounds once.
     pub fn with_f32_statistics(mut self) -> RMSNorm {
         self.f32_statistics = true;
         self
@@ -89,6 +91,14 @@ impl RMSNorm {
 
 impl Module for RMSNorm {
     fn forward(&self, x: &Var) -> NnResult<Var> {
+        let fused = self.f32_statistics
+            && x.device() != Device::cpu()
+            && !x.requires_grad()
+            && !self.gamma.requires_grad()
+            && !recording();
+        if fused {
+            return Ok(Var::new(x.value().rms_norm(&self.gamma.value(), self.eps)?));
+        }
         let last = x.dims().len().saturating_sub(1);
         let dtype = x.dtype();
         let wide = self.f32_statistics && dtype != DType::F32;
@@ -257,6 +267,38 @@ impl Module for BatchNorm2d {
 mod tests {
     use super::*;
     use crate::nn::gpu_device;
+
+    #[test]
+    fn fused_device_rms_norm_matches_the_host() {
+        let Some(gpu) = gpu_device() else { return };
+        let cpu = Device::cpu();
+        let n = 600;
+        let data: Vec<f32> = (0..3 * n).map(|i| (i as f32 * 0.71).sin() * 3.0).collect();
+        let scale: Vec<f32> = (0..n).map(|i| 0.5 + (i as f32 * 0.13).cos()).collect();
+        for dtype in [DType::F32, DType::BF16] {
+            let make = |v: &[f32], dims: &[usize], device: &Device| {
+                let t = Tensor::from_vec(v.to_vec(), dims, &Device::cpu()).unwrap();
+                t.to_dtype(dtype).unwrap().to(device).unwrap()
+            };
+            let run = |device: &Device| {
+                let norm = RMSNorm::from_weight(Var::new(make(&scale, &[n], device)), 1e-6)
+                    .with_f32_statistics();
+                let y = norm
+                    .forward(&Var::new(make(&data, &[3, n], device)))
+                    .unwrap();
+                let y = y.value().to(&cpu).unwrap().to_dtype(DType::F32).unwrap();
+                y.to_vec::<f32>().unwrap()
+            };
+            let (want, got) = (run(&cpu), run(&gpu));
+            let tol = if dtype == DType::BF16 { 1e-2 } else { 1e-5 };
+            assert!(
+                want.iter()
+                    .zip(&got)
+                    .all(|(w, g)| (w - g).abs() <= tol * (1.0 + w.abs())),
+                "{dtype:?}"
+            );
+        }
+    }
 
     fn batch(device: &Device) -> Var {
         let data: Vec<f32> = (0..2 * 2 * 3 * 3)
