@@ -90,6 +90,13 @@ impl DataLoader {
 
     /// The batches of `epoch`; the order depends only on the sampler and the epoch number.
     pub fn iter(&self, epoch: u64) -> BatchIter {
+        self.iter_from(epoch, 0)
+    }
+
+    /// The batches of `epoch` after the first `skip`, without reading the skipped ones: the
+    /// rest of an epoch that stopped after `skip` batches. Skipping past the end gives an
+    /// empty iterator.
+    pub fn iter_from(&self, epoch: u64, skip: usize) -> BatchIter {
         let indices = self.sampler.indices(self.dataset.len(), epoch);
         let batches: Vec<Vec<usize>> = if self.drop_last {
             indices
@@ -102,6 +109,7 @@ impl DataLoader {
                 .map(<[usize]>::to_vec)
                 .collect()
         };
+        let batches: Vec<Vec<usize>> = batches.into_iter().skip(skip).collect();
         let source = if self.workers == 0 {
             Source::Inline {
                 dataset: Arc::clone(&self.dataset),
@@ -409,7 +417,13 @@ mod tests {
                 .workers(workers)
                 .queue(2);
             assert_eq!(rows(&pooled, 0), seen);
+            let tail: Vec<_> = pooled
+                .iter_from(0, 1)
+                .map(|b| b.unwrap().tensors[0].to_vec::<i32>().unwrap())
+                .collect();
+            assert_eq!(tail, seen[1..]);
         }
+        assert_eq!(keep.iter_from(0, 9).count(), 0);
     }
 
     #[test]
