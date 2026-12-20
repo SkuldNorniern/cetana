@@ -5,8 +5,9 @@ use std::time::Duration;
 use numina::DType;
 
 use super::error::{CollectiveError, Result};
+use super::lanes::Staging;
 use super::reduce::{ReduceOp, check_reduce, chunk_bounds, wire_dtype};
-use super::ring::RingLink;
+use super::ring::{RingLink, StagedLink};
 use super::wire::{Kind, PIECE};
 use crate::device::Device;
 use crate::tensor::Tensor;
@@ -23,7 +24,7 @@ pub(super) struct LocalLink {
     bytes_from_prev: Receiver<Vec<u8>>,
     spent_to_prev: Sender<Vec<u8>>,
     spent_from_next: Receiver<Vec<u8>>,
-    pub(super) wire: Vec<u8>,
+    staging: Staging,
     timeout: Duration,
 }
 
@@ -47,7 +48,7 @@ pub(super) fn ring(world_size: usize, timeout: Duration) -> Vec<LocalLink> {
             bytes_from_prev,
             spent_to_prev: spent_senders[(rank + world_size - 1) % world_size].clone(),
             spent_from_next: spent_receivers[rank].take().unwrap_or_else(|| channel().1),
-            wire: Vec::new(),
+            staging: Staging::default(),
             timeout,
         })
         .collect()
@@ -231,6 +232,12 @@ impl LocalLink {
             }
         }
         Ok(())
+    }
+}
+
+impl StagedLink for LocalLink {
+    fn staging(&mut self) -> &mut Staging {
+        &mut self.staging
     }
 }
 

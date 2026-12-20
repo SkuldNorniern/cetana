@@ -110,6 +110,19 @@ impl Tensor {
         Ok(PendingRead::Ready(self.to_bytes()?))
     }
 
+    /// `len` bytes of host memory to stage tensors of `device` through: pinned on a GPU, so
+    /// the copy to the device can overlap later launches. The contents are unspecified.
+    pub fn staged_bytes(len: usize, device: &Device) -> TensorResult<StagedBytes> {
+        #[cfg(feature = "gpu")]
+        if let Device::Gpu(gpu) = device
+            && len > 0
+        {
+            return Ok(StagedBytes::Pinned(gpu.host_bytes(len)?));
+        }
+        let _ = device;
+        Ok(StagedBytes::Host(vec![0; len]))
+    }
+
     /// Start building a tensor on `device` from `bytes`; a GPU upload of pinned bytes does not
     /// block until [`PendingTensor::wait`].
     pub fn begin_from_staged(

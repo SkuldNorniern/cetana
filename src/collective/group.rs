@@ -53,10 +53,14 @@ pub struct ProcessGroup {
     world_size: usize,
     jobs: Sender<Job>,
     completions: Sender<Completion>,
+    staged: bool,
+    peer: bool,
 }
 
 impl ProcessGroup {
     fn start(rank: usize, world_size: usize, transport: Transport) -> Result<Self> {
+        let staged = !matches!(transport, Transport::Solo);
+        let peer = matches!(transport, Transport::Local(_));
         let mut link = Link {
             transport,
             broken: None,
@@ -88,6 +92,8 @@ impl ProcessGroup {
             world_size,
             jobs,
             completions,
+            staged,
+            peer,
         })
     }
 
@@ -168,14 +174,28 @@ impl ProcessGroup {
     /// is copied back by a second thread, so the next collective does not wait for the copy.
     pub fn all_reduce_async(&self, t: &Tensor, op: ReduceOp) -> Work<Tensor> {
         let t = t.clone();
-        let read =
-            (self.world_size > 1 && check_reduce(op, t.dtype()).is_ok()).then(|| t.begin_read());
+        let read = check_reduce(op, t.dtype())
+            .ok()
+            .and_then(|()| self.start_read(&t, t.dtype(), true));
+        self.submit_staged(move |link| link.all_reduce(&t, read, op))
+    }
+
+    fn start_read(&self, t: &Tensor, wire: DType, host: bool) -> Option<TensorResult<PendingRead>> {
+        (self.world_size > 1 && self.staged && host && width(wire).is_ok()).then(|| t.begin_read())
+    }
+
+    fn submit_staged(
+        &self,
+        run: impl FnOnce(&mut Link) -> Result<(PendingTensor, DType)> + Send + 'static,
+    ) -> Work<Tensor> {
         let (tx, rx) = channel();
         let completions = self.completions.clone();
         let job: Job = Box::new(move |link| {
-            let pending = link.all_reduce(&t, read, op);
+            let pending = run(link);
             let done: Completion = Box::new(move || {
-                let _ = tx.send(pending.and_then(|pending| Ok(pending.wait()?)));
+                let _ = tx.send(
+                    pending.and_then(|(pending, dtype)| Ok(pending.wait()?.to_dtype(dtype)?)),
+                );
             });
             let _ = completions.send(done);
         });
@@ -212,7 +232,8 @@ impl ProcessGroup {
     /// Concatenate every rank's equally shaped tensor along dimension 0, in rank order.
     pub fn all_gather_async(&self, t: &Tensor) -> Work<Tensor> {
         let t = t.clone();
-        self.submit(move |link| link.all_gather(&t))
+        let read = self.start_read(&t, wire_dtype(t.dtype()), !self.peer);
+        self.submit_staged(move |link| link.all_gather(&t, read))
     }
 
     pub fn all_gather(&self, t: &Tensor) -> Result<Tensor> {
@@ -224,7 +245,10 @@ impl ProcessGroup {
     /// sizes give some ranks one element more.
     pub fn reduce_scatter_async(&self, t: &Tensor, op: ReduceOp) -> Work<Tensor> {
         let t = t.clone();
-        self.submit(move |link| link.reduce_scatter(&t, op))
+        let read = check_reduce(op, t.dtype())
+            .ok()
+            .and_then(|()| self.start_read(&t, wire_dtype(t.dtype()), !self.peer));
+        self.submit_staged(move |link| link.reduce_scatter(&t, read, op))
     }
 
     pub fn reduce_scatter(&self, t: &Tensor, op: ReduceOp) -> Result<Tensor> {
@@ -258,19 +282,6 @@ fn with_staging<L: StagedLink, T>(
     let result = run(link, &mut staging);
     *link.staging() = staging;
     result
-}
-
-/// Copy `t` into the staging buffers in its wire dtype. The flag says the data is in
-/// `wire` (widened bf16) rather than `raw`.
-fn stage(t: &Tensor, staging: &mut Staging) -> Result<(DType, bool)> {
-    staging.raw.resize(t.dtype().byte_len(t.numel())?, 0);
-    t.read_into(&mut staging.raw)?;
-    if t.dtype() == DType::BF16 {
-        widen_bf16(&staging.raw, &mut staging.wire);
-        Ok((DType::F32, true))
-    } else {
-        Ok((t.dtype(), false))
-    }
 }
 
 /// All-reduce `t`, whose bytes are arriving as `read`, over `link` and start copying the result back.
@@ -321,14 +332,6 @@ fn reduce_staged(
     )?)
 }
 
-fn buffer(staging: &mut Staging, widened: bool) -> &mut Vec<u8> {
-    if widened {
-        &mut staging.wire
-    } else {
-        &mut staging.raw
-    }
-}
-
 fn staged_all_reduce(
     link: &mut impl StagedLink,
     t: &Tensor,
@@ -341,45 +344,63 @@ fn staged_all_reduce(
     result
 }
 
-fn staged_reduce_scatter(link: &mut impl StagedLink, t: &Tensor, op: ReduceOp) -> Result<Tensor> {
+fn staged_reduce_scatter(
+    link: &mut impl StagedLink,
+    t: &Tensor,
+    read: PendingRead,
+    op: ReduceOp,
+) -> Result<(PendingTensor, DType)> {
     with_staging(link, |link, staging| {
-        let (wire, widened) = stage(t, staging)?;
+        let mut bytes = read.wait()?;
+        let widened = t.dtype() == DType::BF16;
+        let wire = if widened { DType::F32 } else { t.dtype() };
+        if widened {
+            widen_bf16(&bytes, &mut staging.wire);
+        }
+        let buf: &mut [u8] = if widened {
+            &mut staging.wire
+        } else {
+            &mut bytes
+        };
         let es = width(wire)?;
         let world = link.world_size();
-        let bytes = buffer(staging, widened);
-        let n = bytes.len() / es;
+        let n = buf.len() / es;
         let bounds = |i: usize| {
             let (a, b) = chunk_bounds(n, world, i);
             (a * es, b * es)
         };
-        ring::reduce_scatter(link, bytes, wire, op, &bounds)?;
+        ring::reduce_scatter(link, buf, wire, op, &bounds)?;
         let (a, b) = bounds(link.rank());
         if op == ReduceOp::Mean {
-            scale_mean_f32(&mut bytes[a..b], world);
+            scale_mean_f32(&mut buf[a..b], world);
         }
-        let out = Tensor::from_bytes(wire, &[(b - a) / es], &bytes[a..b], &t.device())?;
-        Ok(out.to_dtype(t.dtype())?)
+        let device = t.device();
+        let mut piece = Tensor::staged_bytes(b - a, &device)?;
+        piece.copy_from_slice(&buf[a..b]);
+        let pending = Tensor::begin_from_staged(wire, &[(b - a) / es], piece, &device)?;
+        Ok((pending, t.dtype()))
     })
 }
 
-fn staged_all_gather(link: &mut impl StagedLink, t: &Tensor) -> Result<Tensor> {
-    with_staging(link, |link, staging| {
-        width(t.dtype())?;
-        let per = t.dtype().byte_len(t.numel())?;
-        let world = link.world_size();
-        staging.raw.resize(per * world, 0);
-        let own = link.rank() * per..(link.rank() + 1) * per;
-        t.read_into(&mut staging.raw[own])?;
-        let bounds = |i: usize| (i * per, (i + 1) * per);
-        ring::all_gather(link, &mut staging.raw, t.dtype(), &bounds)?;
-        let dims = host_dims_first(t.dims(), world);
-        Ok(Tensor::from_bytes(
-            t.dtype(),
-            &dims,
-            &staging.raw,
-            &t.device(),
-        )?)
-    })
+fn staged_all_gather(
+    link: &mut impl StagedLink,
+    t: &Tensor,
+    read: PendingRead,
+) -> Result<(PendingTensor, DType)> {
+    width(t.dtype())?;
+    let per = t.dtype().byte_len(t.numel())?;
+    let world = link.world_size();
+    let device = t.device();
+    let mut all = Tensor::staged_bytes(per * world, &device)?;
+    let own = read.wait()?;
+    let at = link.rank() * per;
+    all[at..at + per].copy_from_slice(&own);
+    drop(own);
+    let bounds = |i: usize| (i * per, (i + 1) * per);
+    ring::all_gather(link, &mut all, t.dtype(), &bounds)?;
+    let dims = host_dims_first(t.dims(), world);
+    let pending = Tensor::begin_from_staged(t.dtype(), &dims, all, &device)?;
+    Ok((pending, t.dtype()))
 }
 
 fn staged_broadcast(link: &mut impl StagedLink, t: &Tensor, root: usize) -> Result<Tensor> {
@@ -404,48 +425,60 @@ impl Transport {
         t: &Tensor,
         read: Option<TensorResult<PendingRead>>,
         op: ReduceOp,
-    ) -> Result<PendingTensor> {
+    ) -> Result<(PendingTensor, DType)> {
         check_reduce(op, t.dtype())?;
         if matches!(self, Transport::Solo) {
-            return Ok(PendingTensor::Ready(t.clone()));
+            return Ok((PendingTensor::Ready(t.clone()), t.dtype()));
         }
         let read = match read {
             Some(read) => read,
             None => t.begin_read(),
         };
-        match self {
-            Transport::Solo => Ok(PendingTensor::Ready(t.clone())),
-            Transport::Local(link) => {
-                let mut wire = take(&mut link.wire);
-                let result = reduce_staged(link, &mut wire, t, read?, op);
-                link.wire = wire;
-                result
-            }
-            Transport::Tcp(link) => staged_all_reduce(link, t, read?, op),
-            Transport::Udp(link) => staged_all_reduce(link, t, read?, op),
-            Transport::Shm(link) => staged_all_reduce(link, t, read?, op),
-        }
+        let pending = match self {
+            Transport::Solo => PendingTensor::Ready(t.clone()),
+            Transport::Local(link) => staged_all_reduce(link, t, read?, op)?,
+            Transport::Tcp(link) => staged_all_reduce(link, t, read?, op)?,
+            Transport::Udp(link) => staged_all_reduce(link, t, read?, op)?,
+            Transport::Shm(link) => staged_all_reduce(link, t, read?, op)?,
+        };
+        Ok((pending, t.dtype()))
     }
 
-    fn reduce_scatter(&mut self, t: &Tensor, op: ReduceOp) -> Result<Tensor> {
+    fn reduce_scatter(
+        &mut self,
+        t: &Tensor,
+        read: Option<TensorResult<PendingRead>>,
+        op: ReduceOp,
+    ) -> Result<(PendingTensor, DType)> {
         check_reduce(op, t.dtype())?;
+        let read = || read.unwrap_or_else(|| t.begin_read());
         match self {
-            Transport::Solo => Ok(t.contiguous()?.reshape(&[t.numel()])?),
-            Transport::Local(link) => link.reduce_scatter(t, op),
-            Transport::Tcp(link) => staged_reduce_scatter(link, t, op),
-            Transport::Udp(link) => staged_reduce_scatter(link, t, op),
-            Transport::Shm(link) => staged_reduce_scatter(link, t, op),
+            Transport::Solo => {
+                let flat = t.contiguous()?.reshape(&[t.numel()])?;
+                Ok((PendingTensor::Ready(flat), t.dtype()))
+            }
+            Transport::Local(link) => {
+                Ok((PendingTensor::Ready(link.reduce_scatter(t, op)?), t.dtype()))
+            }
+            Transport::Tcp(link) => staged_reduce_scatter(link, t, read()?, op),
+            Transport::Udp(link) => staged_reduce_scatter(link, t, read()?, op),
+            Transport::Shm(link) => staged_reduce_scatter(link, t, read()?, op),
         }
     }
 
-    fn all_gather(&mut self, t: &Tensor) -> Result<Tensor> {
+    fn all_gather(
+        &mut self,
+        t: &Tensor,
+        read: Option<TensorResult<PendingRead>>,
+    ) -> Result<(PendingTensor, DType)> {
         width(wire_dtype(t.dtype()))?;
+        let read = || read.unwrap_or_else(|| t.begin_read());
         match self {
-            Transport::Solo => Ok(t.clone()),
-            Transport::Local(link) => link.all_gather(t),
-            Transport::Tcp(link) => staged_all_gather(link, t),
-            Transport::Udp(link) => staged_all_gather(link, t),
-            Transport::Shm(link) => staged_all_gather(link, t),
+            Transport::Solo => Ok((PendingTensor::Ready(t.clone()), t.dtype())),
+            Transport::Local(link) => Ok((PendingTensor::Ready(link.all_gather(t)?), t.dtype())),
+            Transport::Tcp(link) => staged_all_gather(link, t, read()?),
+            Transport::Udp(link) => staged_all_gather(link, t, read()?),
+            Transport::Shm(link) => staged_all_gather(link, t, read()?),
         }
     }
 
@@ -488,16 +521,25 @@ impl Link {
         t: &Tensor,
         read: Option<TensorResult<PendingRead>>,
         op: ReduceOp,
-    ) -> Result<PendingTensor> {
+    ) -> Result<(PendingTensor, DType)> {
         self.run(|transport| transport.all_reduce(t, read, op))
     }
 
-    fn reduce_scatter(&mut self, t: &Tensor, op: ReduceOp) -> Result<Tensor> {
-        self.run(|transport| transport.reduce_scatter(t, op))
+    fn reduce_scatter(
+        &mut self,
+        t: &Tensor,
+        read: Option<TensorResult<PendingRead>>,
+        op: ReduceOp,
+    ) -> Result<(PendingTensor, DType)> {
+        self.run(|transport| transport.reduce_scatter(t, read, op))
     }
 
-    fn all_gather(&mut self, t: &Tensor) -> Result<Tensor> {
-        self.run(|transport| transport.all_gather(t))
+    fn all_gather(
+        &mut self,
+        t: &Tensor,
+        read: Option<TensorResult<PendingRead>>,
+    ) -> Result<(PendingTensor, DType)> {
+        self.run(|transport| transport.all_gather(t, read))
     }
 
     fn broadcast(&mut self, t: &Tensor, root: usize) -> Result<Tensor> {
@@ -1180,5 +1222,47 @@ mod tests {
                 &reference(2, n, f32_data, |a, b| a + b),
             );
         });
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_tensor_scatter_and_gather_over_loopback_tcp() {
+        let Some(info) = devices().into_iter().next() else {
+            println!("skipping: no adapter");
+            return;
+        };
+        let Ok(device) = Device::gpu(info.ordinal) else {
+            return;
+        };
+        let n = 100_003;
+        let results = run_tcp(2, |group| {
+            let x = Tensor::from_vec(f32_data(group.rank(), n), &[n], &device).unwrap();
+            let shard = group.reduce_scatter(&x, ReduceOp::Mean).unwrap();
+            assert_eq!(shard.device(), device);
+            let whole = group
+                .all_gather(&shard.narrow(0, 0, 50_000).unwrap())
+                .unwrap();
+            assert_eq!(whole.device(), device);
+            (
+                shard.to_vec::<f32>().unwrap(),
+                whole.to_vec::<f32>().unwrap(),
+            )
+        });
+        let mean: Vec<f32> = reference(2, n, f32_data, |a, b| a + b)
+            .into_iter()
+            .map(|v| v / 2.0)
+            .collect();
+        let (a0, b0) = chunk_bounds(n, 2, 0);
+        let (a1, b1) = chunk_bounds(n, 2, 1);
+        close(&results[0].0, &mean[a0..b0]);
+        close(&results[1].0, &mean[a1..b1]);
+        let want: Vec<f32> = mean[a0..a0 + 50_000]
+            .iter()
+            .chain(&mean[a1..a1 + 50_000])
+            .copied()
+            .collect();
+        for (_, whole) in &results {
+            close(whole, &want);
+        }
     }
 }
