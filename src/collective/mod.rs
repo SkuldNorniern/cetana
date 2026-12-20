@@ -1,6 +1,7 @@
 mod datagram;
 mod ddp;
 mod error;
+mod fsdp;
 mod group;
 mod handshake;
 mod lanes;
@@ -18,6 +19,7 @@ mod zero;
 
 pub use ddp::{DEFAULT_BUCKET_BYTES, Ddp, DdpError, NoSync};
 pub use error::{CollectiveError, IoContext, LinkFault, Result, ShmField};
+pub use fsdp::{Fsdp, FsdpUnit, UnitFn};
 pub use group::ProcessGroup;
 pub use handshake::TcpConfig;
 pub use reduce::ReduceOp;

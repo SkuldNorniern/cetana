@@ -10,6 +10,7 @@ use super::group::ProcessGroup;
 use super::reduce::ReduceOp;
 use crate::autodiff::{AutodiffError, Var};
 use crate::device::Device;
+use crate::nn::NnError;
 use crate::optim::{OptimError, OptimResult, Optimizer, ParamGroup};
 use crate::tensor::{Tensor, TensorError, clip_factor, scale_many_by, sum_of_squares_tensor};
 
@@ -24,7 +25,7 @@ pub enum ZeroStage {
     Gradients,
 }
 
-/// Errors from [`Zero`].
+/// Errors from [`Zero`] and [`Fsdp`](super::Fsdp).
 #[derive(Debug)]
 pub enum ZeroError {
     Ddp(DdpError),
@@ -32,6 +33,7 @@ pub enum ZeroError {
     Tensor(TensorError),
     Autodiff(AutodiffError),
     Optim(OptimError),
+    Nn(NnError),
 }
 
 impl Display for ZeroError {
@@ -42,6 +44,7 @@ impl Display for ZeroError {
             Self::Tensor(error) => write!(f, "tensor error: {error}"),
             Self::Autodiff(error) => write!(f, "autodiff error: {error}"),
             Self::Optim(error) => write!(f, "optimizer error: {error}"),
+            Self::Nn(error) => write!(f, "module error: {error}"),
         }
     }
 }
@@ -54,6 +57,7 @@ impl Error for ZeroError {
             Self::Tensor(error) => Some(error),
             Self::Autodiff(error) => Some(error),
             Self::Optim(error) => Some(error),
+            Self::Nn(error) => Some(error),
         }
     }
 }
@@ -82,13 +86,19 @@ impl From<AutodiffError> for ZeroError {
     }
 }
 
+impl From<NnError> for ZeroError {
+    fn from(error: NnError) -> Self {
+        Self::Nn(error)
+    }
+}
+
 impl From<OptimError> for ZeroError {
     fn from(error: OptimError) -> Self {
         Self::Optim(error)
     }
 }
 
-type Result<T> = StdResult<T, ZeroError>;
+pub(super) type Result<T> = StdResult<T, ZeroError>;
 
 struct Shard {
     var: Var,
@@ -163,7 +173,8 @@ impl<O: Optimizer> Zero<O> {
                 .members(bucket)
                 .map(|(slot, numel)| Member { slot, numel })
                 .collect();
-            let (flat, padded) = pack(&params, &members, Var::value, world)?;
+            let parts = flatten_parts(&params, &members, Var::value)?;
+            let (flat, padded) = pack(&parts, world)?;
             let len = padded / world;
             let own = flat.narrow(0, group.rank() * len, len)?.copy()?;
             let var = Var::parameter(own);
@@ -212,12 +223,10 @@ impl<O: Optimizer> Zero<O> {
                     {
                         continue;
                     }
-                    let (flat, _) = pack(
-                        &self.params,
-                        &shard.members,
-                        |v| v.grad().unwrap_or_else(|| v.value()),
-                        world,
-                    )?;
+                    let parts = flatten_parts(&self.params, &shard.members, |v| {
+                        v.grad().unwrap_or_else(|| v.value())
+                    })?;
+                    let (flat, _) = pack(&parts, world)?;
                     let len = shard.padded / world;
                     let grad = flat.narrow(0, self.group.rank() * len, len)?.copy()?;
                     shard.var.set_grad(Some(grad));
@@ -237,23 +246,8 @@ impl<O: Optimizer> Zero<O> {
     /// `max_norm`, as [`clip_grad_norm`](crate::optim::clip_grad_norm) does. Returns the
     /// norm before scaling on the gradients' device.
     pub fn clip_grad_norm(&self, max_norm: f64) -> Result<Tensor> {
-        let grads: Vec<Tensor> = self.shards.iter().filter_map(|s| s.var.grad()).collect();
-        if grads.is_empty() {
-            return Ok(Tensor::zeros(&[1], DType::F32, &Device::cpu())?);
-        }
-        let local = sum_of_squares_tensor(&grads)?;
-        let total = if self.group.world_size() > 1 {
-            self.group.all_reduce(&local, ReduceOp::Sum)?
-        } else {
-            local
-        };
-        let (norm, scale) = clip_factor(&total, max_norm, 1e-6)?;
-        let scaled = scale_many_by(&grads, &scale)?;
-        let owners = self.shards.iter().filter(|s| s.var.grad().is_some());
-        for (shard, grad) in owners.zip(scaled) {
-            shard.var.set_grad(Some(grad));
-        }
-        Ok(norm)
+        let vars: Vec<Var> = self.shards.iter().map(|s| s.var.clone()).collect();
+        clip_sharded(&self.group, &vars, max_norm)
     }
 
     /// Update this rank's slices with the inner optimizer, then all-gather them into every
@@ -302,38 +296,63 @@ impl<O: Optimizer> Zero<O> {
     }
 }
 
-/// Concatenate the tensors `take` reads from `members` of `params`, zero padded to a
-/// multiple of `world`, and the padded length.
-fn pack(
-    params: &[Var],
-    members: &[Member],
-    take: impl Fn(&Var) -> Tensor,
-    world: usize,
-) -> Result<(Tensor, usize)> {
-    let mut parts = Vec::with_capacity(members.len() + 1);
-    let mut numel = 0;
-    for member in members {
-        parts.push(take(&params[member.slot]).reshape(&[member.numel])?);
-        numel += member.numel;
-    }
+/// Concatenate the 1-D `parts`, zero padded to a multiple of `world`, and the padded length.
+pub(super) fn pack(parts: &[Tensor], world: usize) -> Result<(Tensor, usize)> {
+    let numel: usize = parts.iter().map(Tensor::numel).sum();
     let padded = numel.div_ceil(world) * world;
-    if padded > numel {
-        let first = &params[members[0].slot];
-        parts.push(Tensor::zeros(
-            &[padded - numel],
-            first.dtype(),
-            &first.device(),
-        )?);
-    }
-    let flat = match parts.as_slice() {
-        [only] => only.clone(),
-        _ => Tensor::cat0(&parts)?,
+    let flat = match parts {
+        [only] if padded == numel => only.clone(),
+        _ => {
+            let mut all = parts.to_vec();
+            if padded > numel {
+                let first = &parts[0];
+                all.push(Tensor::zeros(
+                    &[padded - numel],
+                    first.dtype(),
+                    &first.device(),
+                )?);
+            }
+            Tensor::cat0(&all)?
+        }
     };
     Ok((flat, padded))
 }
 
+fn flatten_parts(
+    params: &[Var],
+    members: &[Member],
+    take: impl Fn(&Var) -> Tensor,
+) -> Result<Vec<Tensor>> {
+    members
+        .iter()
+        .map(|m| Ok(take(&params[m.slot]).reshape(&[m.numel])?))
+        .collect()
+}
+
+/// Scale the gradients of `shards` so their norm over all ranks is at most `max_norm`;
+/// returns the norm before scaling.
+pub(super) fn clip_sharded(group: &ProcessGroup, shards: &[Var], max_norm: f64) -> Result<Tensor> {
+    let grads: Vec<Tensor> = shards.iter().filter_map(Var::grad).collect();
+    if grads.is_empty() {
+        return Ok(Tensor::zeros(&[1], DType::F32, &Device::cpu())?);
+    }
+    let local = sum_of_squares_tensor(&grads)?;
+    let total = if group.world_size() > 1 {
+        group.all_reduce(&local, ReduceOp::Sum)?
+    } else {
+        local
+    };
+    let (norm, scale) = clip_factor(&total, max_norm, 1e-6)?;
+    let scaled = scale_many_by(&grads, &scale)?;
+    let owners = shards.iter().filter(|s| s.grad().is_some());
+    for (shard, grad) in owners.zip(scaled) {
+        shard.set_grad(Some(grad));
+    }
+    Ok(norm)
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::ops::Range;
     use std::thread;
 
@@ -343,11 +362,11 @@ mod tests {
     use crate::nn::{Activation, Linear, Module, Sequential};
     use crate::optim::{AdamConfig, AdamW, clip_grad_norm};
 
-    const BATCH: usize = 12;
-    const STEPS: usize = 8;
-    const CLIP: f64 = 0.3;
+    pub(in crate::collective) const BATCH: usize = 12;
+    pub(in crate::collective) const STEPS: usize = 8;
+    pub(in crate::collective) const CLIP: f64 = 0.3;
 
-    fn model(device: &Device) -> Sequential {
+    pub(in crate::collective) fn model(device: &Device) -> Sequential {
         let cpu = Device::cpu();
         let mut net = Sequential::new()
             .push(Linear::new(3, 5, true, 11, DType::F32, &cpu).unwrap())
@@ -357,7 +376,7 @@ mod tests {
         net
     }
 
-    fn param_groups(net: &Sequential) -> Vec<ParamGroup> {
+    pub(in crate::collective) fn param_groups(net: &Sequential) -> Vec<ParamGroup> {
         let (matrices, vectors): (Vec<_>, Vec<_>) = net
             .parameter_vars()
             .into_iter()
@@ -368,14 +387,18 @@ mod tests {
         ]
     }
 
-    fn adam() -> AdamConfig {
+    pub(in crate::collective) fn adam() -> AdamConfig {
         AdamConfig {
             lr: 0.02,
             ..AdamConfig::default()
         }
     }
 
-    fn batch(step: usize, rows: Range<usize>, device: &Device) -> (Var, Var) {
+    pub(in crate::collective) fn batch(
+        step: usize,
+        rows: Range<usize>,
+        device: &Device,
+    ) -> (Var, Var) {
         let value = |row: usize, col: usize, salt: usize| {
             (((step * 131 + row * 17 + col * 7 + salt) % 23) as f32 - 11.0) / 7.0
         };
@@ -393,14 +416,14 @@ mod tests {
         )
     }
 
-    fn weights(net: &Sequential) -> Vec<f32> {
+    pub(in crate::collective) fn weights(net: &Sequential) -> Vec<f32> {
         net.parameters()
             .into_iter()
             .flat_map(|(_, var)| var.value().to_vec::<f32>().unwrap())
             .collect()
     }
 
-    fn single_rank(device: &Device) -> Vec<f32> {
+    pub(in crate::collective) fn single_rank(device: &Device) -> Vec<f32> {
         let net = model(device);
         let mut adam = AdamW::with_groups(param_groups(&net), adam()).unwrap();
         let params = net.parameter_vars();
@@ -482,7 +505,7 @@ mod tests {
         })
     }
 
-    fn close(a: &[f32], b: &[f32], tolerance: f32) {
+    pub(in crate::collective) fn close(a: &[f32], b: &[f32], tolerance: f32) {
         assert_eq!(a.len(), b.len());
         for (x, y) in a.iter().zip(b) {
             assert!((x - y).abs() <= tolerance * (1.0 + y.abs()), "{x} vs {y}");
