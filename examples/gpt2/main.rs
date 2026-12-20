@@ -8,6 +8,10 @@
 //! sentences), `--save FILE` (checkpoint written after training), `--steps`, `--batch`, `--block`, `--layers`, `--heads`, `--embd`, `--lr`,
 //! `--log-every`, `--seed`, `--bucket-mb` (gradient bucket size for `--ddp`).
 //!
+//! `--profile FILE` records a scoped profile of the run and writes it as a Chrome trace (open in
+//! `chrome://tracing` or Perfetto), then prints the kernels with the most host time. Times are
+//! host wall time.
+//!
 //! `--load FILE` reads a checkpoint before anything else (and skips training unless `--steps`
 //! is given). `--generate N` then continues `--prompt TEXT` by N bytes from a key-value cache,
 //! drawn with `--temperature` (0 is greedy), `--top-k`, `--top-p` and `--gen-seed`, and reports
@@ -42,6 +46,7 @@ const VALIDATION_BATCHES: usize = 10;
 
 use std::env;
 use std::error::Error;
+use std::path::Path;
 use std::process;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -64,6 +69,7 @@ use cetana::optim::{
     AdamConfig, AdamW, Cosine, GradScaler, LrSchedule, OptimResult, Optimizer, ParamGroup,
     ScalerConfig, clip_grad_norm,
 };
+use cetana::profiler;
 use cetana::tensor::{SampleParams, Tensor};
 use cetana::trace::{TraceError, jit, value_and_grad};
 
@@ -145,6 +151,7 @@ struct Options {
     zero: Option<u8>,
     grad_scaler: bool,
     save: Option<String>,
+    profile: Option<String>,
     load: Option<String>,
     generate: usize,
     prompt: String,
@@ -191,6 +198,7 @@ impl Options {
             },
             grad_scaler: env::args().any(|a| a == "--grad-scaler"),
             save: flag("--save"),
+            profile: flag("--profile"),
             load,
             generate: number("--generate", 0)?,
             prompt: flag("--prompt").unwrap_or_else(|| "The ".into()),
@@ -471,7 +479,12 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
     let mut window = Instant::now();
     let mut timed = Instant::now();
     let mut launched = launch_count();
+    let tracing = lead && options.profile.is_some();
+    if tracing {
+        profiler::enable();
+    }
     for step in 0..steps {
+        let _step = profiler::range("step");
         schedule.apply(engine.optimizer_mut(), step);
         let [ids, targets] = batches
             .next()
@@ -521,6 +534,7 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
                 }
             },
         };
+        profiler::begin_range("optimizer");
         match &mut engine {
             Engine::Plain(optimizer) => match &mut scaler {
                 Some(scaler) => {
@@ -542,6 +556,7 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
                 fsdp.step()?;
             }
         }
+        profiler::end_range("optimizer")?;
 
         if profile {
             report_profile(step);
@@ -576,6 +591,22 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
         );
         let launches = (launch_count() - launched) as f64 / (steps - warm) as f64;
         println!("{launches:.0} kernel launches per step");
+    }
+
+    if tracing {
+        profiler::disable();
+        if let Some(path) = &options.profile {
+            profiler::write_trace(Path::new(path))?;
+            println!("wrote trace {path}");
+        }
+        for stat in profiler::kernel_stats().iter().take(10) {
+            println!(
+                "{:<32} {:>8} launches {:>10.3} ms host",
+                stat.name,
+                stat.launches,
+                stat.host_ns as f64 / 1e6
+            );
+        }
     }
 
     if let Engine::Fsdp(fsdp) = &engine {
