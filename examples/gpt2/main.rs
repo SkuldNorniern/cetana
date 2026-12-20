@@ -23,7 +23,8 @@
 //! rank on the device given by `--device`. `--batch` is per rank; the global batch is
 //! `batch * ranks`, so the loss curve matches one rank run with the global batch. `--ddp udp`
 //! joins the same way but carries gradients in sealed UDP datagrams (`CETANA_UDP_SOCKETS`,
-//! `CETANA_UDP_PAYLOAD`, `CETANA_UDP_WINDOW`).
+//! `CETANA_UDP_PAYLOAD`, `CETANA_UDP_WINDOW`), and `--ddp shm` through shared memory between
+//! processes on one machine (`CETANA_SHM_SLOTS`, `CETANA_SHM_SLOT_BYTES`).
 
 mod data;
 mod model;
@@ -41,7 +42,9 @@ use std::time::Instant;
 use cetana::DType;
 use cetana::autodiff::{Var, no_grad};
 use cetana::checkpoint::{load_module, save_module};
-use cetana::collective::{DEFAULT_BUCKET_BYTES, Ddp, ProcessGroup, ReduceOp, TcpConfig, UdpConfig};
+use cetana::collective::{
+    DEFAULT_BUCKET_BYTES, Ddp, ProcessGroup, ReduceOp, ShmConfig, TcpConfig, UdpConfig,
+};
 use cetana::data::{DataLoader, DistributedSampler, TokenBuffer, TokenDataset, TokenWidth};
 use cetana::device::Device;
 #[cfg(feature = "gpu")]
@@ -202,6 +205,15 @@ fn run() -> Result<(), Failure> {
             let mut config = TcpConfig::from_env()?;
             if config.udp.is_none() {
                 config.udp = Some(UdpConfig::from_env()?);
+            }
+            let group = ProcessGroup::tcp(&config)?;
+            train(&options, Some(group), &pick_device()?)
+        }
+        Some("shm") => {
+            let mut config = TcpConfig::from_env()?;
+            if config.shm.is_none() {
+                config.udp = None;
+                config.shm = Some(ShmConfig::from_env()?);
             }
             let group = ProcessGroup::tcp(&config)?;
             train(&options, Some(group), &pick_device()?)
