@@ -11,7 +11,7 @@ use numina::NuminaError;
 
 use super::graph::Op;
 use crate::tensor::{Tensor, TensorError, TensorResult};
-use activation::unary_vjp;
+use activation::{atan2_vjp, math_vjp, unary_vjp};
 use conv::conv2d_vjp;
 use elementwise::{binary_scalar_vjp, binary_vjp, where_vjp};
 use linalg::matmul_vjp;
@@ -78,6 +78,7 @@ pub(crate) fn vjp(
         | Op::Const(_)
         | Op::Random { .. }
         | Op::Compare(_)
+        | Op::Classify(_)
         | Op::ArgReduce { .. }
         | Op::TargetWeights { .. } => Ok(vec![None; ins.len()]),
         Op::Binary(kind) => binary_vjp(
@@ -90,6 +91,8 @@ pub(crate) fn vjp(
         ),
         Op::BinaryScalar(kind, s) => some(binary_scalar_vjp(*kind, arg(ins, 0)?, *s, g)),
         Op::Unary(kind) => some(unary_vjp(*kind, arg(ins, 0)?, arg(outs, 0)?, g)),
+        Op::Math(kind) => some(math_vjp(*kind, arg(ins, 0)?, arg(outs, 0)?, g)),
+        Op::Atan2 => atan2_vjp(arg(ins, 0)?, arg(ins, 1)?, g, need2(0)),
         Op::Where => {
             let mut grads = where_vjp(arg(ins, 0)?, g, need2(1))?.into_iter();
             Ok(vec![None, grads.next().flatten(), grads.next().flatten()])

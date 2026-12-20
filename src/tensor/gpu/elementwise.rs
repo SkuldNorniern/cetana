@@ -2,7 +2,7 @@ use numina::cpu::{BinaryOp, CompareOp, UnaryOp};
 use numina::{DType, Shape, broadcast_shapes};
 
 use super::{buffer, dense, float_dtype, operand, unsupported, wrap};
-use crate::tensor::{Tensor, TensorError, TensorResult};
+use crate::tensor::{FloatClass, MathOp, Tensor, TensorError, TensorResult};
 use crate::trace::Fused;
 
 pub(in crate::tensor) fn fused(kernel: &Fused, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
@@ -113,6 +113,35 @@ pub(in crate::tensor) fn unary(op: UnaryOp, a: &Tensor) -> TensorResult<Tensor> 
     float_dtype("unary", a.dtype)?;
     let oa = operand(a, &a.layout)?;
     wrap(oa.buf.gpu().unary_dev(op, a.dims(), oa.clone())?, a.dims())
+}
+
+pub(in crate::tensor) fn math(op: MathOp, a: &Tensor) -> TensorResult<Tensor> {
+    float_dtype(op.name(), a.dtype)?;
+    let oa = operand(a, &a.layout)?;
+    wrap(oa.buf.gpu().math_dev(op, a.dims(), oa.clone())?, a.dims())
+}
+
+pub(in crate::tensor) fn classify(class: FloatClass, a: &Tensor) -> TensorResult<Tensor> {
+    float_dtype(class.name(), a.dtype)?;
+    let oa = operand(a, &a.layout)?;
+    wrap(
+        oa.buf.gpu().classify_dev(class, a.dims(), oa.clone())?,
+        a.dims(),
+    )
+}
+
+pub(in crate::tensor) fn atan2(y: &Tensor, x: &Tensor) -> TensorResult<Tensor> {
+    float_dtype("atan2", y.dtype)?;
+    let shape = broadcast_shapes(y.shape(), x.shape())?;
+    let (ly, lx) = (
+        y.layout.broadcast_to(&shape)?,
+        x.layout.broadcast_to(&shape)?,
+    );
+    let (oy, ox) = (operand(y, &ly)?, operand(x, &lx)?);
+    wrap(
+        oy.buf.gpu().atan2_dev(shape.dims(), oy.clone(), ox)?,
+        shape.dims(),
+    )
 }
 
 pub(in crate::tensor) fn cast(a: &Tensor, to: DType) -> TensorResult<Tensor> {

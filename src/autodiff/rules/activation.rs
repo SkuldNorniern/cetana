@@ -2,6 +2,7 @@ use numina::cpu::UnaryOp;
 
 use crate::autodiff::error::AutodiffResult;
 use crate::autodiff::var::Var;
+use crate::tensor::MathOp;
 use crate::trace::Op;
 
 impl Var {
@@ -87,6 +88,82 @@ impl Var {
     pub fn silu(&self) -> AutodiffResult<Var> {
         self.unary(UnaryOp::Silu)
     }
+
+    /// Elementwise `op`.
+    pub fn math(&self, op: MathOp) -> AutodiffResult<Var> {
+        let x = self.value();
+        let value = x.math(op)?;
+        Ok(Var::recorded(
+            Op::Math(op),
+            &[self],
+            vec![x],
+            vec![value],
+            None,
+        ))
+    }
+
+    /// `atan2(self, x)` with broadcasting.
+    pub fn atan2(&self, x: &Var) -> AutodiffResult<Var> {
+        let (a, b) = (self.value(), x.value());
+        let value = a.atan2(&b)?;
+        Ok(Var::recorded(
+            Op::Atan2,
+            &[self, x],
+            vec![a, b],
+            vec![value],
+            None,
+        ))
+    }
+
+    /// Gauss error function.
+    pub fn erf(&self) -> AutodiffResult<Var> {
+        self.math(MathOp::Erf)
+    }
+
+    /// Complementary error function.
+    pub fn erfc(&self) -> AutodiffResult<Var> {
+        self.math(MathOp::Erfc)
+    }
+
+    /// GELU with the exact normal CDF.
+    pub fn gelu_erf(&self) -> AutodiffResult<Var> {
+        self.math(MathOp::GeluErf)
+    }
+
+    /// `ln(1 + x)`.
+    pub fn log1p(&self) -> AutodiffResult<Var> {
+        self.math(MathOp::Log1p)
+    }
+
+    /// `e^x - 1`.
+    pub fn expm1(&self) -> AutodiffResult<Var> {
+        self.math(MathOp::Expm1)
+    }
+
+    /// Sign of each element; the gradient is zero.
+    pub fn sign(&self) -> AutodiffResult<Var> {
+        self.math(MathOp::Sign)
+    }
+
+    /// Floor; the gradient is zero.
+    pub fn floor(&self) -> AutodiffResult<Var> {
+        self.math(MathOp::Floor)
+    }
+
+    /// Ceiling; the gradient is zero.
+    pub fn ceil(&self) -> AutodiffResult<Var> {
+        self.math(MathOp::Ceil)
+    }
+
+    /// Nearest integer, ties to even; the gradient is zero.
+    pub fn round(&self) -> AutodiffResult<Var> {
+        self.math(MathOp::Round)
+    }
+
+    /// Each element limited to the matching elements of `low` and `high`.
+    pub fn clamp_tensor(&self, low: &Var, high: &Var) -> AutodiffResult<Var> {
+        self.maximum(low)?.minimum(high)
+    }
 }
 
 #[cfg(test)]
@@ -129,6 +206,30 @@ mod tests {
                 .add(&v[0].sin()?.mul(&v[0].cos()?)?.clamp(-0.4, 0.4)?)
         };
         check_device(&chain, &y, DType::F32, 1e-3);
+        check_device(&chain, &y, DType::BF16, 6e-2);
+    }
+
+    #[test]
+    fn math_rules_match_finite_differences() {
+        let y = [input(&[2, 4], 21, -1.8, 1.8)];
+        let x = [input(&[2, 4], 22, 0.2, 1.5)];
+        check_numeric(&|v| v[0].erf(), &y, 1e-6);
+        check_numeric(&|v| v[0].erfc(), &y, 1e-6);
+        check_numeric(&|v| v[0].gelu_erf(), &y, 1e-6);
+        check_numeric(&|v| v[0].log1p(), &x, 1e-6);
+        check_numeric(&|v| v[0].expm1(), &y, 1e-6);
+        check_numeric(&|v| v[0].mul(&v[0].sign()?.add(&v[0].floor()?)?), &x, 1e-6);
+        let yx = [input(&[2, 3], 23, -1.5, 1.5), input(&[3], 24, -1.5, 1.5)];
+        check_numeric(&|v| v[0].atan2(&v[1]), &yx, 1e-6);
+        let chain = |v: &[Var]| {
+            v[0].erf()?
+                .add(&v[0].gelu_erf()?)?
+                .add(&v[0].erfc()?)?
+                .add(&v[0].expm1()?)?
+                .add(&v[0].abs()?.log1p()?)?
+                .atan2(&v[0].exp()?)
+        };
+        check_device(&chain, &y, DType::F32, 1e-4);
         check_device(&chain, &y, DType::BF16, 6e-2);
     }
 }

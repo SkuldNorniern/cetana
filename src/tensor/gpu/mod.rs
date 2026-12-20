@@ -17,7 +17,9 @@ use crate::tensor::{Tensor, TensorError, TensorResult};
 
 pub(super) use cache::write_slice;
 pub(super) use copy::{cat0, contiguous, copy, full};
-pub(super) use elementwise::{binary, binary_scalar, cast, compare, fused, select, unary};
+pub(super) use elementwise::{
+    atan2, binary, binary_scalar, cast, classify, compare, fused, math, select, unary,
+};
 pub(super) use index::{gather, scatter_add, scatter_slice, scatter_slices};
 pub(super) use matmul::{matmul, matmul_bias};
 pub(super) use pool::{

@@ -21,6 +21,9 @@ pub(crate) fn apply(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
         Op::Binary(kind) => one(x?.binary(*kind, at(inputs, 1)?)),
         Op::BinaryScalar(kind, s) => one(x?.binary_scalar(*kind, *s)),
         Op::Unary(kind) => one(x?.unary(*kind)),
+        Op::Math(kind) => one(x?.math(*kind)),
+        Op::Classify(class) => one(x?.classify(*class)),
+        Op::Atan2 => one(x?.atan2(at(inputs, 1)?)),
         Op::Compare(kind) => one(x?.compare(*kind, at(inputs, 1)?)),
         Op::Where => one(x?.where_(at(inputs, 1)?, at(inputs, 2)?)),
         Op::Reduce {

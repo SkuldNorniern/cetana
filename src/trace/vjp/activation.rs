@@ -1,7 +1,9 @@
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
+
 use numina::cpu::UnaryOp;
 
-use super::scalar_like;
-use crate::tensor::{Tensor, TensorError, TensorResult};
+use super::{scalar_like, when};
+use crate::tensor::{MathOp, Tensor, TensorError, TensorResult};
 
 fn silu_slope(x: &Tensor) -> TensorResult<Tensor> {
     let s = x.sigmoid()?;
@@ -35,4 +37,37 @@ pub(super) fn unary_vjp(op: UnaryOp, x: &Tensor, out: &Tensor, g: &Tensor) -> Te
         UnaryOp::Silu => g.mul(&silu_slope(x)?),
         _ => Err(TensorError::NotDifferentiable { op: "unary" }),
     }
+}
+
+/// Gradient of `x.math(op)` with respect to `x`.
+pub(super) fn math_vjp(op: MathOp, x: &Tensor, out: &Tensor, g: &Tensor) -> TensorResult<Tensor> {
+    let bell = |scale: f64| x.mul(x)?.mul_scalar(-scale)?.exp();
+    match op {
+        MathOp::Erf => g.mul(&bell(1.0)?.mul_scalar(FRAC_2_SQRT_PI)?),
+        MathOp::Erfc => g.mul(&bell(1.0)?.mul_scalar(-FRAC_2_SQRT_PI)?),
+        MathOp::GeluErf => {
+            let cdf = x.mul_scalar(-FRAC_1_SQRT_2)?.erfc()?.mul_scalar(0.5)?;
+            let pdf = bell(0.5)?.mul_scalar(FRAC_2_SQRT_PI * FRAC_1_SQRT_2 * 0.5)?;
+            g.mul(&cdf.add(&x.mul(&pdf)?)?)
+        }
+        MathOp::Log1p => g.div(&x.add_scalar(1.0)?),
+        MathOp::Expm1 => g.mul(&out.add_scalar(1.0)?),
+        MathOp::Sign | MathOp::Floor | MathOp::Ceil | MathOp::Round => {
+            Tensor::zeros(x.dims(), x.dtype(), &x.device())
+        }
+    }
+}
+
+/// Gradients of `y.atan2(x)` with respect to `y` and `x`.
+pub(super) fn atan2_vjp(
+    y: &Tensor,
+    x: &Tensor,
+    g: &Tensor,
+    need: [bool; 2],
+) -> TensorResult<Vec<Option<Tensor>>> {
+    let scaled = g.div(&x.mul(x)?.add(&y.mul(y)?)?)?;
+    Ok(vec![
+        when(need[0], || scaled.mul(x))?,
+        when(need[1], || scaled.mul(y)?.neg())?,
+    ])
 }

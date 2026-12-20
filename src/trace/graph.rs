@@ -5,7 +5,7 @@ use numina::cpu::{BinaryOp, CompareOp, UnaryOp};
 
 use super::fuse::Fused;
 use crate::device::Device;
-use crate::tensor::{Conv2dSpec, Pool2dSpec, RandomKind, Tensor};
+use crate::tensor::{Conv2dSpec, FloatClass, MathOp, Pool2dSpec, RandomKind, Tensor};
 
 /// Name of one value in a [`Graph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -37,6 +37,9 @@ pub enum Op {
     Binary(BinaryOp),
     BinaryScalar(BinaryOp, f64),
     Unary(UnaryOp),
+    Math(MathOp),
+    Classify(FloatClass),
+    Atan2,
     Compare(CompareOp),
     Where,
     Reduce {
@@ -158,6 +161,9 @@ impl Op {
             Op::Binary(_) => "binary",
             Op::BinaryScalar(..) => "binary_scalar",
             Op::Unary(_) => "unary",
+            Op::Math(op) => op.name(),
+            Op::Classify(class) => class.name(),
+            Op::Atan2 => "atan2",
             Op::Compare(_) => "compare",
             Op::Where => "where",
             Op::Reduce { .. } => "reduce",

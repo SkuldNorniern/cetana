@@ -113,6 +113,8 @@ fn shifted(op: &Op, size: usize) -> Option<Op> {
         },
         Op::BinaryScalar(..)
         | Op::Unary(_)
+        | Op::Math(_)
+        | Op::Classify(_)
         | Op::ToDType(_)
         | Op::ToDevice(_)
         | Op::Contiguous
@@ -153,7 +155,7 @@ fn rule(
     let first_batched = args.first().is_some_and(|a| a.1);
     let rest_shared = args.iter().skip(1).all(|a| !a.1);
     match &node.op {
-        Op::Binary(_) | Op::Compare(_) | Op::Where | Op::Matmul | Op::GeluBackward => {
+        Op::Binary(_) | Op::Atan2 | Op::Compare(_) | Op::Where | Op::Matmul | Op::GeluBackward => {
             let target = (0..args.len()).map(rank).max().unwrap_or(0);
             let lifted = args
                 .iter()

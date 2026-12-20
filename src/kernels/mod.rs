@@ -12,6 +12,7 @@ mod gradient;
 mod index;
 mod launch;
 mod loss;
+mod math;
 mod multi;
 mod norm;
 mod pool;
