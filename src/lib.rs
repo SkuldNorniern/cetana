@@ -10,6 +10,7 @@ pub mod llama;
 pub mod nn;
 pub mod optim;
 pub mod prelude;
+pub mod profiler;
 pub mod storage;
 pub mod tensor;
 pub mod tokenizer;

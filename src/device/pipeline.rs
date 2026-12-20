@@ -145,13 +145,19 @@ impl Gpu {
             grid,
         };
         self.note_launch(&op);
+        let traced = crate::profiler::launch_start();
         if !prof() {
             let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             queue.push(op);
-            if queue.len() >= MAX_QUEUED {
-                return self.submit_queue(&mut queue).map_err(DeviceError::from);
+            let result = if queue.len() >= MAX_QUEUED {
+                self.submit_queue(&mut queue).map_err(DeviceError::from)
+            } else {
+                Ok(())
+            };
+            if let Some(start) = traced {
+                crate::profiler::record_launch(self.pipeline_name(pipeline), start);
             }
-            return Ok(());
+            return result;
         }
         let start = Instant::now();
         let result = self.device.dispatch(pipeline, bindings, grid);
@@ -161,6 +167,9 @@ impl Gpu {
             self.pipeline_name(pipeline),
             start.elapsed().as_nanos() as u64,
         );
+        if let Some(start) = traced {
+            crate::profiler::record_launch(self.pipeline_name(pipeline), start);
+        }
         result.map_err(DeviceError::from)
     }
 
