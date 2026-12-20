@@ -7,6 +7,8 @@ mod error;
 #[cfg(feature = "gpu")]
 mod gpu;
 #[cfg(feature = "gpu")]
+mod inline;
+#[cfg(feature = "gpu")]
 mod peer;
 #[cfg(feature = "gpu")]
 mod pipeline;
@@ -34,3 +36,7 @@ pub use transfer::{HostBytes, PendingDownload, PendingUpload};
 pub(crate) use buffer::{elem_bytes, write_epoch};
 #[cfg(feature = "gpu")]
 pub(crate) use error::{expect_dtype, expect_len};
+#[cfg(feature = "gpu")]
+pub(crate) use inline::{Inline, MAX_BINDINGS};
+#[cfg(feature = "gpu")]
+pub(crate) use pipeline::Kernel;

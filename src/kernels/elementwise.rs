@@ -2,7 +2,7 @@ use zengpu::Scalar;
 
 use super::launch::{count, groups_for};
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
 use numina::DType;
 
 fn fill_source(ty: &str) -> String {
@@ -55,8 +55,8 @@ impl Gpu {
         }
         let op = "place";
         self.launch_groups(
-            &format!("place_{ty}"),
-            &place_source(ty),
+            Kernel::new("place", ty),
+            || Ok(place_source(ty)),
             &[src, dst],
             &[count(op, src.len)?, count(op, at)?],
             groups_for(op, src.len)?,
@@ -73,8 +73,8 @@ impl Gpu {
         }
         let op = "fill";
         self.launch_groups(
-            &format!("fill_{ty}"),
-            &fill_source(ty),
+            Kernel::new("fill", ty),
+            || Ok(fill_source(ty)),
             &[&out],
             &[count(op, len)?, Scalar::F32(value)],
             groups_for(op, len)?,
@@ -90,8 +90,8 @@ impl Gpu {
         }
         let op = "zero";
         self.launch_groups(
-            &format!("fill_{ty}"),
-            &fill_source(ty),
+            Kernel::new("fill", ty),
+            || Ok(fill_source(ty)),
             &[out],
             &[count(op, out.len)?, Scalar::F32(0.0)],
             groups_for(op, out.len)?,

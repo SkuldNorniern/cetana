@@ -3,7 +3,7 @@ use zengpu::Scalar;
 
 use super::launch::{count, groups_for};
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, expect_dtype, expect_len};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype, expect_len};
 
 const NEG_INF: &str = "bitcast_f32(4286578688u32)";
 const NAN: &str = "bitcast_f32(2143289344u32)";
@@ -114,8 +114,8 @@ impl Gpu {
         }
         let flag = |on: bool| Scalar::F32(if on { 1.0 } else { 0.0 });
         self.launch_groups(
-            "target_weights",
-            &weights_source(),
+            Kernel::new("target_weights", ""),
+            || Ok(weights_source()),
             &[targets, weight, &safe, &out],
             &[
                 count(op, rows)?,
@@ -151,8 +151,8 @@ impl Gpu {
             return Ok((loss, lse));
         }
         self.launch_groups(
-            &format!("cross_entropy_{ty}"),
-            &forward_source(ty),
+            Kernel::new("cross_entropy", ty),
+            || Ok(forward_source(ty)),
             &[x, targets, &loss, &lse],
             &[count(op, n)?],
             u32::try_from(rows).map_err(|_| DeviceError::SizeOverflow { op })?,
@@ -186,8 +186,8 @@ impl Gpu {
             return Ok(out);
         }
         self.launch_groups(
-            &format!("cross_entropy_backward_{ty}"),
-            &backward_source(ty),
+            Kernel::new("cross_entropy_backward", ty),
+            || Ok(backward_source(ty)),
             &[x, targets, lse, g, &out],
             &[count(op, n)?],
             u32::try_from(rows).map_err(|_| DeviceError::SizeOverflow { op })?,

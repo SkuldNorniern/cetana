@@ -1,7 +1,7 @@
 use zengpu::{Bindings, Scalar};
 
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
 
 const NAN_BITS: &str = "bitcast_f32(2143289344u32)";
 
@@ -37,8 +37,11 @@ impl Gpu {
         if rows * n == 0 {
             return Ok(out);
         }
-        let key = format!("softmax_rows_{ty}_{log}");
-        let pipeline = self.pipeline_text(&key, &rows_source(ty, log), [256, 1, 1])?;
+        let pipeline = self.pipeline_text(
+            Kernel::new("softmax_rows", ty).with(u64::from(log)),
+            || Ok(rows_source(ty, log)),
+            [256, 1, 1],
+        )?;
         let bindings = Bindings {
             buffers: &[x.buf.index(), out.buf.index()],
             textures: &[],

@@ -5,7 +5,7 @@ use zengpu::Scalar;
 use super::launch::count;
 use super::update::AdamScalars;
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, expect_dtype};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype};
 
 /// Tensors one multi-tensor launch can take: a kernel gets at most 32 parameters.
 pub(crate) const SUM_SQ_SLOTS: usize = 15;
@@ -222,8 +222,8 @@ impl Gpu {
         let groups = u32::try_from(xs.len() * SUM_SQ_GROUPS)
             .map_err(|_| DeviceError::SizeOverflow { op })?;
         self.launch_groups(
-            &format!("sum_squares_multi_{ty}"),
-            &sum_sq_source(ty),
+            Kernel::new("sum_squares_multi", ty),
+            || Ok(sum_sq_source(ty)),
             &buffers,
             &scalars,
             groups,
@@ -271,8 +271,8 @@ impl Gpu {
         let norm = self.alloc_dev_dtype(1, numina::DType::F32)?;
         let scale = self.alloc_dev_dtype(1, numina::DType::F32)?;
         self.launch_groups(
-            "clip_scale",
-            &clip_scale_source(),
+            Kernel::new("clip_scale", ""),
+            || Ok(clip_scale_source()),
             &[sumsq, &norm, &scale],
             &[Scalar::F32(max_norm), Scalar::F32(eps)],
             1,
@@ -323,8 +323,8 @@ impl Gpu {
         let blocks =
             u32::try_from(widest.div_ceil(256)).map_err(|_| DeviceError::SizeOverflow { op })?;
         self.launch_grid(
-            &format!("scale_multi_{ty}_{from_device}"),
-            &scale_source(ty, from_device),
+            Kernel::new("scale_multi", ty).with(u64::from(from_device)),
+            || Ok(scale_source(ty, from_device)),
             &buffers,
             &scalars,
             [blocks, SCALE_SLOTS as u32, 1],
@@ -427,11 +427,12 @@ impl Gpu {
             slot.v.note_write();
         }
         self.launch_grid(
-            &format!(
-                "adam_multi_{wt}_{gt}_{with_master}_{}_{counted}",
-                skip.is_some()
+            Kernel::new("adam_multi", wt).alt(gt).with(
+                u64::from(with_master)
+                    | (u64::from(skip.is_some()) << 1)
+                    | (u64::from(counted) << 2),
             ),
-            &adam_source(wt, gt, with_master, skip.is_some(), counted),
+            || Ok(adam_source(wt, gt, with_master, skip.is_some(), counted)),
             &buffers,
             &scalars,
             [blocks, slot_count as u32, 1],

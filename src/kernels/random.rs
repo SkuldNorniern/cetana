@@ -5,7 +5,7 @@ use zengpu::Scalar;
 
 use super::launch::{count, groups_for};
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
 
 /// What a Philox kernel writes per element.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -155,8 +155,10 @@ impl Gpu {
         }
         buffers.push(&out);
         self.launch_groups(
-            &format!("philox_{}_{ty}_{}", mode_name(mode), u8::from(keyed)),
-            &random_source(ty, mode, keyed),
+            Kernel::new("philox", ty)
+                .alt(mode_name(mode))
+                .with(u64::from(keyed)),
+            || Ok(random_source(ty, mode, keyed)),
             &buffers,
             &scalars,
             groups_for(op, len.div_ceil(4))?,

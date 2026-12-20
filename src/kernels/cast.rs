@@ -2,7 +2,7 @@ use numina::DType;
 
 use super::launch::{count, groups_for};
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, elem_bytes};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, elem_bytes};
 
 fn convert_source(from: &str, to: &str) -> String {
     format!(
@@ -30,8 +30,8 @@ impl Gpu {
             return Ok(out);
         }
         self.launch_groups(
-            &format!("convert_{from_ty}_{to_ty}"),
-            &convert_source(from_ty, to_ty),
+            Kernel::new("convert", from_ty).alt(to_ty),
+            || Ok(convert_source(from_ty, to_ty)),
             &[x, &out],
             &[count(op, x.len)?],
             groups_for(op, x.len)?,

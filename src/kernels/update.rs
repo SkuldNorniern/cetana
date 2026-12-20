@@ -3,7 +3,7 @@ use zengpu::Scalar;
 
 use super::launch::{count, groups_for};
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, expect_dtype, expect_len};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype, expect_len};
 
 /// Scalars of one [`Gpu::adam_update_dev`] step; `keep` multiplies the weight before the
 /// update and `l2` is the penalty added to the gradient.
@@ -99,7 +99,6 @@ impl Gpu {
         if weight.is_empty() {
             return Ok(());
         }
-        let key = format!("sgd_{wt}_{gt}");
         let flag = |on: bool| Scalar::F32(if on { 1.0 } else { 0.0 });
         let scalars = [
             count(op, weight.len())?,
@@ -112,8 +111,8 @@ impl Gpu {
         weight.note_write();
         buf.note_write();
         self.launch_groups(
-            &key,
-            &sgd_source(wt, gt),
+            Kernel::new("sgd", wt).alt(gt),
+            || Ok(sgd_source(wt, gt)),
             &[weight, grad, buf],
             &scalars,
             groups_for(op, weight.len())?,

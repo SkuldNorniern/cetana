@@ -9,7 +9,7 @@ use super::broadcast::expression as binary_expression;
 use super::compare::symbol;
 use super::unary::expression as unary_expression;
 use super::walk::{Operand, Walk, float_buffer, walk_source};
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
 use crate::trace::{Fused, Step};
 
 fn buffer_type(dtype: DType) -> Result<&'static str> {
@@ -137,6 +137,26 @@ fn source(kernel: &Fused) -> Result<String> {
     ))
 }
 
+fn signature(kernel: &Fused) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (kernel.dtype as u32).hash(&mut hasher);
+    for &dtype in &kernel.input_dtypes {
+        (dtype as u32).hash(&mut hasher);
+    }
+    for step in &kernel.steps {
+        match step {
+            Step::Load(input) => (0u8, input).hash(&mut hasher),
+            Step::Binary(op, a, b) => (1u8, *op as u32, a, b).hash(&mut hasher),
+            Step::BinaryScalar(op, a, _) => (2u8, *op as u32, a).hash(&mut hasher),
+            Step::Unary(op, a) => (3u8, *op as u32, a).hash(&mut hasher),
+            Step::Compare(op, a, b) => (4u8, *op as u32, a, b).hash(&mut hasher),
+            Step::Where(m, a, b) => (5u8, m, a, b).hash(&mut hasher),
+        }
+    }
+    kernel.outputs.hash(&mut hasher);
+    hasher.finish()
+}
+
 impl Gpu {
     /// Run `kernel` over `shape`, reading each input through its own strides, and return
     /// one dense buffer per result.
@@ -153,10 +173,7 @@ impl Gpu {
             outs.push(self.alloc_dev_dtype(walk.numel, kernel.step_dtype(step))?);
         }
         if walk.numel != 0 {
-            let source = source(kernel)?;
-            let mut hasher = DefaultHasher::new();
-            source.hash(&mut hasher);
-            let key = format!("fused_{:016x}_{}", hasher.finish(), source.len());
+            let key = Kernel::new("fused", "").with(signature(kernel));
             let mut buffers: Vec<&DeviceBuffer> = inputs.iter().map(|o| o.buf).collect();
             buffers.extend(outs.iter());
             let scalars: Vec<Scalar> = kernel
@@ -167,7 +184,7 @@ impl Gpu {
                     _ => None,
                 })
                 .collect();
-            self.launch_walk(name, &key, &source, &walk, &buffers, &scalars)?;
+            self.launch_walk(name, key, || source(kernel), &walk, &buffers, &scalars)?;
         }
         Ok(outs)
     }

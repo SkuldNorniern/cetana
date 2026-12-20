@@ -1,6 +1,6 @@
 use zengpu::{Bindings, Scalar};
 
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Inline, Kernel, MAX_BINDINGS, Result};
 
 pub(crate) const BLOCK: u32 = 256;
 
@@ -15,19 +15,21 @@ pub(crate) fn count(op: &'static str, n: usize) -> Result<Scalar> {
 }
 
 impl Gpu {
-    /// Like [`Gpu::launch_groups`] over a full `grid`.
+    /// Like [`Gpu::launch_groups`] over a full `grid`. `source` runs only when `key` has no
+    /// compiled pipeline yet.
     pub(crate) fn launch_grid(
         &self,
-        key: &str,
-        source: &str,
+        key: Kernel,
+        source: impl FnOnce() -> Result<String>,
         buffers: &[&DeviceBuffer],
         scalars: &[Scalar],
         grid: [u32; 3],
     ) -> Result<()> {
         let pipeline = self.pipeline_text(key, source, [BLOCK, 1, 1])?;
-        let indices: Vec<u32> = buffers.iter().map(|b| b.buf.index()).collect();
+        let mut indices = Inline::<u32, MAX_BINDINGS>::new(0);
+        indices.extend("launch", buffers.iter().map(|b| b.buf.index()))?;
         let bindings = Bindings {
-            buffers: &indices,
+            buffers: indices.as_slice(),
             textures: &[],
             images: &[],
             scalars,
@@ -38,20 +40,12 @@ impl Gpu {
     /// Run a text kernel with one workgroup of [`BLOCK`] threads per group over dense buffers.
     pub(crate) fn launch_groups(
         &self,
-        key: &str,
-        source: &str,
+        key: Kernel,
+        source: impl FnOnce() -> Result<String>,
         buffers: &[&DeviceBuffer],
         scalars: &[Scalar],
         groups: u32,
     ) -> Result<()> {
-        let pipeline = self.pipeline_text(key, source, [BLOCK, 1, 1])?;
-        let indices: Vec<u32> = buffers.iter().map(|b| b.buf.index()).collect();
-        let bindings = Bindings {
-            buffers: &indices,
-            textures: &[],
-            images: &[],
-            scalars,
-        };
-        self.dispatch_profiled(pipeline, bindings, [groups, 1, 1])
+        self.launch_grid(key, source, buffers, scalars, [groups, 1, 1])
     }
 }

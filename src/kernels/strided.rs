@@ -4,26 +4,29 @@ use zengpu::{Bindings, Scalar};
 
 use super::launch::count;
 use super::walk::{Operand, Tiled, Walk, walk_source};
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
 
-fn copy_source(dtype: DType) -> Option<String> {
-    let (ty, words) = match dtype {
-        DType::F32 | DType::I32 => ("u32", 1),
-        DType::BF16 => ("bf16", 1),
-        DType::Bool | DType::U8 => ("u8", 1),
-        DType::I64 => ("u32", 2),
-        _ => return None,
-    };
+fn copy_layout(dtype: DType) -> Option<(&'static str, usize)> {
+    match dtype {
+        DType::F32 | DType::I32 => Some(("u32", 1)),
+        DType::BF16 => Some(("bf16", 1)),
+        DType::Bool | DType::U8 => Some(("u8", 1)),
+        DType::I64 => Some(("u32", 2)),
+        _ => None,
+    }
+}
+
+fn copy_source(ty: &str, words: usize) -> String {
     let body = if words == 1 {
         "out[i] = x[u32(o0)]\n".to_owned()
     } else {
         "out[2u32 * i] = x[2u32 * u32(o0)]\nout[2u32 * i + 1u32] = x[2u32 * u32(o0) + 1u32]\n"
             .to_owned()
     };
-    Some(format!(
+    format!(
         "push P {{ n: u32, rank: u32 }}\n@workgroup_size(256)\nkernel strided_copy(meta: device buffer<i32>, x: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}{body}}}\n}}\n",
         walk_source(1)
-    ))
+    )
 }
 
 const TILE: usize = 32;
@@ -53,8 +56,11 @@ impl Gpu {
             i32::try_from(v).map_err(|_| DeviceError::SizeOverflow { op: "strided_copy" })
         };
         let out = self.alloc_dev_dtype(tiled.batch * tiled.rows * tiled.cols, x.dtype)?;
-        let name = format!("tiled_copy_{ty}_{shared}");
-        let pipeline = self.pipeline_text(&name, &tiled_source(ty, shared), [256, 1, 1])?;
+        let pipeline = self.pipeline_text(
+            Kernel::new("tiled_copy", ty).alt(shared),
+            || Ok(tiled_source(ty, shared)),
+            [256, 1, 1],
+        )?;
         let indices = [x.buf.index(), out.buf.index()];
         let scalars = [
             count(op, tiled.rows)?,
@@ -84,8 +90,9 @@ impl Gpu {
         offset: isize,
     ) -> Result<DeviceBuffer> {
         let op = "strided_copy";
-        let source =
-            copy_source(x.dtype).ok_or(DeviceError::UnsupportedDType { dtype: x.dtype })?;
+        let dtype = x.dtype;
+        let (ty, words) = copy_layout(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        let source = || Ok(copy_source(ty, words));
         let walk = Walk::new(
             op,
             shape,
@@ -103,8 +110,8 @@ impl Gpu {
         }
         let out = self.alloc_dev_dtype(walk.numel, x.dtype)?;
         if walk.numel != 0 {
-            let name = format!("strided_copy_{:?}", x.dtype);
-            self.launch_walk(op, &name, &source, &walk, &[x, &out], &[])?;
+            let key = Kernel::new("strided_copy", "").with(dtype as u64);
+            self.launch_walk(op, key, source, &walk, &[x, &out], &[])?;
         }
         Ok(out)
     }

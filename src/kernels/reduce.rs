@@ -2,7 +2,7 @@ use numina::DType;
 use zengpu::{Bindings, Scalar};
 
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
 
 const BLOCK: usize = 256;
 const SMALL_ROW: usize = 32;
@@ -191,7 +191,6 @@ impl Gpu {
         if n == 0 {
             return Ok(out);
         }
-        let key = format!("reduce_outer_{kind:?}_{ty}");
         let scalars = [
             Scalar::U32(rows as u32),
             Scalar::U32(n as u32),
@@ -200,14 +199,20 @@ impl Gpu {
         ];
         let groups = u32::try_from(n.div_ceil(32))
             .map_err(|_| DeviceError::SizeOverflow { op: "reduce" })?;
-        self.launch_groups(&key, &outer_source(kind, ty), &[x, &out], &scalars, groups)?;
+        self.launch_groups(
+            Kernel::new("reduce_outer", ty).with(kind as u64),
+            || Ok(outer_source(kind, ty)),
+            &[x, &out],
+            &scalars,
+            groups,
+        )?;
         Ok(out)
     }
 
     fn run_rows(
         &self,
-        key: &str,
-        source: &str,
+        key: Kernel,
+        source: impl FnOnce() -> Result<String>,
         buffers: [&DeviceBuffer; 2],
         grid: usize,
         scalars: [Scalar; 6],
@@ -267,34 +272,46 @@ impl Gpu {
             ])
         };
         if n <= SMALL_ROW {
-            let key = format!("reduce_small_{kind:?}_{ty}");
-            let source = small_source(kind, ty);
+            let key = Kernel::new("reduce_small", ty).with(kind as u64);
             let mut args = scalar(1, n, n, base, rows)?;
             args[5] = Scalar::F32(n as f32);
-            self.run_rows(&key, &source, [x, &out], rows, args, true)?;
+            self.run_rows(
+                key,
+                || Ok(small_source(kind, ty)),
+                [x, &out],
+                rows,
+                args,
+                true,
+            )?;
             return Ok(out);
         }
         let wanted = (TARGET_GROUPS / rows).max(1).min(n.div_ceil(MIN_SPLIT));
         let chunk = n.div_ceil(wanted).next_multiple_of(BLOCK);
         let splits = n.div_ceil(chunk);
         if splits == 1 {
-            let key = format!("reduce_rows_{kind:?}_{ty}_{ty}_whole");
-            let source = group_source(kind, ty, ty, true);
+            let key = Kernel::new("reduce_rows_whole", ty)
+                .alt(ty)
+                .with(kind as u64);
             let args = scalar(1, n, n, base, rows)?;
-            self.run_rows(&key, &source, [x, &out], rows, args, false)?;
+            let source = || Ok(group_source(kind, ty, ty, true));
+            self.run_rows(key, source, [x, &out], rows, args, false)?;
             return Ok(out);
         }
         let partial = self.alloc_dev_dtype(rows * splits, DType::F32)?;
-        let key = format!("reduce_rows_{kind:?}_{ty}_f32_part");
-        let source = group_source(kind, ty, "f32", false);
+        let key = Kernel::new("reduce_rows_part", ty)
+            .alt("f32")
+            .with(kind as u64);
+        let source = || Ok(group_source(kind, ty, "f32", false));
         let mut args = scalar(splits, chunk, n, base, rows)?;
         args[5] = Scalar::F32(n as f32);
-        self.run_rows(&key, &source, [x, &partial], rows * splits, args, false)?;
-        let key = format!("reduce_rows_{kind:?}_f32_{ty}_whole");
-        let source = group_source(kind, "f32", ty, true);
+        self.run_rows(key, source, [x, &partial], rows * splits, args, false)?;
+        let key = Kernel::new("reduce_rows_whole", "f32")
+            .alt(ty)
+            .with(kind as u64);
+        let source = || Ok(group_source(kind, "f32", ty, true));
         let mut args = scalar(1, splits, splits, 0, rows)?;
         args[5] = Scalar::F32(n as f32);
-        self.run_rows(&key, &source, [&partial, &out], rows, args, false)?;
+        self.run_rows(key, source, [&partial, &out], rows, args, false)?;
         Ok(out)
     }
 
@@ -319,10 +336,17 @@ impl Gpu {
         if rows == 0 {
             return Ok(out);
         }
-        let key = format!("arg_rows_{largest}_{ty}");
         let u = |v: usize| Scalar::U32(v as u32);
         let args = [u(rows), u(n), u(base), u(1), u(n), Scalar::F32(1.0)];
-        self.run_rows(&key, &arg_source(largest, ty), [x, &out], rows, args, false)?;
+        let key = Kernel::new("arg_rows", ty).with(u64::from(largest));
+        self.run_rows(
+            key,
+            || Ok(arg_source(largest, ty)),
+            [x, &out],
+            rows,
+            args,
+            false,
+        )?;
         Ok(out)
     }
 }

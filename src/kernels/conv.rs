@@ -2,7 +2,7 @@ use zengpu::Scalar;
 
 use super::launch::groups_for;
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, expect_len};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_len};
 
 /// Sliding-window geometry over `planes` images of `h * w` pixels producing `oh * ow`
 /// outputs per plane with a `kh * kw` window.
@@ -119,13 +119,17 @@ impl Gpu {
         buffers: &[&DeviceBuffer],
         win: &Window,
         total: usize,
-        ty: &str,
+        ty: &'static str,
     ) -> Result<()> {
-        let source = format!("{PUSH}{}", body.replace("$T", ty));
-        let key = format!("{op}_{ty}");
         let scalars = win.scalars(op, total)?;
         let groups = groups_for(op, total)?;
-        self.launch_groups(&key, &source, buffers, &scalars, groups)
+        self.launch_groups(
+            Kernel::new(op, ty),
+            || Ok(format!("{PUSH}{}", body.replace("$T", ty))),
+            buffers,
+            &scalars,
+            groups,
+        )
     }
 
     pub(super) fn window_type(buf: &DeviceBuffer) -> Result<&'static str> {

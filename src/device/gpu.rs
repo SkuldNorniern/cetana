@@ -5,7 +5,8 @@ use numina::DeviceApi;
 use zengpu::{BackendPreference, Instance};
 
 use super::error::{DeviceError, Result};
-use super::pipeline::{CachedPipeline, Queued};
+use super::inline::FastBuild;
+use super::pipeline::{CachedPipeline, Kernel, Queued};
 
 pub struct Gpu {
     pub(crate) device: Arc<zengpu::Device>,
@@ -21,13 +22,15 @@ pub struct Gpu {
     /// on it would silently hand one kernel's pipeline to another. Compiling a shader
     /// goes through hiprtc/naga per call otherwise — orders of magnitude slower than
     /// the kernel itself.
-    pub(super) pipelines: Mutex<HashMap<String, CachedPipeline>>,
+    pub(super) pipelines: Mutex<HashMap<Kernel, CachedPipeline, FastBuild>>,
+    /// Key each pipeline was built for, read by the profiler.
+    pub(super) pipeline_keys: Mutex<HashMap<zengpu::PipelineHandle, Kernel, FastBuild>>,
     /// Free-list of device buffers keyed by byte size; avoids alloc/free per op and keeps
     /// differently-sized dtype allocations separate.
     pub(super) pool: Mutex<HashMap<usize, Vec<zengpu::BufferHandle>>>,
     /// Kernel-parameter buffers keyed by content. Training repeats the same shapes every
     /// step, so each distinct walk uploads once.
-    pub(super) metas: Mutex<HashMap<Vec<i32>, zengpu::BufferHandle>>,
+    pub(super) metas: Mutex<HashMap<Vec<i32>, zengpu::BufferHandle, FastBuild>>,
     /// Launches not yet known to be finished. A stream runs them in order, so waiting on
     /// the last one covers all of them.
     pub(super) pending: Mutex<Vec<zengpu::Submission>>,

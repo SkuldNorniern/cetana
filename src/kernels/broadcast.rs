@@ -4,7 +4,7 @@ use std::slice;
 use zengpu::Scalar;
 
 use super::walk::{Operand, Walk, float_buffer, walk_source};
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
 
 const NAN_BITS: &str = "bitcast_f32(2143289344u32)";
 
@@ -54,11 +54,10 @@ impl Gpu {
         let walk = Walk::new(name, shape, &[a.clone(), b.clone()])?;
         let out = self.alloc_dev_dtype(walk.numel, a.buf.dtype())?;
         if walk.numel != 0 {
-            let key = format!("binary_{op:?}_{ty}");
             self.launch_walk(
                 name,
-                &key,
-                &source(op, ty, false)?,
+                Kernel::new("binary", ty).with(op as u64),
+                || source(op, ty, false),
                 &walk,
                 &[a.buf, b.buf, &out],
                 &[],
@@ -81,11 +80,10 @@ impl Gpu {
         let walk = Walk::new(name, shape, slice::from_ref(&a))?;
         let out = self.alloc_dev_dtype(walk.numel, dtype)?;
         if walk.numel != 0 {
-            let key = format!("binary_scalar_{op:?}_{ty}");
             self.launch_walk(
                 name,
-                &key,
-                &source(op, ty, true)?,
+                Kernel::new("binary_scalar", ty).with(op as u64),
+                || source(op, ty, true),
                 &walk,
                 &[a.buf, &out],
                 &[Scalar::F32(scalar)],

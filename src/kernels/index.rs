@@ -3,7 +3,7 @@ use zengpu::Scalar;
 
 use super::launch::count;
 use super::walk::{Operand, Walk, float_buffer, walk_source};
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, expect_dtype};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype};
 
 fn word(op: &'static str, value: isize) -> Result<Scalar> {
     let value = i32::try_from(value).map_err(|_| DeviceError::SizeOverflow { op })?;
@@ -28,16 +28,17 @@ impl Gpu {
         let walk = Walk::new(name, shape, &[index.clone(), src.clone()])?;
         let out = self.alloc_dev_dtype(walk.numel, dtype)?;
         if walk.numel != 0 {
-            let source = format!(
-                "push P {{ n: u32, rank: u32, stride: u32, len: u32 }}\n@workgroup_size(256)\nkernel gather(meta: device buffer<i32>, idx: device buffer<i32>, src: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}let j = idx[u32(o0)]\nlet ok = j >= 0 && j < i32(p.len)\nlet at = select(ok, o1 + j * bitcast_i32(p.stride), o1)\nlet v = src[u32(at)]\nout[i] = select(ok, v, 0.0)\n}}\n}}\n",
-                walk_source(2)
-            );
-            let key = format!("gather_{ty}");
+            let source = || {
+                Ok(format!(
+                    "push P {{ n: u32, rank: u32, stride: u32, len: u32 }}\n@workgroup_size(256)\nkernel gather(meta: device buffer<i32>, idx: device buffer<i32>, src: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}let j = idx[u32(o0)]\nlet ok = j >= 0 && j < i32(p.len)\nlet at = select(ok, o1 + j * bitcast_i32(p.stride), o1)\nlet v = src[u32(at)]\nout[i] = select(ok, v, 0.0)\n}}\n}}\n",
+                    walk_source(2)
+                ))
+            };
             let scalars = [word(name, axis_stride)?, count(name, len)?];
             self.launch_walk(
                 name,
-                &key,
-                &source,
+                Kernel::new("gather", ty),
+                source,
                 &walk,
                 &[index.buf, src.buf, &out],
                 &scalars,
@@ -66,15 +67,17 @@ impl Gpu {
         if walk.numel == 0 {
             return Ok(());
         }
-        let source = format!(
-            "push P {{ n: u32, rank: u32, stride: u32, len: u32 }}\n@workgroup_size(256)\nkernel scatter_add(meta: device buffer<i32>, idx: device buffer<i32>, g: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}let j = idx[u32(o0)]\nif j >= 0 && j < i32(p.len) {{\natomic_add(out, u32(o2 + j * bitcast_i32(p.stride)), g[u32(o1)])\n}}\n}}\n}}\n",
-            walk_source(3)
-        );
+        let source = || {
+            Ok(format!(
+                "push P {{ n: u32, rank: u32, stride: u32, len: u32 }}\n@workgroup_size(256)\nkernel scatter_add(meta: device buffer<i32>, idx: device buffer<i32>, g: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}let j = idx[u32(o0)]\nif j >= 0 && j < i32(p.len) {{\natomic_add(out, u32(o2 + j * bitcast_i32(p.stride)), g[u32(o1)])\n}}\n}}\n}}\n",
+                walk_source(3)
+            ))
+        };
         let scalars = [word(name, axis_stride)?, count(name, len)?];
         self.launch_walk(
             name,
-            "scatter_add_f32",
-            &source,
+            Kernel::new("scatter_add", "f32"),
+            source,
             &walk,
             &[index.buf, values.buf, out.buf],
             &scalars,
@@ -96,11 +99,19 @@ impl Gpu {
         if walk.numel == 0 {
             return Ok(());
         }
-        let source = format!(
-            "push P {{ n: u32, rank: u32 }}\n@workgroup_size(256)\nkernel copy_into(meta: device buffer<i32>, g: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}out[u32(o1)] = g[u32(o0)]\n}}\n}}\n",
-            walk_source(2)
-        );
-        let key = format!("copy_into_{ty}");
-        self.launch_walk(name, &key, &source, &walk, &[values.buf, out.buf], &[])
+        let source = || {
+            Ok(format!(
+                "push P {{ n: u32, rank: u32 }}\n@workgroup_size(256)\nkernel copy_into(meta: device buffer<i32>, g: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}out[u32(o1)] = g[u32(o0)]\n}}\n}}\n",
+                walk_source(2)
+            ))
+        };
+        self.launch_walk(
+            name,
+            Kernel::new("copy_into", ty),
+            source,
+            &walk,
+            &[values.buf, out.buf],
+            &[],
+        )
     }
 }

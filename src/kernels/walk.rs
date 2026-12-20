@@ -4,10 +4,11 @@ use numina::DType;
 use zengpu::{Bindings, Scalar};
 
 use super::launch::{count, groups_for};
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Inline, Kernel, MAX_BINDINGS, Result};
 
 pub(crate) const MAX_RANK: usize = 8;
 const BLOCK: u32 = 256;
+const META_LEN: usize = MAX_RANK * (MAX_OPERANDS + 1) + MAX_OPERANDS;
 
 /// ZSL buffer element type for dtypes the float kernels compute in `f32`.
 pub(crate) fn float_buffer(dtype: DType) -> Option<&'static str> {
@@ -36,11 +37,16 @@ pub(crate) struct Tiled {
     pub col_stride: isize,
 }
 
+/// Most operands one walk reads: fused kernels take up to 13 inputs.
+const MAX_OPERANDS: usize = 16;
+
 /// Row-major traversal of `shape` that reads each operand through its own strides.
 pub(crate) struct Walk {
-    shape: Vec<usize>,
-    strides: Vec<Vec<isize>>,
-    offsets: Vec<isize>,
+    shape: [usize; MAX_RANK],
+    rank: usize,
+    strides: [[isize; MAX_RANK]; MAX_OPERANDS],
+    offsets: [isize; MAX_OPERANDS],
+    operands: usize,
     pub(crate) numel: usize,
 }
 
@@ -68,6 +74,9 @@ impl Walk {
         if numel > i32::MAX as usize {
             return Err(DeviceError::SizeOverflow { op });
         }
+        if operands.len() > MAX_OPERANDS {
+            return Err(DeviceError::InvalidShape { op });
+        }
         for operand in operands {
             if operand.strides.len() != shape.len() {
                 return Err(DeviceError::InvalidShape { op });
@@ -81,54 +90,56 @@ impl Walk {
                 return Err(DeviceError::InvalidShape { op });
             }
         }
-        let mut dims: Vec<usize> = Vec::new();
-        let mut strides: Vec<Vec<isize>> = vec![Vec::new(); operands.len()];
+        let mut walk = Walk {
+            shape: [1; MAX_RANK],
+            rank: 0,
+            strides: [[0; MAX_RANK]; MAX_OPERANDS],
+            offsets: [0; MAX_OPERANDS],
+            operands: operands.len(),
+            numel,
+        };
+        for (offset, operand) in walk.offsets.iter_mut().zip(operands) {
+            *offset = operand.offset;
+        }
         for (d, &extent) in shape.iter().enumerate() {
             if extent == 1 {
                 continue;
             }
-            let merge = !dims.is_empty()
+            let merge = walk.rank > 0
                 && operands.iter().enumerate().all(|(k, operand)| {
-                    strides[k].last().copied() == operand.strides[d].checked_mul(extent as isize)
+                    Some(walk.strides[k][walk.rank - 1])
+                        == operand.strides[d].checked_mul(extent as isize)
                 });
             if merge {
-                if let Some(last) = dims.last_mut() {
-                    *last *= extent;
-                }
+                walk.shape[walk.rank - 1] *= extent;
                 for (k, operand) in operands.iter().enumerate() {
-                    if let Some(last) = strides[k].last_mut() {
-                        *last = operand.strides[d];
-                    }
+                    walk.strides[k][walk.rank - 1] = operand.strides[d];
                 }
             } else {
-                dims.push(extent);
-                for (k, operand) in operands.iter().enumerate() {
-                    strides[k].push(operand.strides[d]);
+                if walk.rank == MAX_RANK {
+                    return Err(DeviceError::InvalidShape { op });
                 }
+                walk.shape[walk.rank] = extent;
+                for (k, operand) in operands.iter().enumerate() {
+                    walk.strides[k][walk.rank] = operand.strides[d];
+                }
+                walk.rank += 1;
             }
         }
-        if dims.is_empty() {
-            dims.push(1);
-            strides.iter_mut().for_each(|s| s.push(0));
+        if walk.rank == 0 {
+            walk.rank = 1;
         }
-        if dims.len() > MAX_RANK {
-            return Err(DeviceError::InvalidShape { op });
-        }
-        Ok(Walk {
-            shape: dims,
-            strides,
-            offsets: operands.iter().map(|o| o.offset).collect(),
-            numel,
-        })
+        Ok(walk)
     }
 
     /// Shape of a copy that reads unit-stride along the second-to-last axis and strided
     /// along the last, which a shared-memory tile turns into coalesced reads and writes.
     pub(crate) fn tiled(&self) -> Option<Tiled> {
-        let [strides] = self.strides.as_slice() else {
+        if self.operands != 1 {
             return None;
-        };
-        let rank = self.shape.len();
+        }
+        let strides = &self.strides[0];
+        let rank = self.rank;
         if !(2..=3).contains(&rank) || strides[rank - 2] != 1 || strides[rank - 1] == 1 {
             return None;
         }
@@ -147,27 +158,28 @@ impl Walk {
         })
     }
 
-    fn meta(&self, op: &'static str) -> Result<Vec<i32>> {
+    fn meta(&self, op: &'static str) -> Result<Inline<i32, META_LEN>> {
         let fit = |v: isize| i32::try_from(v).map_err(|_| DeviceError::SizeOverflow { op });
-        let mut meta = vec![1i32; MAX_RANK];
-        for (slot, &extent) in meta.iter_mut().zip(&self.shape) {
-            *slot = fit(extent as isize)?;
+        let mut meta = Inline::new(0);
+        for &extent in &self.shape {
+            meta.push(op, fit(extent as isize)?)?;
         }
-        for strides in &self.strides {
-            let start = meta.len();
-            meta.resize(start + MAX_RANK, 0);
-            for (slot, &stride) in meta[start..].iter_mut().zip(strides) {
-                *slot = fit(stride)?;
+        for strides in &self.strides[..self.operands] {
+            for &stride in &strides[..self.rank] {
+                meta.push(op, fit(stride)?)?;
+            }
+            for _ in self.rank..MAX_RANK {
+                meta.push(op, 0)?;
             }
         }
-        for &offset in &self.offsets {
-            meta.push(fit(offset)?);
+        for &offset in &self.offsets[..self.operands] {
+            meta.push(op, fit(offset)?)?;
         }
         Ok(meta)
     }
 
     fn rank(&self) -> u32 {
-        self.shape.len() as u32
+        self.rank as u32
     }
 }
 
@@ -193,23 +205,27 @@ impl Gpu {
     pub(crate) fn launch_walk(
         &self,
         op: &'static str,
-        name: &str,
-        source: &str,
+        key: Kernel,
+        source: impl FnOnce() -> Result<String>,
         walk: &Walk,
         buffers: &[&DeviceBuffer],
         scalars: &[Scalar],
     ) -> Result<()> {
-        let (meta, _keep) = self.meta_buffer(&walk.meta(op)?)?;
-        let mut indices = vec![meta.index()];
-        indices.extend(buffers.iter().map(|b| b.buf.index()));
-        let mut push = vec![count(op, walk.numel)?, Scalar::U32(walk.rank())];
-        push.extend_from_slice(scalars);
-        let pipeline = self.pipeline_text(name, source, [BLOCK, 1, 1])?;
+        let meta = walk.meta(op)?;
+        let (meta, _keep) = self.meta_buffer(meta.as_slice())?;
+        let mut indices = Inline::<u32, MAX_BINDINGS>::new(0);
+        indices.push(op, meta.index())?;
+        indices.extend(op, buffers.iter().map(|b| b.buf.index()))?;
+        let mut push = Inline::<Scalar, MAX_BINDINGS>::new(Scalar::U32(0));
+        push.push(op, count(op, walk.numel)?)?;
+        push.push(op, Scalar::U32(walk.rank()))?;
+        push.extend(op, scalars.iter().copied())?;
+        let pipeline = self.pipeline_text(key, source, [BLOCK, 1, 1])?;
         let bindings = Bindings {
-            buffers: &indices,
+            buffers: indices.as_slice(),
             textures: &[],
             images: &[],
-            scalars: &push,
+            scalars: push.as_slice(),
         };
         let grid = groups_for(op, walk.numel)?;
         self.dispatch_profiled(pipeline, bindings, [grid, 1, 1])

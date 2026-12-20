@@ -2,7 +2,7 @@ use numina::cpu::UnaryOp;
 use std::slice;
 
 use super::walk::{Operand, Walk, float_buffer, walk_source};
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Result};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
 
 pub(super) fn expression(op: UnaryOp) -> Result<&'static str> {
     Ok(match op {
@@ -37,12 +37,14 @@ impl Gpu {
         let walk = Walk::new(name, shape, slice::from_ref(&a))?;
         let out = self.alloc_dev_dtype(walk.numel, dtype)?;
         if walk.numel != 0 {
-            let source = format!(
-                "push P {{ n: u32, rank: u32 }}\n@workgroup_size(256)\nkernel unary(meta: device buffer<i32>, a: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}let x = a[u32(o0)]\nout[i] = {expr}\n}}\n}}\n",
-                walk_source(1)
-            );
-            let key = format!("unary_{op:?}_{ty}");
-            self.launch_walk(name, &key, &source, &walk, &[a.buf, &out], &[])?;
+            let source = || {
+                Ok(format!(
+                    "push P {{ n: u32, rank: u32 }}\n@workgroup_size(256)\nkernel unary(meta: device buffer<i32>, a: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}let x = a[u32(o0)]\nout[i] = {expr}\n}}\n}}\n",
+                    walk_source(1)
+                ))
+            };
+            let key = Kernel::new("unary", ty).with(op as u64);
+            self.launch_walk(name, key, source, &walk, &[a.buf, &out], &[])?;
         }
         Ok(out)
     }

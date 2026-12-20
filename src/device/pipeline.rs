@@ -1,3 +1,4 @@
+use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -10,6 +11,7 @@ use zengpu::{
 
 use super::Gpu;
 use super::error::{DeviceError, Result};
+use super::inline::{Inline, MAX_BINDINGS};
 use super::profile::{DISPATCH_NS, LAUNCHES, N_DISPATCH, prof, record_kernel};
 
 /// A compiled kernel kept alive for the device's lifetime.
@@ -18,31 +20,77 @@ pub(super) struct CachedPipeline {
     pub(super) pipeline: zengpu::PipelineHandle,
 }
 
+/// Identity of a compiled kernel: a static family name, up to two static type names and a
+/// number for whatever else changes the source. Copy, so a launch looks its pipeline up
+/// without building a string.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Kernel {
+    family: &'static str,
+    ty: &'static str,
+    alt: &'static str,
+    variant: u64,
+}
+
+impl Kernel {
+    pub(crate) const fn new(family: &'static str, ty: &'static str) -> Kernel {
+        Kernel {
+            family,
+            ty,
+            alt: "",
+            variant: 0,
+        }
+    }
+
+    /// A second static discriminator, such as an output type.
+    pub(crate) const fn alt(mut self, alt: &'static str) -> Kernel {
+        self.alt = alt;
+        self
+    }
+
+    /// Whatever else selects the source, packed into a number.
+    pub(crate) const fn with(mut self, variant: u64) -> Kernel {
+        self.variant = variant;
+        self
+    }
+}
+
+impl Display for Kernel {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        write!(f, "{}", self.family)?;
+        for part in [self.ty, self.alt] {
+            if !part.is_empty() {
+                write!(f, "_{part}")?;
+            }
+        }
+        if self.variant != 0 {
+            write!(f, "_{:x}", self.variant)?;
+        }
+        Ok(())
+    }
+}
+
 impl Gpu {
-    pub(crate) fn cached_pipeline(&self, name: &str) -> Option<PipelineHandle> {
+    pub(crate) fn cached_pipeline(&self, key: Kernel) -> Option<PipelineHandle> {
         self.pipelines
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(name)
+            .get(&key)
             .map(|cached| cached.pipeline)
     }
 
-    /// Compiled pipeline for ZSL `source` built at run time, cached under `name`.
+    /// Compiled pipeline for the ZSL text `source` builds, cached under `key`. `source`
+    /// runs only when the pipeline is not cached yet.
     pub(crate) fn pipeline_text(
         &self,
-        name: &str,
-        source: &str,
+        key: Kernel,
+        source: impl FnOnce() -> Result<String>,
         block: [u32; 3],
     ) -> Result<PipelineHandle> {
-        if let Some(cached) = self
-            .pipelines
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(name)
-        {
-            return Ok(cached.pipeline);
+        if let Some(pipeline) = self.cached_pipeline(key) {
+            return Ok(pipeline);
         }
-        let (sh, entry) = create_zsl(self.device.as_dyn(), source)?;
+        let source = source()?;
+        let (sh, entry) = create_zsl(self.device.as_dyn(), &source)?;
         let pipeline = self.device.create_compute_pipeline(ComputePipelineDesc {
             shader: sh,
             entry: &entry,
@@ -52,12 +100,16 @@ impl Gpu {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(
-                name.to_owned(),
+                key,
                 CachedPipeline {
                     shader: sh,
                     pipeline,
                 },
             );
+        self.pipeline_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(pipeline, key);
         Ok(pipeline)
     }
 
@@ -72,12 +124,11 @@ impl Gpu {
     }
 
     fn pipeline_name(&self, pipeline: PipelineHandle) -> String {
-        self.pipelines
+        self.pipeline_keys
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .find(|(_, cached)| cached.pipeline == pipeline)
-            .map_or_else(|| String::from("unknown"), |(name, _)| name.clone())
+            .get(&pipeline)
+            .map_or_else(|| String::from("unknown"), ToString::to_string)
     }
 
     pub(crate) fn dispatch_profiled(
@@ -91,8 +142,8 @@ impl Gpu {
             let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             queue.push(Queued {
                 pipeline,
-                buffers: bindings.buffers.to_vec(),
-                scalars: bindings.scalars.to_vec(),
+                buffers: Inline::from_slice(0, bindings.buffers)?,
+                scalars: Inline::from_slice(Scalar::U32(0), bindings.scalars)?,
                 grid,
             });
             if queue.len() >= MAX_QUEUED {
@@ -120,10 +171,10 @@ impl Gpu {
             .map(|q| DispatchOp {
                 pipeline: q.pipeline,
                 bindings: Bindings {
-                    buffers: &q.buffers,
+                    buffers: q.buffers.as_slice(),
                     textures: &[],
                     images: &[],
-                    scalars: &q.scalars,
+                    scalars: q.scalars.as_slice(),
                 },
                 grid: q.grid,
             })
@@ -171,8 +222,8 @@ impl Gpu {
 /// A launch waiting in the queue.
 pub(super) struct Queued {
     pipeline: PipelineHandle,
-    buffers: Vec<u32>,
-    scalars: Vec<Scalar>,
+    buffers: Inline<u32, MAX_BINDINGS>,
+    scalars: Inline<Scalar, MAX_BINDINGS>,
     grid: [u32; 3],
 }
 

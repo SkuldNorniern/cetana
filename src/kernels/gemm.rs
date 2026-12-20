@@ -1,7 +1,7 @@
 use numina::DType;
 use zengpu::{Bindings, Scalar};
 
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, expect_dtype};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype};
 
 /// One operand of a [`Gemm`]: where it starts, how far apart its batch entries are along
 /// each of the two batch axes, and the stride between the rows of the matrix as stored.
@@ -480,28 +480,27 @@ impl Gpu {
         let tag = if dtype == DType::BF16 { "bf16" } else { "f32" };
         let (ta, tb) = (shape.a.transposed, shape.b.transposed);
         let big = shape.batch[0] * shape.batch[1] * m.div_ceil(128) * n.div_ceil(128) >= 96;
-        let name = format!(
-            "gemm_{tag}_{}{}{}{}",
-            ta as u8,
-            tb as u8,
-            if big { "_big" } else { "" },
-            if bias.is_some() { "_bias" } else { "" }
+        let name = Kernel::new("gemm", tag).with(
+            u64::from(ta)
+                | u64::from(tb) << 1
+                | u64::from(big) << 2
+                | u64::from(bias.is_some()) << 3,
         );
         let tile = if big { 128 } else { 64 };
         let wmma = dtype == DType::BF16 && self.bf16_wmma();
-        let pipeline = match self.cached_pipeline(&name) {
+        let pipeline = match self.cached_pipeline(name) {
             Some(pipeline) => pipeline,
             None if wmma => {
                 let layout = WmmaTile::new(big);
                 self.pipeline_text(
-                    &name,
-                    &wmma_source(ta, tb, &layout, bias.is_some()),
+                    name,
+                    || Ok(wmma_source(ta, tb, &layout, bias.is_some())),
                     [layout.threads() as u32, 1, 1],
                 )?
             }
             None => self.pipeline_text(
-                &name,
-                &zsl_source(tag, ta, tb, tile, bias.is_some()),
+                name,
+                || Ok(zsl_source(tag, ta, tb, tile, bias.is_some())),
                 [THREADS as u32, 1, 1],
             )?,
         };

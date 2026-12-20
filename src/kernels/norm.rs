@@ -3,7 +3,7 @@ use zengpu::Scalar;
 
 use super::launch::count;
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, expect_dtype, expect_len};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype, expect_len};
 
 const SUM_LOOP: &str = "for c in 0..chunks {
 let j = lane + c * 256u32
@@ -140,8 +140,8 @@ impl Gpu {
         }
         let scalars = [count(op, n)?, Scalar::F32(1.0 / n as f32), Scalar::F32(eps)];
         self.launch_groups(
-            &format!("layer_norm_{ty}"),
-            &forward_source(ty),
+            Kernel::new("layer_norm", ty),
+            || Ok(forward_source(ty)),
             &[x, gamma, beta, &out, &mean, &rstd],
             &scalars,
             count_u32(op, rows)?,
@@ -177,16 +177,16 @@ impl Gpu {
         }
         if rows != 0 {
             self.launch_groups(
-                &format!("layer_norm_dx_{ty}"),
-                &input_source(ty),
+                Kernel::new("layer_norm_dx", ty),
+                || Ok(input_source(ty)),
                 &[dy, x, gamma, mean, rstd, &dx],
                 &[count(op, n)?, Scalar::F32(1.0 / n as f32)],
                 count_u32(op, rows)?,
             )?;
         }
         self.launch_groups(
-            &format!("layer_norm_params_{ty}"),
-            &params_source(ty),
+            Kernel::new("layer_norm_params", ty),
+            || Ok(params_source(ty)),
             &[dy, x, mean, rstd, &dg, &db],
             &[count(op, rows)?, count(op, n)?],
             count_u32(op, n.div_ceil(32))?,

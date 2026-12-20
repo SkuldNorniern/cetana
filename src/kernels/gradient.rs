@@ -1,7 +1,7 @@
 use super::SUM_SQ_SLOTS;
 use super::launch::{count, groups_for};
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, expect_dtype, expect_len};
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype, expect_len};
 
 fn softmax_source(ty: &str, log: bool) -> String {
     let (term, write) = if log {
@@ -110,8 +110,8 @@ impl Gpu {
             return Ok(out);
         }
         self.launch_groups(
-            &format!("softmax_backward_{ty}_{log}"),
-            &softmax_source(ty, log),
+            Kernel::new("softmax_backward", ty).with(u64::from(log)),
+            || Ok(softmax_source(ty, log)),
             &[y, dy, &out],
             &[count(op, n)?],
             u32::try_from(rows).map_err(|_| DeviceError::SizeOverflow { op })?,
@@ -135,8 +135,8 @@ impl Gpu {
             return Ok(out);
         }
         self.launch_groups(
-            &format!("gelu_backward_{ty}"),
-            &gelu_source(ty),
+            Kernel::new("gelu_backward", ty),
+            || Ok(gelu_source(ty)),
             &[x, dy, &out],
             &[count(op, x.len())?],
             groups_for(op, x.len())?,
