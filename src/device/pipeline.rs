@@ -191,7 +191,8 @@ impl Gpu {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         pending.push(submission);
         if pending.len() >= MAX_PENDING {
-            return wait_all(&mut pending);
+            let writes = wait_all(&mut self.writes.lock().unwrap_or_else(PoisonError::into_inner));
+            return writes.and(wait_all(&mut pending));
         }
         Ok(())
     }
@@ -219,8 +220,9 @@ impl Gpu {
 
     fn wait_pending(&self) -> zengpu::Result<()> {
         self.flush()?;
+        let writes = wait_all(&mut self.writes.lock().unwrap_or_else(PoisonError::into_inner));
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        wait_all(&mut pending)
+        writes.and(wait_all(&mut pending))
     }
 }
 

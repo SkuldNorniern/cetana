@@ -1,9 +1,10 @@
 use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use numina::{BFloat16, DType, as_bytes};
+use zengpu::{BackendPreference, SubmissionStatus};
 
 use super::Gpu;
 use super::error::{DeviceError, Result};
@@ -11,6 +12,9 @@ use super::profile::{DOWNLOAD_NS, UPLOAD_NS, count_download, prof};
 use super::recording::CaptureFault;
 
 const META_CAP: usize = 4096;
+
+/// Host writes kept in flight before the oldest is waited for.
+const MAX_WRITES: usize = 64;
 
 static WRITE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -85,12 +89,28 @@ impl Drop for DeviceBuffer {
 }
 
 impl Gpu {
+    /// Copy `bytes` into `buf` for launches recorded later. HIP stages them in pinned memory
+    /// and queues the copy without a host wait; other backends copy before returning.
+    fn write_host(&self, buf: zengpu::BufferHandle, bytes: &[u8]) -> zengpu::Result<()> {
+        if self.backend != BackendPreference::Hip {
+            return self.device.write_buffer(buf, 0, bytes);
+        }
+        let submission = self.device.submit_write_buffer(0, buf, 0, bytes)?;
+        let mut writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        writes.retain(|w| !matches!(w.poll(), Ok(SubmissionStatus::Complete)));
+        if writes.len() >= MAX_WRITES {
+            writes.remove(0).wait(Duration::MAX)?;
+        }
+        writes.push(submission);
+        Ok(())
+    }
+
     pub(crate) fn upload(&self, data: &[f32]) -> zengpu::Result<zengpu::BufferHandle> {
         let buf = self.alloc(data.len() * 4)?;
         self.host_barrier()?;
         let start = prof().then(Instant::now);
         self.note_host_write(buf);
-        let result = self.device.write_buffer(buf, 0, cast_f32(data));
+        let result = self.write_host(buf, cast_f32(data));
         if let Some(start) = start {
             UPLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
@@ -131,7 +151,7 @@ impl Gpu {
         self.host_barrier()?;
         let start = prof().then(Instant::now);
         self.note_host_write(tensor.buf);
-        let result = self.device.write_buffer(tensor.buf, 0, payload);
+        let result = self.write_host(tensor.buf, payload);
         if let Some(start) = start {
             UPLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
@@ -155,7 +175,7 @@ impl Gpu {
         self.host_barrier()?;
         let start = prof().then(Instant::now);
         self.note_host_write(tensor.buf);
-        let result = self.device.write_buffer(tensor.buf, 0, bytes);
+        let result = self.write_host(tensor.buf, bytes);
         if let Some(start) = start {
             UPLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
@@ -221,7 +241,7 @@ impl Gpu {
         self.host_barrier()?;
         let start = prof().then(Instant::now);
         self.note_host_write(buf);
-        let result = self.device.write_buffer(buf, 0, as_bytes(values));
+        let result = self.write_host(buf, as_bytes(values));
         if let Some(start) = start {
             UPLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }

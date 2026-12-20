@@ -43,6 +43,7 @@ impl Gpu {
             pool: Mutex::new(HashMap::new()),
             metas: Mutex::new(HashMap::default()),
             pending: Mutex::new(Vec::new()),
+            writes: Mutex::new(Vec::new()),
             queue: Mutex::new(Vec::new()),
             host_slots: Mutex::new(Vec::new()),
             host_pinned: Mutex::new(HashMap::new()),

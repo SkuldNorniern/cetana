@@ -36,6 +36,8 @@ pub struct Gpu {
     /// Launches not yet known to be finished. A stream runs them in order, so waiting on
     /// the last one covers all of them.
     pub(super) pending: Mutex<Vec<zengpu::Submission>>,
+    /// Host-to-device writes still in flight, each holding its staging memory.
+    pub(super) writes: Mutex<Vec<zengpu::Submission>>,
     /// Launches recorded but not yet handed to the device, submitted together.
     pub(super) queue: Mutex<Vec<Queued>>,
     /// Host slots peer copies stage through, kept so repeated copies allocate nothing.
