@@ -46,10 +46,15 @@ impl Jit {
     /// The optimised graph for the signature of `inputs`, compiling it on first use.
     pub fn graph(&self, inputs: &[Tensor]) -> TraceResult<Arc<Graph>> {
         let key = signature(inputs);
-        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(graph) = cache.get(&key) {
+        let cached = self
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+        if let Some(graph) = cached {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(Arc::clone(graph));
+            return Ok(graph);
         }
         let (traced, _) = trace(&self.f, inputs)?;
         let optimized = traced.optimize()?;
@@ -63,8 +68,8 @@ impl Jit {
             optimized
         });
         self.compiles.fetch_add(1, Ordering::Relaxed);
-        cache.insert(key, Arc::clone(&graph));
-        Ok(graph)
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(Arc::clone(cache.entry(key).or_insert(graph)))
     }
 
     /// Run the compiled function on `inputs`.
@@ -153,6 +158,29 @@ mod tests {
         cast.call(from_ref(&ints)).unwrap();
         cast.call(&[rand(&[2], 1, &cpu)]).unwrap();
         assert_eq!(cast.compiles(), 2);
+    }
+
+    #[test]
+    fn reentrant_call_during_compile_does_not_deadlock() {
+        use std::sync::OnceLock;
+
+        let cpu = Device::cpu();
+        let slot: Arc<OnceLock<Jit>> = Arc::new(OnceLock::new());
+        let inner = Arc::clone(&slot);
+        let compiled = jit(move |v| {
+            if v[0].rank() == 2 {
+                let row = v[0].sum(&[0], false)?;
+                let Some(this) = inner.get() else {
+                    return Ok(vec![row]);
+                };
+                return this.call(from_ref(&row));
+            }
+            Ok(vec![v[0].exp()?])
+        });
+        assert!(slot.set(compiled).is_ok());
+        let out = slot.get().unwrap().call(&[rand(&[3, 2], 1, &cpu)]).unwrap();
+        assert_eq!(out[0].dims(), &[2]);
+        assert_eq!(slot.get().unwrap().compiles(), 2);
     }
 
     #[test]

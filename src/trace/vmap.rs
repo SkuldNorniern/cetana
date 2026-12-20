@@ -334,14 +334,18 @@ where
                 .map(|e| (e.dims().to_vec(), e.dtype(), e.device().location()))
                 .collect::<Vec<_>>()
         );
-        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(graph) = cache.get(&key) {
-            return Ok(Arc::clone(graph));
+        let cached = self
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+        if let Some(graph) = cached {
+            return Ok(graph);
         }
         let (graph, _) = trace(&self.f, examples)?;
-        let graph = Arc::new(graph);
-        cache.insert(key, Arc::clone(&graph));
-        Ok(graph)
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(Arc::clone(cache.entry(key).or_insert(Arc::new(graph))))
     }
 
     fn call(&self, inputs: &[Tensor]) -> TraceResult<Vec<Tensor>> {
