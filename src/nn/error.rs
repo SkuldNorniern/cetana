@@ -35,6 +35,20 @@ pub enum NnError {
         len: usize,
         max: usize,
     },
+    CacheFull {
+        len: usize,
+        adding: usize,
+        max: usize,
+    },
+    CacheLayer {
+        layer: usize,
+        layers: usize,
+    },
+    CacheShape {
+        expected: Vec<usize>,
+        got: Vec<usize>,
+    },
+    EmptyPrompt,
 }
 
 impl Display for NnError {
@@ -62,6 +76,19 @@ impl Display for NnError {
             NnError::SequenceTooLong { len, max } => {
                 write!(f, "sequence of {len} exceeds the attention window of {max}")
             }
+            NnError::CacheFull { len, adding, max } => {
+                write!(
+                    f,
+                    "cache holding {len} positions cannot take {adding} more of {max}"
+                )
+            }
+            NnError::CacheLayer { layer, layers } => {
+                write!(f, "cache has {layers} layers, none at {layer}")
+            }
+            NnError::CacheShape { expected, got } => {
+                write!(f, "cached tensor has shape {got:?}, expected {expected:?}")
+            }
+            NnError::EmptyPrompt => write!(f, "generation needs at least one prompt token"),
         }
     }
 }

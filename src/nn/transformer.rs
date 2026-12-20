@@ -1,6 +1,7 @@
 use numina::DType;
 
 use super::activation::Activation;
+use super::cache::KvCache;
 use super::error::{NnError, NnResult};
 use super::linear::Linear;
 use super::module::Module;
@@ -61,18 +62,53 @@ impl CausalSelfAttention {
         Ok(scores.add(mask)?.softmax(3)?.matmul(v)?)
     }
 
-    fn attend(&self, x: &Var, mask: Option<&Var>) -> NnResult<Var> {
+    /// Queries, keys and values of `x`, each `[batch, heads, time, head_dim]`.
+    fn split_heads(&self, x: &Var) -> NnResult<(Var, Var, Var)> {
         let dims = x.dims();
         let (b, t, c) = (dims[0], dims[1], dims[2]);
-        let head_dim = c / self.heads;
         let qkv = self
             .qkv
             .forward(x)?
-            .reshape(&[b, t, 3, self.heads, head_dim])?
+            .reshape(&[b, t, 3, self.heads, c / self.heads])?
             .permute(&[2, 0, 3, 1, 4])?;
         let split = |i: usize| -> NnResult<Var> { Ok(qkv.narrow(0, i, 1)?.squeeze(0)?) };
-        let (q, k, v) = (split(0)?, split(1)?, split(2)?);
-        let scale = 1.0 / (head_dim as f64).sqrt();
+        Ok((split(0)?, split(1)?, split(2)?))
+    }
+
+    fn merge_heads(&self, attended: &Var) -> NnResult<Var> {
+        let dims = attended.dims();
+        let (b, t, c) = (dims[0], dims[2], dims[1] * dims[3]);
+        let merged = attended
+            .permute(&[0, 2, 1, 3])?
+            .contiguous()?
+            .reshape(&[b, t, c])?;
+        self.proj.forward(&merged)
+    }
+
+    /// Attention of the `t` positions of `x` that follow the ones `cache` holds for
+    /// `layer`, over all of them; the new keys and values are stored in the cache, which
+    /// the caller advances once every layer has run. For inference: nothing recorded for
+    /// the backward pass reaches the cached values.
+    pub fn forward_cached(&self, x: &Var, cache: &mut KvCache, layer: usize) -> NnResult<Var> {
+        let t = x.dims()[1];
+        if cache.len() + t > self.max_seq {
+            return Err(NnError::SequenceTooLong {
+                len: cache.len() + t,
+                max: self.max_seq,
+            });
+        }
+        let (q, k, v) = self.split_heads(x)?;
+        let (keys, values) = cache.append(layer, &k.value(), &v.value())?;
+        let scale = 1.0 / (q.dims()[3] as f64).sqrt();
+        let attended =
+            functional::attention(&q, &Var::new(keys), &Var::new(values), None, true, scale)?;
+        self.merge_heads(&attended)
+    }
+
+    fn attend(&self, x: &Var, mask: Option<&Var>) -> NnResult<Var> {
+        let t = x.dims()[1];
+        let (q, k, v) = self.split_heads(x)?;
+        let scale = 1.0 / (q.dims()[3] as f64).sqrt();
         if mask.is_none() && t > self.max_seq {
             return Err(NnError::SequenceTooLong {
                 len: t,
@@ -99,11 +135,7 @@ impl CausalSelfAttention {
                 functional::attention(&q, &k, &v, bias.as_ref(), mask.is_none(), scale)?
             }
         };
-        let merged = attended
-            .permute(&[0, 2, 1, 3])?
-            .contiguous()?
-            .reshape(&[b, t, c])?;
-        self.proj.forward(&merged)
+        self.merge_heads(&attended)
     }
 }
 
@@ -182,6 +214,19 @@ impl TransformerBlock {
             up: Linear::new(embd, 4 * embd, true, seed + 4, dtype, device)?,
             down: Linear::new(4 * embd, embd, true, seed + 6, dtype, device)?,
         })
+    }
+}
+
+impl TransformerBlock {
+    /// [`forward`](Module::forward) over the positions that follow the ones `cache` holds
+    /// for the attention layer `layer`.
+    pub fn forward_cached(&self, x: &Var, cache: &mut KvCache, layer: usize) -> NnResult<Var> {
+        let attended = self
+            .attn
+            .forward_cached(&self.ln1.forward(x)?, cache, layer)?;
+        let x = x.add(&attended)?;
+        let hidden = Activation::Gelu.forward(&self.up.forward(&self.ln2.forward(&x)?)?)?;
+        Ok(x.add(&self.down.forward(&hidden)?)?)
     }
 }
 
@@ -323,6 +368,65 @@ mod tests {
         let moved = Var::new(x.value().to(&gpu).unwrap());
         let got = flat(attn.forward(&moved).unwrap());
         assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 5e-2));
+    }
+
+    #[test]
+    fn cached_decoding_matches_a_full_forward_pass() {
+        let mut devices = vec![Device::cpu()];
+        devices.extend(gpu_device());
+        for device in &devices {
+            for (dtype, tol) in [(DType::F32, 1e-4), (DType::BF16, 6e-2)] {
+                if dtype == DType::BF16 && *device == Device::cpu() {
+                    continue;
+                }
+                let blocks: ModuleList<TransformerBlock> = (0..2)
+                    .map(|i| {
+                        let norm = BlockNorm::Layer(1e-5);
+                        TransformerBlock::new(64, 2, 32, norm, 7 * i, dtype, device)
+                    })
+                    .collect::<NnResult<_>>()
+                    .unwrap();
+                let flat = input(8, 20, 64, &Device::cpu()).value();
+                let x = Var::new(flat.to_dtype(dtype).unwrap().to(device).unwrap());
+                let want = blocks.forward(&x).unwrap().value();
+                let want = want
+                    .to(&Device::cpu())
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap();
+                let want = want.to_vec::<f32>().unwrap();
+                let mut cache = KvCache::new(2, 2, 2, 32, 24, dtype, device).unwrap();
+                let mut at = 0;
+                for chunk in [12, 1, 1, 3, 1, 1, 1] {
+                    let part = Var::new(x.value().narrow(1, at, chunk).unwrap());
+                    let mut y = part;
+                    for (layer, block) in blocks.iter().enumerate() {
+                        y = block.forward_cached(&y, &mut cache, layer).unwrap();
+                    }
+                    cache.advance(chunk).unwrap();
+                    let got = y.value().to(&Device::cpu()).unwrap();
+                    let got = got.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+                    for b in 0..2 {
+                        for p in 0..chunk {
+                            for f in 0..64 {
+                                let w = want[(b * 20 + at + p) * 64 + f];
+                                let g = got[(b * chunk + p) * 64 + f];
+                                assert!(
+                                    (g - w).abs() <= tol * (1.0 + w.abs()),
+                                    "{device:?} {dtype:?}"
+                                );
+                            }
+                        }
+                    }
+                    at += chunk;
+                }
+                assert_eq!(cache.len(), 20);
+                assert!(matches!(
+                    cache.advance(5),
+                    Err(NnError::CacheFull { len: 20, .. })
+                ));
+            }
+        }
     }
 
     #[test]

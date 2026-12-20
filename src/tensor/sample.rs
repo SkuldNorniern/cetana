@@ -154,9 +154,10 @@ impl Tensor {
 
 #[cfg(test)]
 mod tests {
+    use std::iter::once;
+
     use super::*;
     use crate::autodiff::check::values;
-    use std::iter::once;
 
     fn logits(rows: usize, vocab: usize, device: &Device) -> Tensor {
         let data: Vec<f32> = values(rows * vocab, 21, -4.0, 4.0)
@@ -183,7 +184,7 @@ mod tests {
         let host = logits(4, 300, &cpu);
         let flat = host.to_vec::<f32>().unwrap();
         #[cfg(feature = "gpu")]
-        let gpu = Device::default_gpu();
+        let gpu = Device::default_gpu().ok();
         #[cfg(not(feature = "gpu"))]
         let gpu: Option<Device> = None;
         let devices: Vec<Device> = once(cpu).chain(gpu).collect();
