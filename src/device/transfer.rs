@@ -128,7 +128,7 @@ impl Gpu {
         }
         let mut host = self.host_bytes(len)?;
         let buf = host.buf.take().ok_or(DeviceError::Released)?;
-        self.flush()?;
+        self.host_barrier()?;
         let transfer = self.device.download(0, t.buf, byte_offset as u64, buf)?;
         Ok(PendingDownload {
             transfer,
@@ -150,7 +150,7 @@ impl Gpu {
         let target = self.alloc_dev_dtype(bytes.len() / width, dtype)?;
         let mut bytes = bytes;
         let buf = bytes.buf.take().ok_or(DeviceError::Released)?;
-        self.flush()?;
+        self.host_barrier()?;
         let transfer = self.device.upload(0, target.buf, 0, buf)?;
         Ok(PendingUpload {
             transfer,

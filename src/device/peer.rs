@@ -23,8 +23,8 @@ impl Gpu {
     /// reading chunk `k + 1` from `src` while chunk `k` is written here.
     pub fn copy_from_peer(&self, src: &DeviceBuffer) -> Result<DeviceBuffer> {
         let dst = self.alloc_dev_dtype(src.len(), src.dtype())?;
-        src.gpu().flush()?;
-        self.flush()?;
+        src.gpu().host_barrier()?;
+        self.host_barrier()?;
         if self.can_peer(src.gpu()) {
             self.device.copy_from_peer(
                 dst.buf,

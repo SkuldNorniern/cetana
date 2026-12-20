@@ -68,7 +68,7 @@ impl Drop for DeviceBuffer {
 impl Gpu {
     pub(crate) fn upload(&self, data: &[f32]) -> zengpu::Result<zengpu::BufferHandle> {
         let buf = self.alloc(data.len() * 4)?;
-        self.flush()?;
+        self.host_barrier()?;
         let start = prof().then(Instant::now);
         let result = self.device.write_buffer(buf, 0, cast_f32(data));
         if let Some(start) = start {
@@ -79,7 +79,7 @@ impl Gpu {
     }
 
     pub(crate) fn download(&self, buf: zengpu::BufferHandle, n: usize) -> zengpu::Result<Vec<f32>> {
-        self.flush()?;
+        self.host_barrier()?;
         let start = prof().then(Instant::now);
         count_download();
         let result = self.device.read_buffer(buf, 0, (n * 4) as u64);
@@ -106,7 +106,7 @@ impl Gpu {
         let payload =
             unsafe { slice::from_raw_parts(converted.as_ptr() as *const u8, converted.len() * 2) };
         let tensor = self.alloc_dev_dtype(data.len(), DType::BF16)?;
-        self.flush()?;
+        self.host_barrier()?;
         let start = prof().then(Instant::now);
         let result = self.device.write_buffer(tensor.buf, 0, payload);
         if let Some(start) = start {
@@ -126,7 +126,7 @@ impl Gpu {
             });
         }
         let tensor = self.alloc_dev_dtype(bytes.len() / width, dtype)?;
-        self.flush()?;
+        self.host_barrier()?;
         let start = prof().then(Instant::now);
         let result = self.device.write_buffer(tensor.buf, 0, bytes);
         if let Some(start) = start {
@@ -138,7 +138,7 @@ impl Gpu {
 
     pub fn download_dev_bytes(&self, t: &DeviceBuffer) -> Result<Vec<u8>> {
         let used = t.len * elem_bytes(t.dtype)?;
-        self.flush()?;
+        self.host_barrier()?;
         let start = prof().then(Instant::now);
         count_download();
         let result = self.device.read_buffer(t.buf, 0, used as u64);
@@ -163,7 +163,7 @@ impl Gpu {
                 got: dst.len(),
             });
         }
-        self.flush()?;
+        self.host_barrier()?;
         let start = prof().then(Instant::now);
         count_download();
         let result = self.device.read_buffer_into(t.buf, byte_offset as u64, dst);
@@ -189,7 +189,7 @@ impl Gpu {
             return Ok((owned.buf, Some(owned)));
         }
         let buf = self.alloc(values.len() * 4)?;
-        self.flush()?;
+        self.host_barrier()?;
         let start = prof().then(Instant::now);
         let result = self.device.write_buffer(buf, 0, as_bytes(values));
         if let Some(start) = start {
@@ -236,7 +236,7 @@ impl Gpu {
         if t.dtype != DType::BF16 {
             return Err(DeviceError::UnsupportedDType { dtype: t.dtype });
         }
-        self.flush()?;
+        self.host_barrier()?;
         let start = prof().then(Instant::now);
         count_download();
         let result = self.device.read_buffer(t.buf, 0, (t.len * 2) as u64);
