@@ -21,6 +21,7 @@ mod reduce;
 mod sample;
 mod scan;
 mod softmax;
+mod sort;
 mod strided;
 mod unary;
 mod update;

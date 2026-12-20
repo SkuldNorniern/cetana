@@ -67,6 +67,10 @@ fn shifted(op: &Op, size: usize) -> Option<Op> {
             axis: axis + 1,
             log: *log,
         },
+        Op::Sort { axis, descending } => Op::Sort {
+            axis: axis + 1,
+            descending: *descending,
+        },
         Op::Scan { kind, axis } => Op::Scan {
             kind: *kind,
             axis: axis + 1,

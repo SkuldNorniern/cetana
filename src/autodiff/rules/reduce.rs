@@ -1,6 +1,6 @@
 use crate::autodiff::error::AutodiffResult;
 use crate::autodiff::var::Var;
-use crate::tensor::{ScanOp, finite_max, reduced_count, reduced_dims, variance_divisor};
+use crate::tensor::{ScanOp, Tensor, finite_max, reduced_count, reduced_dims, variance_divisor};
 use crate::trace::Op;
 use crate::trace::ReduceOp;
 impl Var {
@@ -150,6 +150,28 @@ impl Var {
             .sum(axes, keepdim)?
             .pow_scalar(1.0 / p)
     }
+
+    /// Values along `axis` in stable order, NaN largest, and the `I32` position each came
+    /// from; the gradient flows back to those positions.
+    pub fn sort(&self, axis: usize, descending: bool) -> AutodiffResult<(Var, Tensor)> {
+        let x = self.value();
+        let (values, index) = x.sort(axis, descending)?;
+        let out = Var::recorded(
+            Op::Sort { axis, descending },
+            &[self],
+            vec![x],
+            vec![values, index.clone()],
+            None,
+        );
+        Ok((out, index))
+    }
+
+    /// The `k` largest values along `axis`, or the smallest unless `largest`, with their
+    /// `I32` positions.
+    pub fn topk(&self, k: usize, axis: usize, largest: bool) -> AutodiffResult<(Var, Tensor)> {
+        let (values, index) = self.sort(axis, largest)?;
+        Ok((values.narrow(axis, 0, k)?, index.narrow(axis, 0, k)?))
+    }
 }
 
 #[cfg(test)]
@@ -240,5 +262,13 @@ mod tests {
             x.grad().unwrap().to_vec::<f32>().unwrap(),
             [0.0, 6.0, 0.0, 20.0, 0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn sort_gradient_follows_positions() {
+        let x = [input(&[3, 5], 25, -2.0, 2.0)];
+        check_numeric(&|v| v[0].sort(1, false)?.0.exp(), &x, 1e-6);
+        check_numeric(&|v| Ok(v[0].topk(2, 0, true)?.0), &x, 1e-6);
+        check_device(&|v| v[0].topk(3, 1, false)?.0.exp(), &x, DType::F32, 1e-5);
     }
 }

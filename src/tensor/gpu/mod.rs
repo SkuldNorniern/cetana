@@ -26,7 +26,7 @@ pub(super) use pool::{
     adaptive_pool, adaptive_pool_backward, avg_pool, avg_pool_backward, max_pool, max_pool_backward,
 };
 pub(super) use random::{random, random_seeded};
-pub(super) use reduce::{arg_reduce, prod, reduce, scan, softmax};
+pub(super) use reduce::{arg_reduce, prod, reduce, scan, softmax, sort};
 pub(super) use window::{col2im, im2col};
 
 pub(super) fn unsupported(op: &'static str, dtype: DType) -> TensorError {

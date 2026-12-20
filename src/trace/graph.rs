@@ -61,6 +61,11 @@ pub enum Op {
         kind: ScanOp,
         axis: usize,
     },
+    /// Sorted values and their `I32` positions along `axis`.
+    Sort {
+        axis: usize,
+        descending: bool,
+    },
     Matmul,
     MatmulBias,
     Reshape(Vec<usize>),
@@ -176,6 +181,7 @@ impl Op {
             Op::ArgReduce { .. } => "arg_reduce",
             Op::Softmax { .. } => "softmax",
             Op::Scan { kind, .. } => kind.name(),
+            Op::Sort { .. } => "sort",
             Op::Matmul => "matmul",
             Op::MatmulBias => "matmul_bias",
             Op::Reshape(_) => "reshape",

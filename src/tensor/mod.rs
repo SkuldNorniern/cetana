@@ -23,6 +23,7 @@ mod reduce;
 mod sample;
 mod scan;
 mod slice_write;
+mod sort;
 mod statistics;
 mod update;
 mod view;

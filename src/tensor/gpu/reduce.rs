@@ -157,6 +157,21 @@ pub(in crate::tensor) fn prod(t: &Tensor, axes: &[usize], keepdim: bool) -> Tens
     wrap(out, &view.dims)
 }
 
+pub(in crate::tensor) fn sort(moved: &Tensor, descending: bool) -> TensorResult<(Tensor, Tensor)> {
+    float_dtype("sort", moved.dtype)?;
+    let moved = moved.contiguous()?;
+    let n = moved.dims().last().copied().unwrap_or(1);
+    let rows = moved.numel().checked_div(n).unwrap_or(0);
+    let base = if moved.numel() == 0 {
+        0
+    } else {
+        moved.layout.offset()
+    };
+    let buf = buffer(&moved)?;
+    let (values, index) = buf.gpu().sort_rows_dev(buf, base, rows, n, descending)?;
+    Ok((wrap(values, moved.dims())?, wrap(index, moved.dims())?))
+}
+
 pub(in crate::tensor) fn softmax(a: &Tensor, axis: usize, log: bool) -> TensorResult<Tensor> {
     let name = if log { "log_softmax" } else { "softmax" };
     float_dtype(name, a.dtype)?;

@@ -48,6 +48,10 @@ pub(crate) fn apply(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
             x?.softmax(*axis)
         }),
         Op::Scan { kind, axis } => one(x?.scan(*kind, *axis)),
+        Op::Sort { axis, descending } => {
+            let (values, index) = x?.sort(*axis, *descending)?;
+            Ok(vec![values, index])
+        }
         Op::Matmul => one(x?.matmul(at(inputs, 1)?)),
         Op::MatmulBias => one(x?.matmul_bias(at(inputs, 1)?, at(inputs, 2)?)),
         Op::Reshape(dims) => one(x?.reshape(dims)),
