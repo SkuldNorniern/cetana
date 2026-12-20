@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::capture::Replays;
 use super::error::TraceResult;
 use super::graph::Graph;
 use super::interpret::trace;
@@ -15,11 +16,15 @@ type Function = dyn Fn(&[Tensor]) -> TraceResult<Vec<Tensor>> + Send + Sync;
 /// The function is traced the first time it sees a combination of shapes, dtypes and
 /// devices, optimised, and cached. Tensors the function captures are baked into the
 /// graph as constants, so anything that changes between calls must be an argument.
+///
+/// On a device the launches of the first run of each graph are recorded and later calls
+/// with the same input layouts replay them, as [`capture`](super::capture) does.
 pub struct Jit {
     f: Box<Function>,
     cache: Mutex<HashMap<String, Arc<Graph>>>,
     compiles: AtomicUsize,
     hits: AtomicUsize,
+    replays: Replays,
 }
 
 /// Compile `f` for repeated calls.
@@ -29,6 +34,7 @@ pub fn jit(f: impl Fn(&[Tensor]) -> TraceResult<Vec<Tensor>> + Send + Sync + 'st
         cache: Mutex::new(HashMap::new()),
         compiles: AtomicUsize::new(0),
         hits: AtomicUsize::new(0),
+        replays: Replays::default(),
     }
 }
 
@@ -74,7 +80,11 @@ impl Jit {
 
     /// Run the compiled function on `inputs`.
     pub fn call(&self, inputs: &[Tensor]) -> TraceResult<Vec<Tensor>> {
-        self.graph(inputs)?.run(inputs)
+        self.replays.call(
+            inputs,
+            || self.graph(inputs),
+            |graph, inputs| graph.run(inputs),
+        )
     }
 
     /// Number of signatures compiled so far.
@@ -82,9 +92,14 @@ impl Jit {
         self.compiles.load(Ordering::Relaxed)
     }
 
-    /// Number of calls served from the cache.
+    /// Number of calls served from the cache, replays included.
     pub fn hits(&self) -> usize {
-        self.hits.load(Ordering::Relaxed)
+        self.hits.load(Ordering::Relaxed) + self.replays.replayed()
+    }
+
+    /// Number of calls served by replaying recorded launches.
+    pub fn replays(&self) -> usize {
+        self.replays.replayed()
     }
 }
 
