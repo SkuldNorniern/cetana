@@ -11,7 +11,9 @@ mod module;
 mod module_list;
 mod norm;
 mod pool;
+mod rope;
 mod sequential;
+mod swiglu;
 mod transformer;
 
 #[cfg(test)]
@@ -30,7 +32,9 @@ pub use module::{Module, forward_checkpointed};
 pub use module_list::ModuleList;
 pub use norm::{BatchNorm2d, LayerNorm, RMSNorm};
 pub use pool::{AdaptiveAvgPool2d, AvgPool2d, Flatten, MaxPool2d};
+pub use rope::{Rope, RopeAngles, RopeScaling};
 pub use sequential::Sequential;
+pub use swiglu::SwiGlu;
 pub use transformer::{BlockNorm, CausalSelfAttention, TransformerBlock};
 
 #[cfg(test)]

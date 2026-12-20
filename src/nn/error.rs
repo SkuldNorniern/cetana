@@ -55,6 +55,21 @@ pub enum NnError {
     CacheNotFixed,
     /// The model has no fixed-shape decoding step.
     NoFixedStep,
+    OddRotaryDim {
+        dim: usize,
+    },
+    KvHeadsDoNotDivide {
+        heads: usize,
+        kv_heads: usize,
+    },
+    PaddingRows {
+        rows: usize,
+        batch: usize,
+    },
+    PaddingTooLong {
+        pad: usize,
+        len: usize,
+    },
 }
 
 impl Display for NnError {
@@ -98,6 +113,18 @@ impl Display for NnError {
             NnError::EmptyPrompt => write!(f, "generation needs at least one prompt token"),
             NnError::CacheNotFixed => write!(f, "cache positions are not fixed on the device"),
             NnError::NoFixedStep => write!(f, "model has no fixed-shape decoding step"),
+            NnError::OddRotaryDim { dim } => {
+                write!(f, "rotary embedding needs an even head width, got {dim}")
+            }
+            NnError::KvHeadsDoNotDivide { heads, kv_heads } => {
+                write!(f, "{kv_heads} key heads do not divide {heads} query heads")
+            }
+            NnError::PaddingRows { rows, batch } => {
+                write!(f, "padding given for {rows} rows of a batch of {batch}")
+            }
+            NnError::PaddingTooLong { pad, len } => {
+                write!(f, "padding of {pad} positions leaves nothing of {len}")
+            }
         }
     }
 }
