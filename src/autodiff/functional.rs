@@ -1,13 +1,10 @@
-use numina::DType;
-
 use super::error::{AutodiffError, AutodiffResult};
 pub use super::loss::{
     NllOptions, Reduction, bce, bce_with_logits, check_targets, cross_entropy_with, l1, nll,
     nll_with, smooth_l1,
 };
 use super::var::Var;
-use crate::device::Device;
-use crate::tensor::{Conv2dSpec, Tensor};
+use crate::tensor::{Conv2dSpec, RandomKind, Tensor};
 use crate::trace::Op;
 
 /// `x @ w^T + bias` with `w` shaped `[out, in]` and `x` shaped `[.., in]`.
@@ -143,7 +140,10 @@ pub fn mse(prediction: &Var, target: &Var) -> AutodiffResult<Var> {
 }
 
 /// Zero each element with probability `p` and scale the rest by `1 / (1 - p)`, using a
-/// mask drawn from `seed`. Returns `x` unchanged when not `training`.
+/// mask drawn from `seed` on the device of `x`. Returns `x` unchanged when not `training`.
+///
+/// Inside a trace the seed is captured as a constant; to draw a new mask per call of a
+/// traced function, take a [`Tensor::random_key`] as an argument and use [`dropout_keyed`].
 pub fn dropout(x: &Var, p: f64, seed: u64, training: bool) -> AutodiffResult<Var> {
     if !(0.0..1.0).contains(&p) {
         return Err(AutodiffError::InvalidProbability { p });
@@ -151,22 +151,39 @@ pub fn dropout(x: &Var, p: f64, seed: u64, training: bool) -> AutodiffResult<Var
     if !training || p == 0.0 {
         return Ok(x.clone());
     }
-    let cpu = Device::cpu();
-    let draw = Tensor::rand_uniform(&x.dims(), DType::F32, seed, &cpu)?;
-    let keep = draw.ge(&Tensor::full(&[1], p, DType::F32, &cpu)?)?;
-    let kept = Tensor::full(&[1], 1.0 / (1.0 - p), DType::F32, &cpu)?;
-    let mask = keep
-        .where_(&kept, &Tensor::zeros(&[1], DType::F32, &cpu)?)?
-        .to_dtype(x.dtype())?
-        .to(&x.device())?;
+    let mask = Tensor::random_seeded(
+        RandomKind::Mask { p: p as f32 },
+        &x.dims(),
+        x.dtype(),
+        seed,
+        0,
+        &x.device(),
+    )?;
+    x.mul(&Var::new(mask))
+}
+
+/// Like [`dropout`] with the mask stream named by `key`, an `I32` tensor from
+/// [`Tensor::random_key`] on the device of `x`. A traced function that takes `key` as an
+/// argument draws a new mask for each key.
+pub fn dropout_keyed(x: &Var, p: f64, key: &Tensor, training: bool) -> AutodiffResult<Var> {
+    if !(0.0..1.0).contains(&p) {
+        return Err(AutodiffError::InvalidProbability { p });
+    }
+    if !training || p == 0.0 {
+        return Ok(x.clone());
+    }
+    let mask = Tensor::random(RandomKind::Mask { p: p as f32 }, &x.dims(), x.dtype(), key)?;
     x.mul(&Var::new(mask))
 }
 
 #[cfg(test)]
 mod tests {
+    use numina::DType;
+
     use super::*;
     use crate::autodiff::check::{check_device, check_numeric, gpu, input, values};
     use crate::autodiff::with_no_grad;
+    use crate::device::Device;
 
     fn ids(data: &[i32], dims: &[usize], device: &Device) -> Tensor {
         Tensor::from_slice(data, dims, device).unwrap()

@@ -3,6 +3,7 @@ mod elementwise;
 mod index;
 mod matmul;
 mod pool;
+mod random;
 mod reduce;
 mod window;
 
@@ -20,6 +21,7 @@ pub(super) use matmul::{matmul, matmul_bias};
 pub(super) use pool::{
     adaptive_pool, adaptive_pool_backward, avg_pool, avg_pool_backward, max_pool, max_pool_backward,
 };
+pub(super) use random::{random, random_seeded};
 pub(super) use reduce::{arg_reduce, reduce, softmax};
 pub(super) use window::{col2im, im2col};
 

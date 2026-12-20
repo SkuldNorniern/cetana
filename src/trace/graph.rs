@@ -5,7 +5,7 @@ use numina::cpu::{BinaryOp, CompareOp, UnaryOp};
 
 use super::fuse::Fused;
 use crate::device::Device;
-use crate::tensor::{Conv2dSpec, Pool2dSpec, Tensor};
+use crate::tensor::{Conv2dSpec, Pool2dSpec, RandomKind, Tensor};
 
 /// Name of one value in a [`Graph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -128,6 +128,12 @@ pub enum Op {
     AdaptiveAvgPool2dBackward {
         input_dims: Vec<usize>,
     },
+    /// Draws from the Philox stream named by the input key tensor; see [`Tensor::random`].
+    Random {
+        kind: RandomKind,
+        dims: Vec<usize>,
+        dtype: DType,
+    },
     /// Elementwise steps compiled into one kernel by [`Graph::fuse_elementwise`].
     Fused(Arc<Fused>),
 }
@@ -180,6 +186,7 @@ impl Op {
             Op::AvgPool2dBackward { .. } => "avg_pool2d_backward",
             Op::AdaptiveAvgPool2d(_) => "adaptive_avg_pool2d",
             Op::AdaptiveAvgPool2dBackward { .. } => "adaptive_avg_pool2d_backward",
+            Op::Random { .. } => "random",
             Op::Fused(_) => "fused",
         }
     }

@@ -1,0 +1,286 @@
+use std::f32::consts::TAU;
+
+use numina::{Array, DType, Shape};
+
+use super::dense::Tensor;
+use super::error::{TensorError, TensorResult};
+use crate::device::Device;
+use crate::trace::{Op, record, recording};
+
+/// What [`Tensor::random`] draws per element from the Philox4x32-10 stream.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RandomKind {
+    /// Uniform in `[0, 1)`.
+    Uniform,
+    /// Standard normal by the Box-Muller transform.
+    Normal,
+    /// `1 / (1 - p)` where a uniform draw is at least `p`, else zero.
+    Mask { p: f32 },
+}
+
+const M0: u32 = 0xD251_1F53;
+const M1: u32 = 0xCD9E_8D57;
+const W0: u32 = 0x9E37_79B9;
+const W1: u32 = 0xBB67_AE85;
+const UNIT: f32 = 1.0 / 16_777_216.0;
+
+fn mul_hi_lo(a: u32, b: u32) -> (u32, u32) {
+    let product = u64::from(a) * u64::from(b);
+    ((product >> 32) as u32, product as u32)
+}
+
+/// One Philox4x32-10 block.
+pub(crate) fn philox4x32_10(counter: [u32; 4], key: [u32; 2]) -> [u32; 4] {
+    let [mut c0, mut c1, mut c2, mut c3] = counter;
+    let [mut k0, mut k1] = key;
+    for _ in 0..10 {
+        let (h0, l0) = mul_hi_lo(M0, c0);
+        let (h1, l1) = mul_hi_lo(M1, c2);
+        (c0, c1, c2, c3) = (h1 ^ c1 ^ k0, l1, h0 ^ c3 ^ k1, l0);
+        k0 = k0.wrapping_add(W0);
+        k1 = k1.wrapping_add(W1);
+    }
+    [c0, c1, c2, c3]
+}
+
+pub(crate) fn mask_scale(p: f32) -> f32 {
+    (1.0 / (1.0 - f64::from(p))) as f32
+}
+
+fn unit(word: u32) -> f32 {
+    (word >> 8) as f32 * UNIT
+}
+
+fn reference(kind: RandomKind, len: usize, seed: u64, offset: u64) -> Vec<f32> {
+    let key = [seed as u32, (seed >> 32) as u32];
+    let mut out = Vec::with_capacity(len + 3);
+    for block in 0..len.div_ceil(4) {
+        let w = philox4x32_10([block as u32, 0, offset as u32, (offset >> 32) as u32], key);
+        match kind {
+            RandomKind::Uniform => out.extend(w.map(unit)),
+            RandomKind::Mask { p } => {
+                let scale = mask_scale(p);
+                out.extend(w.map(|word| if unit(word) < p { 0.0 } else { scale }));
+            }
+            RandomKind::Normal => {
+                for pair in [[w[0], w[1]], [w[2], w[3]]] {
+                    let u = ((pair[0] >> 8) + 1) as f32 * UNIT;
+                    let radius = (-2.0 * u.ln()).sqrt();
+                    let angle = TAU * unit(pair[1]);
+                    out.push(radius * angle.cos());
+                    out.push(radius * angle.sin());
+                }
+            }
+        }
+    }
+    out.truncate(len);
+    out
+}
+
+fn key_words(key: &Tensor) -> TensorResult<[u32; 4]> {
+    if key.dtype() != DType::I32 {
+        return Err(TensorError::IndexDType {
+            op: "random",
+            dtype: key.dtype(),
+        });
+    }
+    let words = key.to_vec::<i32>()?;
+    match words[..] {
+        [a, b, c, d] => Ok([a as u32, b as u32, c as u32, d as u32]),
+        _ => Err(TensorError::ByteLength {
+            expected: 16,
+            got: words.len() * 4,
+        }),
+    }
+}
+
+fn host(
+    kind: RandomKind,
+    shape: &[usize],
+    dtype: DType,
+    seed: u64,
+    offset: u64,
+    device: &Device,
+) -> TensorResult<Tensor> {
+    let shape = Shape::try_from(shape)?;
+    let data = reference(kind, shape.numel(), seed, offset);
+    let array = Array::from_vec(shape, data)?.to_dtype(dtype)?;
+    Tensor::from_array(array).to(device)
+}
+
+fn check_float(dtype: DType) -> TensorResult<()> {
+    if matches!(dtype, DType::F32 | DType::F64 | DType::BF16 | DType::F16) {
+        Ok(())
+    } else {
+        Err(TensorError::UnsupportedOnDevice {
+            op: "random",
+            dtype,
+        })
+    }
+}
+
+impl Tensor {
+    /// Philox key as an `I32` tensor `[seed_lo, seed_hi, offset_lo, offset_hi]` on
+    /// `device`. Pass it to [`Tensor::random`] as a function argument to draw new values on
+    /// every call of a traced function.
+    pub fn random_key(seed: u64, offset: u64, device: &Device) -> TensorResult<Tensor> {
+        let words = [
+            seed as u32 as i32,
+            (seed >> 32) as u32 as i32,
+            offset as u32 as i32,
+            (offset >> 32) as u32 as i32,
+        ];
+        Tensor::from_slice(&words, &[4], device)
+    }
+
+    /// Draws of `kind` from the Philox4x32-10 stream named by `key`, on the device of `key`.
+    ///
+    /// The values depend only on the key, so a traced function that takes the key as an
+    /// argument gives fresh values for each key. CPU and GPU produce the same bits for
+    /// uniform draws and masks; normal draws agree to float rounding.
+    pub fn random(
+        kind: RandomKind,
+        shape: &[usize],
+        dtype: DType,
+        key: &Tensor,
+    ) -> TensorResult<Tensor> {
+        record(
+            || Op::Random {
+                kind,
+                dims: shape.to_vec(),
+                dtype,
+            },
+            &[key],
+            || {
+                check_float(dtype)?;
+                #[cfg(feature = "gpu")]
+                if key.on_gpu() {
+                    return super::gpu::random(kind, shape, dtype, key);
+                }
+                let [s0, s1, o0, o1] = key_words(key)?;
+                let seed = u64::from(s0) | u64::from(s1) << 32;
+                let offset = u64::from(o0) | u64::from(o1) << 32;
+                host(kind, shape, dtype, seed, offset, &key.device())
+            },
+        )
+    }
+
+    /// Like [`Tensor::random`] with the key given as numbers. Outside a trace nothing is
+    /// uploaded; inside one the seed is captured as a constant of the graph.
+    pub fn random_seeded(
+        kind: RandomKind,
+        shape: &[usize],
+        dtype: DType,
+        seed: u64,
+        offset: u64,
+        device: &Device,
+    ) -> TensorResult<Tensor> {
+        if recording() {
+            let key = Tensor::random_key(seed, offset, device)?;
+            return Tensor::random(kind, shape, dtype, &key);
+        }
+        check_float(dtype)?;
+        #[cfg(feature = "gpu")]
+        if let Device::Gpu(gpu) = device {
+            return super::gpu::random_seeded(gpu, kind, shape, dtype, seed, offset);
+        }
+        host(kind, shape, dtype, seed, offset, device)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trace::jit;
+
+    #[test]
+    fn philox_matches_published_vectors() {
+        assert_eq!(
+            philox4x32_10([0, 0, 0, 0], [0, 0]),
+            [0x6627_e8d5, 0xe169_c58d, 0xbc57_ac4c, 0x9b00_dbd8]
+        );
+        assert_eq!(
+            philox4x32_10([u32::MAX; 4], [u32::MAX; 2]),
+            [0x408f_276d, 0x41c8_3b0e, 0xa20b_c7c6, 0x6d54_51fd]
+        );
+    }
+
+    #[test]
+    fn traced_draws_follow_the_key_argument() {
+        let cpu = Device::cpu();
+        let masked = jit(|inputs| {
+            let mask = Tensor::random(RandomKind::Mask { p: 0.5 }, &[64], DType::F32, &inputs[1])?;
+            Ok(vec![inputs[0].mul(&mask)?])
+        });
+        let x = Tensor::ones(&[64], DType::F32, &cpu).unwrap();
+        let run = |seed| {
+            let key = Tensor::random_key(seed, 0, &cpu).unwrap();
+            masked.call(&[x.clone(), key]).unwrap()[0]
+                .to_vec::<f32>()
+                .unwrap()
+        };
+        let (a, b, again) = (run(1), run(2), run(1));
+        assert_ne!(a, b);
+        assert_eq!(a, again);
+        let eager =
+            Tensor::random_seeded(RandomKind::Mask { p: 0.5 }, &[64], DType::F32, 1, 0, &cpu);
+        assert_eq!(a, eager.unwrap().to_vec::<f32>().unwrap());
+        assert_eq!(masked.compiles(), 1);
+    }
+
+    #[cfg(feature = "gpu")]
+    fn gpu() -> Option<Device> {
+        match Device::default_gpu() {
+            Ok(device) => Some(device),
+            Err(error) => {
+                println!("skipping random gpu test: {error}");
+                None
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_draws_match_the_cpu_reference() {
+        let Some(device) = gpu() else { return };
+        let cpu = Device::cpu();
+        let kinds = [
+            (RandomKind::Uniform, 0.0),
+            (RandomKind::Mask { p: 0.3 }, 0.0),
+            (RandomKind::Normal, 2e-5),
+        ];
+        for (kind, tolerance) in kinds {
+            for dims in [&[1usize][..], &[7], &[3, 1025]] {
+                for (seed, offset) in [(7u64, 0u64), (u64::MAX - 1, 1 << 40)] {
+                    let want = Tensor::random_seeded(kind, dims, DType::F32, seed, offset, &cpu)
+                        .unwrap()
+                        .to_vec::<f32>()
+                        .unwrap();
+                    let got = Tensor::random_seeded(kind, dims, DType::F32, seed, offset, &device)
+                        .unwrap()
+                        .to_vec::<f32>()
+                        .unwrap();
+                    let keyed = Tensor::random_key(seed, offset, &device).unwrap();
+                    let keyed = Tensor::random(kind, dims, DType::F32, &keyed)
+                        .unwrap()
+                        .to_vec::<f32>()
+                        .unwrap();
+                    assert_eq!(got, keyed);
+                    for (a, b) in want.iter().zip(&got) {
+                        assert!((a - b).abs() <= tolerance, "{kind:?} {a} vs {b}");
+                    }
+                }
+            }
+        }
+        let a = Tensor::random_seeded(RandomKind::Uniform, &[64], DType::F32, 1, 0, &device)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        let b = Tensor::random_seeded(RandomKind::Uniform, &[64], DType::F32, 1, 1, &device)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        assert_ne!(a, b);
+        assert!(a.iter().all(|v| (0.0..1.0).contains(v)));
+    }
+}

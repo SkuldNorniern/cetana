@@ -76,6 +76,7 @@ pub(crate) fn vjp(
     match op {
         Op::Input(_)
         | Op::Const(_)
+        | Op::Random { .. }
         | Op::Compare(_)
         | Op::ArgReduce { .. }
         | Op::TargetWeights { .. } => Ok(vec![None; ins.len()]),

@@ -15,6 +15,7 @@ mod ops;
 #[cfg(feature = "gpu")]
 mod peer;
 mod pool;
+mod random;
 mod reduce;
 mod update;
 mod view;
@@ -28,4 +29,5 @@ pub use error::{TensorError, TensorResult};
 pub(crate) use fused::{clip_factor, scale_many_by, sum_of_squares_tensor};
 pub use fused::{scale_many, sum_of_squares};
 pub use pool::Pool2dSpec;
+pub use random::RandomKind;
 pub use update::{AdamTensors, AdamUpdate, SgdUpdate, adam_update_many};

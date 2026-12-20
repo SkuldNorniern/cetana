@@ -1,10 +1,10 @@
-use aporia::backend::Xoshiro256StarStar;
 use aporia::{RandomBackend, Rng};
 use numina::{Array, DType, Element, Shape};
 use std::f64::consts::TAU;
 
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
+use super::random::RandomKind;
 use crate::device::Device;
 
 impl Tensor {
@@ -83,15 +83,14 @@ impl Tensor {
         Tensor::from_array(array).to(device)
     }
 
-    /// Uniform samples in `[0, 1)` from a generator seeded with `seed`.
+    /// Uniform samples in `[0, 1)` from the Philox stream of `seed`, drawn on `device`.
     pub fn rand_uniform(
         shape: &[usize],
         dtype: DType,
         seed: u64,
         device: &Device,
     ) -> TensorResult<Tensor> {
-        let mut rng = Rng::new(Xoshiro256StarStar::new(seed));
-        Tensor::rand_uniform_with(shape, dtype, &mut rng, device)
+        Tensor::random_seeded(RandomKind::Uniform, shape, dtype, seed, 0, device)
     }
 
     /// Uniform samples in `[0, 1)` drawn from `rng`.
@@ -107,15 +106,14 @@ impl Tensor {
         Tensor::from_array(array).to(device)
     }
 
-    /// Standard normal samples from a generator seeded with `seed`.
+    /// Standard normal samples from the Philox stream of `seed`, drawn on `device`.
     pub fn randn(
         shape: &[usize],
         dtype: DType,
         seed: u64,
         device: &Device,
     ) -> TensorResult<Tensor> {
-        let mut rng = Rng::new(Xoshiro256StarStar::new(seed));
-        Tensor::randn_with(shape, dtype, &mut rng, device)
+        Tensor::random_seeded(RandomKind::Normal, shape, dtype, seed, 0, device)
     }
 
     /// Standard normal samples drawn from `rng` with the Box-Muller transform.
