@@ -3,9 +3,44 @@ pub use super::loss::{
     NllOptions, Reduction, bce, bce_with_logits, check_targets, cross_entropy_with, l1, nll,
     nll_with, smooth_l1,
 };
-use super::var::Var;
+use super::var::{Var, with_no_grad};
 use crate::tensor::{Conv2dSpec, RandomKind, Tensor};
-use crate::trace::Op;
+use crate::trace::{Op, TraceError, record_node, recording, trace_closed};
+
+/// `f(inputs)` with its intermediates recomputed during backward instead of kept, for
+/// eager [`Var::backward`] and traced gradients alike.
+///
+/// Only `inputs` receive gradients: every value `f` should differentiate must be one of
+/// them, not a [`Var`] it captures. `f` runs once, traced, and the trace is replayed in
+/// the backward pass, so it must not branch on tensor data.
+pub fn checkpoint<E: From<TraceError>>(
+    f: impl Fn(&[Var]) -> Result<Var, E>,
+    inputs: &[Var],
+) -> Result<Var, E> {
+    let values: Vec<Tensor> = inputs.iter().map(Var::value).collect();
+    let run = |vs: &[Tensor]| -> Result<Vec<Tensor>, E> {
+        let vars: Vec<Var> = vs.iter().cloned().map(Var::new).collect();
+        with_no_grad(|| f(&vars)).map(|out| vec![out.value()])
+    };
+    let (body, outs, captures) = trace_closed(run, &values)?;
+    let lifted = !captures.is_empty();
+    let mut args = values;
+    args.extend(captures);
+    let outs = if recording() {
+        record_node(Op::Remat(body.clone()), &args, outs)?
+    } else {
+        outs
+    };
+    let value = outs.first().cloned().ok_or(TraceError::Arity {
+        expected: 1,
+        got: 0,
+    })?;
+    if lifted {
+        return Ok(Var::new(value));
+    }
+    let refs: Vec<&Var> = inputs.iter().collect();
+    Ok(Var::recorded(Op::Remat(body), &refs, args, outs, None))
+}
 
 /// `x @ w^T + bias` with `w` shaped `[out, in]` and `x` shaped `[.., in]`.
 pub fn linear(x: &Var, w: &Var, bias: Option<&Var>) -> AutodiffResult<Var> {
