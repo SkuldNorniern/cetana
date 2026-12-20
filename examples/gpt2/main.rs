@@ -39,7 +39,10 @@ use cetana::device::Device;
 #[cfg(feature = "gpu")]
 use cetana::device::prof_report;
 use cetana::nn::Module;
-use cetana::optim::{AdamConfig, AdamW, Cosine, LrSchedule, Optimizer, ParamGroup, clip_grad_norm};
+use cetana::optim::{
+    AdamConfig, AdamW, Cosine, GradScaler, LrSchedule, Optimizer, ParamGroup, ScalerConfig,
+    clip_grad_norm,
+};
 use cetana::tensor::Tensor;
 use cetana::trace::{jit, value_and_grad};
 
@@ -118,6 +121,8 @@ struct Options {
     data: Option<String>,
     bucket_bytes: usize,
     jit: bool,
+    master_weights: bool,
+    grad_scaler: bool,
     save: Option<String>,
 }
 
@@ -149,6 +154,8 @@ impl Options {
             data: flag("--data"),
             bucket_bytes: number("--bucket-mb", DEFAULT_BUCKET_BYTES >> 20)? << 20,
             jit: env::args().any(|a| a == "--jit"),
+            master_weights: env::args().any(|a| a == "--master-weights"),
+            grad_scaler: env::args().any(|a| a == "--grad-scaler"),
             save: flag("--save"),
         })
     }
@@ -267,7 +274,7 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
         .into_iter()
         .map(|(_, var)| var)
         .partition(|var| var.dims().len() >= 2);
-    let mut optimizer = AdamW::with_groups(
+    let optimizer = AdamW::with_groups(
         vec![
             ParamGroup::new(matrices, 0.01),
             ParamGroup::new(vectors, 0.0),
@@ -278,6 +285,15 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
             ..AdamConfig::default()
         },
     )?;
+    let mut optimizer = if options.master_weights {
+        optimizer.with_master_weights()
+    } else {
+        optimizer
+    };
+    let mut scaler = options
+        .grad_scaler
+        .then(|| GradScaler::new(ScalerConfig::default(), device))
+        .transpose()?;
     let schedule = Cosine {
         base: lr,
         min: lr / 10.0,
@@ -287,6 +303,9 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
 
     if options.jit && ddp.is_some() {
         return Err(Failure("--jit does not combine with --ddp".into()));
+    }
+    if options.jit && scaler.is_some() {
+        return Err(Failure("--jit does not combine with --grad-scaler".into()));
     }
     let compiled = options.jit.then(|| {
         let model = Arc::clone(&model);
@@ -330,15 +349,27 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
             }
             None => {
                 let loss = model.loss(&ids, &targets)?;
-                loss.backward()?;
+                match &scaler {
+                    Some(scaler) => scaler.scale(&loss)?.backward()?,
+                    None => loss.backward()?,
+                }
                 if let Some(ddp) = &ddp {
                     ddp.finish()?;
                 }
                 loss.value()
             }
         };
-        clip_grad_norm(&params, 1.0)?;
-        optimizer.step()?;
+        match &mut scaler {
+            Some(scaler) => {
+                scaler.clip_grad_norm(&params, 1.0)?;
+                scaler.step(&mut optimizer, &params)?;
+                scaler.update()?;
+            }
+            None => {
+                clip_grad_norm(&params, 1.0)?;
+                optimizer.step()?;
+            }
+        }
 
         if profile {
             report_profile(step);
