@@ -36,6 +36,9 @@ pub struct UdpConfig {
     /// jumbo-frame network.
     pub payload: usize,
     /// Datagrams in flight per socket before waiting for acknowledgement, 8 to 1024.
+    /// Keep `window * payload` within the receiving host's UDP buffer
+    /// (`net.core.rmem_default`, often 208 KiB); the kernel drops what does not fit and
+    /// the sender has to resend it.
     pub window: usize,
 }
 
@@ -44,7 +47,7 @@ impl Default for UdpConfig {
         Self {
             sockets: 1,
             payload: 1400,
-            window: 256,
+            window: 64,
         }
     }
 }
