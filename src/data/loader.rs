@@ -68,6 +68,7 @@ impl DataLoader {
     }
 
     /// Whether a GPU upload of the next batch overlaps the current step (default on).
+    /// Fields under 1 MiB are uploaded directly instead.
     pub fn device_prefetch(mut self, on: bool) -> DataLoader {
         self.device_prefetch = on;
         self
@@ -266,6 +267,12 @@ impl Source {
     }
 }
 
+/// Smallest field staged through pinned memory on the copy queue. Below it the copy is
+/// cheaper than the cross-queue handoff: a 16 KiB gpt2 batch lost a fifth of throughput
+/// that way on RDNA4.
+#[cfg(feature = "gpu")]
+const PINNED_MIN_BYTES: usize = 1 << 20;
+
 /// One epoch of batches; yields an error once and then ends.
 pub struct BatchIter {
     source: Source,
@@ -296,7 +303,7 @@ impl BatchIter {
     #[cfg(feature = "gpu")]
     fn staged_bytes(&self, bytes: &[u8]) -> Result<StagedBytes> {
         if let (true, Device::Gpu(gpu)) = (self.pinned, &self.device) {
-            if !bytes.is_empty() {
+            if bytes.len() >= PINNED_MIN_BYTES {
                 let mut host = gpu.host_bytes(bytes.len())?;
                 host.copy_from_slice(bytes);
                 return Ok(StagedBytes::Pinned(host));
@@ -359,6 +366,21 @@ mod tests {
                 &[index as i32, -(index as i32)],
                 &[2],
             )?]))
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    struct Wide(usize);
+
+    #[cfg(feature = "gpu")]
+    impl Dataset for Wide {
+        fn len(&self) -> usize {
+            self.0
+        }
+
+        fn get(&self, index: usize) -> Result<Sample> {
+            let row: Vec<i32> = (0..1 << 18).map(|i| i ^ index as i32).collect();
+            Ok(Sample(vec![Field::new(&row, &[row.len()])?]))
         }
     }
 
@@ -428,5 +450,11 @@ mod tests {
                 .device_prefetch(prefetch)
         };
         assert_eq!(rows(&make(true), 3), rows(&make(false), 3));
+        let wide = |prefetch| {
+            DataLoader::new(Wide(5), 2, &device)
+                .unwrap()
+                .device_prefetch(prefetch)
+        };
+        assert_eq!(rows(&wide(true), 0), rows(&wide(false), 0));
     }
 }
