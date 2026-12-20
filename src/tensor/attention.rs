@@ -505,6 +505,12 @@ mod tests {
         compare(case(64, 33, 101, false, true, DType::BF16));
         compare(case(64, 7, 77, true, false, DType::BF16));
         compare(case(128, 70, 70, true, true, DType::BF16));
+        compare(case(64, 1, 300, true, false, DType::F32));
+        compare(Case {
+            kv_heads: 2,
+            mask: 1,
+            ..case(128, 1, 517, true, false, DType::BF16)
+        });
         for dtype in [DType::F32, DType::BF16] {
             let grouped = Case {
                 kv_heads: 2,

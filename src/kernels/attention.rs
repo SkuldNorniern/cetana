@@ -325,6 +325,90 @@ dv[(bh * p.tk + col) * {d}u32 + d] = dva[d]
     )
 }
 
+const SPLIT: usize = 128;
+
+fn split_source(ty: &str, d: usize) -> String {
+    let push = PUSH.replace(" }", ", chunks: u32 }");
+    format!(
+        "{push}
+@workgroup_size({SPLIT})
+kernel attn_split(q: device buffer<{ty}>, k: device buffer<{ty}>, v: device buffer<{ty}>, mask: device buffer<{ty}>, part: device mut buffer<f32>, stats: device mut buffer<f32>, p: P, id: global_id) {{
+shared qs: array<f32, {d}>
+shared ps: array<f32, {SPLIT}>
+{PROLOGUE}let c = group_id().x
+if tid < {d}u32 {{
+qs[tid] = q[q_base + tid]
+}}
+barrier()
+let first = c * {SPLIT}u32
+let key = first + tid
+let s: f32 = {NEG}
+if key < p.tk {{
+let dot: f32 = 0.0
+for d in 0..{d}u32 {{
+dot = dot + qs[d] * k[k_base + key * p.k_st + d]
+}}
+s = dot * p.scale
+if p.has_mask == 1u32 {{
+s = s + mask[m_base + key]
+}}
+}}
+let m = workgroup_reduce_max(s)
+let e = select(s > -1.0e29, exp(s - m), 0.0)
+let l = workgroup_reduce_add(e)
+ps[tid] = e
+barrier()
+let slot = bh * p.chunks + c
+if tid < {d}u32 {{
+let n = min({SPLIT}u32, p.tk - first)
+let acc: f32 = 0.0
+for j in 0..n {{
+acc = acc + ps[j] * v[v_base + (first + j) * p.v_st + tid]
+}}
+part[slot * {d}u32 + tid] = acc
+}}
+if tid == 0u32 {{
+stats[slot * 2u32] = m
+stats[slot * 2u32 + 1u32] = l
+}}
+}}
+"
+    )
+}
+
+fn merge_source(ty: &str, d: usize) -> String {
+    format!(
+        "push P {{ chunks: u32 }}
+@workgroup_size({SPLIT})
+kernel attn_merge(part: device buffer<f32>, stats: device buffer<f32>, out: device mut buffer<{ty}>, lse: device mut buffer<f32>, p: P, id: global_id) {{
+let bh = group_id().x
+let tid = local_id().x
+let base = bh * p.chunks
+let mx: f32 = {NEG}
+for c in 0..p.chunks {{
+mx = max(mx, stats[(base + c) * 2u32])
+}}
+let acc: f32 = 0.0
+let total: f32 = 0.0
+for c in 0..p.chunks {{
+let w = exp(stats[(base + c) * 2u32] - mx)
+total = total + w * stats[(base + c) * 2u32 + 1u32]
+if tid < {d}u32 {{
+acc = acc + w * part[(base + c) * {d}u32 + tid]
+}}
+}}
+let safe = max(total, 1.0e-30)
+if tid < {d}u32 {{
+out[bh * {d}u32 + tid] = acc / safe
+}}
+if tid == 0u32 {{
+lse[bh] = mx + log(safe)
+}}
+}}
+"
+    )
+}
+
 fn fits(view: &AttentionView<'_>, [batch, heads, time]: [usize; 3], dim: usize) -> bool {
     if batch == 0 || heads == 0 || time == 0 || dim == 0 {
         return true;
@@ -476,6 +560,9 @@ impl Gpu {
             self.zero_dev(&out)?;
             return Ok((out, lse));
         }
+        if tq == 1 && shape.tk > SPLIT {
+            return self.attention_split(views, mask, shape, plan, (out, lse));
+        }
         let keys = if dim <= 64 { 32 } else { 16 };
         let pipeline = if plan.wmma {
             self.pipeline_text(
@@ -510,6 +597,73 @@ impl Gpu {
             (batch * heads) as u32,
             1,
         ];
+        self.dispatch_profiled(pipeline, bindings, grid)?;
+        Ok((out, lse))
+    }
+
+    /// One query row per head over many keys: chunks of keys run in parallel and a second
+    /// kernel merges their partial outputs by their softmax statistics.
+    fn attention_split(
+        &self,
+        views: [&AttentionView<'_>; 3],
+        mask: Option<&DeviceBuffer>,
+        shape: &AttentionShape,
+        plan: Plan,
+        (out, lse): (DeviceBuffer, DeviceBuffer),
+    ) -> Result<(DeviceBuffer, DeviceBuffer)> {
+        let op = "attention";
+        let (dim, rows) = (shape.dim, shape.batch * shape.heads);
+        let chunks = shape.tk.div_ceil(SPLIT);
+        let part = self.alloc_dev_dtype(rows * chunks * dim, numina::DType::F32)?;
+        let stats = self.alloc_dev_dtype(rows * chunks * 2, numina::DType::F32)?;
+        let mut scalars = plan.scalars;
+        scalars.push(count(op, chunks)?);
+        let pipeline = self.pipeline_text(
+            Kernel::new("attn_split", plan.ty).with(dim as u64),
+            || Ok(split_source(plan.ty, dim)),
+            [SPLIT as u32, 1, 1],
+        )?;
+        let mask_buf = mask.unwrap_or(views[0].buf);
+        let indices = [
+            views[0].buf.buf.index(),
+            views[1].buf.buf.index(),
+            views[2].buf.buf.index(),
+            mask_buf.buf.index(),
+            part.buf.index(),
+            stats.buf.index(),
+        ];
+        let bindings = Bindings {
+            buffers: &indices,
+            textures: &[],
+            images: &[],
+            scalars: &scalars,
+        };
+        let too_big = || DeviceError::SizeOverflow { op };
+        let grid = [
+            u32::try_from(chunks).map_err(|_| too_big())?,
+            u32::try_from(rows).map_err(|_| too_big())?,
+            1,
+        ];
+        self.dispatch_profiled(pipeline, bindings, grid)?;
+        let pipeline = self.pipeline_text(
+            Kernel::new("attn_merge", plan.ty).with(dim as u64),
+            || Ok(merge_source(plan.ty, dim)),
+            [SPLIT as u32, 1, 1],
+        )?;
+        let indices = [
+            part.buf.index(),
+            stats.buf.index(),
+            out.buf.index(),
+            lse.buf.index(),
+        ];
+        let scalars = [count(op, chunks)?];
+        let bindings = Bindings {
+            buffers: &indices,
+            textures: &[],
+            images: &[],
+            scalars: &scalars,
+        };
+        let grid = [u32::try_from(rows).map_err(|_| too_big())?, 1, 1];
         self.dispatch_profiled(pipeline, bindings, grid)?;
         Ok((out, lse))
     }
