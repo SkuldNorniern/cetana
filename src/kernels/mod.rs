@@ -18,6 +18,7 @@ mod norm;
 mod pool;
 mod random;
 mod reduce;
+mod rope;
 mod sample;
 mod scan;
 mod softmax;

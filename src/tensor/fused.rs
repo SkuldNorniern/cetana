@@ -273,6 +273,39 @@ impl Tensor {
         y.to_dtype(self.dtype())
     }
 
+    /// Rotary embedding of `self`, `[batch, time, heads, dim]`, by `cos` and `sin`,
+    /// `[batch, time, dim]`: the first and second halves of each head turn as the real
+    /// and imaginary parts of `dim / 2` complex numbers. Forward only: nothing is recorded
+    /// for gradients or traces, and a trace refuses it.
+    pub fn rope(&self, cos: &Tensor, sin: &Tensor) -> TensorResult<Tensor> {
+        let invalid = || TensorError::Numina(NuminaError::InvalidOperand { op: "rope" });
+        let &[b, t, heads, dim] = self.dims() else {
+            return Err(invalid());
+        };
+        if cos.dims() != [b, t, dim] || sin.dims() != [b, t, dim] || dim % 2 != 0 {
+            return Err(invalid());
+        }
+        self.same_device(cos)?;
+        self.same_device(sin)?;
+        self.same_dtype("rope", cos)?;
+        self.same_dtype("rope", sin)?;
+        #[cfg(not(feature = "gpu"))]
+        let _ = heads;
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            forbid("rope")?;
+            let (x, cos, sin) = (dense(self)?, dense(cos)?, dense(sin)?);
+            let (xb, cb, sb) = (buffer(&x)?, buffer(&cos)?, buffer(&sin)?);
+            let y = xb.gpu().rope_dev(xb, cb, sb, heads, dim)?;
+            return wrap(y, self.dims());
+        }
+        let half = dim / 2;
+        let (lo, hi) = (self.narrow(3, 0, half)?, self.narrow(3, half, half)?);
+        let turned = Tensor::cat(&[hi.neg()?, lo], 3)?;
+        let (cos, sin) = (cos.unsqueeze(2)?, sin.unsqueeze(2)?);
+        self.mul(&cos)?.add(&turned.mul(&sin)?)
+    }
+
     fn layer_norm_run(
         &self,
         gamma: &Tensor,
