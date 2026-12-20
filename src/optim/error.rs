@@ -38,6 +38,8 @@ pub enum OptimError {
     StateStep {
         key: String,
     },
+    EmaApplied,
+    EmaNotApplied,
 }
 
 impl Display for OptimError {
@@ -59,6 +61,8 @@ impl Display for OptimError {
             OptimError::StateDType { key, expected, got } => {
                 write!(f, "{key}: expected {expected:?}, got {got:?}")
             }
+            OptimError::EmaApplied => write!(f, "averaged weights are already applied"),
+            OptimError::EmaNotApplied => write!(f, "averaged weights are not applied"),
             OptimError::StateStep { key } => write!(f, "{key}: step must be a non-negative i32"),
         }
     }
