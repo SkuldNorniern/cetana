@@ -154,7 +154,7 @@ impl Tensor {
         }
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::kernel::scatter_slice(self, dims, &target);
+            return super::gpu::scatter_slice(self, dims, &target);
         }
         let values = super::index::float_values("scatter_slice", self)?;
         let mut out = vec![0.0; dims.iter().product()];
@@ -218,7 +218,7 @@ impl Tensor {
             let mut order: Vec<usize> = (0..ranges.len()).collect();
             order.sort_by_key(|&i| ranges[i].0);
             if order.windows(2).all(|w| ranges[w[0]].1 <= ranges[w[1]].0) {
-                return super::kernel::scatter_slices(parts, dims, &targets);
+                return super::gpu::scatter_slices(parts, dims, &targets);
             }
         }
         let mut total: Option<Tensor> = None;
@@ -243,7 +243,7 @@ impl Tensor {
         }
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::kernel::contiguous(self);
+            return super::gpu::contiguous(self);
         }
         Ok(Tensor::from_array(self.to_host_array()?))
     }
@@ -256,7 +256,7 @@ impl Tensor {
     fn copy_run(&self) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::kernel::copy(self);
+            return super::gpu::copy(self);
         }
         Ok(Tensor::from_array(self.to_host_array()?))
     }

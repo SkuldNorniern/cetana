@@ -1,10 +1,9 @@
 use numina::DType;
 
-use super::dense::Tensor;
-use super::error::TensorResult;
-use super::kernel::{buffer, dense, unsupported, wrap};
-use super::window::Geom;
+use super::{buffer, dense, unsupported, wrap};
 use crate::kernels::Window;
+use crate::tensor::window::Geom;
+use crate::tensor::{Tensor, TensorResult};
 
 pub(super) fn window(geom: &Geom) -> Window {
     Window {
@@ -26,14 +25,14 @@ pub(super) fn float(op: &'static str, t: &Tensor) -> TensorResult<Tensor> {
     }
 }
 
-pub(super) fn im2col(x: &Tensor, geom: &Geom) -> TensorResult<Tensor> {
+pub(in crate::tensor) fn im2col(x: &Tensor, geom: &Geom) -> TensorResult<Tensor> {
     let x = float("im2col", x)?;
     let buf = buffer(&x)?;
     let out = buf.gpu().im2col_dev(buf, &window(geom))?;
     wrap(out, &[geom.n, geom.c * geom.taps(), geom.positions()])
 }
 
-pub(super) fn col2im(cols: &Tensor, geom: &Geom) -> TensorResult<Tensor> {
+pub(in crate::tensor) fn col2im(cols: &Tensor, geom: &Geom) -> TensorResult<Tensor> {
     let cols = float("col2im", cols)?;
     let buf = buffer(&cols)?;
     wrap(

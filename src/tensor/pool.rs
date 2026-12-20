@@ -293,7 +293,7 @@ impl Tensor {
         let geom = pool_geom("max_pool2d", self.dims(), spec)?;
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::pool_kernel::max_pool(self, &geom);
+            return super::gpu::max_pool(self, &geom);
         }
         if let Some(wide) = host_compute("max_pool2d", self)? {
             let (values, indices) = self.to_dtype(wide)?.max_pool2d(spec)?;
@@ -348,7 +348,7 @@ impl Tensor {
         }
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::pool_kernel::max_pool_backward(self, indices, &geom);
+            return super::gpu::max_pool_backward(self, indices, &geom);
         }
         if let Some(wide) = host_compute("max_pool2d_backward", self)? {
             let out = self
@@ -378,7 +378,7 @@ impl Tensor {
         let geom = avg_geom("avg_pool2d", self.dims(), spec)?;
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::pool_kernel::avg_pool(self, &geom);
+            return super::gpu::avg_pool(self, &geom);
         }
         if let Some(wide) = host_compute("avg_pool2d", self)? {
             return self
@@ -418,7 +418,7 @@ impl Tensor {
         expect_dims(self, &geom.output_dims())?;
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::pool_kernel::avg_pool_backward(self, &geom);
+            return super::gpu::avg_pool_backward(self, &geom);
         }
         if let Some(wide) = host_compute("avg_pool2d_backward", self)? {
             let out = self.to_dtype(wide)?.avg_pool2d_backward(input_dims, spec)?;
@@ -444,7 +444,7 @@ impl Tensor {
         let geom = Geom::adaptive("adaptive_avg_pool2d", self.dims(), out)?;
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::pool_kernel::adaptive_pool(self, &geom);
+            return super::gpu::adaptive_pool(self, &geom);
         }
         if let Some(wide) = host_compute("adaptive_avg_pool2d", self)? {
             let pooled = self.to_dtype(wide)?.adaptive_avg_pool2d(out)?;
@@ -485,7 +485,7 @@ impl Tensor {
         expect_dims(self, &geom.output_dims())?;
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::pool_kernel::adaptive_pool_backward(self, &geom);
+            return super::gpu::adaptive_pool_backward(self, &geom);
         }
         if let Some(wide) = host_compute("adaptive_avg_pool2d_backward", self)? {
             let out = self

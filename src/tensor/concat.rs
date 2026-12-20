@@ -114,7 +114,7 @@ impl Tensor {
         dims[0] = rows;
         #[cfg(feature = "gpu")]
         if first.on_gpu() {
-            return super::kernel::cat0(parts, &dims);
+            return super::gpu::cat0(parts, &dims);
         }
         let width = first.dtype().byte_len(1)?;
         let total: usize = dims.iter().product();

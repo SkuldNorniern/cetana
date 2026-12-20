@@ -220,7 +220,7 @@ impl Tensor {
         }
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::kernel::cast(self, dtype);
+            return super::gpu::cast(self, dtype);
         }
         Ok(Tensor::from_array(cpu::cast(self, dtype)?))
     }

@@ -16,7 +16,7 @@ impl Tensor {
                 self.same_dtype("binary", rhs)?;
                 #[cfg(feature = "gpu")]
                 if self.on_gpu() {
-                    return super::kernel::binary(op, self, rhs);
+                    return super::gpu::binary(op, self, rhs);
                 }
                 Ok(Tensor::from_array(cpu::binary(op, self, rhs)?))
             },
@@ -31,7 +31,7 @@ impl Tensor {
             || {
                 #[cfg(feature = "gpu")]
                 if self.on_gpu() {
-                    return super::kernel::binary_scalar(op, self, scalar);
+                    return super::gpu::binary_scalar(op, self, scalar);
                 }
                 Ok(Tensor::from_array(cpu::binary_scalar(op, self, scalar)?))
             },
@@ -46,7 +46,7 @@ impl Tensor {
             || {
                 #[cfg(feature = "gpu")]
                 if self.on_gpu() {
-                    return super::kernel::unary(op, self);
+                    return super::gpu::unary(op, self);
                 }
                 Ok(Tensor::from_array(cpu::unary(op, self)?))
             },
@@ -63,7 +63,7 @@ impl Tensor {
                 self.same_dtype("compare", rhs)?;
                 #[cfg(feature = "gpu")]
                 if self.on_gpu() {
-                    return super::kernel::compare(op, self, rhs);
+                    return super::gpu::compare(op, self, rhs);
                 }
                 Ok(Tensor::from_array(cpu::compare(op, self, rhs)?))
             },
@@ -81,7 +81,7 @@ impl Tensor {
                 on_true.same_dtype("where", on_false)?;
                 #[cfg(feature = "gpu")]
                 if self.on_gpu() {
-                    return super::kernel::select(self, on_true, on_false);
+                    return super::gpu::select(self, on_true, on_false);
                 }
                 Ok(Tensor::from_array(cpu::select(self, on_true, on_false)?))
             },

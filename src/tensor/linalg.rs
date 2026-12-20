@@ -15,7 +15,7 @@ impl Tensor {
                 self.same_dtype("matmul", rhs)?;
                 #[cfg(feature = "gpu")]
                 if self.on_gpu() {
-                    return super::kernel::matmul(self, rhs);
+                    return super::gpu::matmul(self, rhs);
                 }
                 Ok(Tensor::from_array(cpu::matmul(self, rhs)?))
             },
@@ -43,7 +43,7 @@ impl Tensor {
                 }
                 #[cfg(feature = "gpu")]
                 if self.on_gpu() {
-                    return super::kernel::matmul_bias(self, rhs, Some(bias));
+                    return super::gpu::matmul_bias(self, rhs, Some(bias));
                 }
                 self.matmul(rhs)?.add(bias)
             },

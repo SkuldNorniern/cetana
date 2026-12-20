@@ -80,7 +80,7 @@ impl PendingTensor {
         match self {
             Self::Ready(tensor) => Ok(tensor),
             #[cfg(feature = "gpu")]
-            Self::Device { upload, dims } => super::kernel::wrap(upload.wait()?, &dims),
+            Self::Device { upload, dims } => super::gpu::wrap(upload.wait()?, &dims),
         }
     }
 }
@@ -164,7 +164,7 @@ impl Tensor {
             );
             if device_dtype && dtype.byte_len(shape.numel())? == bytes.len() {
                 let buf = gpu.upload_dev_bytes(dtype, bytes)?;
-                return super::kernel::wrap(buf, shape.dims());
+                return super::gpu::wrap(buf, shape.dims());
             }
         }
         let array = Array::from_bytes(dtype, Shape::try_from(shape)?, bytes)?;

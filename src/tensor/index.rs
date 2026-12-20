@@ -113,7 +113,7 @@ impl Tensor {
         check_index("gather", self.dims(), axis, index)?;
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::kernel::gather(self, axis, index);
+            return super::gpu::gather(self, axis, index);
         }
         let values = float_values("gather", self)?;
         let indices = index_values(index)?;
@@ -154,7 +154,7 @@ impl Tensor {
         }
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::kernel::scatter_add(self, axis, index, dims);
+            return super::gpu::scatter_add(self, axis, index, dims);
         }
         let values = float_values("scatter_add", self)?;
         let indices = index_values(index)?;

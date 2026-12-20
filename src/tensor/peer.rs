@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use super::dense::Tensor;
 use super::error::TensorResult;
-use super::kernel::{buffer, dense, wrap};
+use super::gpu::{buffer, dense, wrap};
 use crate::device::Device;
 use crate::trace::forbid_read;
 

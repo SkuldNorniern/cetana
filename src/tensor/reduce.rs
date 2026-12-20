@@ -23,7 +23,7 @@ impl Tensor {
     fn sum_run(&self, axes: &[usize], keepdim: bool) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::kernel::reduce(ReduceKind::Sum, self, axes, keepdim);
+            return super::gpu::reduce(ReduceKind::Sum, self, axes, keepdim);
         }
         Ok(Tensor::from_array(cpu::sum(self, axes, keepdim)?))
     }
@@ -44,7 +44,7 @@ impl Tensor {
     fn mean_run(&self, axes: &[usize], keepdim: bool) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::kernel::reduce(ReduceKind::Mean, self, axes, keepdim);
+            return super::gpu::reduce(ReduceKind::Mean, self, axes, keepdim);
         }
         Ok(Tensor::from_array(cpu::mean(self, axes, keepdim)?))
     }
@@ -65,7 +65,7 @@ impl Tensor {
     fn max_run(&self, axes: &[usize], keepdim: bool) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::kernel::reduce(ReduceKind::Max, self, axes, keepdim);
+            return super::gpu::reduce(ReduceKind::Max, self, axes, keepdim);
         }
         Ok(Tensor::from_array(cpu::max(self, axes, keepdim)?))
     }
@@ -86,7 +86,7 @@ impl Tensor {
     fn min_run(&self, axes: &[usize], keepdim: bool) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::kernel::reduce(ReduceKind::Min, self, axes, keepdim);
+            return super::gpu::reduce(ReduceKind::Min, self, axes, keepdim);
         }
         Ok(Tensor::from_array(cpu::min(self, axes, keepdim)?))
     }
@@ -107,7 +107,7 @@ impl Tensor {
     fn argmax_run(&self, axis: usize, keepdim: bool) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::kernel::arg_reduce(true, self, axis, keepdim);
+            return super::gpu::arg_reduce(true, self, axis, keepdim);
         }
         Ok(Tensor::from_array(cpu::argmax(self, axis, keepdim)?))
     }
@@ -128,7 +128,7 @@ impl Tensor {
     fn argmin_run(&self, axis: usize, keepdim: bool) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::kernel::arg_reduce(false, self, axis, keepdim);
+            return super::gpu::arg_reduce(false, self, axis, keepdim);
         }
         Ok(Tensor::from_array(cpu::argmin(self, axis, keepdim)?))
     }
@@ -145,7 +145,7 @@ impl Tensor {
     fn softmax_run(&self, axis: usize) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::kernel::softmax(self, axis, false);
+            return super::gpu::softmax(self, axis, false);
         }
         Ok(Tensor::from_array(cpu::softmax(self, axis)?))
     }
@@ -162,7 +162,7 @@ impl Tensor {
     fn log_softmax_run(&self, axis: usize) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return super::kernel::softmax(self, axis, true);
+            return super::gpu::softmax(self, axis, true);
         }
         Ok(Tensor::from_array(cpu::log_softmax(self, axis)?))
     }

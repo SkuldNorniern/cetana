@@ -5,7 +5,7 @@ use numina::{DType, NuminaError};
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
 #[cfg(feature = "gpu")]
-use super::kernel::{buffer, dense, wrap};
+use super::gpu::{buffer, dense, wrap};
 use crate::device::Device;
 #[cfg(feature = "gpu")]
 use crate::kernels::SCALE_SLOTS;
@@ -222,7 +222,7 @@ impl Tensor {
             || {
                 #[cfg(feature = "gpu")]
                 if inputs.first().is_some_and(|t| t.on_gpu()) {
-                    return super::kernel::fused(kernel, inputs);
+                    return super::gpu::fused(kernel, inputs);
                 }
                 kernel.evaluate(inputs)
             },

@@ -6,23 +6,19 @@ mod creation;
 mod dense;
 mod error;
 mod fused;
-mod index;
 #[cfg(feature = "gpu")]
-mod kernel;
+mod gpu;
+mod index;
 mod linalg;
 mod mask;
 mod ops;
 #[cfg(feature = "gpu")]
 mod peer;
 mod pool;
-#[cfg(feature = "gpu")]
-mod pool_kernel;
 mod reduce;
 mod update;
 mod view;
 mod window;
-#[cfg(feature = "gpu")]
-mod window_kernel;
 
 pub use bytes::{PendingRead, PendingTensor, StagedBytes};
 pub(crate) use concat::chunk_sizes;

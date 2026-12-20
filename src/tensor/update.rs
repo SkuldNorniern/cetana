@@ -3,7 +3,7 @@ use super::dense::Tensor;
 #[cfg(feature = "gpu")]
 use super::error::TensorResult;
 #[cfg(feature = "gpu")]
-use super::kernel::{buffer, dense};
+use super::gpu::{buffer, dense};
 #[cfg(feature = "gpu")]
 use crate::kernels::{ADAM_SLOTS, AdamScalars, AdamSlot, SgdScalars};
 #[cfg(feature = "gpu")]

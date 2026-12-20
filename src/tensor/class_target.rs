@@ -5,7 +5,7 @@ use numina::{DType, NuminaError};
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
 #[cfg(feature = "gpu")]
-use super::kernel::{buffer, dense, wrap};
+use super::gpu::{buffer, dense, wrap};
 use crate::device::Device;
 use crate::trace::{Op, pair, record_many};
 

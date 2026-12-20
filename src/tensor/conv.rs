@@ -125,12 +125,7 @@ fn gpu_forward(
 ) -> TensorResult<Tensor> {
     let (o, groups) = (weight.dims()[0], spec.groups);
     let depth = weight.dims()[1] * geom.taps();
-    let cols = super::window_kernel::im2col(x, geom)?.reshape(&[
-        geom.n,
-        groups,
-        depth,
-        geom.positions(),
-    ])?;
+    let cols = super::gpu::im2col(x, geom)?.reshape(&[geom.n, groups, depth, geom.positions()])?;
     let w = weight
         .reshape(&[1, groups, o / groups, depth])?
         .broadcast_to(&[geom.n, groups, o / groups, depth])?;
@@ -155,7 +150,7 @@ fn gpu_backward_input(
     let cols = w
         .matmul(&grad)?
         .reshape(&[geom.n, geom.c * geom.taps(), geom.positions()])?;
-    super::window_kernel::col2im(&cols, geom)
+    super::gpu::col2im(&cols, geom)
 }
 
 #[cfg(feature = "gpu")]
@@ -168,7 +163,7 @@ fn gpu_backward_weight(
 ) -> TensorResult<Tensor> {
     let (o, groups) = (weight_dims[0], spec.groups);
     let depth = weight_dims[1] * geom.taps();
-    let cols = super::window_kernel::im2col(x, geom)?
+    let cols = super::gpu::im2col(x, geom)?
         .reshape(&[geom.n, groups, depth, geom.positions()])?
         .transpose(2, 3)?;
     let grad = grad.reshape(&[geom.n, groups, o / groups, geom.positions()])?;

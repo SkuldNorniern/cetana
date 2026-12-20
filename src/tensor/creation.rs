@@ -53,7 +53,7 @@ impl Tensor {
         #[cfg(feature = "gpu")]
         if let Device::Gpu(gpu) = device {
             Shape::try_from(shape)?;
-            if let Some(filled) = super::kernel::full(gpu, shape, value, dtype)? {
+            if let Some(filled) = super::gpu::full(gpu, shape, value, dtype)? {
                 return Ok(filled);
             }
         }
