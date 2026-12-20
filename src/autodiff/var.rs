@@ -7,6 +7,7 @@ use numina::{DType, NdArray};
 
 use super::error::{AutodiffError, AutodiffResult};
 use crate::device::Device;
+use crate::storage::Storage;
 use crate::tensor::{Tensor, TensorError};
 use crate::trace::{Op, vjp};
 
@@ -52,12 +53,17 @@ pub(super) struct Recorded {
     ins: Vec<Tensor>,
     outs: Vec<Tensor>,
     need: Vec<bool>,
+    epoch: u64,
 }
 
 impl Recorded {
     /// Gradients of the operation's inputs given the gradient of its first output, `None`
     /// for inputs that need none.
     pub(super) fn backward(&self, grad: &Tensor) -> AutodiffResult<Vec<Option<Tensor>>> {
+        let stale = |t: &Tensor| t.modified_after(self.epoch);
+        if self.ins.iter().any(stale) || self.outs.iter().any(stale) {
+            return Err(AutodiffError::SavedTensorModified { op: self.op.name() });
+        }
         Ok(vjp(&self.op, &self.ins, &self.outs, grad, &self.need)?)
     }
 }
@@ -161,6 +167,7 @@ impl Var {
             return Var::new(value);
         }
         let need = inputs.iter().map(|input| input.requires_grad()).collect();
+        let epoch = Storage::write_epoch();
         let edge = Edge {
             inputs: inputs.iter().map(|&input| input.clone()).collect(),
             rule: Recorded {
@@ -168,6 +175,7 @@ impl Var {
                 ins,
                 outs,
                 need,
+                epoch,
             },
             window,
         };
@@ -311,5 +319,39 @@ mod tests {
             assert!(!is_grad_enabled());
         }
         assert!(is_grad_enabled());
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn optimizer_step_invalidates_saved_values() {
+        use crate::autodiff::check::gpu;
+        use crate::tensor::SgdUpdate;
+
+        let Some(device) = gpu() else { return };
+        let make = |values: &[f32]| Tensor::from_slice(values, &[2], &device).unwrap();
+        let update = SgdUpdate {
+            lr: 0.1,
+            momentum: 0.0,
+            nesterov: false,
+            weight_decay: 0.0,
+            first: true,
+        };
+        let w = Var::parameter(make(&[1.0, 2.0]));
+        let (grad, buf) = (make(&[1.0, 1.0]), make(&[0.0, 0.0]));
+
+        let loss = w.mul(&w).unwrap().sum_all().unwrap();
+        loss.backward().unwrap();
+        w.value().sgd_update_(&grad, &buf, &update).unwrap();
+
+        let stale = w.mul(&w).unwrap().sum_all().unwrap();
+        w.value().sgd_update_(&grad, &buf, &update).unwrap();
+        assert!(matches!(
+            stale.backward(),
+            Err(AutodiffError::SavedTensorModified { .. })
+        ));
+
+        w.zero_grad();
+        let fresh = w.mul(&w).unwrap().sum_all().unwrap();
+        fresh.backward().unwrap();
     }
 }

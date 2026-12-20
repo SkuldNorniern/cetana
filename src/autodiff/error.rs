@@ -11,6 +11,9 @@ pub enum AutodiffError {
         dims: Vec<usize>,
     },
     NoGrad,
+    SavedTensorModified {
+        op: &'static str,
+    },
     ShapeMismatch {
         expected: Vec<usize>,
         got: Vec<usize>,
@@ -39,6 +42,10 @@ impl Display for AutodiffError {
                 write!(f, "backward from shape {dims:?} needs a seed gradient")
             }
             AutodiffError::NoGrad => write!(f, "backward from a value that does not require grad"),
+            AutodiffError::SavedTensorModified { op } => write!(
+                f,
+                "a tensor saved for the backward of {op} was modified by an in-place update"
+            ),
             AutodiffError::ShapeMismatch { expected, got } => {
                 write!(f, "expected shape {expected:?}, got {got:?}")
             }

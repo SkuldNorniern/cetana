@@ -109,6 +109,8 @@ impl Gpu {
             flag(s.nesterov),
             flag(s.first),
         ];
+        weight.note_write();
+        buf.note_write();
         self.launch_groups(
             &key,
             &sgd_source(wt, gt),

@@ -77,6 +77,10 @@ impl Tensor {
         Arc::as_ptr(&self.storage) as usize
     }
 
+    pub(crate) fn modified_after(&self, epoch: u64) -> bool {
+        self.storage.modified_after(epoch)
+    }
+
     pub(crate) fn trace_tag(&self) -> Option<Tag> {
         self.trace
     }

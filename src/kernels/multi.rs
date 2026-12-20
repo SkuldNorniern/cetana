@@ -421,6 +421,11 @@ impl Gpu {
         }
         let blocks =
             u32::try_from(widest.div_ceil(256)).map_err(|_| DeviceError::SizeOverflow { op })?;
+        for slot in slots {
+            slot.weight.note_write();
+            slot.m.note_write();
+            slot.v.note_write();
+        }
         self.launch_grid(
             &format!(
                 "adam_multi_{wt}_{gt}_{with_master}_{}_{counted}",

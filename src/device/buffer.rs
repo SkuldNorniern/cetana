@@ -1,5 +1,5 @@
 use std::slice;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
@@ -10,6 +10,13 @@ use super::error::{DeviceError, Result};
 use super::profile::{DOWNLOAD_NS, UPLOAD_NS, count_download, prof};
 
 const META_CAP: usize = 4096;
+
+static WRITE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Stamp that every later in-place write to any buffer will exceed.
+pub(crate) fn write_epoch() -> u64 {
+    WRITE_EPOCH.load(Ordering::Acquire)
+}
 
 pub(crate) fn cast_f32(v: &[f32]) -> &[u8] {
     unsafe { slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
@@ -39,9 +46,20 @@ pub struct DeviceBuffer {
     pub(crate) dtype: DType,
     pub(crate) byte_size: usize,
     pub(crate) gpu: Arc<Gpu>,
+    modified: AtomicU64,
 }
 
 impl DeviceBuffer {
+    pub(crate) fn note_write(&self) {
+        let stamp = WRITE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+        self.modified.store(stamp, Ordering::Release);
+    }
+
+    /// True when an in-place write landed after `epoch` was read from [`write_epoch`].
+    pub(crate) fn modified_after(&self, epoch: u64) -> bool {
+        self.modified.load(Ordering::Acquire) > epoch
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -98,6 +116,7 @@ impl Gpu {
             dtype: DType::F32,
             byte_size: data.len() * 4,
             gpu: self.handle()?,
+            modified: AtomicU64::new(0),
         })
     }
 
@@ -222,6 +241,7 @@ impl Gpu {
             dtype,
             byte_size,
             gpu,
+            modified: AtomicU64::new(0),
         })
     }
 

@@ -31,6 +31,6 @@ pub use profile::{downloads, launches, prof_report};
 pub use transfer::{HostBytes, PendingDownload, PendingUpload};
 
 #[cfg(feature = "gpu")]
-pub(crate) use buffer::elem_bytes;
+pub(crate) use buffer::{elem_bytes, write_epoch};
 #[cfg(feature = "gpu")]
 pub(crate) use error::{expect_dtype, expect_len};
