@@ -2,19 +2,29 @@ use std::collections::BTreeMap;
 
 use crate::tensor::Tensor;
 
+mod adafactor;
+mod adagrad;
 mod adam;
 mod clip;
 mod error;
 mod group;
+mod lion;
+mod rmsprop;
+mod rule;
 mod scaler;
 mod schedule;
 mod sgd;
 mod state;
 
+pub use adafactor::{Adafactor, AdafactorConfig};
+pub use adagrad::{Adagrad, AdagradConfig};
 pub use adam::{Adam, AdamConfig, AdamW};
 pub use clip::{clip_grad_norm, clip_grad_value};
 pub use error::{OptimError, OptimResult};
 pub use group::ParamGroup;
+pub use lion::{Lion, LionConfig};
+pub use rmsprop::{RmsProp, RmsPropConfig};
+pub use rule::{RuleOptimizer, StepHyper, UpdateRule};
 pub use scaler::{GradScaler, ScalerConfig};
 pub use schedule::{Constant, Cosine, LinearWarmup, LrSchedule, StepDecay};
 pub use sgd::{Sgd, SgdConfig};
