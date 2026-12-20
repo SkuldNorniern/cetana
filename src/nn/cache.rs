@@ -32,6 +32,7 @@ pub struct KvCache {
     window: AtomicUsize,
     device: Device,
     pad: Vec<usize>,
+    offsets: Option<(Tensor, Tensor)>,
 }
 
 impl KvCache {
@@ -71,6 +72,7 @@ impl KvCache {
             window: AtomicUsize::new(max_seq),
             device: device.clone(),
             pad: vec![0; batch],
+            offsets: None,
         })
     }
 
@@ -155,6 +157,7 @@ impl KvCache {
     pub fn clear(&mut self) {
         self.len = 0;
         self.bias = None;
+        self.offsets = None;
         self.pad.fill(0);
         if !self.in_place {
             for layer in &mut self.layers {
@@ -225,7 +228,8 @@ impl KvCache {
     /// Switch to decoding at positions held on the device: from here on
     /// [`write_at`](KvCache::write_at) and [`bias_at`](KvCache::bias_at) take the position
     /// from a tensor, so every step has the same shapes and can be replayed. Positions the
-    /// cache already holds stay visible. Only device caches can do this.
+    /// cache already holds stay visible, apart from left padding. Only device caches can do
+    /// this.
     pub fn fix_positions(&mut self) -> NnResult<()> {
         if !self.in_place {
             return Err(NnError::CacheNotFixed);
@@ -234,13 +238,36 @@ impl KvCache {
             return Err(NnError::CacheNotFixed);
         };
         let device = held.device();
-        let bias = Tensor::full(&[1, self.max_seq], MASKED, self.dtype, &device)?;
-        if self.len > 0 {
-            bias.write_slice_(&Tensor::zeros(&[1, self.len], self.dtype, &device)?, 1, 0)?;
+        let padded = self.pad.iter().any(|&p| p > 0);
+        let rows = if padded { self.batch() } else { 1 };
+        let mut host = vec![MASKED as f32; rows * self.max_seq];
+        for (row, line) in host.chunks_mut(self.max_seq).enumerate() {
+            let start = if padded {
+                self.pad[row].min(self.len)
+            } else {
+                0
+            };
+            line[start..self.len].fill(0.0);
         }
-        self.bias = Some(bias);
+        let bias = Tensor::from_vec(host, &[rows, self.max_seq], &Device::cpu())?;
+        self.bias = Some(bias.to_dtype(self.dtype)?.to(&device)?);
+        let pads: Vec<f32> = self.pad.iter().map(|&p| p as f32).collect();
+        let slots: Vec<f32> = (0..self.max_seq).map(|i| i as f32).collect();
+        self.offsets = Some((
+            Tensor::from_slice(&slots, &[self.max_seq], &device)?,
+            Tensor::from_slice(&pads, &[self.batch(), 1], &device)?,
+        ));
         self.window.store(self.max_seq, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// `F32` positions `[batch, 1]` of the cache position held in the `I32` tensor `pos`,
+    /// counted from each sequence's first real position, after
+    /// [`fix_positions`](KvCache::fix_positions).
+    pub fn positions_at(&self, pos: &Tensor) -> NnResult<Tensor> {
+        let (slots, pads) = self.offsets.as_ref().ok_or(NnError::CacheNotFixed)?;
+        let at = slots.index_select(0, pos)?.reshape(&[1, 1])?;
+        Ok(at.sub(pads)?)
     }
 
     /// Attend over only the first `positions` positions in fixed-position steps, which must
@@ -299,15 +326,22 @@ impl KvCache {
 
     /// Make the position held in `pos` visible and give the attention bias over the
     /// [`window`](KvCache::window), `[1, window]`: zero up to and including it, a large
-    /// negative number after.
+    /// negative number after. With left padding it is `[batch, 1, window]` and also hides
+    /// each sequence's padding.
     pub fn bias_at(&self, pos: &Tensor) -> NnResult<Tensor> {
         let bias = self.bias.as_ref().ok_or(NnError::CacheNotFixed)?;
-        let open = Tensor::zeros(&[1, 1], self.dtype, &bias.device())?;
+        let rows = bias.dims()[0];
+        let open = Tensor::zeros(&[rows, 1], self.dtype, &bias.device())?;
         bias.write_slice_at_(&open, 1, pos)?;
         let window = self.window();
-        if window == self.max_seq {
-            return Ok(bias.clone());
+        let bias = if window == self.max_seq {
+            bias.clone()
+        } else {
+            bias.narrow(1, 0, window)?.copy()?
+        };
+        if rows == 1 {
+            return Ok(bias);
         }
-        Ok(bias.narrow(1, 0, window)?.copy()?)
+        Ok(bias.reshape(&[rows, 1, window])?)
     }
 }

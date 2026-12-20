@@ -59,6 +59,8 @@ impl RopeScaling {
 pub struct Rope {
     cos: Var,
     sin: Var,
+    freqs: Tensor,
+    dtype: DType,
     head_dim: usize,
 }
 
@@ -102,9 +104,12 @@ impl Rope {
             let host = Tensor::from_vec(data, &[max_seq, head_dim], &Device::cpu())?;
             Ok(Var::new(host.to_dtype(dtype)?.to(device)?))
         };
+        let both: Vec<f32> = freqs.iter().chain(&freqs).map(|&f| f as f32).collect();
         Ok(Rope {
             cos: table(cos)?,
             sin: table(sin)?,
+            freqs: Tensor::from_vec(both, &[1, 1, head_dim], &Device::cpu())?.to(device)?,
+            dtype,
             head_dim,
         })
     }
@@ -114,6 +119,17 @@ impl Rope {
         Ok(RopeAngles {
             cos: functional::embedding(&self.cos, positions)?,
             sin: functional::embedding(&self.sin, positions)?,
+        })
+    }
+
+    /// Angles of the `F32` positions `[batch, time]`, computed as `f32` products rather than
+    /// read from the tables, so the positions may live on the device.
+    pub fn angles_at(&self, positions: &Tensor) -> NnResult<RopeAngles> {
+        let angle = positions.unsqueeze(2)?.mul(&self.freqs)?;
+        let wrap = |t: Tensor| -> NnResult<Var> { Ok(Var::new(t.to_dtype(self.dtype)?)) };
+        Ok(RopeAngles {
+            cos: wrap(angle.cos()?)?,
+            sin: wrap(angle.sin()?)?,
         })
     }
 
@@ -135,6 +151,7 @@ impl Rope {
     pub fn to(&mut self, device: &Device) -> NnResult<()> {
         self.cos = Var::new(self.cos.value().to(device)?);
         self.sin = Var::new(self.sin.value().to(device)?);
+        self.freqs = self.freqs.to(device)?;
         Ok(())
     }
 }
