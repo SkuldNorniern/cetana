@@ -442,14 +442,39 @@ mod tests {
             println!("skipping device_prefetch_matches_plain_batches: no adapter");
             return;
         };
-        let make = |prefetch| {
-            DataLoader::new(Counting(9), 2, &device)
+        let make = |prefetch, device: &Device| {
+            DataLoader::new(Counting(9), 2, device)
                 .unwrap()
                 .sampler(ShuffledSampler::new(5))
                 .workers(2)
                 .device_prefetch(prefetch)
         };
-        assert_eq!(rows(&make(true), 3), rows(&make(false), 3));
+        let want = rows(&make(false, &Device::cpu()), 3);
+        assert_eq!(rows(&make(true, &device), 3), want);
+        assert_eq!(rows(&make(false, &device), 3), want);
+        let flipped: Vec<Tensor> = make(false, &device)
+            .iter(3)
+            .map(|b| {
+                b.unwrap().tensors[0]
+                    .transpose(0, 1)
+                    .unwrap()
+                    .contiguous()
+                    .unwrap()
+            })
+            .collect();
+        let flipped: Vec<Vec<i32>> = flipped.iter().map(|t| t.to_vec().unwrap()).collect();
+        let flipped_want: Vec<Vec<i32>> = make(false, &Device::cpu())
+            .iter(3)
+            .map(|b| {
+                b.unwrap().tensors[0]
+                    .transpose(0, 1)
+                    .unwrap()
+                    .contiguous()
+                    .unwrap()
+            })
+            .map(|t| t.to_vec().unwrap())
+            .collect();
+        assert_eq!(flipped, flipped_want);
         let wide = |prefetch| {
             DataLoader::new(Wide(5), 2, &device)
                 .unwrap()
