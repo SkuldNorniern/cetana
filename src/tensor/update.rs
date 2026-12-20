@@ -5,7 +5,7 @@ use super::error::TensorResult;
 #[cfg(feature = "gpu")]
 use super::gpu::{buffer, dense};
 #[cfg(feature = "gpu")]
-use crate::kernels::{AdamScalars, AdamSlot, SgdScalars, adam_slots};
+use crate::kernels::{AdamScalars, AdamSlot, RuleStep, SgdScalars, adam_slots};
 #[cfg(feature = "gpu")]
 use crate::trace::forbid;
 
@@ -48,8 +48,94 @@ pub struct SgdUpdate {
     pub first: bool,
 }
 
+/// One step of RMSprop, Adagrad or Lion for [`Tensor::rule_update_`]. `l2` is added to the
+/// gradient before the update; Lion decays the weight by `keep` instead.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RuleUpdate {
+    RmsProp {
+        lr: f64,
+        alpha: f64,
+        eps: f64,
+        momentum: f64,
+        l2: f64,
+        centered: bool,
+    },
+    Adagrad {
+        rate: f64,
+        eps: f64,
+        l2: f64,
+    },
+    Lion {
+        lr: f64,
+        beta1: f64,
+        beta2: f64,
+        keep: f64,
+    },
+}
+
+#[cfg(feature = "gpu")]
+impl RuleUpdate {
+    fn step(&self) -> RuleStep {
+        match *self {
+            RuleUpdate::RmsProp {
+                lr,
+                alpha,
+                eps,
+                momentum,
+                l2,
+                centered,
+            } => RuleStep::RmsProp {
+                lr: lr as f32,
+                alpha: alpha as f32,
+                eps: eps as f32,
+                momentum: momentum as f32,
+                l2: l2 as f32,
+                centered,
+            },
+            RuleUpdate::Adagrad { rate, eps, l2 } => RuleStep::Adagrad {
+                rate: rate as f32,
+                eps: eps as f32,
+                l2: l2 as f32,
+            },
+            RuleUpdate::Lion {
+                lr,
+                beta1,
+                beta2,
+                keep,
+            } => RuleStep::Lion {
+                lr: lr as f32,
+                beta1: beta1 as f32,
+                beta2: beta2 as f32,
+                keep: keep as f32,
+            },
+        }
+    }
+}
+
 #[cfg(feature = "gpu")]
 impl Tensor {
+    /// Update this tensor in place from `grad` and the `f32` `state` tensors of the rule,
+    /// which are updated too.
+    pub fn rule_update_(
+        &self,
+        grad: &Tensor,
+        state: &[&Tensor],
+        update: &RuleUpdate,
+    ) -> TensorResult<()> {
+        forbid("rule_update_")?;
+        let grad = dense(grad)?;
+        let mut parts = Vec::with_capacity(state.len());
+        for tensor in state {
+            parts.push(dense(tensor)?);
+        }
+        let buffers = parts.iter().map(buffer).collect::<TensorResult<Vec<_>>>()?;
+        let weight = buffer(self)?;
+        weight
+            .gpu()
+            .rule_update_dev(weight, buffer(&grad)?, &buffers, update.step())?;
+        Ok(())
+    }
+
     /// True when [`adam_update_many`] and [`sgd_update_`](Tensor::sgd_update_) can run on this tensor: dense device storage.
     pub fn updates_in_place(&self) -> bool {
         match buffer(self) {
@@ -179,6 +265,16 @@ impl Tensor {
     /// True when in-place updates can run on this tensor; never without the `gpu` feature.
     pub fn updates_in_place(&self) -> bool {
         false
+    }
+
+    /// Needs the `gpu` feature.
+    pub fn rule_update_(
+        &self,
+        _grad: &Tensor,
+        _state: &[&Tensor],
+        _update: &RuleUpdate,
+    ) -> TensorResult<()> {
+        Err(TensorError::NotDeviceResident)
     }
 
     /// Needs the `gpu` feature.

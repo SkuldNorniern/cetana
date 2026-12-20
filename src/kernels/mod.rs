@@ -35,5 +35,5 @@ pub(crate) use multi::{AdamSlot, SCALE_SLOTS, SUM_SQ_SLOTS, adam_slots};
 pub(crate) use random::{RandomKey, RandomMode};
 pub(crate) use reduce::ReduceKind;
 pub(crate) use sample::SampleSettings;
-pub(crate) use update::{AdamScalars, SgdScalars};
+pub(crate) use update::{AdamScalars, RuleStep, SgdScalars};
 pub(crate) use walk::Operand;

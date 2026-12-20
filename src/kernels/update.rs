@@ -34,6 +34,157 @@ pub(crate) struct SgdScalars {
     pub first: bool,
 }
 
+/// One step of a rule from [`Gpu::rule_update_dev`]; `l2` is the penalty added to the
+/// gradient.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RuleStep {
+    RmsProp {
+        lr: f32,
+        alpha: f32,
+        eps: f32,
+        momentum: f32,
+        l2: f32,
+        centered: bool,
+    },
+    Adagrad {
+        rate: f32,
+        eps: f32,
+        l2: f32,
+    },
+    Lion {
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        keep: f32,
+    },
+}
+
+impl RuleStep {
+    fn state_slots(&self) -> usize {
+        match *self {
+            RuleStep::RmsProp {
+                momentum, centered, ..
+            } => 1 + usize::from(centered) + usize::from(momentum > 0.0),
+            RuleStep::Adagrad { .. } | RuleStep::Lion { .. } => 1,
+        }
+    }
+
+    fn variant(&self) -> u64 {
+        match *self {
+            RuleStep::RmsProp {
+                momentum, centered, ..
+            } => u64::from(centered) | u64::from(momentum > 0.0) << 1,
+            RuleStep::Adagrad { .. } => 4,
+            RuleStep::Lion { .. } => 5,
+        }
+    }
+
+    fn scalars(&self) -> Vec<f32> {
+        match *self {
+            RuleStep::RmsProp {
+                lr,
+                alpha,
+                eps,
+                momentum,
+                l2,
+                ..
+            } => vec![lr, alpha, eps, momentum, l2],
+            RuleStep::Adagrad { rate, eps, l2 } => vec![rate, eps, l2],
+            RuleStep::Lion {
+                lr,
+                beta1,
+                beta2,
+                keep,
+            } => vec![lr, beta1, beta2, keep],
+        }
+    }
+
+    fn source(&self, weight: &str, grad: &str) -> String {
+        let names: &[&str] = match self {
+            RuleStep::RmsProp { .. } => &["lr", "alpha", "eps", "momentum", "l2"],
+            RuleStep::Adagrad { .. } => &["rate", "eps", "l2"],
+            RuleStep::Lion { .. } => &["lr", "beta1", "beta2", "keep"],
+        };
+        let mut push = String::from("push P { n: u32");
+        for name in names {
+            push.push_str(&format!(", {name}: f32"));
+        }
+        push.push_str(" }");
+        let slots = self.state_slots();
+        let mut params = String::new();
+        for k in 0..slots {
+            params.push_str(&format!("s{k}: device mut buffer<f32>, "));
+        }
+        let body = match *self {
+            RuleStep::RmsProp {
+                momentum, centered, ..
+            } => {
+                let mut b = String::from(
+                    "let gv = g[i] + p.l2 * wv
+let sq = s0[i] * p.alpha + gv * gv * (1.0 - p.alpha)
+s0[i] = sq
+let den: f32 = sq
+",
+                );
+                let mut next = 1;
+                if centered {
+                    b.push_str(&format!(
+                        "let mean = s{next}[i] * p.alpha + gv * (1.0 - p.alpha)
+s{next}[i] = mean
+den = sq - mean * mean
+"
+                    ));
+                    next += 1;
+                }
+                b.push_str(
+                    "let dir: f32 = gv / (sqrt(den) + p.eps)
+",
+                );
+                if momentum > 0.0 {
+                    b.push_str(&format!(
+                        "let carried = s{next}[i] * p.momentum + dir
+s{next}[i] = carried
+dir = carried
+"
+                    ));
+                }
+                b.push_str(
+                    "w[i] = wv - p.lr * dir
+",
+                );
+                b
+            }
+            RuleStep::Adagrad { .. } => String::from(
+                "let gv = g[i] + p.l2 * wv
+let total = s0[i] + gv * gv
+s0[i] = total
+w[i] = wv - gv / (sqrt(total) + p.eps) * p.rate
+",
+            ),
+            RuleStep::Lion { .. } => String::from(
+                "let gv = g[i]
+let m = s0[i]
+let c = m * p.beta1 + gv * (1.0 - p.beta1)
+let dir = select(c > 0.0, 1.0, select(c < 0.0, -1.0, 0.0))
+w[i] = wv * p.keep - dir * p.lr
+s0[i] = m * p.beta2 + gv * (1.0 - p.beta2)
+",
+            ),
+        };
+        format!(
+            "{push}
+@workgroup_size(256)
+kernel rule(w: device mut buffer<{weight}>, g: device buffer<{grad}>, {params}p: P, id: global_id) {{
+let i = id.x
+if i < p.n {{
+let wv = w[i]
+{body}}}
+}}
+"
+        )
+    }
+}
+
 fn sgd_source(weight: &str, grad: &str) -> String {
     format!(
         "push P {{ n: u32, lr: f32, momentum: f32, l2: f32, nesterov: f32, first: f32 }}
@@ -86,6 +237,41 @@ fn check(
 }
 
 impl Gpu {
+    /// One `step` of a rule on `weight` in place, with its `f32` state buffers in `state`
+    /// in the order the rule keeps its slots: second moment, then the gradient mean when
+    /// centered, then the momentum buffer.
+    pub(crate) fn rule_update_dev(
+        &self,
+        weight: &DeviceBuffer,
+        grad: &DeviceBuffer,
+        state: &[&DeviceBuffer],
+        step: RuleStep,
+    ) -> Result<()> {
+        let op = "rule_update";
+        let (wt, gt) = check(op, weight, grad, state)?;
+        if state.len() != step.state_slots() {
+            return Err(DeviceError::InvalidShape { op });
+        }
+        if weight.is_empty() {
+            return Ok(());
+        }
+        let mut scalars = vec![count(op, weight.len())?];
+        scalars.extend(step.scalars().into_iter().map(Scalar::F32));
+        weight.note_write();
+        let mut buffers = vec![weight, grad];
+        for buf in state {
+            buf.note_write();
+            buffers.push(buf);
+        }
+        self.launch_groups(
+            Kernel::new("rule_update", wt).alt(gt).with(step.variant()),
+            || Ok(step.source(wt, gt)),
+            &buffers,
+            &scalars,
+            groups_for(op, weight.len())?,
+        )
+    }
+
     /// One SGD step on `weight` in place, with the momentum buffer `buf` in `f32`.
     pub(crate) fn sgd_update_dev(
         &self,
