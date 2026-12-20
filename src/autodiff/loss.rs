@@ -13,6 +13,8 @@ pub enum Reduction {
     Mean,
     /// Sum of every element, as a rank-0 value.
     Sum,
+    /// Sum of every element divided by the size of the first dimension, as a rank-0 value.
+    BatchMean,
     /// One loss per element.
     None,
 }
@@ -22,6 +24,10 @@ impl Reduction {
         match self {
             Reduction::Mean => losses.mean_all(),
             Reduction::Sum => losses.sum_all(),
+            Reduction::BatchMean => {
+                let batch = losses.dims().first().copied().unwrap_or(1);
+                losses.sum_all()?.div_scalar(batch as f64)
+            }
             Reduction::None => Ok(losses),
         }
     }
@@ -243,7 +249,7 @@ pub fn huber(
 
 /// Kullback-Leibler divergence `t (ln t - x)` of log-probabilities `x` from probabilities
 /// `t`, or from log-probabilities when `log_target`; a zero target contributes zero. For
-/// the mean over the batch use [`Reduction::Sum`] and divide by the batch size.
+/// the mean over the batch use [`Reduction::BatchMean`].
 pub fn kl_div(
     log_input: &Var,
     target: &Var,
@@ -651,5 +657,7 @@ mod tests {
         let half = Var::new(Tensor::from_slice(&[-1.0f32, -0.5], &[2], &cpu).unwrap());
         let kl = kl_div(&half, &zero, false, Reduction::Sum).unwrap();
         assert!((scalar(&kl) - 0.5).abs() < 1e-6);
+        let batch = kl_div(&half, &zero, false, Reduction::BatchMean).unwrap();
+        assert!((scalar(&batch) - 0.25).abs() < 1e-6);
     }
 }
