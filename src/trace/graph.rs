@@ -5,7 +5,7 @@ use numina::cpu::{BinaryOp, CompareOp, UnaryOp};
 
 use super::fuse::Fused;
 use crate::device::Device;
-use crate::tensor::{Conv2dSpec, FloatClass, MathOp, Pool2dSpec, RandomKind, Tensor};
+use crate::tensor::{Conv2dSpec, FloatClass, MathOp, Pool2dSpec, RandomKind, ScanOp, Tensor};
 
 /// Name of one value in a [`Graph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -25,6 +25,7 @@ pub enum ReduceOp {
     Mean,
     Max,
     Min,
+    Prod,
 }
 
 /// One operation of a [`Graph`]; the same set as the eager [`Tensor`] primitives.
@@ -55,6 +56,10 @@ pub enum Op {
     Softmax {
         axis: usize,
         log: bool,
+    },
+    Scan {
+        kind: ScanOp,
+        axis: usize,
     },
     Matmul,
     MatmulBias,
@@ -170,6 +175,7 @@ impl Op {
             Op::Reduce { .. } => "reduce",
             Op::ArgReduce { .. } => "arg_reduce",
             Op::Softmax { .. } => "softmax",
+            Op::Scan { kind, .. } => kind.name(),
             Op::Matmul => "matmul",
             Op::MatmulBias => "matmul_bias",
             Op::Reshape(_) => "reshape",

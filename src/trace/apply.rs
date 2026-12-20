@@ -35,6 +35,7 @@ pub(crate) fn apply(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
             ReduceOp::Mean => x?.mean(axes, *keepdim),
             ReduceOp::Max => x?.max(axes, *keepdim),
             ReduceOp::Min => x?.min(axes, *keepdim),
+            ReduceOp::Prod => x?.prod(axes, *keepdim),
         }),
         Op::ArgReduce { max, axis, keepdim } => one(if *max {
             x?.argmax(*axis, *keepdim)
@@ -46,6 +47,7 @@ pub(crate) fn apply(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
         } else {
             x?.softmax(*axis)
         }),
+        Op::Scan { kind, axis } => one(x?.scan(*kind, *axis)),
         Op::Matmul => one(x?.matmul(at(inputs, 1)?)),
         Op::MatmulBias => one(x?.matmul_bias(at(inputs, 1)?, at(inputs, 2)?)),
         Op::Reshape(dims) => one(x?.reshape(dims)),

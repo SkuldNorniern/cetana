@@ -1,5 +1,5 @@
 use super::scalar_like;
-use crate::tensor::{Tensor, TensorResult};
+use crate::tensor::{ScanOp, Tensor, TensorResult};
 use crate::trace::ReduceOp;
 
 /// Gradient of a reduction over `axes` spread back to the input shape.
@@ -57,6 +57,65 @@ pub(super) fn reduce_vjp(
             expand_reduced(g, x.dims(), axes, keepdim)?.div_scalar(count as f64)
         }
         ReduceOp::Max | ReduceOp::Min => extremum_grad(g, x, out, axes, keepdim),
+        ReduceOp::Prod => prod_grad(g, x, axes, keepdim),
+    }
+}
+
+/// Products of the elements before each one along the last axis.
+fn exclusive_cumprod(t: &Tensor) -> TensorResult<Tensor> {
+    let last = t.rank() - 1;
+    let n = t.dims()[last];
+    let mut dims = t.dims().to_vec();
+    dims[last] = 1;
+    let ones = Tensor::full(&dims, 1.0, t.dtype(), &t.device())?;
+    Tensor::cat(&[ones, t.narrow(last, 0, n - 1)?], last)?.cumprod(last)
+}
+
+/// Gradient of a product over `axes`: the product of every other element, built from
+/// prefix and suffix products so zeros need no division.
+fn prod_grad(g: &Tensor, x: &Tensor, axes: &[usize], keepdim: bool) -> TensorResult<Tensor> {
+    let dims = x.dims();
+    let rank = dims.len();
+    let kept: Vec<usize> = (0..rank).filter(|i| !axes.contains(i)).collect();
+    let perm: Vec<usize> = kept.iter().chain(axes).copied().collect();
+    let n: usize = axes.iter().map(|&i| dims[i]).product();
+    if n == 0 || x.numel() == 0 {
+        return Tensor::zeros(dims, x.dtype(), &x.device());
+    }
+    let mut flat: Vec<usize> = kept.iter().map(|&i| dims[i]).collect();
+    flat.push(n);
+    let last = flat.len() - 1;
+    let rows = x.permute(&perm)?.contiguous()?.reshape(&flat)?;
+    let left = exclusive_cumprod(&rows)?;
+    let right = exclusive_cumprod(&rows.flip(&[last])?)?.flip(&[last])?;
+    let spread = expand_reduced(g, dims, axes, keepdim)?
+        .permute(&perm)?
+        .contiguous()?
+        .reshape(&flat)?;
+    let moved: Vec<usize> = perm.iter().map(|&i| dims[i]).collect();
+    let mut inverse = vec![0; rank];
+    for (at, &i) in perm.iter().enumerate() {
+        inverse[i] = at;
+    }
+    left.mul(&right)?
+        .mul(&spread)?
+        .reshape(&moved)?
+        .permute(&inverse)
+}
+
+/// Gradient of a running `kind` along `axis`; the product rule divides by `x`, so zero
+/// elements get a non-finite gradient.
+pub(super) fn scan_vjp(
+    kind: ScanOp,
+    x: &Tensor,
+    out: &Tensor,
+    g: &Tensor,
+    axis: usize,
+) -> TensorResult<Tensor> {
+    let reverse_cumsum = |t: &Tensor| t.flip(&[axis])?.cumsum(axis)?.flip(&[axis]);
+    match kind {
+        ScanOp::Sum => reverse_cumsum(g),
+        ScanOp::Prod => reverse_cumsum(&g.mul(out)?)?.div(x),
     }
 }
 

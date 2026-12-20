@@ -19,6 +19,7 @@ mod pool;
 mod random;
 mod reduce;
 mod sample;
+mod scan;
 mod softmax;
 mod strided;
 mod unary;

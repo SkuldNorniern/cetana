@@ -67,6 +67,10 @@ fn shifted(op: &Op, size: usize) -> Option<Op> {
             axis: axis + 1,
             log: *log,
         },
+        Op::Scan { kind, axis } => Op::Scan {
+            kind: *kind,
+            axis: axis + 1,
+        },
         Op::SoftmaxBackward { axis, log } => Op::SoftmaxBackward {
             axis: axis + 1,
             log: *log,

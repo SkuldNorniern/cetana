@@ -2,7 +2,7 @@ use numina::NuminaError;
 
 use super::{buffer, float_dtype, wrap};
 use crate::kernels::ReduceKind;
-use crate::tensor::{Tensor, TensorResult};
+use crate::tensor::{ScanOp, Tensor, TensorResult};
 
 fn reduce_name(kind: ReduceKind) -> &'static str {
     match kind {
@@ -127,6 +127,33 @@ pub(in crate::tensor) fn arg_reduce(
     let out = buf
         .gpu()
         .arg_rows_dev(largest, buf, row_base(&view), view.rows, view.n)?;
+    wrap(out, &view.dims)
+}
+
+pub(in crate::tensor) fn scan(kind: ScanOp, moved: &Tensor) -> TensorResult<Tensor> {
+    float_dtype(kind.name(), moved.dtype)?;
+    let moved = moved.contiguous()?;
+    let n = moved.dims().last().copied().unwrap_or(1);
+    let rows = moved.numel().checked_div(n).unwrap_or(0);
+    let base = if moved.numel() == 0 {
+        0
+    } else {
+        moved.layout.offset()
+    };
+    let buf = buffer(&moved)?;
+    wrap(
+        buf.gpu().scan_rows_dev(kind, buf, base, rows, n, true)?,
+        moved.dims(),
+    )
+}
+
+pub(in crate::tensor) fn prod(t: &Tensor, axes: &[usize], keepdim: bool) -> TensorResult<Tensor> {
+    float_dtype("prod", t.dtype)?;
+    let view = rows_view(t, axes, keepdim)?;
+    let buf = buffer(&view.moved)?;
+    let out =
+        buf.gpu()
+            .scan_rows_dev(ScanOp::Prod, buf, row_base(&view), view.rows, view.n, false)?;
     wrap(out, &view.dims)
 }
 

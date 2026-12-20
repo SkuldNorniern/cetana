@@ -15,7 +15,7 @@ use activation::{atan2_vjp, math_vjp, unary_vjp};
 use conv::conv2d_vjp;
 use elementwise::{binary_scalar_vjp, binary_vjp, where_vjp};
 use linalg::matmul_vjp;
-use reduce::{reduce_vjp, softmax_vjp};
+use reduce::{reduce_vjp, scan_vjp, softmax_vjp};
 use view::{gather_vjp, permute_vjp, reshape_vjp, slice_vjp};
 
 pub(crate) fn when(
@@ -109,6 +109,7 @@ pub(crate) fn vjp(
             axes,
             *keepdim,
         )),
+        Op::Scan { kind, axis } => some(scan_vjp(*kind, arg(ins, 0)?, arg(outs, 0)?, g, *axis)),
         Op::Softmax { axis, log } => some(softmax_vjp(arg(outs, 0)?, g, *axis, *log)),
         Op::Matmul => matmul_vjp(arg(ins, 0)?, arg(ins, 1)?, g, need2(0)),
         Op::MatmulBias => {
