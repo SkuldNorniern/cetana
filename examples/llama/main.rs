@@ -211,6 +211,7 @@ fn run() -> Result<(), Failure> {
     }
     if let Some(path) = flag("--finetune") {
         finetune(&mut model, &tokenizer, &path)?;
+        model.merge_lora()?;
     }
     let params = SampleParams {
         temperature: number("--temperature", 0.7)?,
