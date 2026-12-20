@@ -11,7 +11,7 @@ use super::Gpu;
 use super::error::{DeviceError, Result};
 use super::inline::FastBuild;
 use super::pipeline::Queued;
-use super::profile::LAUNCHES;
+use super::profile::count_launches;
 
 /// Why a recorded region cannot be replayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,7 +225,7 @@ impl Gpu {
         for op in ops {
             self.note_launch(op);
         }
-        LAUNCHES.fetch_add(ops.len() as u64, Ordering::Relaxed);
+        count_launches(ops.len() as u64);
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         self.submit_queue(&mut queue)?;
         Ok(self.submit_ops(ops)?)

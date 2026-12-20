@@ -13,16 +13,20 @@ pub(crate) static ALLOC_NS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static N_DISPATCH: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static DOWNLOADS: Cell<u64> = const { Cell::new(0) };
+    static LAUNCHED: Cell<u64> = const { Cell::new(0) };
+}
+
+pub(crate) fn count_launches(n: u64) {
+    LAUNCHED.with(|c| c.set(c.get() + n));
 }
 
 pub(crate) fn count_download() {
     DOWNLOADS.with(|n| n.set(n.get() + 1));
 }
-pub(crate) static LAUNCHES: AtomicU64 = AtomicU64::new(0);
 
-/// Kernels launched on any device since the process started.
+/// Kernels launched by the calling thread since it started.
 pub fn launches() -> u64 {
-    LAUNCHES.load(Ordering::Relaxed)
+    LAUNCHED.with(Cell::get)
 }
 
 /// Device to host reads made by the calling thread since it started.

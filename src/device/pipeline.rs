@@ -12,7 +12,7 @@ use zengpu::{
 use super::Gpu;
 use super::error::{DeviceError, Result};
 use super::inline::{Inline, MAX_BINDINGS};
-use super::profile::{DISPATCH_NS, LAUNCHES, N_DISPATCH, prof, record_kernel};
+use super::profile::{DISPATCH_NS, N_DISPATCH, count_launches, prof, record_kernel};
 
 /// A compiled kernel kept alive for the device's lifetime.
 pub(super) struct CachedPipeline {
@@ -137,7 +137,7 @@ impl Gpu {
         bindings: Bindings<'_>,
         grid: [u32; 3],
     ) -> Result<()> {
-        LAUNCHES.fetch_add(1, Ordering::Relaxed);
+        count_launches(1);
         let op = Queued {
             pipeline,
             buffers: Inline::from_slice(0, bindings.buffers)?,
