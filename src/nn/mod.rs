@@ -1,4 +1,5 @@
 mod activation;
+mod attention;
 mod cache;
 mod conv;
 mod conv_transpose;
@@ -26,6 +27,7 @@ use crate::autodiff::{AutodiffResult, Var};
 use crate::device::Device;
 
 pub use activation::Activation;
+pub use attention::{AttentionMasks, MultiheadAttention};
 pub use cache::KvCache;
 pub use conv::{Conv1d, Conv1dConfig, Conv2d, Conv2dConfig};
 pub use conv_transpose::{
