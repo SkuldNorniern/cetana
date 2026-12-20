@@ -218,6 +218,20 @@ impl Gpu {
         }
     }
 
+    /// [`host_barrier`](Self::host_barrier) and then `read`, with launches from other threads
+    /// held back until it returns, so none can start using a buffer between the barrier and
+    /// the host access. `read` must not launch.
+    pub(crate) fn host_exclusive<R>(&self, read: impl FnOnce() -> R) -> zengpu::Result<R> {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        self.submit_queue(&mut queue)?;
+        if self.backend != BackendPreference::Hip {
+            let writes = wait_all(&mut self.writes.lock().unwrap_or_else(PoisonError::into_inner));
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            writes.and(wait_all(&mut pending))?;
+        }
+        Ok(read())
+    }
+
     fn wait_pending(&self) -> zengpu::Result<()> {
         self.flush()?;
         let writes = wait_all(&mut self.writes.lock().unwrap_or_else(PoisonError::into_inner));

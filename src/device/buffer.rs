@@ -185,11 +185,10 @@ impl Gpu {
 
     pub fn download_dev_bytes(&self, t: &DeviceBuffer) -> Result<Vec<u8>> {
         let used = t.len * elem_bytes(t.dtype)?;
-        self.host_barrier()?;
         let start = prof().then(Instant::now);
         count_download();
         self.note_fault(CaptureFault::HostRead);
-        let result = self.device.read_buffer(t.buf, 0, used as u64);
+        let result = self.host_exclusive(|| self.device.read_buffer(t.buf, 0, used as u64))?;
         if let Some(start) = start {
             DOWNLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
@@ -211,11 +210,11 @@ impl Gpu {
                 got: dst.len(),
             });
         }
-        self.host_barrier()?;
         let start = prof().then(Instant::now);
         count_download();
         self.note_fault(CaptureFault::HostRead);
-        let result = self.device.read_buffer_into(t.buf, byte_offset as u64, dst);
+        let result =
+            self.host_exclusive(|| self.device.read_buffer_into(t.buf, byte_offset as u64, dst))?;
         if let Some(start) = start {
             DOWNLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }

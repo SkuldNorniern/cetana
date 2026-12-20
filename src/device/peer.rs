@@ -26,18 +26,21 @@ impl Gpu {
         self.note_fault(CaptureFault::OtherDevice);
         src.gpu().note_fault(CaptureFault::OtherDevice);
         let dst = self.alloc_dev_dtype(src.len(), src.dtype())?;
-        src.gpu().host_barrier()?;
         self.host_barrier()?;
-        if self.can_peer(src.gpu()) {
-            self.device.copy_from_peer(
-                dst.buf,
-                src.gpu().device_ref(),
-                src.buf,
-                src.byte_size as u64,
-            )?;
-        } else {
-            self.staged_copy(&dst, src)?;
-        }
+        src.gpu().host_exclusive(|| {
+            if self.can_peer(src.gpu()) {
+                self.device
+                    .copy_from_peer(
+                        dst.buf,
+                        src.gpu().device_ref(),
+                        src.buf,
+                        src.byte_size as u64,
+                    )
+                    .map_err(DeviceError::from)
+            } else {
+                self.staged_copy(&dst, src)
+            }
+        })??;
         Ok(dst)
     }
 
