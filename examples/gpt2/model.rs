@@ -2,8 +2,8 @@ use cetana::DType;
 use cetana::autodiff::{AutodiffError, Var, functional, with_no_grad};
 use cetana::device::Device;
 use cetana::nn::{
-    BlockNorm, Embedding, LayerNorm, Linear, Module, ModuleList, NnError, NnResult,
-    TransformerBlock,
+    BlockNorm, CausalLm, Embedding, KvCache, LayerNorm, Linear, Module, ModuleList, NnError,
+    NnResult, TransformerBlock,
 };
 use cetana::tensor::{Tensor, TensorError};
 use cetana::trace::TraceError;
@@ -23,6 +23,9 @@ pub struct Gpt {
     blocks: ModuleList<TransformerBlock>,
     ln_f: LayerNorm,
     head: Linear,
+    positions_index: Tensor,
+    config: Config,
+    dtype: DType,
     device: Device,
 }
 
@@ -42,6 +45,13 @@ impl Gpt {
             blocks,
             ln_f: LayerNorm::new(c, 1e-5, dtype, device)?,
             head: Linear::new(c, config.vocab, false, 3, dtype, device)?,
+            positions_index: Tensor::from_vec(
+                (0..config.block as i32).collect::<Vec<_>>(),
+                &[1, config.block],
+                device,
+            )?,
+            config,
+            dtype,
             device: device.clone(),
         })
     }
@@ -104,6 +114,44 @@ fn trace_error(error: AutodiffError) -> TraceError {
     }
 }
 
+impl CausalLm for Gpt {
+    fn new_cache(&self, batch: usize) -> NnResult<KvCache> {
+        let config = self.config;
+        KvCache::new(
+            config.layers,
+            batch,
+            config.heads,
+            config.embd / config.heads,
+            config.block,
+            self.dtype,
+            &self.device,
+        )
+    }
+
+    fn forward_cached(&self, ids: &Tensor, cache: &mut KvCache, last_only: bool) -> NnResult<Var> {
+        let t = ids.dims()[1];
+        let positions = self.positions_index.narrow(1, cache.len(), t)?;
+        let mut x = self
+            .tokens
+            .lookup(ids)?
+            .add(&self.positions.lookup(&positions)?)?;
+        for (layer, block) in self.blocks.iter().enumerate() {
+            x = block.forward_cached(&x, cache, layer)?;
+        }
+        cache.advance(t)?;
+        let x = if last_only && t > 1 {
+            x.narrow(1, t - 1, 1)?
+        } else {
+            x
+        };
+        self.head.forward(&self.ln_f.forward(&x)?)
+    }
+
+    fn device(&self) -> Device {
+        self.device.clone()
+    }
+}
+
 impl Module for Gpt {
     /// `ids` holds `I32` token ids shaped `[batch, time]`.
     fn forward(&self, ids: &Var) -> NnResult<Var> {
@@ -134,6 +182,7 @@ impl Module for Gpt {
         for (_, child) in self.children_mut() {
             child.to(device)?;
         }
+        self.positions_index = self.positions_index.to(device)?;
         self.device = device.clone();
         Ok(())
     }

@@ -8,6 +8,11 @@
 //! sentences), `--save FILE` (checkpoint written after training), `--steps`, `--batch`, `--block`, `--layers`, `--heads`, `--embd`, `--lr`,
 //! `--log-every`, `--seed`, `--bucket-mb` (gradient bucket size for `--ddp`).
 //!
+//! `--load FILE` reads a checkpoint before anything else (and skips training unless `--steps`
+//! is given). `--generate N` then continues `--prompt TEXT` by N bytes from a key-value cache,
+//! drawn with `--temperature` (0 is greedy), `--top-k`, `--top-p` and `--gen-seed`, and reports
+//! prefill and decode speed.
+//!
 //! `--jit` traces forward and backward once into an optimised graph (elementwise chains fused
 //! into single kernels on a device) and replays it each step; the optimizer step stays eager.
 //! It does not combine with `--ddp`. The run ends with the mean kernel launches per step.
@@ -35,18 +40,18 @@ use std::time::Instant;
 
 use cetana::DType;
 use cetana::autodiff::{Var, no_grad};
-use cetana::checkpoint::save_module;
+use cetana::checkpoint::{load_module, save_module};
 use cetana::collective::{DEFAULT_BUCKET_BYTES, Ddp, ProcessGroup, ReduceOp, TcpConfig};
 use cetana::data::{DataLoader, DistributedSampler, TokenBuffer, TokenDataset, TokenWidth};
 use cetana::device::Device;
 #[cfg(feature = "gpu")]
 use cetana::device::prof_report;
-use cetana::nn::Module;
+use cetana::nn::{Module, generate};
 use cetana::optim::{
     AdamConfig, AdamW, Cosine, GradScaler, LrSchedule, Optimizer, ParamGroup, ScalerConfig,
     clip_grad_norm,
 };
-use cetana::tensor::Tensor;
+use cetana::tensor::{SampleParams, Tensor};
 use cetana::trace::{jit, value_and_grad};
 
 use model::{Config, Gpt};
@@ -126,6 +131,10 @@ struct Options {
     master_weights: bool,
     grad_scaler: bool,
     save: Option<String>,
+    load: Option<String>,
+    generate: usize,
+    prompt: String,
+    sampling: SampleParams,
 }
 
 impl Options {
@@ -145,9 +154,10 @@ impl Options {
         if config.embd % config.heads != 0 {
             return Err(Failure("embd must be divisible by heads".into()));
         }
+        let load = flag("--load");
         Ok(Options {
             dtype,
-            steps: number("--steps", 300)?,
+            steps: number("--steps", if load.is_some() { 0 } else { 300 })?,
             batch: number("--batch", 16)?,
             log_every: number("--log-every", 20)?,
             lr: number("--lr", 3e-3)?,
@@ -159,6 +169,16 @@ impl Options {
             master_weights: env::args().any(|a| a == "--master-weights"),
             grad_scaler: env::args().any(|a| a == "--grad-scaler"),
             save: flag("--save"),
+            load,
+            generate: number("--generate", 0)?,
+            prompt: flag("--prompt").unwrap_or_else(|| "The ".into()),
+            sampling: SampleParams {
+                temperature: number("--temperature", 0.8)?,
+                top_k: number("--top-k", 40)?,
+                top_p: number("--top-p", 0.95)?,
+                seed: number("--gen-seed", 1)?,
+                step: 0,
+            },
         })
     }
 }
@@ -271,6 +291,9 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
     let validation = loader(validation, VALIDATION_BATCHES * batch * world, seed + 1)?;
     let mut batches = train.iter(0);
     let model = Arc::new(Gpt::new(config, dtype, device)?);
+    if let Some(path) = &options.load {
+        load_module(path, &*model, device)?;
+    }
     if lead {
         println!(
             "{} bytes, {} parameters, {dtype:?} on {device:?}, {world} rank(s), global batch {}",
@@ -438,6 +461,24 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
             save_module(path, &*model, None)?;
             println!("saved {path}");
         }
+        if options.generate > 0 {
+            sample_text(&model, options)?;
+        }
     }
+    Ok(())
+}
+
+fn sample_text(model: &Gpt, options: &Options) -> Result<(), Failure> {
+    let prompt: Vec<i32> = options.prompt.bytes().map(i32::from).collect();
+    let run = generate(model, &prompt, options.generate, &options.sampling)?;
+    let bytes: Vec<u8> = run.tokens.iter().map(|&t| t as u8).collect();
+    println!("{}{}", options.prompt, String::from_utf8_lossy(&bytes));
+    let decoded = run.tokens.len().saturating_sub(1);
+    println!(
+        "prefill {} tokens in {:.1} ms; decode {decoded} tokens at {:.0} tokens/s",
+        prompt.len(),
+        run.prefill.as_secs_f64() * 1e3,
+        decoded as f64 / run.decode.as_secs_f64()
+    );
     Ok(())
 }
