@@ -5,6 +5,8 @@ use super::walk::float_buffer;
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
 
 const BLOCK: usize = 256;
+const OUTER_LANES: usize = 16;
+const OUTER_BLOCK: usize = 32 * OUTER_LANES;
 const SMALL_ROW: usize = 32;
 const TARGET_GROUPS: usize = 1024;
 const MIN_SPLIT: usize = 2048;
@@ -133,18 +135,18 @@ fn outer_source(kind: ReduceKind, ty: &str) -> String {
     };
     format!(
         "push P {{ rows: u32, n: u32, base: u32, denom: f32 }}
-@workgroup_size(256)
+@workgroup_size({OUTER_BLOCK})
 kernel reduce_outer(x: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{
-shared sa: array<f32, 256>
-shared sn: array<f32, 256>
+shared sa: array<f32, {OUTER_BLOCK}>
+shared sn: array<f32, {OUTER_BLOCK}>
 let lane = local_id().x
 let tx = lane % 32u32
 let ty = lane / 32u32
 let col = group_id().x * 32u32 + tx
-{scan}{extra_nan}let steps = (p.rows + 7u32 - ty) / 8u32
+{scan}{extra_nan}let steps = (p.rows + {lanes_m1}u32 - ty) / {OUTER_LANES}u32
 if col < p.n {{
 for k in 0..steps {{
-let idx = p.base + (ty + k * 8u32) * p.n + col
+let idx = p.base + (ty + k * {OUTER_LANES}u32) * p.n + col
 {step}}}
 }}
 sa[lane] = acc
@@ -153,7 +155,7 @@ barrier()
 if ty == 0u32 && col < p.n {{
 acc = sa[tx]
 nan = sn[tx]
-for k in 1..8u32 {{
+for k in 1..{OUTER_LANES}u32 {{
 let v = sa[tx + 32u32 * k]
 {update}
 nan = select(sn[tx + 32u32 * k] > 0.5, 1.0, nan)
@@ -165,6 +167,7 @@ out[col] = {result}
         scan = scan(kind),
         step = step(kind),
         update = f.update,
+        lanes_m1 = OUTER_LANES - 1,
     )
 }
 
@@ -199,13 +202,19 @@ impl Gpu {
         ];
         let groups = u32::try_from(n.div_ceil(32))
             .map_err(|_| DeviceError::SizeOverflow { op: "reduce" })?;
-        self.launch_groups(
+        let pipeline = self.pipeline_text(
             Kernel::new("reduce_outer", ty).with(kind as u64),
             || Ok(outer_source(kind, ty)),
-            &[x, &out],
-            &scalars,
-            groups,
+            [OUTER_BLOCK as u32, 1, 1],
         )?;
+        let indices = [x.buf.index(), out.buf.index()];
+        let bindings = Bindings {
+            buffers: &indices,
+            textures: &[],
+            images: &[],
+            scalars: &scalars,
+        };
+        self.dispatch_profiled(pipeline, bindings, [groups, 1, 1])?;
         Ok(out)
     }
 
