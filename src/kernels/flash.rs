@@ -39,7 +39,11 @@ let m_base = b * p.m_sb
 let shift = p.tk - p.tq
 let q_base = p.q_off + b * p.q_sb + h * p.q_sh
 let k_base = p.k_off + b * p.k_sb + kh * p.k_sh
-let v_base = p.v_off + b * p.v_sb + kh * p.v_sh",
+let v_base = p.v_off + b * p.v_sb + kh * p.v_sh
+let qv = (p.q_off | p.q_sb | p.q_sh | p.q_st) & 7u32
+let kv = (p.k_off | p.k_sb | p.k_sh | p.k_st) & 7u32
+let vv = (p.v_off | p.v_sb | p.v_sh | p.v_st) & 7u32
+let gv = 0u32",
     );
 }
 
@@ -55,38 +59,97 @@ struct Stage<'a> {
     dst: Option<(&'a str, usize)>,
     dst_t: Option<(&'a str, usize)>,
     d: usize,
+    vec: &'a str,
+}
+
+fn unpack(word: &str, e: usize) -> String {
+    let w = ["x", "y", "z", "w"][e / 2];
+    if e % 2 == 0 {
+        format!("bitcast_f32(({word}.{w} & 65535u32) << 16u32)")
+    } else {
+        format!("bitcast_f32({word}.{w} & 4294901760u32)")
+    }
 }
 
 fn stage(t: &mut Text, s: &Stage<'_>) {
     let d = s.d;
-    let loads = s.rows * d / THREADS;
+    let per = d / 8;
+    let total = s.rows * per;
+    let loads = total.div_ceil(THREADS);
     t.line(format!(
-        "for l in 0..{loads}u32 {{
-let idx = tid + l * {THREADS}u32
-let r = idx / {d}u32
-let c = idx - r * {d}u32
+        "for l in 0..{loads}u32 {{\nlet idx = tid + l * {THREADS}u32"
+    ));
+    if total % THREADS != 0 {
+        t.line(format!("if idx < {total}u32 {{"));
+    }
+    t.line(format!(
+        "let r = idx / {per}u32
+let c0 = (idx - r * {per}u32) * 8u32
 let row = {first} + r
-let x: f32 = 0.0
-if row < {limit} {{
-x = {src}[{base} + row * {stride} + c]
-}}",
+if row < {limit}{guard} {{
+let w = {src}4[({base} + row * {stride} + c0) / 8u32]",
         first = s.first,
         limit = s.limit,
         src = s.src,
         base = s.base,
-        stride = s.stride
+        stride = s.stride,
+        guard = if s.src == "dout" {
+            String::new()
+        } else {
+            format!(" && {} == 0u32", s.vec)
+        }
     ));
     if let Some((dst, pitch)) = s.dst {
-        t.line(format!("{dst}[r * {pitch}u32 + c] = x"));
+        t.line(format!("{dst}4[(r * {pitch}u32 + c0) / 8u32] = w"));
     }
     if let Some((dst, pitch)) = s.dst_t {
-        t.line(format!("{dst}[c * {pitch}u32 + r] = x"));
+        for e in 0..8 {
+            t.line(format!(
+                "{dst}[(c0 + {e}u32) * {pitch}u32 + r] = {}",
+                unpack("w", e)
+            ));
+        }
+    }
+    t.line("} else {");
+    if s.src == "dout" {
+        for e in 0..8 {
+            if let Some((dst, pitch)) = s.dst {
+                t.line(format!("{dst}[r * {pitch}u32 + c0 + {e}u32] = 0.0"));
+            }
+        }
+    }
+    for e in 0..8 {
+        if s.src == "dout" {
+            break;
+        }
+        t.line(format!(
+            "let x{e}: f32 = 0.0
+if row < {limit} {{
+x{e} = {src}[{base} + row * {stride} + c0 + {e}u32]
+}}",
+            limit = s.limit,
+            src = s.src,
+            base = s.base,
+            stride = s.stride
+        ));
+        if let Some((dst, pitch)) = s.dst {
+            t.line(format!("{dst}[r * {pitch}u32 + c0 + {e}u32] = x{e}"));
+        }
+        if let Some((dst, pitch)) = s.dst_t {
+            t.line(format!("{dst}[(c0 + {e}u32) * {pitch}u32 + r] = x{e}"));
+        }
+    }
+    t.line("}");
+    if total % THREADS != 0 {
+        t.line("}");
     }
     t.line("}");
 }
 
 fn shared_array(t: &mut Text, name: &str, len: usize) {
-    t.line(format!("shared {name}: array<bf16, {len}>"));
+    t.line(format!(
+        "shared {name}: array<bf16, {len}>\nview {name}4: array<u32x4> = {name}"
+    ));
 }
 
 fn frag_set_all(t: &mut Text, frag: &str, vals: &[String]) {
@@ -112,7 +175,7 @@ pub(super) fn forward_source(d: usize) -> String {
     let mut t = Text(String::new());
     t.line(PUSH);
     t.line(format!("@workgroup_size({THREADS})"));
-    t.line("kernel attn_fwd(q: device buffer<bf16>, k: device buffer<bf16>, v: device buffer<bf16>, mask: device buffer<bf16>, out: device mut buffer<bf16>, lse: device mut buffer<f32>, p: P, id: global_id) {");
+    t.line("kernel attn_fwd(q: device buffer<bf16>, k: device buffer<bf16>, v: device buffer<bf16>, mask: device buffer<bf16>, out: device mut buffer<bf16>, lse: device mut buffer<f32>, q4: device buffer<u32x4>, k4: device buffer<u32x4>, v4: device buffer<u32x4>, p: P, id: global_id) {");
     shared_array(&mut t, "ks", keys * pitch);
     shared_array(&mut t, "vt", d * pitch_t);
     prologue(&mut t);
@@ -132,6 +195,7 @@ let qrow = q0 + wave * 16u32 + lo"
             dst: Some(("ks", pitch)),
             dst_t: None,
             d,
+            vec: "qv",
         },
     );
     t.line("barrier()");
@@ -166,6 +230,7 @@ barrier()"
             dst: Some(("ks", pitch)),
             dst_t: None,
             d,
+            vec: "kv",
         },
     );
     stage(
@@ -180,6 +245,7 @@ barrier()"
             dst: None,
             dst_t: Some(("vt", pitch_t)),
             d,
+            vec: "vv",
         },
     );
     t.line("barrier()");
@@ -289,7 +355,7 @@ pub(super) fn dq_source(d: usize) -> String {
     let mut t = Text(String::new());
     t.line(PUSH);
     t.line(format!("@workgroup_size({THREADS})"));
-    t.line("kernel attn_dq(q: device buffer<bf16>, k: device buffer<bf16>, v: device buffer<bf16>, mask: device buffer<bf16>, dout: device buffer<bf16>, lse: device buffer<f32>, delta: device buffer<f32>, dq: device mut buffer<bf16>, p: P, id: global_id) {");
+    t.line("kernel attn_dq(q: device buffer<bf16>, k: device buffer<bf16>, v: device buffer<bf16>, mask: device buffer<bf16>, lse: device buffer<f32>, delta: device buffer<f32>, dq: device mut buffer<bf16>, q4: device buffer<u32x4>, k4: device buffer<u32x4>, v4: device buffer<u32x4>, dout4: device buffer<u32x4>, p: P, id: global_id) {");
     shared_array(&mut t, "ks", BLOCK * pitch);
     shared_array(&mut t, "vs", BLOCK * pitch);
     shared_array(&mut t, "kt", d * pitch_t);
@@ -311,6 +377,7 @@ let dbase = bh * p.tq * {d}u32"
             dst: Some(("ks", pitch)),
             dst_t: None,
             d,
+            vec: "qv",
         },
     );
     stage(
@@ -325,6 +392,7 @@ let dbase = bh * p.tq * {d}u32"
             dst: Some(("vs", pitch)),
             dst_t: None,
             d,
+            vec: "gv",
         },
     );
     t.line("barrier()");
@@ -363,6 +431,7 @@ barrier()"
             dst: Some(("ks", pitch)),
             dst_t: Some(("kt", pitch_t)),
             d,
+            vec: "kv",
         },
     );
     stage(
@@ -377,6 +446,7 @@ barrier()"
             dst: Some(("vs", pitch)),
             dst_t: None,
             d,
+            vec: "vv",
         },
     );
     t.line("barrier()");
@@ -457,7 +527,7 @@ pub(super) fn dkv_source(d: usize) -> String {
     let mut t = Text(String::new());
     t.line(PUSH);
     t.line(format!("@workgroup_size({THREADS})"));
-    t.line("kernel attn_dkv(q: device buffer<bf16>, k: device buffer<bf16>, v: device buffer<bf16>, mask: device buffer<bf16>, dout: device buffer<bf16>, lse: device buffer<f32>, delta: device buffer<f32>, dk: device mut buffer<bf16>, dv: device mut buffer<bf16>, p: P, id: global_id) {");
+    t.line("kernel attn_dkv(q: device buffer<bf16>, k: device buffer<bf16>, v: device buffer<bf16>, mask: device buffer<bf16>, lse: device buffer<f32>, delta: device buffer<f32>, dk: device mut buffer<bf16>, dv: device mut buffer<bf16>, q4: device buffer<u32x4>, k4: device buffer<u32x4>, v4: device buffer<u32x4>, dout4: device buffer<u32x4>, p: P, id: global_id) {");
     shared_array(&mut t, "ks", BLOCK * pitch);
     shared_array(&mut t, "vs", BLOCK * pitch);
     t.line(format!(
@@ -482,6 +552,7 @@ let dbase = bh * p.tq * {d}u32"
             dst: Some(("ks", pitch)),
             dst_t: None,
             d,
+            vec: "kv",
         },
     );
     stage(
@@ -496,6 +567,7 @@ let dbase = bh * p.tq * {d}u32"
             dst: Some(("vs", pitch)),
             dst_t: None,
             d,
+            vec: "vv",
         },
     );
     t.line("barrier()");
@@ -529,6 +601,7 @@ barrier()"
             dst: Some(("ks", pitch)),
             dst_t: None,
             d,
+            vec: "qv",
         },
     );
     stage(
@@ -543,6 +616,7 @@ barrier()"
             dst: Some(("vs", pitch)),
             dst_t: None,
             d,
+            vec: "gv",
         },
     );
     t.line(format!(

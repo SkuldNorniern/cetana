@@ -433,6 +433,22 @@ fn words(op: &'static str, view: &AttentionView<'_>) -> Result<[Scalar; 4]> {
     ])
 }
 
+fn wmma_vectors(
+    plan: &Plan,
+    indices: &[u32],
+    [q, k, v]: [&DeviceBuffer; 3],
+    dout: Option<&DeviceBuffer>,
+) -> Vec<u32> {
+    let mut all = indices.to_vec();
+    if plan.wmma {
+        all.extend([q.buf.index(), k.buf.index(), v.buf.index()]);
+        all.extend(dout.map(|d| d.buf.index()));
+    } else if let Some(d) = dout {
+        all.insert(4, d.buf.index());
+    }
+    all
+}
+
 struct Plan {
     ty: &'static str,
     scalars: Vec<Scalar>,
@@ -586,6 +602,12 @@ impl Gpu {
             out.buf.index(),
             lse.buf.index(),
         ];
+        let indices = wmma_vectors(
+            &plan,
+            &indices,
+            [views[0].buf, views[1].buf, views[2].buf],
+            None,
+        );
         let bindings = Bindings {
             buffers: &indices,
             textures: &[],
@@ -737,11 +759,16 @@ impl Gpu {
             views[1].buf.buf.index(),
             views[2].buf.buf.index(),
             mask_buf.buf.index(),
-            dout.buf.index(),
             lse.buf.index(),
             delta.buf.index(),
             dq.buf.index(),
         ];
+        let indices = wmma_vectors(
+            &plan,
+            &indices,
+            [views[0].buf, views[1].buf, views[2].buf],
+            Some(dout),
+        );
         let bindings = Bindings {
             buffers: &indices,
             textures: &[],
@@ -773,12 +800,17 @@ impl Gpu {
             views[1].buf.buf.index(),
             views[2].buf.buf.index(),
             mask_buf.buf.index(),
-            dout.buf.index(),
             lse.buf.index(),
             delta.buf.index(),
             dk.buf.index(),
             dv.buf.index(),
         ];
+        let indices = wmma_vectors(
+            &plan,
+            &indices,
+            [views[0].buf, views[1].buf, views[2].buf],
+            Some(dout),
+        );
         let bindings = Bindings {
             buffers: &indices,
             textures: &[],
