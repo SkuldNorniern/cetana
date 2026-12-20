@@ -71,6 +71,96 @@ impl LrSchedule for StepDecay {
     }
 }
 
+/// One-cycle policy: cosine rise from `max_lr / div_factor` to `max_lr` over the first
+/// `pct_start` of `total_steps`, then cosine fall to `max_lr / (div_factor *
+/// final_div_factor)`; the end value holds after.
+#[derive(Debug, Clone, Copy)]
+pub struct OneCycle {
+    pub max_lr: f64,
+    pub total_steps: usize,
+    pub pct_start: f64,
+    pub div_factor: f64,
+    pub final_div_factor: f64,
+}
+
+impl OneCycle {
+    /// Peak `max_lr` after 30% of `total_steps`, starting at `max_lr / 25` and ending at
+    /// `max_lr / 25e4`.
+    pub fn new(max_lr: f64, total_steps: usize) -> OneCycle {
+        OneCycle {
+            max_lr,
+            total_steps,
+            pct_start: 0.3,
+            div_factor: 25.0,
+            final_div_factor: 1e4,
+        }
+    }
+}
+
+fn cosine_between(start: f64, end: f64, progress: f64) -> f64 {
+    end + (start - end) / 2.0 * ((PI * progress).cos() + 1.0)
+}
+
+impl LrSchedule for OneCycle {
+    fn lr(&self, step: usize) -> f64 {
+        let initial = self.max_lr / self.div_factor;
+        let last = initial / self.final_div_factor;
+        let peak = self.pct_start * self.total_steps as f64 - 1.0;
+        let end = self.total_steps as f64 - 1.0;
+        let step = (step as f64).min(end.max(0.0));
+        if step <= peak {
+            cosine_between(initial, self.max_lr, step / peak.max(f64::MIN_POSITIVE))
+        } else {
+            let span = (end - peak).max(f64::MIN_POSITIVE);
+            cosine_between(self.max_lr, last, ((step - peak) / span).min(1.0))
+        }
+    }
+}
+
+/// Decay from `base` to `end` over `total_steps` as `(base - end) * (1 - step / total)^power
+/// + end`; `end` after.
+#[derive(Debug, Clone, Copy)]
+pub struct Polynomial {
+    pub base: f64,
+    pub end: f64,
+    pub total_steps: usize,
+    pub power: f64,
+}
+
+impl LrSchedule for Polynomial {
+    fn lr(&self, step: usize) -> f64 {
+        let progress = (step as f64 / self.total_steps.max(1) as f64).min(1.0);
+        (self.base - self.end) * (1.0 - progress).powf(self.power) + self.end
+    }
+}
+
+/// Cosine decay from `base` to `min` over a first cycle of `first_cycle` steps, then
+/// restarts at `base` with each cycle `cycle_growth` times as long as the one before.
+#[derive(Debug, Clone, Copy)]
+pub struct CosineWarmRestarts {
+    pub base: f64,
+    pub min: f64,
+    pub first_cycle: usize,
+    pub cycle_growth: usize,
+}
+
+impl LrSchedule for CosineWarmRestarts {
+    fn lr(&self, step: usize) -> f64 {
+        let mut length = self.first_cycle.max(1);
+        let mut at = step;
+        while at >= length {
+            at -= length;
+            let grown = length.saturating_mul(self.cycle_growth.max(1));
+            if grown == length && self.cycle_growth <= 1 {
+                at %= length;
+                break;
+            }
+            length = grown;
+        }
+        cosine_between(self.base, self.min, at as f64 / length as f64)
+    }
+}
+
 fn warmup(base: f64, warmup_steps: usize, step: usize) -> Option<f64> {
     (step < warmup_steps).then(|| base * (step + 1) as f64 / warmup_steps as f64)
 }
@@ -107,5 +197,35 @@ mod tests {
         assert!((cosine.lr(7) - 0.55).abs() < 1e-12);
         assert!((cosine.lr(12) - 0.1).abs() < 1e-12);
         assert!((cosine.lr(100) - 0.1).abs() < 1e-12);
+
+        let cycle = OneCycle::new(1.0, 10);
+        assert!((cycle.lr(0) - 0.04).abs() < 1e-12);
+        assert!((cycle.lr(2) - 1.0).abs() < 1e-12);
+        assert!((cycle.lr(9) - 0.04 / 1e4).abs() < 1e-12);
+        assert!((cycle.lr(500) - 0.04 / 1e4).abs() < 1e-12);
+        let poly = Polynomial {
+            base: 1.0,
+            end: 0.2,
+            total_steps: 10,
+            power: 2.0,
+        };
+        assert!((poly.lr(5) - (0.8 * 0.25 + 0.2)).abs() < 1e-12);
+        assert!((poly.lr(30) - 0.2).abs() < 1e-12);
+        let restarts = CosineWarmRestarts {
+            base: 1.0,
+            min: 0.0,
+            first_cycle: 4,
+            cycle_growth: 2,
+        };
+        assert!((restarts.lr(0) - 1.0).abs() < 1e-12);
+        assert!((restarts.lr(2) - 0.5).abs() < 1e-12);
+        assert!((restarts.lr(4) - 1.0).abs() < 1e-12);
+        assert!((restarts.lr(8) - 0.5).abs() < 1e-12);
+        assert!((restarts.lr(12) - 1.0).abs() < 1e-12);
+        let fixed = CosineWarmRestarts {
+            cycle_growth: 1,
+            ..restarts
+        };
+        assert!((fixed.lr(6) - 0.5).abs() < 1e-12);
     }
 }

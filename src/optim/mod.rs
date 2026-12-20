@@ -26,7 +26,9 @@ pub use lion::{Lion, LionConfig};
 pub use rmsprop::{RmsProp, RmsPropConfig};
 pub use rule::{RuleOptimizer, StepHyper, UpdateRule};
 pub use scaler::{GradScaler, ScalerConfig};
-pub use schedule::{Constant, Cosine, LinearWarmup, LrSchedule, StepDecay};
+pub use schedule::{
+    Constant, Cosine, CosineWarmRestarts, LinearWarmup, LrSchedule, OneCycle, Polynomial, StepDecay,
+};
 pub use sgd::{Sgd, SgdConfig};
 
 /// Updates parameters from their accumulated gradients.
