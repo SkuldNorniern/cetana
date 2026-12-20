@@ -1,3 +1,4 @@
+use std::iter::repeat_n;
 use std::time::{Duration, Instant};
 
 use super::cache::KvCache;
@@ -147,6 +148,83 @@ fn draw(
     let next = logits.reshape(&[1, vocab])?.sample_logits(&params)?;
     tokens.extend(next.to(&Device::cpu())?.to_vec::<i32>()?);
     Ok(next.reshape(&[1, 1])?)
+}
+
+/// Tokens drawn by [`generate_batch`], one list per prompt, and how long the two phases
+/// took.
+#[derive(Debug, Clone)]
+pub struct BatchGenerated {
+    pub tokens: Vec<Vec<i32>>,
+    pub prefill: Duration,
+    pub decode: Duration,
+}
+
+/// Continue every prompt by up to `new_tokens` tokens in one batch. Shorter prompts are
+/// padded on the left and the padding recorded in the cache, which the model must honour
+/// through [`KvCache::positions`] and [`KvCache::padding_mask`]. Row `r` draws with
+/// `params` as row `r` of [`Tensor::sample_logits`]. A row stops after drawing any token in
+/// `stop`, which it keeps; the batch stops when every row has.
+pub fn generate_batch(
+    model: &dyn CausalLm,
+    prompts: &[&[i32]],
+    new_tokens: usize,
+    params: &SampleParams,
+    stop: &[i32],
+) -> NnResult<BatchGenerated> {
+    if prompts.is_empty() || prompts.iter().any(|p| p.is_empty()) {
+        return Err(NnError::EmptyPrompt);
+    }
+    let _guard = no_grad();
+    let device = model.device();
+    let rows = prompts.len();
+    let longest = prompts.iter().map(|p| p.len()).max().unwrap_or(0);
+    let mut cache = model.new_cache(rows)?;
+    if longest + new_tokens > cache.max_seq() {
+        return Err(NnError::SequenceTooLong {
+            len: longest + new_tokens,
+            max: cache.max_seq(),
+        });
+    }
+    let pads: Vec<usize> = prompts.iter().map(|p| longest - p.len()).collect();
+    cache.set_padding(&pads)?;
+    let mut flat = Vec::with_capacity(rows * longest);
+    for (prompt, &pad) in prompts.iter().zip(&pads) {
+        flat.extend(repeat_n(prompt[0], pad));
+        flat.extend_from_slice(prompt);
+    }
+    let mut tokens = vec![Vec::with_capacity(new_tokens); rows];
+    let mut done = vec![false; rows];
+    let started = Instant::now();
+    let mut prefill = Duration::ZERO;
+    let mut ids = Tensor::from_slice(&flat, &[rows, longest], &device)?;
+    for step in 0..new_tokens {
+        let logits = model.forward_cached(&ids, &mut cache, true)?.value();
+        let vocab = logits.dims()[2];
+        let draw = SampleParams {
+            step: step as u64,
+            ..*params
+        };
+        let next = logits.reshape(&[rows, vocab])?.sample_logits(&draw)?;
+        let host = next.to(&Device::cpu())?.to_vec::<i32>()?;
+        if step == 0 {
+            prefill = started.elapsed();
+        }
+        for (row, &token) in host.iter().enumerate() {
+            if !done[row] {
+                tokens[row].push(token);
+                done[row] = stop.contains(&token);
+            }
+        }
+        if done.iter().all(|&d| d) {
+            break;
+        }
+        ids = next.reshape(&[rows, 1])?;
+    }
+    Ok(BatchGenerated {
+        tokens,
+        prefill,
+        decode: started.elapsed() - prefill,
+    })
 }
 
 #[cfg(test)]

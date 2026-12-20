@@ -26,7 +26,7 @@ pub use conv::{Conv2d, Conv2dConfig};
 pub use dropout::Dropout;
 pub use embedding::Embedding;
 pub use error::{NnError, NnResult};
-pub use generate::{CausalLm, Generated, generate};
+pub use generate::{BatchGenerated, CausalLm, Generated, generate, generate_batch};
 pub use init::Init;
 pub use linear::Linear;
 pub use lora::Lora;

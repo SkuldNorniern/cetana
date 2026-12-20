@@ -632,7 +632,8 @@ mod tests {
     use super::*;
     use crate::autodiff::no_grad;
     use crate::json::Json;
-    use crate::nn::gpu_device;
+    use crate::nn::{generate, generate_batch, gpu_device};
+    use crate::tensor::SampleParams;
 
     fn tiny(model_type: &str) -> LlamaConfig {
         let text = format!(
@@ -693,6 +694,30 @@ mod tests {
             for (a, b) in out[vocab..].iter().zip(last(&alone, 3)) {
                 assert!((a - b).abs() < 1e-4, "{kind} padded row");
             }
+        }
+    }
+
+    #[test]
+    fn batched_generation_matches_one_prompt_at_a_time() {
+        let mut devices = vec![Device::cpu()];
+        devices.extend(gpu_device());
+        let greedy = SampleParams {
+            temperature: 0.0,
+            ..SampleParams::default()
+        };
+        for device in &devices {
+            let model = Llama::random(tiny("qwen3"), options(DType::F32), 11, device).unwrap();
+            let prompts: [&[i32]; 3] = [&[5, 17, 2, 30, 8, 1], &[12], &[7, 7, 3]];
+            let alone: Vec<Vec<i32>> = prompts
+                .iter()
+                .map(|p| generate(&model, p, 6, &greedy).unwrap().tokens)
+                .collect();
+            let batch = generate_batch(&model, &prompts, 6, &greedy, &[]).unwrap();
+            assert_eq!(batch.tokens, alone, "{device:?}");
+            let stop = alone[1][2];
+            let cut = generate_batch(&model, &prompts, 6, &greedy, &[stop]).unwrap();
+            let end = alone[1].iter().position(|&t| t == stop).unwrap() + 1;
+            assert_eq!(cut.tokens[1], alone[1][..end]);
         }
     }
 
