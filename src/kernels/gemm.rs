@@ -194,6 +194,61 @@ if gk < p.k && gr + {e}u32 < {row_limit} {{
     }
 }
 
+fn stage_a_km(bm: usize, threads: usize) -> String {
+    let mblocks = bm / 8;
+    let blocks = WMMA_BK / 8 * mblocks;
+    let pitch = WMMA_PITCH;
+    let guard = if blocks < threads {
+        format!("if tid < {blocks}u32 {{\n")
+    } else {
+        String::from("{\n")
+    };
+    let mut out = format!(
+        "{guard}let kb = tid / {mblocks}u32
+let mb = tid % {mblocks}u32
+let gk = t * {WMMA_BK}u32 + kb * 8u32
+let gr = block_row + mb * 8u32
+if gk + 8u32 <= p.k && gr + 8u32 <= p.m && a_vec == 0u32 {{
+"
+    );
+    for i in 0..8 {
+        out.push_str(&format!(
+            "let r{i} = a4[(a_base + (gk + {i}u32) * p.a_ld + gr) / 8u32]\n"
+        ));
+    }
+    for j in 0..8 {
+        let comp = ["x", "y", "z", "w"][j / 2];
+        let mut lanes = Vec::new();
+        for w in 0..4 {
+            let (lo, hi) = (2 * w, 2 * w + 1);
+            lanes.push(if j % 2 == 0 {
+                format!("(r{lo}.{comp} & 65535u32) | (r{hi}.{comp} << 16u32)")
+            } else {
+                format!("(r{lo}.{comp} >> 16u32) | (r{hi}.{comp} & 4294901760u32)")
+            });
+        }
+        out.push_str(&format!(
+            "a_s4[((mb * 8u32 + {j}u32) * {pitch}u32 + kb * 8u32) / 8u32] = u32x4({})\n",
+            lanes.join(", ")
+        ));
+    }
+    out.push_str("} else {\n");
+    for i in 0..8 {
+        for e in 0..8 {
+            out.push_str(&format!(
+                "let av{i}_{e}: f32 = 0.0
+if gk + {i}u32 < p.k && gr + {e}u32 < p.m {{
+av{i}_{e} = a[a_base + (gk + {i}u32) * p.a_ld + gr + {e}u32]
+}}
+a_s[(mb * 8u32 + {e}u32) * {pitch}u32 + kb * 8u32 + {i}u32] = av{i}_{e}
+"
+            ));
+        }
+    }
+    out.push_str("}\n}\n");
+    out
+}
+
 fn stage_b_kn(bn: usize, threads: usize) -> String {
     let pitch = bn + 8;
     let per = bn / 8;
@@ -238,16 +293,20 @@ fn wmma_source(ta: bool, tb: bool, tile: &WmmaTile, bias: bool) -> String {
         ""
     };
     let bias_add = if bias { "v = v + bias[col]\n" } else { "" };
-    let stage_a = WmmaStage {
-        x: "a",
-        dst: "a_s",
-        k_major: !ta,
-        rows: bm,
-        threads,
-        block: "block_row",
-        row_limit: "p.m",
-    }
-    .source();
+    let stage_a = if ta {
+        stage_a_km(bm, threads)
+    } else {
+        WmmaStage {
+            x: "a",
+            dst: "a_s",
+            k_major: true,
+            rows: bm,
+            threads,
+            block: "block_row",
+            row_limit: "p.m",
+        }
+        .source()
+    };
     let stage_b = if tb {
         WmmaStage {
             x: "b",
