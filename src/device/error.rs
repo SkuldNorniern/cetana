@@ -13,10 +13,6 @@ pub enum DeviceError {
         found: usize,
     },
     Gpu(GpuError),
-    Unsupported {
-        op: &'static str,
-        backend: BackendPreference,
-    },
     UnsupportedDType {
         dtype: DType,
     },
@@ -58,9 +54,6 @@ impl Display for DeviceError {
                 write!(f, "adapter {index} out of range ({found} found)")
             }
             DeviceError::Gpu(error) => write!(f, "gpu error: {error}"),
-            DeviceError::Unsupported { op, backend } => {
-                write!(f, "{op} is not supported on the {backend:?} backend")
-            }
             DeviceError::UnsupportedDType { dtype } => {
                 write!(f, "unsupported resident device dtype {dtype:?}")
             }

@@ -415,32 +415,20 @@ pub(super) fn matmul_bias(a: &Tensor, b: &Tensor, bias: Option<&Tensor>) -> Tens
         Some(bias) if !fused => out.add(bias),
         _ => Ok(out),
     };
-    if gpu.gemm_reads_transposed(dtype) {
-        let fused = match bias {
-            Some(t) if is_dense(t, buffer(t)?) => Some(buffer(t)?),
-            _ => None,
-        };
-        let strided = gemm_plan(a, b);
-        let out = match strided {
-            Some(shape) => gpu.gemm_bias_dev(buffer(a)?, buffer(b)?, shape, fused)?,
-            None => {
-                let (a_dense, b_dense) = (dense(a)?, dense(b)?);
-                let entries = if folded { 1 } else { batch };
-                let shape = Gemm::dense(entries, [rows, n, k], false, false);
-                gpu.gemm_bias_dev(buffer(&a_dense)?, buffer(&b_dense)?, shape, fused)?
-            }
-        };
-        return finish(wrap(out, &dims)?, fused.is_some());
-    }
-    let (a_dense, b_dense) = (dense(a)?, dense(b)?);
-    let (ba, bb) = (buffer(&a_dense)?, buffer(&b_dense)?);
-    let out = match (folded, dtype) {
-        (true, DType::F32) => gpu.matmul_dev(ba, bb, rows, n, k)?,
-        (true, _) => gpu.matmul_bf16_dev(ba, bb, rows, n, k)?,
-        (false, DType::F32) => gpu.matmul_batched_dev(ba, bb, batch, m, n, k)?,
-        (false, _) => gpu.matmul_batched_bf16_dev(ba, bb, batch, m, n, k)?,
+    let fused = match bias {
+        Some(t) if is_dense(t, buffer(t)?) => Some(buffer(t)?),
+        _ => None,
     };
-    finish(wrap(out, &dims)?, false)
+    let out = match gemm_plan(a, b) {
+        Some(shape) => gpu.gemm_bias_dev(buffer(a)?, buffer(b)?, shape, fused)?,
+        None => {
+            let (a_dense, b_dense) = (dense(a)?, dense(b)?);
+            let entries = if folded { 1 } else { batch };
+            let shape = Gemm::dense(entries, [rows, n, k], false, false);
+            gpu.gemm_bias_dev(buffer(&a_dense)?, buffer(&b_dense)?, shape, fused)?
+        }
+    };
+    finish(wrap(out, &dims)?, fused.is_some())
 }
 
 /// Adjacent axes merged where every stride list walks them contiguously; unit axes drop.

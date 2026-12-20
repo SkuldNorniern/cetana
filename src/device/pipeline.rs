@@ -3,10 +3,10 @@ use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use zengpu::shader::{ZslShader, create_zsl};
+use zengpu::shader::create_zsl;
 use zengpu::{
     BackendPreference, Bindings, ComputePipelineDesc, DispatchOp, PipelineHandle, Scalar,
-    ShaderDesc, Submission,
+    Submission,
 };
 
 use super::Gpu;
@@ -20,51 +20,12 @@ pub(super) struct CachedPipeline {
 }
 
 impl Gpu {
-    fn pick<'a>(&self, shader: &'a ZslShader) -> Result<(ShaderDesc<'a>, &'static str)> {
-        shader.for_backend(self.backend).map_err(DeviceError::from)
-    }
-
     pub(crate) fn cached_pipeline(&self, name: &str) -> Option<PipelineHandle> {
         self.pipelines
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(name)
             .map(|cached| cached.pipeline)
-    }
-
-    /// Compiled pipeline for `shader`, building and caching it under `name` on first use.
-    pub(crate) fn pipeline_for(
-        &self,
-        shader: &ZslShader,
-        name: &str,
-        block: [u32; 3],
-    ) -> Result<PipelineHandle> {
-        if let Some(cached) = self
-            .pipelines
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(name)
-        {
-            return Ok(cached.pipeline);
-        }
-        let (desc, entry) = self.pick(shader)?;
-        let sh = self.device.create_shader(desc)?;
-        let pipeline = self.device.create_compute_pipeline(ComputePipelineDesc {
-            shader: sh,
-            entry,
-            block,
-        })?;
-        self.pipelines
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                name.to_owned(),
-                CachedPipeline {
-                    shader: sh,
-                    pipeline,
-                },
-            );
-        Ok(pipeline)
     }
 
     /// Compiled pipeline for ZSL `source` built at run time, cached under `name`.
@@ -137,27 +98,12 @@ impl Gpu {
         Ok(pipeline)
     }
 
-    /// Select the portable ZSL kernel unless HIP has an override and it has not
-    /// been disabled for parity testing. Raw and portable variants use distinct
-    /// cache keys so a Gpu can safely compile both.
-    pub(crate) fn kernel_pipeline(
-        &self,
-        name: &'static str,
-        zsl: &ZslShader,
-        raw_hip: Option<&'static str>,
-        block: [u32; 3],
-    ) -> Result<PipelineHandle> {
-        match raw_hip {
-            Some(source) if self.raw_hip_enabled() => self.pipeline_hip(name, source, block),
-            _ => {
-                let name_zsl = format!("{name}_zsl");
-                self.pipeline_for(zsl, &name_zsl, block)
-            }
-        }
-    }
-
-    pub(crate) fn raw_hip_enabled(&self) -> bool {
-        self.backend == BackendPreference::Hip && env::var("ZEN_FORCE_ZSL").is_err()
+    /// Whether `bf16` products can run on the raw HIP wave-matrix kernel: a HIP device with
+    /// matrix units. `ZEN_FORCE_ZSL` selects the portable kernel instead.
+    pub(crate) fn bf16_wmma(&self) -> bool {
+        self.backend == BackendPreference::Hip
+            && !self.device.compute_caps().mma.is_empty()
+            && env::var("ZEN_FORCE_ZSL").is_err()
     }
 
     fn pipeline_name(&self, pipeline: PipelineHandle) -> String {
@@ -237,9 +183,23 @@ impl Gpu {
 
     /// Block until every launch so far has finished.
     pub fn synchronize(&self) -> Result<()> {
+        Ok(self.wait_pending()?)
+    }
+
+    /// Make queued launches safe for the host to read or write buffers they use. HIP orders
+    /// host access behind its stream; other backends refuse access to buffers in flight.
+    pub(crate) fn host_barrier(&self) -> zengpu::Result<()> {
+        if self.backend == BackendPreference::Hip {
+            self.flush()
+        } else {
+            self.wait_pending()
+        }
+    }
+
+    fn wait_pending(&self) -> zengpu::Result<()> {
         self.flush()?;
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(wait_all(&mut pending)?)
+        wait_all(&mut pending)
     }
 }
 

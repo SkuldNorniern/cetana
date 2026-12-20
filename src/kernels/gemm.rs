@@ -1,5 +1,5 @@
 use numina::DType;
-use zengpu::{BackendPreference, Bindings, Scalar};
+use zengpu::{Bindings, Scalar};
 
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Result, expect_dtype};
 
@@ -75,150 +75,18 @@ fn operand_fits(op: &GemmOperand, batch: [usize; 2], rows: usize, cols: usize, l
     reach().is_some_and(|last| last < len)
 }
 
-const F32_PRELUDE: &str = r#"
-#define BK 16
-#define TM (BM / 16)
-#define TN (BN / 16)
-#define APAD 4
-extern "C" __global__ __launch_bounds__(256)
-void zsl_kernel(const float* __restrict__ A, const float* __restrict__ B,
-                float* __restrict__ C,
-#if BIAS
-                const float* __restrict__ bias,
-#endif
-                unsigned int M, unsigned int N, unsigned int K,
-                unsigned int n1, unsigned int aOff, unsigned int aS0, unsigned int aS1, unsigned int aLd,
-                unsigned int bOff, unsigned int bS0, unsigned int bS1, unsigned int bLd) {
-    __shared__ __attribute__((aligned(16))) float As[BK][BM + APAD];
-    __shared__ __attribute__((aligned(16))) float Bs[BK][BN + APAD];
-    unsigned int tx = threadIdx.x, ty = threadIdx.y;
-    unsigned int tid = ty * 16 + tx;
-    unsigned int blockRow = blockIdx.y * BM;
-    unsigned int blockCol = blockIdx.x * BN;
-    unsigned int batch = blockIdx.z;
-    unsigned int z0 = batch / n1, z1 = batch % n1;
-    const float* Ab = A + aOff + (size_t)z0 * aS0 + (size_t)z1 * aS1;
-    const float* Bb = B + bOff + (size_t)z0 * bS0 + (size_t)z1 * bS1;
-    const bool alignA = ((aOff | aS0 | aS1 | aLd) & 3u) == 0;
-    const bool alignB = ((bOff | bS0 | bS1 | bLd) & 3u) == 0;
-    float acc[TM][TN];
-    #pragma unroll
-    for (unsigned int i = 0; i < TM; ++i)
-        #pragma unroll
-        for (unsigned int j = 0; j < TN; ++j) acc[i][j] = 0.0f;
-    for (unsigned int tileK = 0; tileK < K; tileK += BK) {
-#if TA
-        const bool vecA = alignA;
-        #pragma unroll
-        for (unsigned int load = 0; load < (BM * BK / 4) / 256; ++load) {
-            unsigned int v = tid + load * 256;
-            unsigned int k = v / (BM / 4), m0 = (v % (BM / 4)) * 4;
-            unsigned int gk = tileK + k, gr = blockRow + m0;
-            float4 t;
-            if (gk < K && vecA && gr + 4 <= M) {
-                t = *(const float4*)&Ab[(size_t)gk * aLd + gr];
-            } else {
-                float s[4];
-                for (int e = 0; e < 4; ++e) s[e] = (gk < K && gr + e < M) ? Ab[(size_t)gk * aLd + gr + e] : 0.0f;
-                t = make_float4(s[0], s[1], s[2], s[3]);
-            }
-            *(float4*)&As[k][m0] = t;
-        }
-#else
-        const bool vecA = alignA;
-        #pragma unroll
-        for (unsigned int load = 0; load < (BM * BK / 4) / 256; ++load) {
-            unsigned int v = tid + load * 256;
-            unsigned int row = v / (BK / 4), k0 = (v % (BK / 4)) * 4;
-            unsigned int gr = blockRow + row, gk = tileK + k0;
-            float s[4];
-            if (gr < M && vecA && gk + 4 <= K) {
-                float4 t = *(const float4*)&Ab[(size_t)gr * aLd + gk];
-                s[0] = t.x; s[1] = t.y; s[2] = t.z; s[3] = t.w;
-            } else {
-                for (int e = 0; e < 4; ++e) s[e] = (gr < M && gk + e < K) ? Ab[(size_t)gr * aLd + gk + e] : 0.0f;
-            }
-            for (int e = 0; e < 4; ++e) As[k0 + e][row] = s[e];
-        }
-#endif
-#if TB
-        const bool vecB = alignB;
-        #pragma unroll
-        for (unsigned int load = 0; load < (BN * BK / 4) / 256; ++load) {
-            unsigned int v = tid + load * 256;
-            unsigned int n = v / (BK / 4), k0 = (v % (BK / 4)) * 4;
-            unsigned int gc = blockCol + n, gk = tileK + k0;
-            float s[4];
-            if (gc < N && vecB && gk + 4 <= K) {
-                float4 t = *(const float4*)&Bb[(size_t)gc * bLd + gk];
-                s[0] = t.x; s[1] = t.y; s[2] = t.z; s[3] = t.w;
-            } else {
-                for (int e = 0; e < 4; ++e) s[e] = (gc < N && gk + e < K) ? Bb[(size_t)gc * bLd + gk + e] : 0.0f;
-            }
-            for (int e = 0; e < 4; ++e) Bs[k0 + e][n] = s[e];
-        }
-#else
-        const bool vecB = alignB;
-        #pragma unroll
-        for (unsigned int load = 0; load < (BN * BK / 4) / 256; ++load) {
-            unsigned int v = tid + load * 256;
-            unsigned int k = v / (BN / 4), n0 = (v % (BN / 4)) * 4;
-            unsigned int gk = tileK + k, gc = blockCol + n0;
-            float4 t;
-            if (gk < K && vecB && gc + 4 <= N) {
-                t = *(const float4*)&Bb[(size_t)gk * bLd + gc];
-            } else {
-                float s[4];
-                for (int e = 0; e < 4; ++e) s[e] = (gk < K && gc + e < N) ? Bb[(size_t)gk * bLd + gc + e] : 0.0f;
-                t = make_float4(s[0], s[1], s[2], s[3]);
-            }
-            *(float4*)&Bs[k][n0] = t;
-        }
-#endif
-        __syncthreads();
-        #pragma unroll
-        for (unsigned int q = 0; q < BK; ++q) {
-            float ar[TM], br[TN];
-            #pragma unroll
-            for (unsigned int i = 0; i < TM; i += 4) *(float4*)&ar[i] = *(const float4*)&As[q][ty * TM + i];
-            #pragma unroll
-            for (unsigned int j = 0; j < TN; j += 4) *(float4*)&br[j] = *(const float4*)&Bs[q][tx * TN + j];
-            #pragma unroll
-            for (unsigned int i = 0; i < TM; ++i) {
-                #pragma unroll
-                for (unsigned int j = 0; j < TN; ++j) acc[i][j] += ar[i] * br[j];
-            }
-        }
-        __syncthreads();
-    }
-#if BIAS
-    #pragma unroll
-    for (unsigned int j = 0; j < TN; ++j) {
-        unsigned int col = blockCol + tx * TN + j;
-        float bv = col < N ? bias[col] : 0.0f;
-        #pragma unroll
-        for (unsigned int i = 0; i < TM; ++i) acc[i][j] += bv;
-    }
-#endif
-    float* Cb = C + (size_t)batch * M * N;
-    const bool vecC = (N & 3u) == 0;
-    #pragma unroll
-    for (unsigned int i = 0; i < TM; ++i) {
-        unsigned int row = blockRow + ty * TM + i;
-        if (row >= M) continue;
-        #pragma unroll
-        for (unsigned int j = 0; j < TN; j += 4) {
-            unsigned int col = blockCol + tx * TN + j;
-            if (vecC && col + 4 <= N) {
-                *(float4*)&Cb[(size_t)row * N + col] = make_float4(acc[i][j], acc[i][j + 1], acc[i][j + 2], acc[i][j + 3]);
-            } else {
-                for (unsigned int e = 0; e < 4; ++e)
-                    if (col + e < N) Cb[(size_t)row * N + col + e] = acc[i][j + e];
-            }
-        }
-    }
+fn hip_bf16_source(ta: bool, tb: bool, big: bool, bias: bool) -> String {
+    let defines = format!(
+        "#define TA {}\n#define TB {}\n#define BIAS {}\n",
+        ta as u8, tb as u8, bias as u8
+    );
+    let tile = if big {
+        "#define BM 128\n#define BN 128\n#define WAVES_M 2\n#define WAVES_N 4\n"
+    } else {
+        "#define BM 64\n#define BN 64\n#define WAVES_M 2\n#define WAVES_N 2\n"
+    };
+    format!("{defines}{tile}{BF16_PRELUDE}")
 }
-"#;
 
 const BF16_PRELUDE: &str = r#"
 #define BK 32
@@ -232,12 +100,11 @@ __device__ __forceinline__ float bf16_to_f32(unsigned short x) {
 __device__ __forceinline__ unsigned short f32_to_bf16(float x) {
     unsigned int bits = __float_as_uint(x);
     unsigned int bias = 0x7fffu + ((bits >> 16) & 1u);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) return (unsigned short)((bits >> 16) | 0x40u);
     return (unsigned short)((bits + bias) >> 16);
 }
-#if defined(__GFX12__)
 typedef __bf16 bf8 __attribute__((ext_vector_type(8)));
 typedef float f8 __attribute__((ext_vector_type(8)));
-#endif
 extern "C" __global__ __launch_bounds__(THREADS)
 void zsl_kernel(const unsigned short* __restrict__ A, const unsigned short* __restrict__ B,
                 unsigned short* __restrict__ C,
@@ -259,17 +126,12 @@ void zsl_kernel(const unsigned short* __restrict__ A, const unsigned short* __re
     const bool alignA = ((aOff | aS0 | aS1 | aLd) & 7u) == 0;
     const bool alignB = ((bOff | bS0 | bS1 | bLd) & 7u) == 0;
     unsigned short* Cb = C + (size_t)batch * M * N;
-#if defined(__GFX12__)
     unsigned int wave = tid >> 5, lane = tid & 31u;
     unsigned int wm = wave / WAVES_N, wn = wave % WAVES_N;
     f8 acc[MI][NI];
     for (int i = 0; i < MI; ++i)
         for (int j = 0; j < NI; ++j)
             for (int e = 0; e < 8; ++e) acc[i][j][e] = 0.0f;
-#else
-    float acc[(BM * BN) / THREADS];
-    for (int e = 0; e < (BM * BN) / THREADS; ++e) acc[e] = 0.0f;
-#endif
     for (unsigned int tileK = 0; tileK < K; tileK += BK) {
 #if TA
         const bool vecA = alignA;
@@ -342,7 +204,6 @@ void zsl_kernel(const unsigned short* __restrict__ A, const unsigned short* __re
         }
 #endif
         __syncthreads();
-#if defined(__GFX12__)
         #pragma unroll
         for (unsigned int kk = 0; kk < BK; kk += 16) {
             bf8 a[MI], b[NI];
@@ -362,18 +223,8 @@ void zsl_kernel(const unsigned short* __restrict__ A, const unsigned short* __re
                 for (unsigned int ni = 0; ni < NI; ++ni)
                     acc[mi][ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a[mi], b[ni], acc[mi][ni]);
         }
-#else
-        for (unsigned int e = 0; e < (BM * BN) / THREADS; ++e) {
-            unsigned int o = tid + e * THREADS;
-            unsigned int r = o / BN, c = o % BN;
-            float s = acc[e];
-            for (unsigned int q = 0; q < BK; ++q) s += bf16_to_f32(As[r][q]) * bf16_to_f32(Bs[c][q]);
-            acc[e] = s;
-        }
-#endif
         __syncthreads();
     }
-#if defined(__GFX12__)
     #pragma unroll
     for (unsigned int mi = 0; mi < MI; ++mi)
         #pragma unroll
@@ -390,61 +241,128 @@ void zsl_kernel(const unsigned short* __restrict__ A, const unsigned short* __re
                     Cb[(size_t)row * N + col] = f32_to_bf16(v);
                 }
             }
-#else
-    for (unsigned int e = 0; e < (BM * BN) / THREADS; ++e) {
-        unsigned int o = tid + e * THREADS;
-        unsigned int row = blockRow + o / BN, col = blockCol + o % BN;
-        if (row < M && col < N) {
-            float v = acc[e];
-#if BIAS
-            v += bf16_to_f32(bias[col]);
-#endif
-            Cb[(size_t)row * N + col] = f32_to_bf16(v);
-        }
-    }
-#endif
 }
 "#;
 
-fn source(dtype: DType, ta: bool, tb: bool, big: bool, bias: bool) -> String {
-    let defines = format!(
-        "#define TA {}\n#define TB {}\n#define BIAS {}\n",
-        ta as u8, tb as u8, bias as u8
-    );
-    if dtype != DType::BF16 {
-        let edge = if big { 128 } else { 64 };
-        return format!("{defines}#define BM {edge}\n#define BN {edge}\n{F32_PRELUDE}");
-    }
-    let tile = if big {
-        "#define BM 128\n#define BN 128\n#define WAVES_M 2\n#define WAVES_N 4\n"
+const BK: usize = 16;
+const THREADS: usize = 256;
+
+fn zsl_source(ty: &str, ta: bool, tb: bool, tile: usize, bias: bool) -> String {
+    let reg = tile / 16;
+    let pitch = tile + 1;
+    let loads = tile * BK / THREADS;
+    let (a_k, a_m, a_at) = if ta {
+        (
+            format!("v / {tile}u32"),
+            format!("v % {tile}u32"),
+            "gk * p.a_ld + gr",
+        )
     } else {
-        "#define BM 64\n#define BN 64\n#define WAVES_M 2\n#define WAVES_N 2\n"
+        (
+            format!("v % {BK}u32"),
+            format!("v / {BK}u32"),
+            "gr * p.a_ld + gk",
+        )
     };
-    format!("{defines}{tile}{BF16_PRELUDE}")
+    let (b_k, b_n, b_at) = if tb {
+        (
+            format!("v % {BK}u32"),
+            format!("v / {BK}u32"),
+            "gc * p.b_ld + gkb",
+        )
+    } else {
+        (
+            format!("v / {tile}u32"),
+            format!("v % {tile}u32"),
+            "gkb * p.b_ld + gc",
+        )
+    };
+    let bias_param = if bias {
+        format!("bias: device buffer<{ty}>, ")
+    } else {
+        String::new()
+    };
+    let bias_add = if bias { "v = v + bias[col]\n" } else { "" };
+    format!(
+        "push P {{ m: u32, n: u32, k: u32, n1: u32, a_off: u32, a_s0: u32, a_s1: u32, a_ld: u32, b_off: u32, b_s0: u32, b_s1: u32, b_ld: u32 }}
+@workgroup_size({THREADS})
+kernel gemm(a: device buffer<{ty}>, b: device buffer<{ty}>, c: device mut buffer<{ty}>, {bias_param}p: P) {{
+shared a_tile: array<f32, {}>
+shared b_tile: array<f32, {}>
+let tid = local_id().x
+let tx = tid % 16u32
+let ty = tid / 16u32
+let row0 = group_id().y * {tile}u32
+let col0 = group_id().x * {tile}u32
+let batch = group_id().z
+let z0 = batch / p.n1
+let z1 = batch - z0 * p.n1
+let a_base = p.a_off + z0 * p.a_s0 + z1 * p.a_s1
+let b_base = p.b_off + z0 * p.b_s0 + z1 * p.b_s1
+let acc: array<f32, {}>
+let tiles = (p.k + {BK}u32 - 1u32) / {BK}u32
+for t in 0..tiles {{
+let k0 = t * {BK}u32
+for l in 0..{loads}u32 {{
+let v = tid + l * {THREADS}u32
+let kk = {a_k}
+let mm = {a_m}
+let gr = row0 + mm
+let gk = k0 + kk
+let x: f32 = 0.0
+if gr < p.m && gk < p.k {{
+x = a[a_base + {a_at}]
+}}
+a_tile[kk * {pitch}u32 + mm] = x
+let kb = {b_k}
+let nn = {b_n}
+let gc = col0 + nn
+let gkb = k0 + kb
+let y: f32 = 0.0
+if gc < p.n && gkb < p.k {{
+y = b[b_base + {b_at}]
+}}
+b_tile[kb * {pitch}u32 + nn] = y
+}}
+barrier()
+for q in 0..{BK}u32 {{
+let ar: array<f32, {reg}>
+let br: array<f32, {reg}>
+for i in 0..{reg}u32 {{
+ar[i] = a_tile[q * {pitch}u32 + ty + 16u32 * i]
+br[i] = b_tile[q * {pitch}u32 + tx + 16u32 * i]
+}}
+for i in 0..{reg}u32 {{
+for j in 0..{reg}u32 {{
+acc[i * {reg}u32 + j] = acc[i * {reg}u32 + j] + ar[i] * br[j]
+}}
+}}
+}}
+barrier()
+}}
+for i in 0..{reg}u32 {{
+let row = row0 + ty + 16u32 * i
+for j in 0..{reg}u32 {{
+let col = col0 + tx + 16u32 * j
+if row < p.m && col < p.n {{
+let v = acc[i * {reg}u32 + j]
+{bias_add}c[batch * p.m * p.n + row * p.n + col] = v
+}}
+}}
+}}
+}}
+",
+        BK * pitch,
+        BK * pitch,
+        reg * reg,
+    )
 }
 
 impl Gpu {
-    /// Whether [`Gpu::gemm_dev`] reads strided and transposed operands for `dtype`.
-    pub(crate) fn gemm_reads_transposed(&self, dtype: DType) -> bool {
-        match dtype {
-            DType::BF16 => self.backend == BackendPreference::Hip,
-            _ => self.raw_hip_enabled(),
-        }
-    }
-
-    /// Raw HIP batched product with `f32` accumulation. `f32` operands compute in `f32`;
-    /// `bf16` operands use wave matrix instructions where the device has them.
-    pub(crate) fn gemm_dev(
-        &self,
-        a: &DeviceBuffer,
-        b: &DeviceBuffer,
-        shape: Gemm,
-    ) -> Result<DeviceBuffer> {
-        self.gemm_bias_dev(a, b, shape, None)
-    }
-
-    /// [`Gpu::gemm_dev`] with `bias`, one value per column, added to each result in the
-    /// accumulator type before it is rounded to the output dtype.
+    /// Batched product with `f32` accumulation over `f32` or `bf16` operands, with `bias`,
+    /// one value per column, added to each result in the accumulator type before it is
+    /// rounded to the output dtype. `bf16` runs on wave matrix instructions where
+    /// [`Gpu::bf16_wmma`] holds.
     pub(crate) fn gemm_bias_dev(
         &self,
         a: &DeviceBuffer,
@@ -462,11 +380,8 @@ impl Gpu {
                 return Err(DeviceError::InvalidShape { op });
             }
         }
-        if !self.gemm_reads_transposed(dtype) || !matches!(dtype, DType::F32 | DType::BF16) {
-            return Err(DeviceError::Unsupported {
-                op,
-                backend: self.backend,
-            });
+        if !matches!(dtype, DType::F32 | DType::BF16) {
+            return Err(DeviceError::UnsupportedDType { dtype });
         }
         let too_big = || DeviceError::SizeOverflow { op };
         let entries = shape.entries().ok_or_else(too_big)?;
@@ -474,6 +389,12 @@ impl Gpu {
             .checked_mul(m)
             .and_then(|v| v.checked_mul(n))
             .ok_or_else(too_big)?;
+        if [a.len(), b.len(), c_len]
+            .iter()
+            .any(|&len| u32::try_from(len).is_err())
+        {
+            return Err(too_big());
+        }
         if !operand_fits(&shape.a, shape.batch, m, k, a.len())
             || !operand_fits(&shape.b, shape.batch, k, n, b.len())
         {
@@ -500,15 +421,19 @@ impl Gpu {
             if big { "_big" } else { "" },
             if bias.is_some() { "_bias" } else { "" }
         );
-        let block = match (dtype, big) {
-            (DType::BF16, true) => [256, 1, 1],
-            (DType::BF16, false) => [128, 1, 1],
-            (_, _) => [16, 16, 1],
-        };
         let tile = if big { 128 } else { 64 };
         let pipeline = match self.cached_pipeline(&name) {
             Some(pipeline) => pipeline,
-            None => self.pipeline_hip(&name, &source(dtype, ta, tb, big, bias.is_some()), block)?,
+            None if dtype == DType::BF16 && self.bf16_wmma() => self.pipeline_hip(
+                &name,
+                &hip_bf16_source(ta, tb, big, bias.is_some()),
+                if big { [256, 1, 1] } else { [128, 1, 1] },
+            )?,
+            None => self.pipeline_text(
+                &name,
+                &zsl_source(tag, ta, tb, tile, bias.is_some()),
+                [THREADS as u32, 1, 1],
+            )?,
         };
         let scalars = [
             word(m)?,
@@ -539,5 +464,193 @@ impl Gpu {
         ];
         self.dispatch_profiled(pipeline, bindings, grid)?;
         Ok(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use numina::{BFloat16, DType};
+
+    use super::{Gemm, GemmOperand};
+    use crate::device::{DeviceBuffer, Gpu, Result};
+
+    fn bf16_round(x: f32) -> f32 {
+        BFloat16::from_f32(x).to_f32()
+    }
+
+    fn values(len: usize, seed: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| ((i * 37 + seed * 11) % 211) as f32 / 53.0 - 2.0)
+            .collect()
+    }
+
+    fn upload(gpu: &Gpu, dtype: DType, data: &[f32]) -> Result<DeviceBuffer> {
+        match dtype {
+            DType::BF16 => gpu.upload_dev_bf16(data),
+            _ => gpu.upload_dev(data),
+        }
+    }
+
+    #[test]
+    fn gemm_matches_cpu_reference() -> Result<()> {
+        let gpu = match Gpu::new() {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                println!("skipping gemm_matches_cpu_reference: {error}");
+                return Ok(());
+            }
+        };
+        let (batch, m, n, k) = (3, 37, 29, 41);
+        for dtype in [DType::F32, DType::BF16] {
+            let quant = |x: &f32| {
+                if dtype == DType::BF16 {
+                    bf16_round(*x)
+                } else {
+                    *x
+                }
+            };
+            for (ta, tb, with_bias) in [
+                (false, false, false),
+                (true, false, true),
+                (false, true, true),
+                (true, true, false),
+            ] {
+                let a: Vec<f32> = values(batch * m * k, 1).iter().map(quant).collect();
+                let b: Vec<f32> = values(batch * k * n, 2).iter().map(quant).collect();
+                let bias: Vec<f32> = values(n, 3).iter().map(quant).collect();
+                let da = upload(&gpu, dtype, &a)?;
+                let db = upload(&gpu, dtype, &b)?;
+                let dbias = upload(&gpu, dtype, &bias)?;
+                let shape = Gemm::dense(batch, [m, n, k], ta, tb);
+                let out = gpu.gemm_bias_dev(&da, &db, shape, with_bias.then_some(&dbias))?;
+                assert_eq!(out.dtype(), dtype);
+                let got = gpu.download_dev_f32(&out)?;
+                for z in 0..batch {
+                    for r in 0..m {
+                        for c in 0..n {
+                            let mut sum = if with_bias { f64::from(bias[c]) } else { 0.0 };
+                            for q in 0..k {
+                                let av = if ta {
+                                    a[z * m * k + q * m + r]
+                                } else {
+                                    a[z * m * k + r * k + q]
+                                };
+                                let bv = if tb {
+                                    b[z * k * n + c * k + q]
+                                } else {
+                                    b[z * k * n + q * n + c]
+                                };
+                                sum += f64::from(av) * f64::from(bv);
+                            }
+                            let want = sum as f32;
+                            let want = if dtype == DType::BF16 {
+                                bf16_round(want)
+                            } else {
+                                want
+                            };
+                            let at = z * m * n + r * n + c;
+                            let tol = if dtype == DType::BF16 { 1.6e-2 } else { 1e-4 };
+                            assert!(
+                                (got[at] - want).abs() <= tol * want.abs().max(1.0),
+                                "{dtype:?} ta={ta} tb={tb} bias={with_bias} at {at}: {} vs {want}",
+                                got[at]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gemm_reads_strided_batches() -> Result<()> {
+        let gpu = match Gpu::new() {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                println!("skipping gemm_reads_strided_batches: {error}");
+                return Ok(());
+            }
+        };
+        let (m, n, k, ld) = (9, 7, 5, 11);
+        let a = values(2 * 3 * 100, 4);
+        let b = values(2 * 3 * 100, 5);
+        let shape = Gemm {
+            batch: [2, 3],
+            m,
+            n,
+            k,
+            a: GemmOperand {
+                offset: 3,
+                batch_strides: [300, 100],
+                ld,
+                transposed: false,
+            },
+            b: GemmOperand {
+                offset: 2,
+                batch_strides: [300, 100],
+                ld,
+                transposed: false,
+            },
+        };
+        let out = gpu.gemm_bias_dev(&gpu.upload_dev(&a)?, &gpu.upload_dev(&b)?, shape, None)?;
+        let got = gpu.download_dev(&out)?;
+        for z in 0..6 {
+            for r in 0..m {
+                for c in 0..n {
+                    let sum: f32 = (0..k)
+                        .map(|q| a[3 + z * 100 + r * ld + q] * b[2 + z * 100 + q * ld + c])
+                        .sum();
+                    let got = got[z * m * n + r * n + c];
+                    assert!(
+                        (got - sum).abs() <= 1e-4 * sum.abs().max(1.0),
+                        "{got} vs {sum}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cast_matches_numina_rounding() -> Result<()> {
+        let gpu = match Gpu::new() {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                println!("skipping cast_matches_numina_rounding: {error}");
+                return Ok(());
+            }
+        };
+        let mut input: Vec<f32> = (0..4099u32)
+            .map(|i| f32::from_bits(i.wrapping_mul(0x9e37_79b1)))
+            .collect();
+        input.extend([
+            0.0,
+            -0.0,
+            1.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(0x3f80_8000),
+            f32::from_bits(0x3f81_8000),
+            f32::from_bits(0x3f80_8001),
+            f32::from_bits(0x7f7f_ffff),
+            f32::from_bits(1),
+        ]);
+        let src = gpu.upload_dev(&input)?;
+        let narrow = gpu.cast_dev(&src, DType::BF16)?;
+        let copy = gpu.cast_dev(&narrow, DType::BF16)?;
+        let wide = gpu.cast_dev(&copy, DType::F32)?;
+        let got = gpu.download_dev_f32(&wide)?;
+        for (at, (&x, &y)) in input.iter().zip(&got).enumerate() {
+            let want = BFloat16::from_f32(x).to_f32();
+            assert!(
+                want.to_bits() == y.to_bits() || (want.is_nan() && y.is_nan()),
+                "{at}: {x:e} gave {y:e}, want {want:e}"
+            );
+        }
+        let zeroed = gpu.fill_dev(5, 1.0, DType::BF16)?;
+        gpu.zero_dev(&zeroed)?;
+        assert!(gpu.download_dev_f32(&zeroed)?.iter().all(|&v| v == 0.0));
+        Ok(())
     }
 }
