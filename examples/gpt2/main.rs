@@ -23,6 +23,8 @@
 mod data;
 mod model;
 
+const VALIDATION_BATCHES: usize = 10;
+
 use std::env;
 use std::error::Error;
 use std::process;
@@ -35,6 +37,7 @@ use cetana::DType;
 use cetana::autodiff::{Var, no_grad};
 use cetana::checkpoint::save_module;
 use cetana::collective::{DEFAULT_BUCKET_BYTES, Ddp, ProcessGroup, ReduceOp, TcpConfig};
+use cetana::data::{DataLoader, DistributedSampler, TokenBuffer, TokenDataset, TokenWidth};
 use cetana::device::Device;
 #[cfg(feature = "gpu")]
 use cetana::device::prof_report;
@@ -46,7 +49,6 @@ use cetana::optim::{
 use cetana::tensor::Tensor;
 use cetana::trace::{jit, value_and_grad};
 
-use data::Corpus;
 use model::{Config, Gpt};
 
 pub struct Failure(pub String);
@@ -253,12 +255,26 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
         .map_or((0, 1), |g| (g.rank(), g.world_size()));
     let lead = rank == 0;
 
-    let mut corpus = Corpus::load(options.data.as_deref(), seed)?;
+    let tokens = match options.data.as_deref() {
+        Some(path) => TokenBuffer::from_file(path, TokenWidth::U8)?,
+        None => TokenBuffer::from_bytes(data::generated(200_000, seed).as_bytes(), TokenWidth::U8)?,
+    };
+    let (train, validation) = tokens.split(tokens.len() / 10 * 9)?;
+    let loader = |tokens: TokenBuffer, windows: usize, seed: u64| -> Result<DataLoader, Failure> {
+        let dataset = TokenDataset::random(tokens, config.block, windows, seed)?;
+        Ok(DataLoader::new(dataset, batch, device)?
+            .sampler(DistributedSampler::new(rank, world)?)
+            .drop_last(true)
+            .workers(1))
+    };
+    let train = loader(train, steps * batch * world, seed)?;
+    let validation = loader(validation, VALIDATION_BATCHES * batch * world, seed + 1)?;
+    let mut batches = train.iter(0);
     let model = Arc::new(Gpt::new(config, dtype, device)?);
     if lead {
         println!(
             "{} bytes, {} parameters, {dtype:?} on {device:?}, {world} rank(s), global batch {}",
-            corpus.len(),
+            tokens.len(),
             model.param_count(),
             batch * world
         );
@@ -330,7 +346,10 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
     let mut launched = launch_count();
     for step in 0..steps {
         schedule.apply(&mut optimizer, step);
-        let (ids, targets) = corpus.batch(batch, config.block, false, (rank, world), device)?;
+        let [ids, targets] = batches
+            .next()
+            .ok_or(Failure("training data ran out".into()))??
+            .into_array()?;
         optimizer.zero_grad();
         if let Some(ddp) = &ddp {
             ddp.prepare();
@@ -408,13 +427,13 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
 
     let _guard = no_grad();
     let mut total = 0.0;
-    for _ in 0..10 {
-        let (ids, targets) = corpus.batch(batch, config.block, true, (rank, world), device)?;
+    for held_out in validation.iter(0) {
+        let [ids, targets] = held_out?.into_array()?;
         let loss = model.loss(&ids, &targets)?.value();
         total += mean_across_ranks(group.as_ref(), &loss)?;
     }
     if lead {
-        println!("validation loss {:.4}", total / 10.0);
+        println!("validation loss {:.4}", total / VALIDATION_BATCHES as f32);
         if let Some(path) = &options.save {
             save_module(path, &*model, None)?;
             println!("saved {path}");
