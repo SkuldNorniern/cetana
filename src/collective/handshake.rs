@@ -2,8 +2,11 @@ use std::env::var;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::thread::sleep;
+use std::sync::mpsc::channel;
+use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
+
+use log::warn;
 
 use super::error::{CollectiveError, IoContext, Result};
 use super::sha256::{ct_eq, hmac_sha256};
@@ -34,9 +37,13 @@ pub struct TcpConfig {
     /// Longest a rank waits on its neighbour inside one collective. It also absorbs
     /// compute skew between ranks, so keep it above the slowest gap between collectives.
     pub collective_timeout: Duration,
+    /// Budget for one unauthenticated connection to finish its handshake; a socket that
+    /// stays silent longer is dropped.
+    pub handshake_timeout: Duration,
 }
 
 pub(super) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const DEFAULT_COLLECTIVE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 impl TcpConfig {
@@ -49,11 +56,13 @@ impl TcpConfig {
             token,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             collective_timeout: DEFAULT_COLLECTIVE_TIMEOUT,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
         }
     }
 
     /// Read `CETANA_MASTER_ADDR`, `CETANA_RANK`, `CETANA_WORLD_SIZE` and the hex `CETANA_JOIN_TOKEN`.
-    /// `CETANA_CONNECT_TIMEOUT_SECS` and `CETANA_COLLECTIVE_TIMEOUT_SECS` override the timeouts.
+    /// `CETANA_CONNECT_TIMEOUT_SECS` and `CETANA_COLLECTIVE_TIMEOUT_SECS` and
+    /// `CETANA_HANDSHAKE_TIMEOUT_SECS` override the timeouts.
     pub fn from_env() -> Result<Self> {
         let master = env_value("CETANA_MASTER_ADDR")?
             .parse::<SocketAddr>()
@@ -70,6 +79,9 @@ impl TcpConfig {
         }
         if let Some(secs) = env_optional_secs("CETANA_COLLECTIVE_TIMEOUT_SECS")? {
             config.collective_timeout = secs;
+        }
+        if let Some(secs) = env_optional_secs("CETANA_HANDSHAKE_TIMEOUT_SECS")? {
+            config.handshake_timeout = secs;
         }
         Ok(config)
     }
@@ -353,25 +365,73 @@ pub(super) fn accept_handshake(
     })
 }
 
-/// Accept one connection before `deadline`, polling so the deadline holds.
-pub(super) fn accept_before(
+/// Most unauthenticated sockets handshaking at once; further ones are dropped.
+const MAX_PENDING: usize = 64;
+
+/// Accept connections on `listener` until `deadline`, handshaking each on its own thread
+/// within `config.handshake_timeout`, and hand every authenticated peer to `on_peer` until
+/// it returns true. Sockets that fail or stall are dropped without holding anyone up.
+pub(super) fn serve_handshakes(
     listener: &TcpListener,
+    config: &TcpConfig,
     deadline: Instant,
-    waiting_for: usize,
-) -> Result<TcpStream> {
+    waiting_for: &dyn Fn() -> usize,
+    on_peer: &mut dyn FnMut(Joined, Option<IpAddr>) -> bool,
+) -> Result<()> {
     listener
         .set_nonblocking(true)
-        .map_err(|error| map_io(error, IoContext::Configure, waiting_for))?;
+        .map_err(|error| map_io(error, IoContext::Configure, waiting_for()))?;
+    let (results, arrivals) = channel();
+    let mut pending = 0usize;
     loop {
+        let mut idle = true;
         match listener.accept() {
-            Ok((stream, _)) => return Ok(stream),
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    return Err(CollectiveError::Timeout { peer: waiting_for });
+            Ok((stream, _)) => {
+                idle = false;
+                if pending >= MAX_PENDING {
+                    warn!("too many unauthenticated connections; dropping one");
+                } else {
+                    let ip = stream.peer_addr().map(|addr| addr.ip()).ok();
+                    let budget = config.handshake_timeout.min(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .max(Duration::from_millis(1)),
+                    );
+                    let config = config.clone();
+                    let results = results.clone();
+                    let spawned = thread::Builder::new()
+                        .name("cetana-handshake".into())
+                        .spawn(move || {
+                            let _ = results.send((accept_handshake(stream, &config, budget), ip));
+                        });
+                    match spawned {
+                        Ok(_) => pending += 1,
+                        Err(error) => warn!("could not start a handshake thread: {error}"),
+                    }
                 }
-                sleep(Duration::from_millis(2));
             }
-            Err(error) => return Err(map_io(error, IoContext::Accept, waiting_for)),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) => return Err(map_io(error, IoContext::Accept, waiting_for())),
+        }
+        while let Ok((outcome, ip)) = arrivals.try_recv() {
+            idle = false;
+            pending -= 1;
+            match outcome {
+                Ok(peer) => {
+                    if on_peer(peer, ip) {
+                        return Ok(());
+                    }
+                }
+                Err(error) => warn!("rejected connection during join: {error}"),
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(CollectiveError::Timeout {
+                peer: waiting_for(),
+            });
+        }
+        if idle {
+            sleep(Duration::from_millis(2));
         }
     }
 }

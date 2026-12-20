@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -9,8 +10,7 @@ use numina::DType;
 
 use super::error::{CollectiveError, IoContext, Result};
 use super::handshake::{
-    Purpose, TcpConfig, accept_before, accept_handshake, arm, connect_handshake, encode_table,
-    read_table,
+    Purpose, TcpConfig, arm, connect_handshake, encode_table, read_table, serve_handshakes,
 };
 use super::ring::RingLink;
 use super::wire::{
@@ -345,31 +345,32 @@ fn rendezvous_master(
     deadline: Instant,
 ) -> Result<Vec<SocketAddr>> {
     let world = config.world_size;
-    let mut table: Vec<Option<SocketAddr>> = vec![None; world];
+    let table = RefCell::new(vec![None::<SocketAddr>; world]);
     let mut streams: Vec<Option<TcpStream>> = (0..world).map(|_| None).collect();
-    table[0] = Some(config.master);
+    table.borrow_mut()[0] = Some(config.master);
     let mut joined = 1;
-    while joined < world {
-        let missing = (1..world).find(|r| table[*r].is_none()).unwrap_or(world);
-        let stream = accept_before(listener, deadline, missing)?;
-        let peer_ip = stream.peer_addr().map(|addr| addr.ip());
-        let left = deadline.saturating_duration_since(Instant::now());
-        match accept_handshake(stream, config, left.min(config.connect_timeout)) {
-            Ok(peer) if peer.purpose == Purpose::Join && peer.rank != 0 => {
-                if table[peer.rank].is_some() {
-                    warn!("rank {} tried to join twice", peer.rank);
-                    continue;
-                }
-                let Ok(ip) = peer_ip else { continue };
-                table[peer.rank] = Some(SocketAddr::new(ip, peer.listen_port));
-                streams[peer.rank] = Some(peer.stream);
-                joined += 1;
+    let missing = || {
+        let table = table.borrow();
+        (1..world).find(|r| table[*r].is_none()).unwrap_or(world)
+    };
+    if joined < world {
+        serve_handshakes(listener, config, deadline, &missing, &mut |peer, ip| {
+            if peer.purpose != Purpose::Join || peer.rank == 0 {
+                warn!("rank {} sent an unexpected join request", peer.rank);
+                return false;
             }
-            Ok(peer) => warn!("rank {} sent an unexpected join request", peer.rank),
-            Err(error) => warn!("rejected connection during rendezvous: {error}"),
-        }
+            if table.borrow()[peer.rank].is_some() {
+                warn!("rank {} tried to join twice", peer.rank);
+                return false;
+            }
+            let Some(ip) = ip else { return false };
+            table.borrow_mut()[peer.rank] = Some(SocketAddr::new(ip, peer.listen_port));
+            streams[peer.rank] = Some(peer.stream);
+            joined += 1;
+            joined == world
+        })?;
     }
-    let addrs: Vec<SocketAddr> = table.into_iter().flatten().collect();
+    let addrs: Vec<SocketAddr> = table.into_inner().into_iter().flatten().collect();
     if addrs.len() != world {
         return Err(CollectiveError::BadPeerTable {
             peers: addrs.len(),
@@ -391,17 +392,16 @@ fn accept_ring(
     prev: usize,
     deadline: Instant,
 ) -> Result<TcpStream> {
-    loop {
-        let stream = accept_before(listener, deadline, prev)?;
-        let left = deadline.saturating_duration_since(Instant::now());
-        match accept_handshake(stream, config, left.min(config.connect_timeout)) {
-            Ok(peer) if peer.purpose == Purpose::Ring && peer.rank == prev => {
-                return Ok(peer.stream);
-            }
-            Ok(peer) => warn!("rank {} sent an unexpected ring request", peer.rank),
-            Err(error) => warn!("rejected connection while linking ring: {error}"),
+    let mut found = None;
+    serve_handshakes(listener, config, deadline, &|| prev, &mut |peer, _| {
+        if peer.purpose == Purpose::Ring && peer.rank == prev {
+            found = Some(peer.stream);
+            return true;
         }
-    }
+        warn!("rank {} sent an unexpected ring request", peer.rank);
+        false
+    })?;
+    found.ok_or(CollectiveError::Timeout { peer: prev })
 }
 
 #[cfg(test)]

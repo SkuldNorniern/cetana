@@ -414,7 +414,7 @@ impl Link {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{SocketAddr, TcpListener};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::time::Instant;
 
     use super::*;
@@ -693,6 +693,26 @@ mod tests {
             Some(CollectiveError::AuthFailed { peer: 0 })
         ));
         assert!(matches!(host, Some(CollectiveError::Timeout { .. })));
+    }
+
+    #[test]
+    fn tcp_join_ignores_a_silent_socket() {
+        let master = free_addr();
+        let started = Instant::now();
+        thread::scope(|scope| {
+            let host = scope.spawn(|| ProcessGroup::tcp(&config(master, 0, 2)).map(|_| ()));
+            let silent = loop {
+                match TcpStream::connect(master) {
+                    Ok(stream) => break stream,
+                    Err(_) => thread::sleep(Duration::from_millis(10)),
+                }
+            };
+            let joiner = scope.spawn(|| ProcessGroup::tcp(&config(master, 1, 2)).map(|_| ()));
+            host.join().unwrap().unwrap();
+            joiner.join().unwrap().unwrap();
+            drop(silent);
+        });
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
