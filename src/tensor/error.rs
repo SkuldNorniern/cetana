@@ -65,6 +65,9 @@ pub enum TensorError {
     NotDifferentiable {
         op: &'static str,
     },
+    NonDeterministic {
+        op: &'static str,
+    },
     InvalidPad {
         axis: usize,
         extent: usize,
@@ -171,6 +174,9 @@ impl Display for TensorError {
                 write!(f, "{op} reads or writes data outside the traced graph")
             }
             TensorError::NotDifferentiable { op } => write!(f, "{op} has no gradient rule"),
+            TensorError::NonDeterministic { op } => {
+                write!(f, "{op} has no deterministic path")
+            }
             TensorError::InvalidPad {
                 axis,
                 extent,

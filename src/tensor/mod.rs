@@ -6,6 +6,7 @@ mod concat;
 mod conv;
 mod creation;
 mod dense;
+mod deterministic;
 mod error;
 mod fused;
 #[cfg(feature = "gpu")]
@@ -37,6 +38,10 @@ pub(crate) use composite::{
 pub(crate) use concat::chunk_sizes;
 pub use conv::Conv2dSpec;
 pub use dense::Tensor;
+pub use deterministic::{
+    DeterministicGuard, deterministic_guard, is_deterministic, require_deterministic,
+    set_deterministic,
+};
 pub use error::{EinsumError, TensorError, TensorResult};
 pub(crate) use fused::{clip_factor, scale_many_by, sum_of_squares_tensor};
 pub use fused::{scale_many, sum_of_squares};

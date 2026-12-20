@@ -3,7 +3,13 @@ use std::mem::take;
 use numina::{Array, DType, Layout, NuminaError, Shape, cpu};
 
 use super::dense::Tensor;
+#[cfg(feature = "gpu")]
+use super::deterministic::is_deterministic;
 use super::error::{TensorError, TensorResult};
+#[cfg(feature = "gpu")]
+use crate::device::Device;
+#[cfg(feature = "gpu")]
+use crate::trace::unrecorded;
 use crate::trace::{Op, record};
 
 fn check_index(op: &'static str, dims: &[usize], axis: usize, index: &Tensor) -> TensorResult<()> {
@@ -154,6 +160,9 @@ impl Tensor {
         }
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
+            if is_deterministic() {
+                return self.scatter_add_on_host(axis, index, dims);
+            }
             return super::gpu::scatter_add(self, axis, index, dims);
         }
         let values = float_values("scatter_add", self)?;
@@ -165,6 +174,23 @@ impl Tensor {
             out[offset + j * step as usize] += values[position];
         }
         from_values(out, dims, self.dtype())
+    }
+}
+
+impl Tensor {
+    #[cfg(feature = "gpu")]
+    fn scatter_add_on_host(
+        &self,
+        axis: usize,
+        index: &Tensor,
+        dims: &[usize],
+    ) -> TensorResult<Tensor> {
+        let cpu = Device::cpu();
+        unrecorded(|| {
+            self.to(&cpu)?
+                .scatter_add_run(axis, &index.to(&cpu)?, dims)?
+                .to(&self.device())
+        })
     }
 }
 
@@ -244,7 +270,10 @@ impl Tensor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "gpu")]
+    use crate::autodiff::check::gpu;
     use crate::device::Device;
+    use crate::tensor::{deterministic_guard, require_deterministic};
 
     fn iota(dims: &[usize]) -> Tensor {
         let n: usize = dims.iter().product();
@@ -290,6 +319,46 @@ mod tests {
         let wide = Tensor::from_slice(&[0i32; 6], &[3, 2], &cpu).unwrap();
         assert!(t.gather(1, &wide).is_err());
         assert!(t.gather(2, &bad).is_err());
+    }
+
+    #[test]
+    fn deterministic_mode_fixes_scatter_add_order_and_guards_custom_ops() {
+        let _guard = deterministic_guard();
+        assert!(matches!(
+            require_deterministic("custom"),
+            Err(TensorError::NonDeterministic { op: "custom" })
+        ));
+        #[cfg(feature = "gpu")]
+        device_scatter_add_matches_host_bits();
+    }
+
+    #[cfg(feature = "gpu")]
+    fn device_scatter_add_matches_host_bits() {
+        let Some(gpu) = gpu() else {
+            return;
+        };
+        let cpu = Device::cpu();
+        let values: Vec<f32> = (0..4096)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.013)
+            .collect();
+        let indices: Vec<i32> = (0..4096).map(|i| i * 7 % 5).collect();
+        let on = |device: &Device| {
+            (
+                Tensor::from_slice(&values, &[4096], device).unwrap(),
+                Tensor::from_slice(&indices, &[4096], device).unwrap(),
+            )
+        };
+        let (cv, ci) = on(&cpu);
+        let expected = cv
+            .scatter_add(0, &ci, &[5])
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        let (gv, gi) = on(&gpu);
+        for _ in 0..3 {
+            let got = gv.scatter_add(0, &gi, &[5]).unwrap();
+            assert_eq!(got.to_vec::<f32>().unwrap(), expected);
+        }
     }
 
     #[test]
