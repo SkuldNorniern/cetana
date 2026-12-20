@@ -101,7 +101,7 @@ impl ProcessGroup {
             .collect()
     }
 
-    /// Join a group of processes over TCP. Blocks until all ranks have joined or `config.timeout` passes.
+    /// Join a group of processes over TCP. Blocks until all ranks have joined or `config.connect_timeout` passes.
     pub fn tcp(config: &TcpConfig) -> Result<Self> {
         config.validate()?;
         if config.world_size == 1 {
@@ -431,11 +431,9 @@ mod tests {
 
     fn config(master: SocketAddr, rank: usize, world: usize) -> TcpConfig {
         TcpConfig {
-            master,
-            rank,
-            world_size: world,
-            token: [9; 32],
-            timeout: Duration::from_secs(20),
+            connect_timeout: Duration::from_secs(20),
+            collective_timeout: Duration::from_secs(20),
+            ..TcpConfig::new(master, rank, world, [9; 32])
         }
     }
 
@@ -681,10 +679,10 @@ mod tests {
     fn tcp_wrong_token_is_rejected() {
         let master = free_addr();
         let mut good = config(master, 0, 2);
-        good.timeout = Duration::from_secs(2);
+        good.connect_timeout = Duration::from_secs(2);
         let mut bad = config(master, 1, 2);
         bad.token = [1; 32];
-        bad.timeout = Duration::from_secs(2);
+        bad.connect_timeout = Duration::from_secs(2);
         let (host, joiner) = thread::scope(|scope| {
             let host = scope.spawn(|| ProcessGroup::tcp(&good).err());
             let joiner = scope.spawn(|| ProcessGroup::tcp(&bad).err());
@@ -706,7 +704,8 @@ mod tests {
                 .map(|rank| {
                     scope.spawn(move || {
                         let mut cfg = config(master, rank, 3);
-                        cfg.timeout = Duration::from_secs(3);
+                        cfg.connect_timeout = Duration::from_secs(3);
+                        cfg.collective_timeout = Duration::from_secs(3);
                         let group = ProcessGroup::tcp(&cfg).unwrap();
                         if rank == 2 {
                             return None;

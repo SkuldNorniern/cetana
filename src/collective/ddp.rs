@@ -490,11 +490,9 @@ mod tests {
                 .map(|rank| {
                     scope.spawn(move || {
                         let group = ProcessGroup::tcp(&TcpConfig {
-                            master,
-                            rank,
-                            world_size: 2,
-                            token: [5; 32],
-                            timeout: Duration::from_secs(20),
+                            connect_timeout: Duration::from_secs(20),
+                            collective_timeout: Duration::from_secs(20),
+                            ..TcpConfig::new(master, rank, 2, [5; 32])
                         })
                         .unwrap();
                         train_rank(group, 64, &Device::cpu())

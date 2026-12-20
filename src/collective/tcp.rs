@@ -292,7 +292,7 @@ pub(super) fn connect(config: &TcpConfig) -> Result<TcpLink> {
     config.validate()?;
     let world = config.world_size;
     let rank = config.rank;
-    let deadline = Instant::now() + config.timeout;
+    let deadline = Instant::now() + config.connect_timeout;
     let prev = (rank + world - 1) % world;
     let next = (rank + 1) % world;
 
@@ -334,7 +334,7 @@ pub(super) fn connect(config: &TcpConfig) -> Result<TcpLink> {
     })?;
     let (to_next, from_prev) = accepted;
     for stream in [&to_next, &from_prev] {
-        arm(stream, config.timeout)?;
+        arm(stream, config.collective_timeout)?;
     }
     TcpLink::new(rank, world, to_next, from_prev)
 }
@@ -354,7 +354,7 @@ fn rendezvous_master(
         let stream = accept_before(listener, deadline, missing)?;
         let peer_ip = stream.peer_addr().map(|addr| addr.ip());
         let left = deadline.saturating_duration_since(Instant::now());
-        match accept_handshake(stream, config, left.min(config.timeout)) {
+        match accept_handshake(stream, config, left.min(config.connect_timeout)) {
             Ok(peer) if peer.purpose == Purpose::Join && peer.rank != 0 => {
                 if table[peer.rank].is_some() {
                     warn!("rank {} tried to join twice", peer.rank);
@@ -394,7 +394,7 @@ fn accept_ring(
     loop {
         let stream = accept_before(listener, deadline, prev)?;
         let left = deadline.saturating_duration_since(Instant::now());
-        match accept_handshake(stream, config, left.min(config.timeout)) {
+        match accept_handshake(stream, config, left.min(config.connect_timeout)) {
             Ok(peer) if peer.purpose == Purpose::Ring && peer.rank == prev => {
                 return Ok(peer.stream);
             }

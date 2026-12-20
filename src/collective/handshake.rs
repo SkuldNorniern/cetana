@@ -20,8 +20,7 @@ const MAX_WORLD: usize = 1 << 16;
 
 /// Settings for joining a TCP process group.
 ///
-/// Traffic is authenticated at join time but neither encrypted nor integrity
-/// protected afterwards; use it on trusted networks only.
+/// Ranks authenticate at join time. Traffic is never encrypted.
 #[derive(Debug, Clone)]
 pub struct TcpConfig {
     /// Address rank 0 listens on and every other rank dials.
@@ -30,12 +29,31 @@ pub struct TcpConfig {
     pub world_size: usize,
     /// Shared secret every rank must hold.
     pub token: [u8; 32],
-    /// Bound on joining and on every later read or write.
-    pub timeout: Duration,
+    /// Bound on joining the group, handshakes included.
+    pub connect_timeout: Duration,
+    /// Longest a rank waits on its neighbour inside one collective. It also absorbs
+    /// compute skew between ranks, so keep it above the slowest gap between collectives.
+    pub collective_timeout: Duration,
 }
 
+pub(super) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const DEFAULT_COLLECTIVE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
 impl TcpConfig {
+    /// A config with the default timeouts.
+    pub fn new(master: SocketAddr, rank: usize, world_size: usize, token: [u8; 32]) -> Self {
+        Self {
+            master,
+            rank,
+            world_size,
+            token,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            collective_timeout: DEFAULT_COLLECTIVE_TIMEOUT,
+        }
+    }
+
     /// Read `CETANA_MASTER_ADDR`, `CETANA_RANK`, `CETANA_WORLD_SIZE` and the hex `CETANA_JOIN_TOKEN`.
+    /// `CETANA_CONNECT_TIMEOUT_SECS` and `CETANA_COLLECTIVE_TIMEOUT_SECS` override the timeouts.
     pub fn from_env() -> Result<Self> {
         let master = env_value("CETANA_MASTER_ADDR")?
             .parse::<SocketAddr>()
@@ -46,13 +64,14 @@ impl TcpConfig {
             parse_token(&env_value("CETANA_JOIN_TOKEN")?).ok_or(CollectiveError::BadEnv {
                 name: "CETANA_JOIN_TOKEN",
             })?;
-        Ok(Self {
-            master,
-            rank,
-            world_size,
-            token,
-            timeout: Duration::from_secs(60),
-        })
+        let mut config = Self::new(master, rank, world_size, token);
+        if let Some(secs) = env_optional_secs("CETANA_CONNECT_TIMEOUT_SECS")? {
+            config.connect_timeout = secs;
+        }
+        if let Some(secs) = env_optional_secs("CETANA_COLLECTIVE_TIMEOUT_SECS")? {
+            config.collective_timeout = secs;
+        }
+        Ok(config)
     }
 
     pub(super) fn validate(&self) -> Result<()> {
@@ -90,6 +109,16 @@ fn env_number(name: &'static str) -> Result<usize> {
         .trim()
         .parse()
         .map_err(|_| CollectiveError::BadEnv { name })
+}
+
+fn env_optional_secs(name: &'static str) -> Result<Option<Duration>> {
+    match var(name) {
+        Err(_) => Ok(None),
+        Ok(text) => match text.trim().parse::<u64>() {
+            Ok(secs) if secs > 0 => Ok(Some(Duration::from_secs(secs))),
+            _ => Err(CollectiveError::BadEnv { name }),
+        },
+    }
 }
 
 pub(super) fn parse_token(text: &str) -> Option<[u8; 32]> {
@@ -207,7 +236,8 @@ pub(super) fn connect_handshake(
     let left = deadline.saturating_duration_since(Instant::now());
     arm(
         &stream,
-        left.max(Duration::from_millis(1)).min(config.timeout),
+        left.max(Duration::from_millis(1))
+            .min(config.connect_timeout),
     )?;
 
     let mut hello = [0u8; 4 + 2 + NONCE_LEN];
@@ -408,11 +438,8 @@ mod tests {
 
     fn config(rank: usize, token: [u8; 32]) -> TcpConfig {
         TcpConfig {
-            master: SocketAddr::from(([127, 0, 0, 1], 0)),
-            rank,
-            world_size: 2,
-            token,
-            timeout: Duration::from_secs(5),
+            connect_timeout: Duration::from_secs(5),
+            ..TcpConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), rank, 2, token)
         }
     }
 
