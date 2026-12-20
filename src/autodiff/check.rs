@@ -109,7 +109,7 @@ pub(crate) fn grads(
 }
 
 /// Central differences in `f64` on the host against the recorded backward pass.
-pub(super) fn check_numeric(op: Op<'_>, inputs: &[Input], tol: f64) {
+pub(crate) fn check_numeric(op: Op<'_>, inputs: &[Input], tol: f64) {
     let cpu = Device::cpu();
     let wanted = vec![true; inputs.len()];
     let analytic = grads(op, inputs, DType::F64, &cpu, &wanted);
@@ -139,7 +139,7 @@ pub(super) fn check_numeric(op: Op<'_>, inputs: &[Input], tol: f64) {
 }
 
 /// `f32` gradients on the device against `f32` gradients on the host.
-pub(super) fn check_device(op: Op<'_>, inputs: &[Input], dtype: DType, tol: f64) {
+pub(crate) fn check_device(op: Op<'_>, inputs: &[Input], dtype: DType, tol: f64) {
     let Some(device) = gpu() else { return };
     let wanted = vec![true; inputs.len()];
     let host = grads(op, inputs, DType::F32, &Device::cpu(), &wanted);

@@ -5,6 +5,7 @@ mod dropout;
 mod embedding;
 mod error;
 mod generate;
+mod group_norm;
 mod init;
 mod linear;
 mod lora;
@@ -18,6 +19,8 @@ mod swiglu;
 mod transformer;
 
 #[cfg(test)]
+use crate::autodiff::{AutodiffResult, Var};
+#[cfg(test)]
 use crate::device::Device;
 
 pub use activation::Activation;
@@ -27,6 +30,7 @@ pub use dropout::Dropout;
 pub use embedding::Embedding;
 pub use error::{NnError, NnResult};
 pub use generate::{BatchGenerated, CausalLm, Generated, generate, generate_batch};
+pub use group_norm::GroupNorm;
 pub use init::Init;
 pub use linear::Linear;
 pub use lora::Lora;
@@ -47,4 +51,12 @@ pub(crate) fn gpu_device() -> Option<Device> {
         Err(error) => println!("skipping gpu test: {error}"),
     }
     None
+}
+
+#[cfg(test)]
+pub(crate) fn autodiff_result(result: NnResult<Var>) -> AutodiffResult<Var> {
+    result.map_err(|error| match error {
+        NnError::Autodiff(error) => error,
+        error => panic!("{error}"),
+    })
 }

@@ -73,6 +73,18 @@ pub enum NnError {
     NotStandalone {
         module: &'static str,
     },
+    GroupsDoNotDivide {
+        channels: usize,
+        groups: usize,
+    },
+    InvalidInput {
+        module: &'static str,
+        dims: Vec<usize>,
+    },
+    InvalidConfig {
+        module: &'static str,
+        field: &'static str,
+    },
 }
 
 impl Display for NnError {
@@ -127,6 +139,15 @@ impl Display for NnError {
             }
             NnError::NotStandalone { module } => {
                 write!(f, "{module} runs only inside the model that owns it")
+            }
+            NnError::GroupsDoNotDivide { channels, groups } => {
+                write!(f, "{groups} groups do not divide {channels} channels")
+            }
+            NnError::InvalidInput { module, dims } => {
+                write!(f, "{module} cannot take an input of shape {dims:?}")
+            }
+            NnError::InvalidConfig { module, field } => {
+                write!(f, "{module} has an invalid {field}")
             }
             NnError::PaddingTooLong { pad, len } => {
                 write!(f, "padding of {pad} positions leaves nothing of {len}")
