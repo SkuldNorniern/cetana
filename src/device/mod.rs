@@ -18,6 +18,8 @@ mod pool;
 #[cfg(feature = "gpu")]
 mod profile;
 #[cfg(feature = "gpu")]
+mod recording;
+#[cfg(feature = "gpu")]
 mod transfer;
 
 #[cfg(feature = "gpu")]
@@ -30,6 +32,8 @@ pub use placement::{Device, DeviceInfo, devices};
 #[cfg(feature = "gpu")]
 pub use profile::{downloads, launches, prof_report};
 #[cfg(feature = "gpu")]
+pub use recording::CaptureFault;
+#[cfg(feature = "gpu")]
 pub use transfer::{HostBytes, PendingDownload, PendingUpload};
 
 #[cfg(feature = "gpu")]
@@ -40,3 +44,5 @@ pub(crate) use error::{expect_dtype, expect_len};
 pub(crate) use inline::{Inline, MAX_BINDINGS};
 #[cfg(feature = "gpu")]
 pub(crate) use pipeline::Kernel;
+#[cfg(feature = "gpu")]
+pub(crate) use recording::Recording;

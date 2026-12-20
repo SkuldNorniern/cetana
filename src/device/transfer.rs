@@ -6,6 +6,7 @@ use zengpu::{HostBuffer, HostTransfer};
 
 use super::buffer::elem_bytes;
 use super::error::{DeviceError, Result};
+use super::recording::CaptureFault;
 use super::{DeviceBuffer, Gpu};
 
 /// Max idle pinned buffers kept per exact byte size.
@@ -129,6 +130,7 @@ impl Gpu {
         let mut host = self.host_bytes(len)?;
         let buf = host.buf.take().ok_or(DeviceError::Released)?;
         self.host_barrier()?;
+        self.note_fault(CaptureFault::HostRead);
         let transfer = self.device.download(0, t.buf, byte_offset as u64, buf)?;
         Ok(PendingDownload {
             transfer,
@@ -151,6 +153,7 @@ impl Gpu {
         let mut bytes = bytes;
         let buf = bytes.buf.take().ok_or(DeviceError::Released)?;
         self.host_barrier()?;
+        self.note_host_write(target.buf);
         let transfer = self.device.upload(0, target.buf, 0, buf)?;
         Ok(PendingUpload {
             transfer,

@@ -67,6 +67,31 @@ fn operand<'a>(t: &'a Tensor, layout: &'a Layout) -> TensorResult<Operand<'a>> {
     })
 }
 
+impl Tensor {
+    /// The device buffer holding this tensor's elements.
+    pub(crate) fn device_buffer(&self) -> Option<&DeviceBuffer> {
+        buffer(self).ok()
+    }
+
+    /// This tensor laid over `buf` instead of its own device storage.
+    pub(crate) fn rebound(&self, buf: DeviceBuffer) -> Option<Tensor> {
+        let Storage::Device { layout, dtype, .. } = &*self.storage else {
+            return None;
+        };
+        let storage = Storage::Device {
+            buf,
+            layout: layout.clone(),
+            dtype: *dtype,
+        };
+        Some(Tensor::from_storage(storage).view_of(self.layout.clone()))
+    }
+
+    /// A view of this tensor's storage with the layout of `other`.
+    pub(crate) fn view_like(&self, other: &Tensor) -> Tensor {
+        self.view_of(other.layout.clone())
+    }
+}
+
 fn float_dtype(op: &'static str, dtype: DType) -> TensorResult<()> {
     match dtype {
         DType::F32 | DType::BF16 | DType::F16 => Ok(()),

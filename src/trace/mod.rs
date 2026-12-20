@@ -4,6 +4,7 @@
 //! itself; the resulting [`Graph`] replays on any device with [`Graph::run`].
 
 mod apply;
+mod capture;
 #[cfg(test)]
 mod check;
 mod error;
@@ -17,6 +18,7 @@ mod record;
 mod vjp;
 mod vmap;
 
+pub use capture::{Capture, capture};
 pub use error::{TraceError, TraceResult};
 pub use fuse::{Fused, Step};
 pub use grad::{grad, value_and_grad};

@@ -4,6 +4,7 @@ use std::thread;
 
 use zengpu::GpuDevice;
 
+use super::recording::CaptureFault;
 use super::{Device, DeviceBuffer, DeviceError, Gpu, Result};
 
 const STAGE_CHUNK: usize = 4 << 20;
@@ -22,6 +23,8 @@ impl Gpu {
     /// is used when the backend has one; otherwise the bytes move through reused host slots,
     /// reading chunk `k + 1` from `src` while chunk `k` is written here.
     pub fn copy_from_peer(&self, src: &DeviceBuffer) -> Result<DeviceBuffer> {
+        self.note_fault(CaptureFault::OtherDevice);
+        src.gpu().note_fault(CaptureFault::OtherDevice);
         let dst = self.alloc_dev_dtype(src.len(), src.dtype())?;
         src.gpu().host_barrier()?;
         self.host_barrier()?;

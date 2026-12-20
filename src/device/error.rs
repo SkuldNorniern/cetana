@@ -5,6 +5,8 @@ use std::result;
 use numina::DType;
 use zengpu::{BackendPreference, GpuError};
 
+use super::recording::CaptureFault;
+
 #[derive(Debug)]
 pub enum DeviceError {
     NoAdapter,
@@ -44,6 +46,8 @@ pub enum DeviceError {
     NoKernelForOp {
         op: &'static str,
     },
+    Capture(CaptureFault),
+    NotCapturing,
 }
 
 impl Display for DeviceError {
@@ -76,6 +80,8 @@ impl Display for DeviceError {
             }
             DeviceError::CopyWorkerPanicked => write!(f, "peer copy worker panicked"),
             DeviceError::Released => write!(f, "gpu handle is being released"),
+            DeviceError::Capture(fault) => write!(f, "region cannot be replayed: {fault}"),
+            DeviceError::NotCapturing => write!(f, "this thread is not recording on the device"),
         }
     }
 }

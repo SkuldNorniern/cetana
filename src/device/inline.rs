@@ -45,6 +45,13 @@ impl<T: Copy, const N: usize> Inline<T, N> {
         items.into_iter().try_for_each(|item| self.push(op, item))
     }
 
+    /// Replace item `at` when it exists.
+    pub(crate) fn set(&mut self, at: usize, item: T) {
+        if let Some(slot) = self.items[..self.len].get_mut(at) {
+            *slot = item;
+        }
+    }
+
     pub(crate) fn as_slice(&self) -> &[T] {
         &self.items[..self.len]
     }

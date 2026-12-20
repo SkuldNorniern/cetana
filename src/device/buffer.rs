@@ -8,6 +8,7 @@ use numina::{BFloat16, DType, as_bytes};
 use super::Gpu;
 use super::error::{DeviceError, Result};
 use super::profile::{DOWNLOAD_NS, UPLOAD_NS, count_download, prof};
+use super::recording::CaptureFault;
 
 const META_CAP: usize = 4096;
 
@@ -88,6 +89,7 @@ impl Gpu {
         let buf = self.alloc(data.len() * 4)?;
         self.host_barrier()?;
         let start = prof().then(Instant::now);
+        self.note_host_write(buf);
         let result = self.device.write_buffer(buf, 0, cast_f32(data));
         if let Some(start) = start {
             UPLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -100,6 +102,7 @@ impl Gpu {
         self.host_barrier()?;
         let start = prof().then(Instant::now);
         count_download();
+        self.note_fault(CaptureFault::HostRead);
         let result = self.device.read_buffer(buf, 0, (n * 4) as u64);
         if let Some(start) = start {
             DOWNLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -127,6 +130,7 @@ impl Gpu {
         let tensor = self.alloc_dev_dtype(data.len(), DType::BF16)?;
         self.host_barrier()?;
         let start = prof().then(Instant::now);
+        self.note_host_write(tensor.buf);
         let result = self.device.write_buffer(tensor.buf, 0, payload);
         if let Some(start) = start {
             UPLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -150,6 +154,7 @@ impl Gpu {
         let tensor = self.alloc_dev_dtype(bytes.len() / width, dtype)?;
         self.host_barrier()?;
         let start = prof().then(Instant::now);
+        self.note_host_write(tensor.buf);
         let result = self.device.write_buffer(tensor.buf, 0, bytes);
         if let Some(start) = start {
             UPLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -163,6 +168,7 @@ impl Gpu {
         self.host_barrier()?;
         let start = prof().then(Instant::now);
         count_download();
+        self.note_fault(CaptureFault::HostRead);
         let result = self.device.read_buffer(t.buf, 0, used as u64);
         if let Some(start) = start {
             DOWNLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -188,6 +194,7 @@ impl Gpu {
         self.host_barrier()?;
         let start = prof().then(Instant::now);
         count_download();
+        self.note_fault(CaptureFault::HostRead);
         let result = self.device.read_buffer_into(t.buf, byte_offset as u64, dst);
         if let Some(start) = start {
             DOWNLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -213,6 +220,7 @@ impl Gpu {
         let buf = self.alloc(values.len() * 4)?;
         self.host_barrier()?;
         let start = prof().then(Instant::now);
+        self.note_host_write(buf);
         let result = self.device.write_buffer(buf, 0, as_bytes(values));
         if let Some(start) = start {
             UPLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -262,6 +270,7 @@ impl Gpu {
         self.host_barrier()?;
         let start = prof().then(Instant::now);
         count_download();
+        self.note_fault(CaptureFault::HostRead);
         let result = self.device.read_buffer(t.buf, 0, (t.len * 2) as u64);
         if let Some(start) = start {
             DOWNLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);

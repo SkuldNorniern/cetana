@@ -14,6 +14,15 @@ impl Gpu {
     /// Take a pooled `byte_size` buffer or create one. Callers must return it
     /// with [`Self::recycle`] instead of destroying it.
     pub(crate) fn alloc(&self, byte_size: usize) -> zengpu::Result<zengpu::BufferHandle> {
+        let buf = match self.reuse_held(byte_size) {
+            Some(buf) => buf,
+            None => self.take_or_create(byte_size)?,
+        };
+        self.note_alloc(buf);
+        Ok(buf)
+    }
+
+    fn take_or_create(&self, byte_size: usize) -> zengpu::Result<zengpu::BufferHandle> {
         if let Some(buf) = self
             .pool
             .lock()
@@ -36,6 +45,9 @@ impl Gpu {
     }
 
     pub(crate) fn recycle(&self, buf: zengpu::BufferHandle, byte_size: usize) {
+        if self.keep_held(buf, byte_size) {
+            return;
+        }
         let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
         let already_pooled = pool.values().any(|bucket| bucket.contains(&buf));
         debug_assert!(

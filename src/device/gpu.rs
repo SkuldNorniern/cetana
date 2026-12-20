@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use numina::DeviceApi;
@@ -7,6 +8,7 @@ use zengpu::{BackendPreference, Instance};
 use super::error::{DeviceError, Result};
 use super::inline::FastBuild;
 use super::pipeline::{CachedPipeline, Kernel, Queued};
+use super::recording::Held;
 
 pub struct Gpu {
     pub(crate) device: Arc<zengpu::Device>,
@@ -40,6 +42,10 @@ pub struct Gpu {
     pub(super) host_slots: Mutex<Vec<Vec<u8>>>,
     /// Idle pinned host allocations keyed by exact byte size, reused by async transfers.
     pub(super) host_pinned: Mutex<HashMap<usize, Vec<zengpu::HostBuffer>>>,
+    /// Buffers live recordings bind, by slot index.
+    pub(super) holds: Mutex<HashMap<u32, Held, FastBuild>>,
+    /// Number of entries in `holds`, read without the lock when buffers are freed.
+    pub(super) holding: AtomicUsize,
 }
 
 impl Gpu {

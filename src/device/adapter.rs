@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::env;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use numina::DeviceApi;
@@ -45,6 +46,8 @@ impl Gpu {
             queue: Mutex::new(Vec::new()),
             host_slots: Mutex::new(Vec::new()),
             host_pinned: Mutex::new(HashMap::new()),
+            holds: Mutex::new(HashMap::default()),
+            holding: AtomicUsize::new(0),
         }))
     }
 

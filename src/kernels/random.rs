@@ -5,7 +5,7 @@ use zengpu::Scalar;
 
 use super::launch::{count, groups_for};
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
+use crate::device::{CaptureFault, DeviceBuffer, DeviceError, Gpu, Kernel, Result};
 
 /// What a Philox kernel writes per element.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -140,12 +140,15 @@ impl Gpu {
         let keyed = matches!(key, RandomKey::Buffer(_));
         let mut buffers = Vec::with_capacity(2);
         match key {
-            RandomKey::Scalars { seed, offset } => scalars.extend([
-                Scalar::U32(seed as u32),
-                Scalar::U32((seed >> 32) as u32),
-                Scalar::U32(offset as u32),
-                Scalar::U32((offset >> 32) as u32),
-            ]),
+            RandomKey::Scalars { seed, offset } => {
+                self.note_fault(CaptureFault::HostRandom);
+                scalars.extend([
+                    Scalar::U32(seed as u32),
+                    Scalar::U32((seed >> 32) as u32),
+                    Scalar::U32(offset as u32),
+                    Scalar::U32((offset >> 32) as u32),
+                ]);
+            }
             RandomKey::Buffer(buf) => {
                 if buf.dtype() != DType::I32 || buf.len() != 4 {
                     return Err(DeviceError::InvalidShape { op });

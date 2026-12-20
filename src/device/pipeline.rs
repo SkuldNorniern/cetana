@@ -138,14 +138,16 @@ impl Gpu {
         grid: [u32; 3],
     ) -> Result<()> {
         LAUNCHES.fetch_add(1, Ordering::Relaxed);
+        let op = Queued {
+            pipeline,
+            buffers: Inline::from_slice(0, bindings.buffers)?,
+            scalars: Inline::from_slice(Scalar::U32(0), bindings.scalars)?,
+            grid,
+        };
+        self.note_launch(&op);
         if !prof() {
             let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            queue.push(Queued {
-                pipeline,
-                buffers: Inline::from_slice(0, bindings.buffers)?,
-                scalars: Inline::from_slice(Scalar::U32(0), bindings.scalars)?,
-                grid,
-            });
+            queue.push(op);
             if queue.len() >= MAX_QUEUED {
                 return self.submit_queue(&mut queue).map_err(DeviceError::from);
             }
@@ -162,11 +164,17 @@ impl Gpu {
         result.map_err(DeviceError::from)
     }
 
-    fn submit_queue(&self, queue: &mut Vec<Queued>) -> zengpu::Result<()> {
-        if queue.is_empty() {
+    pub(super) fn submit_queue(&self, queue: &mut Vec<Queued>) -> zengpu::Result<()> {
+        let result = self.submit_ops(queue);
+        queue.clear();
+        result
+    }
+
+    pub(super) fn submit_ops(&self, queued: &[Queued]) -> zengpu::Result<()> {
+        if queued.is_empty() {
             return Ok(());
         }
-        let ops: Vec<DispatchOp<'_>> = queue
+        let ops: Vec<DispatchOp<'_>> = queued
             .iter()
             .map(|q| DispatchOp {
                 pipeline: q.pipeline,
@@ -179,10 +187,7 @@ impl Gpu {
                 grid: q.grid,
             })
             .collect();
-        let result = self.device.submit_batch(0, &ops);
-        drop(ops);
-        queue.clear();
-        let submission = result?;
+        let submission = self.device.submit_batch(0, &ops)?;
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         pending.push(submission);
         if pending.len() >= MAX_PENDING {
@@ -219,12 +224,13 @@ impl Gpu {
     }
 }
 
-/// A launch waiting in the queue.
+/// A launch waiting in the queue or kept by a recording.
+#[derive(Clone, Copy)]
 pub(super) struct Queued {
-    pipeline: PipelineHandle,
-    buffers: Inline<u32, MAX_BINDINGS>,
-    scalars: Inline<Scalar, MAX_BINDINGS>,
-    grid: [u32; 3],
+    pub(super) pipeline: PipelineHandle,
+    pub(super) buffers: Inline<u32, MAX_BINDINGS>,
+    pub(super) scalars: Inline<Scalar, MAX_BINDINGS>,
+    pub(super) grid: [u32; 3],
 }
 
 const MAX_QUEUED: usize = 64;
