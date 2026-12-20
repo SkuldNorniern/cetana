@@ -60,25 +60,48 @@ impl Module for LayerNorm {
 pub struct RMSNorm {
     gamma: Var,
     eps: f64,
+    f32_statistics: bool,
 }
 
 impl RMSNorm {
     /// Scale one.
     pub fn new(dim: usize, eps: f64, dtype: DType, device: &Device) -> NnResult<RMSNorm> {
         let gamma = Init::Ones.tensor(&[dim], dtype, 0, device)?;
-        Ok(RMSNorm {
-            gamma: Var::parameter(gamma),
+        Ok(RMSNorm::from_weight(Var::parameter(gamma), eps))
+    }
+
+    /// Norm with an existing scale.
+    pub fn from_weight(gamma: Var, eps: f64) -> RMSNorm {
+        RMSNorm {
+            gamma,
             eps,
-        })
+            f32_statistics: false,
+        }
+    }
+
+    /// Mixed precision: normalise in `f32` and cast back to the input dtype before the
+    /// scale, as Hugging Face Llama models do.
+    pub fn with_f32_statistics(mut self) -> RMSNorm {
+        self.f32_statistics = true;
+        self
     }
 }
 
 impl Module for RMSNorm {
     fn forward(&self, x: &Var) -> NnResult<Var> {
         let last = x.dims().len().saturating_sub(1);
+        let dtype = x.dtype();
+        let wide = self.f32_statistics && dtype != DType::F32;
+        let x = if wide { &x.to_dtype(DType::F32)? } else { x };
         let mean_square = x.mul(x)?.mean(&[last], true)?;
         let scale = mean_square.add_scalar(self.eps)?.rsqrt()?;
-        Ok(x.mul(&scale)?.mul(&self.gamma)?)
+        let normalised = x.mul(&scale)?;
+        let normalised = if wide {
+            normalised.to_dtype(dtype)?
+        } else {
+            normalised
+        };
+        Ok(normalised.mul(&self.gamma)?)
     }
 
     fn parameters(&self) -> Vec<(String, Var)> {
