@@ -103,15 +103,19 @@ impl LlamaAttention {
         let k = self.k_proj.forward(x)?;
         let k = self.split(k, self.kv_heads, self.k_norm.as_ref(), Some(pass))?;
         let v = self.split(self.v_proj.module().forward(x)?, self.kv_heads, None, None)?;
-        let (k, v) = match pass.cache.as_deref_mut() {
-            Some(cache) => {
+        let (k, v, causal) = match &mut pass.cache {
+            Slots::Append(cache) => {
                 let (keys, values) = cache.append(layer, &k.value(), &v.value())?;
-                (Var::new(keys), Var::new(values))
+                (Var::new(keys), Var::new(values), true)
             }
-            None => (k, v),
+            Slots::At(cache, pos) => {
+                let (keys, values) = cache.write_at(layer, &k.value(), &v.value(), pos)?;
+                (Var::new(keys), Var::new(values), false)
+            }
+            Slots::None => (k, v, true),
         };
         let scale = 1.0 / (self.head_dim as f64).sqrt();
-        let attended = functional::attention(&q, &k, &v, pass.mask.as_ref(), true, scale)?;
+        let attended = functional::attention(&q, &k, &v, pass.mask.as_ref(), causal, scale)?;
         let merged = attended.permute(&[0, 2, 1, 3])?.contiguous()?.reshape(&[
             dims[0],
             dims[1],
@@ -240,10 +244,16 @@ impl Module for LlamaBody {
     }
 }
 
+enum Slots<'c> {
+    None,
+    Append(&'c mut KvCache),
+    At(&'c KvCache, &'c Tensor),
+}
+
 struct Pass<'r, 'c> {
     rope: &'r Rope,
     angles: RopeAngles,
-    cache: Option<&'c mut KvCache>,
+    cache: Slots<'c>,
     mask: Option<Tensor>,
 }
 
@@ -559,7 +569,7 @@ impl Llama {
         let pass = Pass {
             rope: &self.rope,
             angles: self.rope.angles(&positions)?,
-            cache: None,
+            cache: Slots::None,
             mask: None,
         };
         self.run(ids, pass, false)
@@ -587,12 +597,22 @@ impl CausalLm for Llama {
         let pass = Pass {
             rope: &self.rope,
             angles: self.rope.angles(&positions)?,
-            cache: Some(cache),
+            cache: Slots::Append(cache),
             mask,
         };
         let logits = self.run(ids, pass, last_only)?;
         cache.advance(t)?;
         Ok(logits)
+    }
+
+    fn forward_at(&self, ids: &Tensor, pos: &Tensor, cache: &KvCache) -> NnResult<Var> {
+        let pass = Pass {
+            rope: &self.rope,
+            angles: self.rope.angles_at(&cache.positions_at(pos)?)?,
+            mask: Some(cache.bias_at(pos)?),
+            cache: Slots::At(cache, pos),
+        };
+        self.run(ids, pass, false)
     }
 
     fn device(&self) -> Device {
