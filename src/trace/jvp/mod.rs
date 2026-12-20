@@ -145,7 +145,7 @@ pub(crate) fn jvp_rule(
             let Some(tx) = t(0) else {
                 return Ok(vec![None]);
             };
-            let ones = scalar_like(out, 1.0)?.broadcast_to(out.dims())?;
+            let ones = Tensor::full(out.dims(), 1.0, out.dtype(), &out.device())?;
             let slopes = reduce_vjp(ReduceOp::Prod, x, out, &ones, axes, *keepdim)?;
             one(tx.mul(&slopes)?.sum(axes, *keepdim))?
         }
