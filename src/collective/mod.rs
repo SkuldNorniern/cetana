@@ -10,6 +10,7 @@ mod reduce;
 mod ring;
 mod segment;
 mod sha256;
+mod shard_state;
 mod shm;
 mod tcp;
 mod udp;

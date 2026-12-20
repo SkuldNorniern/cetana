@@ -1,12 +1,15 @@
 use std::mem::take;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use super::group::ProcessGroup;
 use super::reduce::ReduceOp;
+use super::shard_state::{load_shards, save_shards};
 use super::work::Work;
 use super::zero::{Result, ZeroError, clip_sharded, pack};
 use crate::autodiff::{AutodiffError, BackwardFn, Var, is_grad_enabled, with_no_grad};
+use crate::device::Device;
 use crate::nn::NnResult;
 use crate::optim::{OptimResult, Optimizer, ParamGroup};
 use crate::tensor::Tensor;
@@ -393,6 +396,34 @@ impl<O: Optimizer> Fsdp<O> {
             unit.forget_gather();
         }
         Ok(self.optimizer.step()?)
+    }
+
+    /// Write this rank's slices and the inner optimizer's state over them to
+    /// `<path>.rank<R>of<N>`; the slices are the model's only copy of the parameters, so
+    /// this is the checkpoint of the weights as well. Every rank calls it with the same
+    /// `path`.
+    pub fn save_state(&self, path: impl AsRef<Path>) -> Result<()> {
+        save_shards(
+            path.as_ref(),
+            self.group.rank(),
+            self.group.world_size(),
+            &self.shard_vars(),
+            &self.optimizer,
+        )
+    }
+
+    /// Restore what [`save_state`](Self::save_state) wrote. The file must come from the
+    /// same rank of a group of the same size and the same partition; nothing is changed if
+    /// it does not match. Tensors are staged on `device` and moved to each slice's device.
+    pub fn load_state(&mut self, path: impl AsRef<Path>, device: &Device) -> Result<()> {
+        load_shards(
+            path.as_ref(),
+            self.group.rank(),
+            self.group.world_size(),
+            &self.shard_vars(),
+            &mut self.optimizer,
+            device,
+        )
     }
 
     /// Drop the gradients of every slice.

@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::path::Path;
 use std::result::Result as StdResult;
 
 use numina::DType;
@@ -8,7 +9,9 @@ use super::ddp::{Ddp, DdpError};
 use super::error::CollectiveError;
 use super::group::ProcessGroup;
 use super::reduce::ReduceOp;
+use super::shard_state::{load_shards, save_shards};
 use crate::autodiff::{AutodiffError, Var};
+use crate::checkpoint::CheckpointError;
 use crate::device::Device;
 use crate::nn::NnError;
 use crate::optim::{OptimError, OptimResult, Optimizer, ParamGroup};
@@ -34,6 +37,7 @@ pub enum ZeroError {
     Autodiff(AutodiffError),
     Optim(OptimError),
     Nn(NnError),
+    Checkpoint(CheckpointError),
 }
 
 impl Display for ZeroError {
@@ -45,6 +49,7 @@ impl Display for ZeroError {
             Self::Autodiff(error) => write!(f, "autodiff error: {error}"),
             Self::Optim(error) => write!(f, "optimizer error: {error}"),
             Self::Nn(error) => write!(f, "module error: {error}"),
+            Self::Checkpoint(error) => write!(f, "checkpoint error: {error}"),
         }
     }
 }
@@ -58,6 +63,7 @@ impl Error for ZeroError {
             Self::Autodiff(error) => Some(error),
             Self::Optim(error) => Some(error),
             Self::Nn(error) => Some(error),
+            Self::Checkpoint(error) => Some(error),
         }
     }
 }
@@ -122,8 +128,7 @@ struct Member {
 /// Per step on every rank: [`prepare`](Self::prepare), forward, `backward`,
 /// [`finish`](Self::finish), optionally [`clip_grad_norm`](Self::clip_grad_norm), then
 /// [`step`](Self::step). The result equals [`Ddp`] with the same optimizer up to the order
-/// float reductions run in. State is not checkpointed here and gradient scaling is not
-/// supported.
+/// float reductions run in. Gradient scaling is not supported.
 pub struct Zero<O> {
     group: ProcessGroup,
     stage: ZeroStage,
@@ -246,14 +251,17 @@ impl<O: Optimizer> Zero<O> {
     /// `max_norm`, as [`clip_grad_norm`](crate::optim::clip_grad_norm) does. Returns the
     /// norm before scaling on the gradients' device.
     pub fn clip_grad_norm(&self, max_norm: f64) -> Result<Tensor> {
-        let vars: Vec<Var> = self.shards.iter().map(|s| s.var.clone()).collect();
-        clip_sharded(&self.group, &vars, max_norm)
+        clip_sharded(&self.group, &self.shard_vars(), max_norm)
     }
 
     /// Update this rank's slices with the inner optimizer, then all-gather them into every
     /// parameter.
     pub fn step(&mut self) -> Result<()> {
         self.optimizer.step()?;
+        self.gather_params()
+    }
+
+    fn gather_params(&self) -> Result<()> {
         let pending: Vec<_> = self
             .shards
             .iter()
@@ -270,6 +278,39 @@ impl<O: Optimizer> Zero<O> {
             }
         }
         Ok(())
+    }
+
+    fn shard_vars(&self) -> Vec<Var> {
+        self.shards.iter().map(|s| s.var.clone()).collect()
+    }
+
+    /// Write this rank's slices and the inner optimizer's state over them to
+    /// `<path>.rank<R>of<N>`. Every rank calls it with the same `path`; the model's own
+    /// parameters are saved as for any module.
+    pub fn save_state(&self, path: impl AsRef<Path>) -> Result<()> {
+        save_shards(
+            path.as_ref(),
+            self.group.rank(),
+            self.group.world_size(),
+            &self.shard_vars(),
+            &self.optimizer,
+        )
+    }
+
+    /// Restore what [`save_state`](Self::save_state) wrote and all-gather the slices into
+    /// the parameters, so every rank must call it. The file must come from the same rank of
+    /// a group of the same size and the same partition; nothing is changed if it does not
+    /// match. Tensors are staged on `device` and moved to each slice's device.
+    pub fn load_state(&mut self, path: impl AsRef<Path>, device: &Device) -> Result<()> {
+        load_shards(
+            path.as_ref(),
+            self.group.rank(),
+            self.group.world_size(),
+            &self.shard_vars(),
+            &mut self.optimizer,
+            device,
+        )?;
+        self.gather_params()
     }
 
     /// Drop the gradients of the parameters and of the slices.
@@ -353,12 +394,15 @@ pub(super) fn clip_sharded(group: &ProcessGroup, shards: &[Var], max_norm: f64) 
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::fs::remove_file;
     use std::ops::Range;
     use std::thread;
 
     use super::super::DEFAULT_BUCKET_BYTES;
+    use super::super::shard_state::shard_path;
     use super::*;
     use crate::autodiff::functional;
+    use crate::checkpoint::temp_path;
     use crate::nn::{Activation, Linear, Module, Sequential};
     use crate::optim::{AdamConfig, AdamW, clip_grad_norm};
 
@@ -509,6 +553,77 @@ pub(super) mod tests {
         assert_eq!(a.len(), b.len());
         for (x, y) in a.iter().zip(b) {
             assert!((x - y).abs() <= tolerance * (1.0 + y.abs()), "{x} vs {y}");
+        }
+    }
+
+    fn run_resumable(
+        group: ProcessGroup,
+        stage: ZeroStage,
+        path: &Path,
+        steps: Range<usize>,
+        resume: bool,
+        save: bool,
+    ) -> Vec<f32> {
+        let device = Device::cpu();
+        let net = model(&device);
+        if group.rank() != 0 {
+            for (_, var) in net.parameters() {
+                var.set_value(var.value().add_scalar(0.5).unwrap()).unwrap();
+            }
+        }
+        let mut zero = Zero::new(&group, param_groups(&net), stage, 64, |groups| {
+            AdamW::with_groups(groups, adam())
+        })
+        .unwrap();
+        if resume {
+            zero.load_state(path, &device).unwrap();
+        }
+        let per = BATCH / group.world_size();
+        let rows = group.rank() * per..(group.rank() + 1) * per;
+        for step in steps {
+            let (x, y) = batch(step, rows.clone(), &device);
+            zero.zero_grad();
+            zero.prepare();
+            functional::mse(&net.forward(&x).unwrap(), &y)
+                .unwrap()
+                .backward()
+                .unwrap();
+            zero.finish().unwrap();
+            zero.clip_grad_norm(CLIP).unwrap();
+            zero.step().unwrap();
+        }
+        if save {
+            zero.save_state(path).unwrap();
+        }
+        weights(&net)
+    }
+
+    #[test]
+    fn resuming_from_saved_slices_continues_the_same_run() {
+        let path = temp_path("zero");
+        let run = |steps: Range<usize>, resume: bool, save: bool| -> Vec<Vec<f32>> {
+            let groups = ProcessGroup::local(2).unwrap();
+            thread::scope(|scope| {
+                let handles: Vec<_> = groups
+                    .into_iter()
+                    .map(|group| {
+                        let (path, steps) = (&path, steps.clone());
+                        scope.spawn(move || {
+                            run_resumable(group, ZeroStage::Gradients, path, steps, resume, save)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            })
+        };
+        let straight = run(0..STEPS, false, false);
+        run(0..STEPS / 2, false, true);
+        let resumed = run(STEPS / 2..STEPS, true, false);
+        for (a, b) in straight.iter().zip(&resumed) {
+            close(a, b, 1e-6);
+        }
+        for rank in 0..2 {
+            remove_file(shard_path(&path, rank, 2)).unwrap();
         }
     }
 
