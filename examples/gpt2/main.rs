@@ -6,7 +6,7 @@
 //!
 //! Flags: `--device cpu|gpu|gpu:N`, `--dtype f32|bf16`, `--data FILE` (default: generated
 //! sentences), `--save FILE` (checkpoint written after training), `--steps`, `--batch`, `--block`, `--layers`, `--heads`, `--embd`, `--lr`,
-//! `--log-every`, `--seed`, `--bucket-mb` (gradient bucket size for `--ddp`).
+//! `--log-every`, `--seed`, `--bucket-mb` (gradient bucket size for `--ddp`), `--prefetch` (units `--zero 3` gathers ahead, default 1).
 //!
 //! `--profile FILE` records a scoped profile of the run and writes it as a Chrome trace (open in
 //! `chrome://tracing` or Perfetto), then prints the kernels with the most host time. Times are
@@ -146,6 +146,7 @@ struct Options {
     config: Config,
     data: Option<String>,
     bucket_bytes: usize,
+    prefetch: usize,
     jit: bool,
     master_weights: bool,
     zero: Option<u8>,
@@ -187,6 +188,7 @@ impl Options {
             config,
             data: flag("--data"),
             bucket_bytes: number("--bucket-mb", DEFAULT_BUCKET_BYTES >> 20)? << 20,
+            prefetch: number("--prefetch", 1)?,
             jit: env::args().any(|a| a == "--jit"),
             master_weights: env::args().any(|a| a == "--master-weights"),
             zero: match flag("--zero").as_deref() {
@@ -409,11 +411,15 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
         ]
     };
     let mut engine = match (options.zero, sharding) {
-        (Some(3), Some(group)) => Engine::Fsdp(Fsdp::new(
-            group,
-            model.sharded_units().into_iter().map(&split).collect(),
-            make,
-        )?),
+        (Some(3), Some(group)) => {
+            let fsdp = Fsdp::new(
+                group,
+                model.sharded_units().into_iter().map(&split).collect(),
+                make,
+            )?;
+            fsdp.set_prefetch(options.prefetch);
+            Engine::Fsdp(fsdp)
+        }
         (Some(stage), Some(group)) => {
             let stage = if stage == 1 {
                 ZeroStage::Optimizer
