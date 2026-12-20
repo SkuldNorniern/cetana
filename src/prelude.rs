@@ -1,4 +1,5 @@
 pub use crate::autodiff::{Var, functional, no_grad};
+pub use crate::data::{DataLoader, Dataset, DistributedSampler, ShuffledSampler, TensorDataset};
 pub use crate::device::Device;
 pub use crate::nn::{
     Activation, BatchNorm2d, Conv2d, Dropout, Embedding, Flatten, LayerNorm, Linear, MaxPool2d,
