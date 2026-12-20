@@ -476,6 +476,9 @@ impl Gpu {
             }
             return Ok(c);
         }
+        if self.gemv_dev(a, b, &c, &shape, bias)? {
+            return Ok(c);
+        }
         let word = |v: usize| u32::try_from(v).map(Scalar::U32).map_err(|_| too_big());
         let tag = if dtype == DType::BF16 { "bf16" } else { "f32" };
         let (ta, tb) = (shape.a.transposed, shape.b.transposed);
@@ -572,7 +575,13 @@ mod tests {
                 return Ok(());
             }
         };
-        for (batch, m, n, k) in [(3, 37, 29, 41), (2, 64, 72, 80), (24, 130, 130, 24)] {
+        for (batch, m, n, k) in [
+            (3, 37, 29, 41),
+            (2, 64, 72, 80),
+            (24, 130, 130, 24),
+            (1, 1, 37, 64),
+            (3, 5, 29, 96),
+        ] {
             for dtype in [DType::F32, DType::BF16] {
                 let quant = |x: &f32| {
                     if dtype == DType::BF16 {

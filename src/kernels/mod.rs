@@ -7,6 +7,7 @@ mod elementwise;
 mod flash;
 mod fused;
 mod gemm;
+mod gemv;
 mod gradient;
 mod index;
 mod launch;
