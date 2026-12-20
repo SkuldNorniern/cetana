@@ -106,6 +106,9 @@ TCP frames are sealed with AES-256-GCM (encrypted; tampering and replay rejected
 `--ddp udp` (or `CETANA_TRANSPORT=udp`) joins over TCP, then sends sealed, retransmitted UDP datagrams (`CETANA_UDP_SOCKETS`, `CETANA_UDP_PAYLOAD`, `CETANA_UDP_WINDOW`).
 On loopback it is slower than TCP (about a third at 1400-byte payloads); try `CETANA_UDP_PAYLOAD=8900 CETANA_UDP_WINDOW=16` on a jumbo-frame LAN.
 
+`--ddp shm` (or `CETANA_TRANSPORT=shm`) is for one process per GPU on one machine: it joins over TCP, then moves data through shared-memory rings (`CETANA_SHM_SLOTS`, `CETANA_SHM_SLOT_BYTES`).
+Shared memory is not encrypted; segments are mode 0600 under a random name and unlinked once both ends map them.
+
 ## Examples
 
 ```sh
