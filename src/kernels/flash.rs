@@ -22,7 +22,7 @@ impl Text {
     }
 }
 
-const PUSH: &str = "push P { heads: u32, tq: u32, tk: u32, scale: f32, causal: u32, has_mask: u32, q_off: u32, q_sb: u32, q_sh: u32, q_st: u32, k_off: u32, k_sb: u32, k_sh: u32, k_st: u32, v_off: u32, v_sb: u32, v_sh: u32, v_st: u32 }";
+const PUSH: &str = "push P { heads: u32, tq: u32, tk: u32, scale: f32, causal: u32, has_mask: u32, q_off: u32, q_sb: u32, q_sh: u32, q_st: u32, k_off: u32, k_sb: u32, k_sh: u32, k_st: u32, v_off: u32, v_sb: u32, v_sh: u32, v_st: u32, group: u32, m_sb: u32 }";
 
 fn prologue(t: &mut Text) {
     t.line(
@@ -34,10 +34,12 @@ let lo = lane % 16u32
 let bh = group_id().y
 let b = bh / p.heads
 let h = bh - b * p.heads
+let kh = h / p.group
+let m_base = b * p.m_sb
 let shift = p.tk - p.tq
 let q_base = p.q_off + b * p.q_sb + h * p.q_sh
-let k_base = p.k_off + b * p.k_sb + h * p.k_sh
-let v_base = p.v_off + b * p.v_sb + h * p.v_sh",
+let k_base = p.k_off + b * p.k_sb + kh * p.k_sh
+let v_base = p.v_off + b * p.v_sb + kh * p.v_sh",
     );
 }
 
@@ -97,7 +99,7 @@ fn mask_term(t: &mut Text, var: &str, mask_at: &str, guard: &str) {
     t.line(format!(
         "if p.has_mask == 1u32 {{
 if {guard} {{
-{var} = {var} + mask[{mask_at}]
+{var} = {var} + mask[m_base + {mask_at}]
 }}
 }}"
     ));

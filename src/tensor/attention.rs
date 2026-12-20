@@ -38,6 +38,7 @@ pub(super) struct RunOptions {
 struct Extent {
     batch: usize,
     heads: usize,
+    kv_heads: usize,
     tq: usize,
     tk: usize,
     dim: usize,
@@ -49,7 +50,8 @@ fn extent(op: &'static str, q: &Tensor, k: &Tensor, v: &Tensor) -> TensorResult<
         || kd.len() != 4
         || vd != kd
         || qd[0] != kd[0]
-        || qd[1] != kd[1]
+        || kd[1] == 0
+        || qd[1] % kd[1] != 0
         || qd[3] != kd[3]
     {
         return Err(invalid(op));
@@ -61,6 +63,7 @@ fn extent(op: &'static str, q: &Tensor, k: &Tensor, v: &Tensor) -> TensorResult<
     Ok(Extent {
         batch: qd[0],
         heads: qd[1],
+        kv_heads: kd[1],
         tq: qd[2],
         tk: kd[2],
         dim: qd[3],
@@ -78,13 +81,46 @@ fn check_mask(
         return Err(invalid(op));
     }
     if let Some(mask) = mask {
-        if mask.dims() != [e.tq, e.tk] {
+        if mask.dims() != [e.tq, e.tk] && mask.dims() != [e.batch, e.tq, e.tk] {
             return Err(invalid(op));
         }
         q.same_device(mask)?;
         q.same_dtype(op, mask)?;
     }
     Ok(())
+}
+
+/// Keys or values of `[batch, kv_heads, time, dim]` repeated to one per query head.
+fn repeat_kv(x: &Tensor, e: Extent) -> TensorResult<Tensor> {
+    if e.kv_heads == e.heads {
+        return Ok(x.clone());
+    }
+    let group = e.heads / e.kv_heads;
+    let [b, kh, t, d] = [e.batch, e.kv_heads, x.dims()[2], e.dim];
+    x.unsqueeze(2)?
+        .broadcast_to(&[b, kh, group, t, d])?
+        .contiguous()?
+        .reshape(&[b, e.heads, t, d])
+}
+
+/// Gradients `[batch, heads, time, dim]` of repeated keys or values summed back to one
+/// per key head.
+fn fold_kv(x: Tensor, e: Extent) -> TensorResult<Tensor> {
+    if e.kv_heads == e.heads {
+        return Ok(x);
+    }
+    let group = e.heads / e.kv_heads;
+    let [b, t, d] = [e.batch, x.dims()[2], e.dim];
+    x.reshape(&[b, e.kv_heads, group, t, d])?.sum(&[2], false)
+}
+
+/// A `[batch, tq, tk]` mask shaped to broadcast over heads.
+fn batch_mask(mask: &Tensor) -> TensorResult<Tensor> {
+    if mask.dims().len() == 3 {
+        mask.unsqueeze(1)
+    } else {
+        Ok(mask.clone())
+    }
 }
 
 /// Attention scores `q k^T * scale` with the mask added and future keys filled.
@@ -96,9 +132,11 @@ fn scores(
     scale: f64,
     e: Extent,
 ) -> TensorResult<Tensor> {
-    let mut s = q.matmul(&k.transpose(2, 3)?)?.mul_scalar(scale)?;
+    let mut s = q
+        .matmul(&repeat_kv(k, e)?.transpose(2, 3)?)?
+        .mul_scalar(scale)?;
     if let Some(mask) = mask {
-        s = s.add(mask)?;
+        s = s.add(&batch_mask(mask)?)?;
     }
     if causal {
         let future =
@@ -156,7 +194,7 @@ impl Tensor {
             let (q, k, v) = (strided(self)?, strided(k)?, strided(v)?);
             let mask = mask.map(dense).transpose()?;
             let (qv, kv, vv) = (view(&q)?, view(&k)?, view(&v)?);
-            let shape = shape_of(e, causal, scale);
+            let shape = shape_of(e, causal, scale, mask.as_ref());
             let mask_buf = mask.as_ref().map(buffer).transpose()?;
             let (out, lse) = qv
                 .buf
@@ -171,7 +209,7 @@ impl Tensor {
         let top = s.max(&[3], true)?;
         let shifted = s.sub(&top)?.exp()?;
         let total = shifted.sum(&[3], true)?;
-        let out = shifted.div(&total)?.matmul(v)?;
+        let out = shifted.div(&total)?.matmul(&repeat_kv(v, e)?)?;
         let lse = top.add(&total.log()?)?.to_dtype(DType::F32)?;
         Ok((out, lse.reshape(&[e.batch, e.heads, e.tq])?))
     }
@@ -240,7 +278,7 @@ impl Tensor {
             let mask = mask.map(dense).transpose()?;
             let (out, lse, dout) = (dense(out)?, dense(lse)?, dense(dout)?);
             let (qv, kv, vv) = (view(&q)?, view(&k)?, view(&v)?);
-            let shape = shape_of(e, causal, scale);
+            let shape = shape_of(e, causal, scale, mask.as_ref());
             let mask_buf = mask.as_ref().map(buffer).transpose()?;
             let (dq, dk, dv) = qv.buf.gpu().attention_backward_dev(
                 [&qv, &kv, &vv],
@@ -251,20 +289,20 @@ impl Tensor {
             let kdims = [e.batch, e.heads, e.tk, e.dim];
             return Ok((
                 wrap(dq, &[e.batch, e.heads, e.tq, e.dim])?,
-                wrap(dk, &kdims)?,
-                wrap(dv, &kdims)?,
+                fold_kv(wrap(dk, &kdims)?, e)?,
+                fold_kv(wrap(dv, &kdims)?, e)?,
             ));
         }
         let s = scores(self, k, mask, causal, scale, e)?;
         let lse = lse.to_dtype(self.dtype())?.unsqueeze(3)?;
         let p = s.sub(&lse)?.exp()?;
         let dv = p.transpose(2, 3)?.matmul(dout)?;
-        let dp = dout.matmul(&v.transpose(2, 3)?)?;
+        let dp = dout.matmul(&repeat_kv(v, e)?.transpose(2, 3)?)?;
         let delta = dout.mul(out)?.sum(&[3], true)?;
         let ds = p.mul(&dp.sub(&delta)?)?;
-        let dq = ds.matmul(k)?.mul_scalar(scale)?;
+        let dq = ds.matmul(&repeat_kv(k, e)?)?.mul_scalar(scale)?;
         let dk = ds.transpose(2, 3)?.matmul(self)?.mul_scalar(scale)?;
-        Ok((dq, dk, dv))
+        Ok((dq, fold_kv(dk, e)?, fold_kv(dv, e)?))
     }
 }
 
@@ -277,6 +315,7 @@ impl Tensor {
             let e = Extent {
                 batch: self.dims()[0],
                 heads: self.dims()[1],
+                kv_heads: k.dims()[1],
                 tq: self.dims()[2],
                 tk: k.dims()[2],
                 dim: self.dims()[3],
@@ -309,15 +348,17 @@ fn device_supported(dtype: DType, e: Extent) -> bool {
 }
 
 #[cfg(feature = "gpu")]
-fn shape_of(e: Extent, causal: bool, scale: f64) -> AttentionShape {
+fn shape_of(e: Extent, causal: bool, scale: f64, mask: Option<&Tensor>) -> AttentionShape {
     AttentionShape {
         batch: e.batch,
         heads: e.heads,
+        kv_heads: e.kv_heads,
         tq: e.tq,
         tk: e.tk,
         dim: e.dim,
         causal,
         scale: scale as f32,
+        batched_mask: mask.is_some_and(|m| m.dims().len() == 3),
     }
 }
 
@@ -374,61 +415,73 @@ mod tests {
     }
 
     #[cfg(feature = "gpu")]
-    fn compare(dim: usize, tq: usize, tk: usize, causal: bool, masked: bool, dtype: DType) {
+    #[derive(Clone, Copy)]
+    struct Case {
+        dim: usize,
+        tq: usize,
+        tk: usize,
+        causal: bool,
+        mask: usize,
+        kv_heads: usize,
+        dtype: DType,
+    }
+
+    #[cfg(feature = "gpu")]
+    fn case(dim: usize, tq: usize, tk: usize, causal: bool, masked: bool, dtype: DType) -> Case {
+        Case {
+            dim,
+            tq,
+            tk,
+            causal,
+            mask: usize::from(masked) * 2,
+            kv_heads: 3,
+            dtype,
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn compare(c: Case) {
         let Ok(gpu) = Device::default_gpu() else {
             return;
         };
         let cpu = Device::cpu();
-        let dims = |t| [2, 3, t, dim];
-        let make = |t, seed, device: &Device| {
-            random(&dims(t), seed, &Device::cpu())
+        let Case {
+            dim,
+            tq,
+            tk,
+            causal,
+            dtype,
+            ..
+        } = c;
+        let make = |dims: &[usize], seed, device: &Device| {
+            random(dims, seed, &Device::cpu())
                 .to_dtype(dtype)
                 .unwrap()
                 .to(device)
                 .unwrap()
         };
-        let mask = |device: &Device| {
-            random(&[tq, tk], 9, &Device::cpu())
-                .to_dtype(dtype)
-                .unwrap()
-                .to(device)
-                .unwrap()
+        let mask_dims: Vec<usize> = match c.mask {
+            1 => vec![2, tq, tk],
+            _ => vec![tq, tk],
         };
         let scale = 1.0 / (dim as f64).sqrt();
         let tol = if dtype == DType::BF16 { 4e-2 } else { 2e-4 };
         let run = |device: &Device| {
             let (q, k, v) = (
-                make(tq, 1, device),
-                make(tk, 2, device),
-                make(tk, 3, device),
+                make(&[2, 6, tq, dim], 1, device),
+                make(&[2, c.kv_heads, tk, dim], 2, device),
+                make(&[2, c.kv_heads, tk, dim], 3, device),
             );
-            let mask = masked.then(|| mask(device));
-            let dout = make(tq, 4, device);
-            let force = Some(*device != Device::cpu());
-            let (out, lse) = q
-                .attention_run(
-                    &k,
-                    &v,
-                    mask.as_ref(),
-                    RunOptions {
-                        causal,
-                        scale,
-                        fused: force,
-                    },
-                )
-                .unwrap();
+            let mask = (c.mask > 0).then(|| make(&mask_dims, 9, device));
+            let dout = make(&[2, 6, tq, dim], 4, device);
+            let options = RunOptions {
+                causal,
+                scale,
+                fused: Some(*device != Device::cpu()),
+            };
+            let (out, lse) = q.attention_run(&k, &v, mask.as_ref(), options).unwrap();
             let grads = q
-                .attention_backward_run(
-                    &k,
-                    &v,
-                    mask.as_ref(),
-                    [&out, &lse, &dout],
-                    RunOptions {
-                        causal,
-                        scale,
-                        fused: force,
-                    },
-                )
+                .attention_backward_run(&k, &v, mask.as_ref(), [&out, &lse, &dout], options)
                 .unwrap();
             (out, lse, grads)
         };
@@ -443,15 +496,27 @@ mod tests {
     #[cfg(feature = "gpu")]
     #[test]
     fn device_attention_matches_the_composed_reference() {
-        compare(64, 70, 70, true, false, DType::F32);
-        compare(64, 33, 33, false, true, DType::F32);
-        compare(64, 5, 77, true, false, DType::F32);
-        compare(128, 40, 40, true, true, DType::F32);
-        compare(32, 70, 70, true, false, DType::BF16);
-        compare(64, 150, 150, true, false, DType::BF16);
-        compare(64, 33, 101, false, true, DType::BF16);
-        compare(64, 7, 77, true, false, DType::BF16);
-        compare(128, 70, 70, true, true, DType::BF16);
+        compare(case(64, 70, 70, true, false, DType::F32));
+        compare(case(64, 33, 33, false, true, DType::F32));
+        compare(case(64, 5, 77, true, false, DType::F32));
+        compare(case(128, 40, 40, true, true, DType::F32));
+        compare(case(32, 70, 70, true, false, DType::BF16));
+        compare(case(64, 150, 150, true, false, DType::BF16));
+        compare(case(64, 33, 101, false, true, DType::BF16));
+        compare(case(64, 7, 77, true, false, DType::BF16));
+        compare(case(128, 70, 70, true, true, DType::BF16));
+        for dtype in [DType::F32, DType::BF16] {
+            let grouped = Case {
+                kv_heads: 2,
+                mask: 1,
+                ..case(64, 9, 40, true, false, dtype)
+            };
+            compare(grouped);
+            compare(Case {
+                kv_heads: 1,
+                ..case(128, 33, 33, false, true, dtype)
+            });
+        }
     }
 
     #[cfg(feature = "gpu")]

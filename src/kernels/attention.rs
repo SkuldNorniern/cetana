@@ -23,14 +23,16 @@ pub(crate) struct AttentionView<'a> {
 pub(crate) struct AttentionShape {
     pub batch: usize,
     pub heads: usize,
+    pub kv_heads: usize,
     pub tq: usize,
     pub tk: usize,
     pub dim: usize,
     pub causal: bool,
     pub scale: f32,
+    pub batched_mask: bool,
 }
 
-const PUSH: &str = "push P { heads: u32, tq: u32, tk: u32, scale: f32, causal: u32, has_mask: u32, q_off: u32, q_sb: u32, q_sh: u32, q_st: u32, k_off: u32, k_sb: u32, k_sh: u32, k_st: u32, v_off: u32, v_sb: u32, v_sh: u32, v_st: u32 }";
+const PUSH: &str = "push P { heads: u32, tq: u32, tk: u32, scale: f32, causal: u32, has_mask: u32, q_off: u32, q_sb: u32, q_sh: u32, q_st: u32, k_off: u32, k_sb: u32, k_sh: u32, k_st: u32, v_off: u32, v_sb: u32, v_sh: u32, v_st: u32, group: u32, m_sb: u32 }";
 
 const NEG: &str = "-1.0e30";
 
@@ -38,10 +40,12 @@ const PROLOGUE: &str = "let tid = local_id().x
 let bh = group_id().y
 let b = bh / p.heads
 let h = bh - b * p.heads
+let kh = h / p.group
+let m_base = b * p.m_sb
 let shift = p.tk - p.tq
 let q_base = p.q_off + b * p.q_sb + h * p.q_sh
-let k_base = p.k_off + b * p.k_sb + h * p.k_sh
-let v_base = p.v_off + b * p.v_sb + h * p.v_sh
+let k_base = p.k_off + b * p.k_sb + kh * p.k_sh
+let v_base = p.v_off + b * p.v_sb + kh * p.v_sh
 ";
 
 fn forward_source(ty: &str, d: usize, rows: usize, keys: usize) -> String {
@@ -93,7 +97,7 @@ dot = dot + qr[d] * ks[jj * {d}u32 + d]
 let s = dot * p.scale
 if p.has_mask == 1u32 {{
 if row < p.tq && key < p.tk {{
-s = s + mask[row * p.tk + key]
+s = s + mask[m_base + row * p.tk + key]
 }}
 }}
 let ok = key < p.tk && row < p.tq && (p.causal == 0u32 || key <= row + shift)
@@ -203,7 +207,7 @@ dp = dp + dor[d] * vs[jj * {d}u32 + d]
 let s = dot * p.scale
 if p.has_mask == 1u32 {{
 if row < p.tq && key < p.tk {{
-s = s + mask[row * p.tk + key]
+s = s + mask[m_base + row * p.tk + key]
 }}
 }}
 let ok = key < p.tk && row < p.tq && (p.causal == 0u32 || key <= row + shift)
@@ -295,7 +299,7 @@ dp = dp + vsh[tid * {pitch}u32 + d] * dos[ii * {d}u32 + d]
 let s = dot * p.scale
 if p.has_mask == 1u32 {{
 if r < p.tq && col < p.tk {{
-s = s + mask[r * p.tk + col]
+s = s + mask[m_base + r * p.tk + col]
 }}
 }}
 let ok = col < p.tk && r < p.tq && (p.causal == 0u32 || col <= r + shift)
@@ -375,14 +379,22 @@ impl Gpu {
         let AttentionShape {
             batch,
             heads,
+            kv_heads,
             tq,
             tk,
             dim,
             causal,
             scale,
+            batched_mask,
         } = *shape;
         let bad = || DeviceError::InvalidShape { op };
-        if dim == 0 || dim > MAX_HEAD_DIM || dim % 8 != 0 || (causal && tk < tq) {
+        if dim == 0
+            || dim > MAX_HEAD_DIM
+            || dim % 8 != 0
+            || (causal && tk < tq)
+            || kv_heads == 0
+            || heads % kv_heads != 0
+        {
             return Err(bad());
         }
         let groups = batch.checked_mul(heads).ok_or(bad())?;
@@ -396,14 +408,15 @@ impl Gpu {
             return Err(bad());
         }
         if !fits(q, [batch, heads, tq], dim)
-            || !fits(k, [batch, heads, tk], dim)
-            || !fits(v, [batch, heads, tk], dim)
+            || !fits(k, [batch, kv_heads, tk], dim)
+            || !fits(v, [batch, kv_heads, tk], dim)
         {
             return Err(bad());
         }
         if let Some(mask) = mask {
             expect_dtype(op, mask.dtype(), dtype)?;
-            if mask.len() != tq * tk {
+            let rows = if batched_mask { batch * tq } else { tq };
+            if mask.len() != rows * tk {
                 return Err(bad());
             }
         }
@@ -418,6 +431,8 @@ impl Gpu {
         for view in [q, k, v] {
             scalars.extend(words(op, view)?);
         }
+        scalars.push(count(op, heads / kv_heads)?);
+        scalars.push(count(op, if batched_mask { tq * tk } else { 0 })?);
         let wmma = self.attention_wmma(dtype, dim);
         Ok(Plan {
             ty,
@@ -500,7 +515,9 @@ impl Gpu {
     }
 
     /// Gradients of [`Gpu::attention_dev`] with respect to the queries, keys and values,
-    /// recomputed from the saved output and log-sum-exp.
+    /// recomputed from the saved output and log-sum-exp. Key and value gradients come per
+    /// query head, `[batch, heads, tk, dim]`; heads sharing a key head are summed by the
+    /// caller.
     pub(crate) fn attention_backward_dev(
         &self,
         views: [&AttentionView<'_>; 3],
