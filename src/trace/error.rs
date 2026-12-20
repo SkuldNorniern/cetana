@@ -3,14 +3,12 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use numina::DType;
 
-use crate::autodiff::AutodiffError;
 use crate::tensor::TensorError;
 
 /// Errors from tracing, transforming or running a [`Graph`](super::Graph).
 #[derive(Debug)]
 pub enum TraceError {
     Tensor(TensorError),
-    Autodiff(AutodiffError),
     Arity {
         expected: usize,
         got: usize,
@@ -52,7 +50,6 @@ impl Display for TraceError {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
             TraceError::Tensor(error) => write!(f, "tensor error: {error}"),
-            TraceError::Autodiff(error) => write!(f, "autodiff error: {error}"),
             TraceError::Arity { expected, got } => {
                 write!(f, "expected {expected} inputs, got {got}")
             }
@@ -93,7 +90,6 @@ impl Error for TraceError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             TraceError::Tensor(error) => Some(error),
-            TraceError::Autodiff(error) => Some(error),
             _ => None,
         }
     }
@@ -102,12 +98,6 @@ impl Error for TraceError {
 impl From<TensorError> for TraceError {
     fn from(error: TensorError) -> Self {
         TraceError::Tensor(error)
-    }
-}
-
-impl From<AutodiffError> for TraceError {
-    fn from(error: AutodiffError) -> Self {
-        TraceError::Autodiff(error)
     }
 }
 

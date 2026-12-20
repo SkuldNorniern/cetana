@@ -1,5 +1,5 @@
 use cetana::DType;
-use cetana::autodiff::{Var, functional, with_no_grad};
+use cetana::autodiff::{AutodiffError, Var, functional, with_no_grad};
 use cetana::device::Device;
 use cetana::nn::{
     BlockNorm, Embedding, LayerNorm, Linear, Module, ModuleList, NnError, NnResult,
@@ -83,17 +83,24 @@ impl Gpt {
         let vars = self.parameter_vars();
         let saved: Vec<Tensor> = vars.iter().map(Var::value).collect();
         for (var, value) in vars.iter().zip(params) {
-            var.set_value(value.clone())?;
+            var.set_value(value.clone()).map_err(trace_error)?;
         }
         let loss = with_no_grad(|| self.loss(ids, targets).map(|loss| loss.value()));
         for (var, value) in vars.iter().zip(saved) {
-            var.set_value(value)?;
+            var.set_value(value).map_err(trace_error)?;
         }
         loss.map_err(|error| match error {
-            NnError::Autodiff(error) => TraceError::Autodiff(error),
+            NnError::Autodiff(error) => trace_error(error),
             NnError::Tensor(error) => TraceError::Tensor(error),
             _ => TraceError::Tensor(TensorError::NotTraceable { op: "model" }),
         })
+    }
+}
+
+fn trace_error(error: AutodiffError) -> TraceError {
+    match error {
+        AutodiffError::Tensor(error) => TraceError::Tensor(error),
+        _ => TraceError::Tensor(TensorError::NotTraceable { op: "model" }),
     }
 }
 

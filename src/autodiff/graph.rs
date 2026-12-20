@@ -1,32 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
-use numina::NuminaError;
-
 use super::error::{AutodiffError, AutodiffResult};
 use super::var::Var;
 use crate::tensor::{Tensor, TensorResult};
-
-/// Sum `grad` over broadcast dimensions so it has shape `dims`.
-pub(crate) fn sum_to_dims(grad: &Tensor, dims: &[usize]) -> TensorResult<Tensor> {
-    if grad.dims() == dims {
-        return Ok(grad.clone());
-    }
-    let lead = grad
-        .rank()
-        .checked_sub(dims.len())
-        .ok_or_else(|| NuminaError::ShapeMismatch {
-            expected: dims.to_vec(),
-            got: grad.dims().to_vec(),
-        })?;
-    let mut axes: Vec<usize> = (0..lead).collect();
-    axes.extend(
-        dims.iter()
-            .enumerate()
-            .filter(|&(i, &extent)| extent == 1 && grad.dims()[lead + i] != 1)
-            .map(|(i, _)| lead + i),
-    );
-    grad.sum(&axes, true)?.reshape(dims)
-}
+use crate::trace::sum_to_dims;
 
 /// Gradients of unit-step slices of one input along one axis, held until the input's
 /// own gradient is needed so they are written into one buffer.

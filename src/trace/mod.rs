@@ -14,6 +14,7 @@ mod interpret;
 mod jit;
 mod optimize;
 mod record;
+pub(crate) mod vjp;
 mod vmap;
 
 pub use error::{TraceError, TraceResult};
@@ -27,3 +28,4 @@ pub use vmap::vmap;
 #[cfg(feature = "gpu")]
 pub(crate) use record::forbid;
 pub(crate) use record::{Tag, forbid_read, pair, record, record_many, recording, triple};
+pub(crate) use vjp::{scalar_like, sum_to_dims};

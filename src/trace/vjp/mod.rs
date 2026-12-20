@@ -1,0 +1,189 @@
+//! The gradient rule of every [`Op`], shared by eager autodiff and traced `grad`.
+
+pub(crate) mod activation;
+pub(crate) mod conv;
+pub(crate) mod elementwise;
+pub(crate) mod linalg;
+pub(crate) mod reduce;
+pub(crate) mod view;
+
+use numina::NuminaError;
+
+use super::graph::Op;
+use crate::tensor::{Tensor, TensorError, TensorResult};
+use activation::unary_vjp;
+use conv::conv2d_vjp;
+use elementwise::{binary_scalar_vjp, binary_vjp, where_vjp};
+use linalg::matmul_vjp;
+use reduce::{reduce_vjp, softmax_vjp};
+use view::{gather_vjp, permute_vjp, reshape_vjp, slice_vjp};
+
+pub(crate) fn when(
+    needed: bool,
+    f: impl FnOnce() -> TensorResult<Tensor>,
+) -> TensorResult<Option<Tensor>> {
+    if needed { Ok(Some(f()?)) } else { Ok(None) }
+}
+
+pub(crate) fn scalar_like(t: &Tensor, value: f64) -> TensorResult<Tensor> {
+    Tensor::full(&[1], value, t.dtype(), &t.device())
+}
+
+/// Sum `grad` over broadcast dimensions so it has shape `dims`.
+pub(crate) fn sum_to_dims(grad: &Tensor, dims: &[usize]) -> TensorResult<Tensor> {
+    if grad.dims() == dims {
+        return Ok(grad.clone());
+    }
+    let lead = grad
+        .rank()
+        .checked_sub(dims.len())
+        .ok_or_else(|| NuminaError::ShapeMismatch {
+            expected: dims.to_vec(),
+            got: grad.dims().to_vec(),
+        })?;
+    let mut axes: Vec<usize> = (0..lead).collect();
+    axes.extend(
+        dims.iter()
+            .enumerate()
+            .filter(|&(i, &extent)| extent == 1 && grad.dims()[lead + i] != 1)
+            .map(|(i, _)| lead + i),
+    );
+    grad.sum(&axes, true)?.reshape(dims)
+}
+
+fn arg(items: &[Tensor], at: usize) -> TensorResult<&Tensor> {
+    items
+        .get(at)
+        .ok_or(TensorError::NotDifferentiable { op: "graph node" })
+}
+
+/// Gradients of `op` with respect to each input given the gradient `g` of its first
+/// output, from the forward values `ins` and `outs`.
+pub(crate) fn vjp(
+    op: &Op,
+    ins: &[Tensor],
+    outs: &[Tensor],
+    g: &Tensor,
+    need: &[bool],
+) -> TensorResult<Vec<Option<Tensor>>> {
+    let need2 = |at: usize| {
+        [
+            need.get(at).copied().unwrap_or(false),
+            need.get(at + 1).copied().unwrap_or(false),
+        ]
+    };
+    let some = |t: TensorResult<Tensor>| t.map(|t| vec![Some(t)]);
+    match op {
+        Op::Input(_)
+        | Op::Const(_)
+        | Op::Compare(_)
+        | Op::ArgReduce { .. }
+        | Op::TargetWeights { .. } => Ok(vec![None; ins.len()]),
+        Op::Binary(kind) => binary_vjp(
+            *kind,
+            arg(ins, 0)?,
+            arg(ins, 1)?,
+            arg(outs, 0)?,
+            g,
+            need2(0),
+        ),
+        Op::BinaryScalar(kind, s) => some(binary_scalar_vjp(*kind, arg(ins, 0)?, *s, g)),
+        Op::Unary(kind) => some(unary_vjp(*kind, arg(ins, 0)?, arg(outs, 0)?, g)),
+        Op::Where => {
+            let mut grads = where_vjp(arg(ins, 0)?, g, need2(1))?.into_iter();
+            Ok(vec![None, grads.next().flatten(), grads.next().flatten()])
+        }
+        Op::Reduce {
+            kind,
+            axes,
+            keepdim,
+        } => some(reduce_vjp(
+            *kind,
+            arg(ins, 0)?,
+            arg(outs, 0)?,
+            g,
+            axes,
+            *keepdim,
+        )),
+        Op::Softmax { axis, log } => some(softmax_vjp(arg(outs, 0)?, g, *axis, *log)),
+        Op::Matmul => matmul_vjp(arg(ins, 0)?, arg(ins, 1)?, g, need2(0)),
+        Op::MatmulBias => {
+            let mut grads = matmul_vjp(arg(ins, 0)?, arg(ins, 1)?, g, need2(0))?;
+            grads.push(Some(g.clone()));
+            Ok(grads)
+        }
+        Op::Reshape(_) => some(reshape_vjp(g, arg(ins, 0)?.dims())),
+        Op::Permute(perm) => some(permute_vjp(g, perm)),
+        Op::Transpose(a, b) => some(g.transpose(*a, *b)),
+        Op::Slice {
+            axis,
+            start,
+            end,
+            step,
+        } => some(slice_vjp(
+            g,
+            arg(ins, 0)?.dims(),
+            *axis,
+            *start,
+            *end,
+            *step,
+        )),
+        Op::BroadcastTo(_) | Op::Contiguous | Op::Copy => Ok(vec![Some(g.clone())]),
+        Op::Unsqueeze(axis) => some(g.squeeze(*axis)),
+        Op::Squeeze(axis) => some(g.unsqueeze(*axis)),
+        Op::ScatterSlice {
+            axis,
+            start,
+            end,
+            step,
+            ..
+        } => some(g.slice(*axis, *start, *end, *step)),
+        Op::ScatterSlices { axis, ranges, .. } => ranges
+            .iter()
+            .map(|&(start, end)| g.slice(*axis, start, end, 1).map(Some))
+            .collect(),
+        Op::ToDType(_) => some(g.to_dtype(arg(ins, 0)?.dtype())),
+        Op::ToDevice(_) => some(g.to(&arg(ins, 0)?.device())),
+        Op::Gather(axis) => Ok(vec![
+            Some(gather_vjp(g, *axis, arg(ins, 1)?, arg(ins, 0)?.dims())?),
+            None,
+        ]),
+        Op::ScatterAdd { axis, .. } => Ok(vec![Some(g.gather(*axis, arg(ins, 1)?)?), None]),
+        Op::Cat0 => {
+            let mut at = 0;
+            ins.iter()
+                .map(|part| {
+                    let rows = part.dims().first().copied().unwrap_or(0);
+                    let piece = g.narrow(0, at, rows);
+                    at += rows;
+                    piece.map(Some)
+                })
+                .collect()
+        }
+        Op::LayerNorm { .. } => {
+            let (dx, dgamma, dbeta) =
+                arg(ins, 0)?.layer_norm_backward(g, arg(ins, 1)?, arg(outs, 1)?, arg(outs, 2)?)?;
+            Ok(vec![Some(dx), Some(dgamma), Some(dbeta)])
+        }
+        Op::CrossEntropyRows => {
+            let dx = arg(ins, 0)?.cross_entropy_backward(arg(ins, 1)?, arg(outs, 1)?, g)?;
+            Ok(vec![Some(dx), None])
+        }
+        Op::Conv2d(spec) => conv2d_vjp(arg(ins, 0)?, arg(ins, 1)?, g, spec, need2(0)),
+        Op::MaxPool2d(spec) => {
+            some(g.max_pool2d_backward(arg(outs, 1)?, arg(ins, 0)?.dims(), spec))
+        }
+        Op::AvgPool2d(spec) => some(g.avg_pool2d_backward(arg(ins, 0)?.dims(), spec)),
+        Op::AdaptiveAvgPool2d(_) => some(g.adaptive_avg_pool2d_backward(arg(ins, 0)?.dims())),
+        Op::LayerNormBackward
+        | Op::GeluBackward
+        | Op::SoftmaxBackward { .. }
+        | Op::CrossEntropyBackward
+        | Op::Conv2dBackwardInput { .. }
+        | Op::Conv2dBackwardWeight { .. }
+        | Op::MaxPool2dBackward { .. }
+        | Op::AvgPool2dBackward { .. }
+        | Op::AdaptiveAvgPool2dBackward { .. }
+        | Op::Fused(_) => Err(TensorError::NotDifferentiable { op: op.name() }),
+    }
+}
