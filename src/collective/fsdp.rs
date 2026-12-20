@@ -1,7 +1,10 @@
-use std::sync::{Arc, Mutex, PoisonError};
+use std::mem::take;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use super::group::ProcessGroup;
 use super::reduce::ReduceOp;
+use super::work::Work;
 use super::zero::{Result, ZeroError, clip_sharded, pack};
 use crate::autodiff::{AutodiffError, BackwardFn, Var, is_grad_enabled, with_no_grad};
 use crate::nn::NnResult;
@@ -25,22 +28,80 @@ struct Bucket {
     empty: Tensor,
 }
 
+/// Units that gather ahead of the one running: how many follow in the order given to
+/// [`Fsdp::new`], and the depth shared with [`Fsdp::set_prefetch`].
+struct Schedule {
+    order: OnceLock<Vec<Weak<FsdpUnit>>>,
+    depth: AtomicUsize,
+}
+
 /// The parameters of one module that are gathered together, used, and freed together.
 pub struct FsdpUnit {
     group: ProcessGroup,
     params: Vec<Var>,
     buckets: Vec<Bucket>,
     failure: Mutex<Option<ZeroError>>,
+    index: usize,
+    schedule: Arc<Schedule>,
+    gathering: Mutex<Option<Vec<Work<Tensor>>>>,
+    scattering: Mutex<Vec<Work<Tensor>>>,
+    resident: AtomicBool,
 }
 
 impl FsdpUnit {
-    /// Rebuild the full parameters from every rank's slices.
-    fn gather(&self) -> Result<()> {
-        let pending: Vec<_> = self
-            .buckets
+    fn start_gather(&self) -> Vec<Work<Tensor>> {
+        self.buckets
             .iter()
             .map(|bucket| self.group.all_gather_async(&bucket.shard.value()))
-            .collect();
+            .collect()
+    }
+
+    /// Start gathering the unit's parameters unless that already happened.
+    fn prefetch(&self) {
+        let mut gathering = self
+            .gathering
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if gathering.is_none() {
+            *gathering = Some(self.start_gather());
+        }
+    }
+
+    fn neighbor(&self, ahead: bool, by: usize) -> Option<Arc<FsdpUnit>> {
+        let order = self.schedule.order.get()?;
+        let at = if ahead {
+            self.index.checked_add(by)?
+        } else {
+            self.index.checked_sub(by)?
+        };
+        order.get(at)?.upgrade()
+    }
+
+    fn prefetch_around(&self, ahead: bool) {
+        let depth = self.schedule.depth.load(Ordering::Relaxed);
+        for by in 1..=depth {
+            match self.neighbor(ahead, by) {
+                Some(unit) => unit.prefetch(),
+                None => break,
+            }
+        }
+    }
+
+    fn forget_gather(&self) {
+        *self
+            .gathering
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Rebuild the full parameters from every rank's slices.
+    fn gather(&self) -> Result<()> {
+        let started = self
+            .gathering
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let pending = started.unwrap_or_else(|| self.start_gather());
         for (bucket, work) in self.buckets.iter().zip(pending) {
             let flat = work.wait()?;
             let mut at = 0;
@@ -73,8 +134,14 @@ impl FsdpUnit {
     /// Every rank must run the same units in the same order.
     pub fn run(self: &Arc<Self>, inputs: &[Var], f: UnitFn) -> Result<Var> {
         self.gather()?;
+        self.prefetch_around(true);
         let out = with_no_grad(|| f(inputs));
-        self.release()?;
+        let keep = is_grad_enabled() && self.neighbor(true, 1).is_none();
+        if keep {
+            self.resident.store(true, Ordering::Relaxed);
+        } else {
+            self.release()?;
+        }
         let out = out?;
         let shards: Vec<Var> = self.buckets.iter().map(|b| b.shard.clone()).collect();
         let mut nodes: Vec<&Var> = inputs.iter().collect();
@@ -102,7 +169,10 @@ impl FsdpUnit {
         f: &UnitFn,
         grad: &Tensor,
     ) -> Result<Vec<Option<Tensor>>> {
-        self.gather()?;
+        if !self.resident.swap(false, Ordering::Relaxed) {
+            self.gather()?;
+        }
+        self.prefetch_around(false);
         let xs: Vec<Var> = values
             .iter()
             .map(|(value, needs)| Var::leaf(value.clone(), *needs))
@@ -128,10 +198,32 @@ impl FsdpUnit {
         }
         self.release()?;
         let mut grads: Vec<Option<Tensor>> = xs.iter().map(Var::grad).collect();
-        for work in pending {
-            grads.push(Some(work.wait()?));
-        }
+        grads.extend(self.buckets.iter().map(|_| None));
+        *self
+            .scattering
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = pending;
         Ok(grads)
+    }
+
+    /// Wait for the gradient slices scattered by the last backward and add them to the
+    /// slices' gradients.
+    fn collect_grads(&self) -> Result<()> {
+        let pending = take(
+            &mut *self
+                .scattering
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for (bucket, work) in self.buckets.iter().zip(pending) {
+            let reduced = work.wait()?;
+            let total = match bucket.shard.grad() {
+                Some(earlier) => earlier.add(&reduced)?,
+                None => reduced,
+            };
+            bucket.shard.set_grad(Some(total));
+        }
+        Ok(())
     }
 }
 
@@ -151,6 +243,7 @@ impl FsdpUnit {
 pub struct Fsdp<O> {
     group: ProcessGroup,
     units: Vec<Arc<FsdpUnit>>,
+    schedule: Arc<Schedule>,
     optimizer: O,
 }
 
@@ -168,7 +261,11 @@ impl<O: Optimizer> Fsdp<O> {
         let world = group.world_size();
         let mut inner = Vec::new();
         let mut built = Vec::with_capacity(units.len());
-        for spec in units {
+        let schedule = Arc::new(Schedule {
+            order: OnceLock::new(),
+            depth: AtomicUsize::new(1),
+        });
+        for (index, spec) in units.into_iter().enumerate() {
             let mut params = Vec::new();
             let mut buckets = Vec::new();
             let mut sets = Vec::new();
@@ -226,13 +323,22 @@ impl<O: Optimizer> Fsdp<O> {
                 params,
                 buckets,
                 failure: Mutex::new(None),
+                index,
+                schedule: Arc::clone(&schedule),
+                gathering: Mutex::new(None),
+                scattering: Mutex::new(Vec::new()),
+                resident: AtomicBool::new(false),
             };
             unit.release()?;
             built.push(Arc::new(unit));
         }
+        let _ = schedule
+            .order
+            .set(built.iter().map(Arc::downgrade).collect());
         Ok(Self {
             group: group.clone(),
             units: built,
+            schedule,
             optimizer: make(inner)?,
         })
     }
@@ -242,7 +348,16 @@ impl<O: Optimizer> Fsdp<O> {
         &self.units[index]
     }
 
-    /// Backpropagate from `loss`, which was computed through the units' `run`.
+    /// How many following units each unit gathers while the one before it computes, in
+    /// the forward pass, and the preceding ones in the backward pass. Gathered parameters of
+    /// that many units wait in memory besides the running one; 0 gathers on demand. The
+    /// default is 1.
+    pub fn set_prefetch(&self, depth: usize) {
+        self.schedule.depth.store(depth, Ordering::Relaxed);
+    }
+
+    /// Backpropagate from `loss`, which was computed through the units' `run`, and wait for
+    /// the gradient slices to arrive from the other ranks.
     pub fn backward(&self, loss: &Var) -> Result<()> {
         let result = loss.backward();
         for unit in &self.units {
@@ -255,7 +370,8 @@ impl<O: Optimizer> Fsdp<O> {
                 return Err(error);
             }
         }
-        Ok(result?)
+        result?;
+        self.units.iter().try_for_each(|unit| unit.collect_grads())
     }
 
     fn shard_vars(&self) -> Vec<Var> {
@@ -273,6 +389,9 @@ impl<O: Optimizer> Fsdp<O> {
 
     /// Update this rank's slices with the inner optimizer.
     pub fn step(&mut self) -> Result<()> {
+        for unit in &self.units {
+            unit.forget_gather();
+        }
         Ok(self.optimizer.step()?)
     }
 
@@ -376,7 +495,11 @@ mod tests {
         param_groups(&net)
     }
 
-    fn train_rank(group: ProcessGroup, device: &Device) -> (Vec<f32>, usize, usize) {
+    fn train_rank(
+        group: ProcessGroup,
+        device: &Device,
+        prefetch: usize,
+    ) -> (Vec<f32>, usize, usize) {
         let net = Net::new(device);
         if group.rank() != 0 {
             for layer in [&net.first, &net.second] {
@@ -391,6 +514,7 @@ mod tests {
             |groups| AdamW::with_groups(groups, adam()),
         )
         .unwrap();
+        fsdp.set_prefetch(prefetch);
         let first = Arc::clone(&net.first);
         let second = Arc::clone(&net.second);
         let up: UnitFn = Arc::new(move |xs| Ok(first.forward(&xs[0])?.tanh()?));
@@ -413,14 +537,18 @@ mod tests {
         (net.weights(), resting, shard)
     }
 
-    fn run_local(world: usize, devices: &[Device]) -> Vec<(Vec<f32>, usize, usize)> {
+    fn run_local(
+        world: usize,
+        devices: &[Device],
+        prefetch: usize,
+    ) -> Vec<(Vec<f32>, usize, usize)> {
         let groups = ProcessGroup::local(world).unwrap();
         thread::scope(|scope| {
             let handles: Vec<_> = groups
                 .into_iter()
                 .map(|group| {
                     let device = &devices[group.rank()];
-                    scope.spawn(move || train_rank(group, device))
+                    scope.spawn(move || train_rank(group, device, prefetch))
                 })
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -433,10 +561,12 @@ mod tests {
         let want = single_rank(&cpu);
         for world in [2, 3] {
             let devices = vec![cpu.clone(); world];
-            for (weights, resting, shard) in run_local(world, &devices) {
-                close(&weights, &want, 1e-4);
-                assert_eq!(resting, 0, "parameters are freed between uses");
-                assert!(shard <= want.len().div_ceil(world) + 4 * world);
+            for prefetch in [0, 1, 2] {
+                for (weights, resting, shard) in run_local(world, &devices, prefetch) {
+                    close(&weights, &want, 1e-4);
+                    assert_eq!(resting, 0, "parameters are freed between uses");
+                    assert!(shard <= want.len().div_ceil(world) + 4 * world);
+                }
             }
         }
     }
@@ -455,7 +585,7 @@ mod tests {
             return;
         };
         let want = single_rank(&Device::cpu());
-        for (weights, resting, _) in run_local(2, &[a, b]) {
+        for (weights, resting, _) in run_local(2, &[a, b], 1) {
             close(&weights, &want, 1e-3);
             assert_eq!(resting, 0);
         }
