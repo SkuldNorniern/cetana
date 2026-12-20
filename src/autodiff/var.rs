@@ -77,9 +77,27 @@ impl Recorded {
 /// Callback run when a leaf's gradient is final for the current backward pass.
 pub type GradHook = Arc<dyn Fn(&Var) + Send + Sync>;
 
+/// Gradient rule of a [`Var::custom`] node: one optional gradient per input from the
+/// gradient of the output.
+pub type BackwardFn = Arc<dyn Fn(&Tensor) -> AutodiffResult<Vec<Option<Tensor>>> + Send + Sync>;
+
+pub(super) enum Rule {
+    Recorded(Recorded),
+    Custom(BackwardFn),
+}
+
+impl Rule {
+    pub(super) fn backward(&self, grad: &Tensor) -> AutodiffResult<Vec<Option<Tensor>>> {
+        match self {
+            Rule::Recorded(recorded) => recorded.backward(grad),
+            Rule::Custom(rule) => rule(grad),
+        }
+    }
+}
+
 pub(super) struct Edge {
     pub(super) inputs: Vec<Var>,
-    pub(super) rule: Recorded,
+    pub(super) rule: Rule,
     /// Set when the node is a unit-step slice of its single input along `axis`, so a
     /// backward pass can write several such gradients into one buffer.
     pub(super) window: Option<Window>,
@@ -176,16 +194,55 @@ impl Var {
         let epoch = Storage::write_epoch();
         let edge = Edge {
             inputs: inputs.iter().map(|&input| input.clone()).collect(),
-            rule: Recorded {
+            rule: Rule::Recorded(Recorded {
                 op,
                 ins,
                 outs,
                 need,
                 epoch,
-            },
+            }),
             window,
         };
         Var::build(value, true, Some(edge))
+    }
+
+    /// Result `value` of a computation that ran outside the graph, differentiated by
+    /// `backward` instead: it receives the gradient of the result and returns one gradient
+    /// per entry of `inputs`, `None` for those that need none. Like any node it is a plain
+    /// leaf when recording is off or no input requires grad.
+    pub fn custom(inputs: &[&Var], value: Tensor, backward: BackwardFn) -> Var {
+        if !is_grad_enabled() || !inputs.iter().any(|input| input.requires_grad()) {
+            return Var::new(value);
+        }
+        let edge = Edge {
+            inputs: inputs.iter().map(|&input| input.clone()).collect(),
+            rule: Rule::Custom(backward),
+            window: None,
+        };
+        Var::build(value, true, Some(edge))
+    }
+
+    /// Replace the value of a leaf with one of any shape, for parameters that are only
+    /// materialized while they are in use. The dtype and device must stay the same.
+    pub fn replace_value(&self, value: Tensor) -> AutodiffResult<()> {
+        let current = self.value();
+        if value.dtype() != current.dtype() {
+            return Err(TensorError::DTypeMismatch {
+                op: "set_value",
+                left: current.dtype(),
+                right: value.dtype(),
+            }
+            .into());
+        }
+        if value.device() != current.device() {
+            return Err(TensorError::DeviceMismatch {
+                left: current.location(),
+                right: value.location(),
+            }
+            .into());
+        }
+        *self.0.value.write().unwrap_or_else(PoisonError::into_inner) = value;
+        Ok(())
     }
 
     /// The current value; shares storage with the node.
@@ -207,23 +264,7 @@ impl Var {
                 got: value.dims().to_vec(),
             });
         }
-        if value.dtype() != current.dtype() {
-            return Err(TensorError::DTypeMismatch {
-                op: "set_value",
-                left: current.dtype(),
-                right: value.dtype(),
-            }
-            .into());
-        }
-        if value.device() != current.device() {
-            return Err(TensorError::DeviceMismatch {
-                left: current.location(),
-                right: value.location(),
-            }
-            .into());
-        }
-        *self.0.value.write().unwrap_or_else(PoisonError::into_inner) = value;
-        Ok(())
+        self.replace_value(value)
     }
 
     /// Extents of the value.
@@ -313,6 +354,37 @@ mod tests {
     fn var_is_send_and_sync() {
         fn check<T: Send + Sync>() {}
         check::<Var>();
+    }
+
+    #[test]
+    fn custom_node_runs_its_rule_and_reaches_the_leaf() {
+        let cpu = Device::cpu();
+        let x = Var::parameter(Tensor::from_slice(&[1.0f32, -2.0, 3.0], &[3], &cpu).unwrap());
+        let saved = x.value();
+        let rule: BackwardFn =
+            Arc::new(move |grad| Ok(vec![Some(grad.mul(&saved.mul_scalar(2.0)?)?)]));
+        let squared = x.value().mul(&x.value()).unwrap();
+        let y = Var::custom(&[&x], squared, rule);
+        y.mul_scalar(3.0)
+            .unwrap()
+            .sum_all()
+            .unwrap()
+            .backward()
+            .unwrap();
+        assert_eq!(
+            x.grad().unwrap().to_vec::<f32>().unwrap(),
+            [6.0, -12.0, 18.0]
+        );
+        let held = Var::new(x.value());
+        let plain = Var::custom(&[&held], held.value(), Arc::new(|_| Ok(vec![None])));
+        assert!(!plain.requires_grad());
+        x.replace_value(Tensor::zeros(&[0], DType::F32, &cpu).unwrap())
+            .unwrap();
+        assert_eq!(x.dims(), [0]);
+        assert!(
+            x.set_value(Tensor::zeros(&[3], DType::F32, &cpu).unwrap())
+                .is_err()
+        );
     }
 
     #[test]

@@ -34,6 +34,8 @@ pub enum AutodiffError {
         target: i32,
         classes: usize,
     },
+    /// A [`Var::custom`](super::Var::custom) rule failed; the caller holds the cause.
+    CustomBackward,
 }
 
 impl Display for AutodiffError {
@@ -61,6 +63,7 @@ impl Display for AutodiffError {
                 target,
                 classes,
             } => write!(f, "target {target} at {at} is outside {classes} classes"),
+            AutodiffError::CustomBackward => write!(f, "a custom gradient rule failed"),
             AutodiffError::InvalidBeta { beta } => {
                 write!(f, "smooth l1 beta {beta} is negative or not a number")
             }
