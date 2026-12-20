@@ -1,6 +1,6 @@
 use super::error::{OptimResult, require};
-use super::rule::{RuleOptimizer, StepHyper, UpdateRule};
-use crate::tensor::Tensor;
+use super::rule::{RuleOptimizer, StepHyper, UpdateRule, slot_or};
+use crate::tensor::{RuleUpdate, Tensor};
 
 /// Hyperparameters for [`RmsProp`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -108,5 +108,33 @@ impl UpdateRule for RmsPropConfig {
         state[1] = grad_avg;
         state[2] = buffer;
         Ok(next)
+    }
+
+    fn update_in_place(
+        &self,
+        w: &Tensor,
+        grad: &Tensor,
+        state: &mut [Option<Tensor>],
+        hyper: &StepHyper,
+    ) -> OptimResult<bool> {
+        let zeros = || Ok(Tensor::zeros(w.dims(), numina::DType::F32, &w.device())?);
+        let mut slots = vec![slot_or(state, 0, zeros)?];
+        if self.centered {
+            slots.push(slot_or(state, 1, zeros)?);
+        }
+        if self.momentum > 0.0 {
+            slots.push(slot_or(state, 2, zeros)?);
+        }
+        let refs: Vec<&Tensor> = slots.iter().collect();
+        let update = RuleUpdate::RmsProp {
+            lr: hyper.lr,
+            alpha: self.alpha,
+            eps: self.eps,
+            momentum: self.momentum,
+            l2: hyper.weight_decay,
+            centered: self.centered,
+        };
+        w.rule_update_(grad, &refs, &update)?;
+        Ok(true)
     }
 }

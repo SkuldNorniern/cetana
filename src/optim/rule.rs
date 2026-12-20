@@ -38,6 +38,33 @@ pub trait UpdateRule {
         state: &mut [Option<Tensor>],
         hyper: &StepHyper,
     ) -> OptimResult<Tensor>;
+
+    /// Like [`update`](Self::update) but writes the new weights into `w`, which holds
+    /// device storage in its own dtype, and updates `state` in place with one fused kernel.
+    /// Returns `false` when the rule has no such kernel.
+    fn update_in_place(
+        &self,
+        _w: &Tensor,
+        _grad: &Tensor,
+        _state: &mut [Option<Tensor>],
+        _hyper: &StepHyper,
+    ) -> OptimResult<bool> {
+        Ok(false)
+    }
+}
+
+/// `state[slot]`, created with `make` when the parameter has none yet. The tensor shares
+/// storage with the slot.
+pub(super) fn slot_or(
+    state: &mut [Option<Tensor>],
+    slot: usize,
+    make: impl FnOnce() -> OptimResult<Tensor>,
+) -> OptimResult<Tensor> {
+    let tensor = match &mut state[slot] {
+        Some(tensor) => tensor,
+        empty => empty.insert(make()?),
+    };
+    Ok(tensor.clone())
 }
 
 /// Learning rate, weight decay and step count of one parameter's update.
@@ -112,6 +139,25 @@ impl<R: UpdateRule> Optimizer for RuleOptimizer<R> {
                 weight_decay: self.hyper[index].decay,
                 step: state.step + 1,
             };
+            if w.updates_in_place() && grad.device() == w.device() && grad.dims() == w.dims() {
+                match self
+                    .rule
+                    .update_in_place(&w, &grad, &mut state.slots, &hyper)
+                {
+                    Ok(true) => {
+                        state.step += 1;
+                        self.state[index] = Some(state);
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        if state.step > 0 {
+                            self.state[index] = Some(state);
+                        }
+                        return Err(error);
+                    }
+                }
+            }
             let result = self.rule.update(
                 &w.to_dtype(DType::F32)?,
                 &grad.to_dtype(DType::F32)?,
@@ -239,7 +285,7 @@ mod tests {
     use crate::device::Device;
     use crate::nn::gpu_device;
     use crate::optim::{
-        Adafactor, AdafactorConfig, Adagrad, AdagradConfig, Lion, LionConfig, RmsProp,
+        Adafactor, AdafactorConfig, Adagrad, AdagradConfig, Lion, LionConfig, ParamGroup, RmsProp,
         RmsPropConfig,
     };
 
@@ -480,5 +526,19 @@ mod tests {
         check(&|p| Box::new(Adagrad::new(p, AdagradConfig::default()).unwrap()));
         check(&|p| Box::new(Lion::new(p, LionConfig::default()).unwrap()));
         check(&|p| Box::new(Adafactor::new(p, AdafactorConfig::default()).unwrap()));
+        let decayed = |p: Vec<Var>| vec![ParamGroup::new(p, 0.05)];
+        check(&|p| {
+            let rule = RmsPropConfig::default();
+            Box::new(RmsProp::with_groups(decayed(p), rule).unwrap())
+        });
+        check(&|p| {
+            let rule = AdagradConfig {
+                lr_decay: 0.1,
+                initial_accumulator: 0.2,
+                ..AdagradConfig::default()
+            };
+            Box::new(Adagrad::with_groups(decayed(p), rule).unwrap())
+        });
+        check(&|p| Box::new(Lion::with_groups(decayed(p), LionConfig::default()).unwrap()));
     }
 }

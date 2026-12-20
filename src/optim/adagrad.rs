@@ -1,6 +1,6 @@
 use super::error::{OptimResult, require};
-use super::rule::{RuleOptimizer, StepHyper, UpdateRule};
-use crate::tensor::Tensor;
+use super::rule::{RuleOptimizer, StepHyper, UpdateRule, slot_or};
+use crate::tensor::{RuleUpdate, Tensor};
 
 /// Hyperparameters for [`Adagrad`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -84,5 +84,29 @@ impl UpdateRule for AdagradConfig {
         let next = w.sub(&step)?;
         state[0] = Some(sum);
         Ok(next)
+    }
+
+    fn update_in_place(
+        &self,
+        w: &Tensor,
+        grad: &Tensor,
+        state: &mut [Option<Tensor>],
+        hyper: &StepHyper,
+    ) -> OptimResult<bool> {
+        let sum = slot_or(state, 0, || {
+            Ok(Tensor::full(
+                w.dims(),
+                self.initial_accumulator,
+                numina::DType::F32,
+                &w.device(),
+            )?)
+        })?;
+        let update = RuleUpdate::Adagrad {
+            rate: hyper.lr / (1.0 + f64::from(hyper.step - 1) * self.lr_decay),
+            eps: self.eps,
+            l2: hyper.weight_decay,
+        };
+        w.rule_update_(grad, &[&sum], &update)?;
+        Ok(true)
     }
 }

@@ -1,6 +1,6 @@
 use super::error::{OptimResult, require};
-use super::rule::{RuleOptimizer, StepHyper, UpdateRule};
-use crate::tensor::Tensor;
+use super::rule::{RuleOptimizer, StepHyper, UpdateRule, slot_or};
+use crate::tensor::{RuleUpdate, Tensor};
 
 /// Hyperparameters for [`Lion`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -74,5 +74,25 @@ impl UpdateRule for LionConfig {
                 .add(&grad.mul_scalar(1.0 - self.beta2)?)?,
         );
         Ok(next)
+    }
+
+    fn update_in_place(
+        &self,
+        w: &Tensor,
+        grad: &Tensor,
+        state: &mut [Option<Tensor>],
+        hyper: &StepHyper,
+    ) -> OptimResult<bool> {
+        let momentum = slot_or(state, 0, || {
+            Ok(Tensor::zeros(w.dims(), numina::DType::F32, &w.device())?)
+        })?;
+        let update = RuleUpdate::Lion {
+            lr: hyper.lr,
+            beta1: self.beta1,
+            beta2: self.beta2,
+            keep: 1.0 - hyper.lr * hyper.weight_decay,
+        };
+        w.rule_update_(grad, &[&momentum], &update)?;
+        Ok(true)
     }
 }
