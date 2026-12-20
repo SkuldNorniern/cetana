@@ -97,7 +97,9 @@ impl Sgd {
             first,
         };
         let result = w.sgd_update_(grad, &buffer, &update);
-        self.buffers[index] = Some(buffer);
+        if result.is_ok() || !first {
+            self.buffers[index] = Some(buffer);
+        }
         Ok(result?)
     }
 }

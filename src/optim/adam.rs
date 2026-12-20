@@ -76,8 +76,8 @@ impl AdamCore {
                 g = g.add(&w.mul_scalar(c.weight_decay)?)?;
             }
         }
-        let (m_prev, v_prev, steps) = match self.state[index].take() {
-            Some(s) => (s.m, s.v, s.steps),
+        let (m_prev, v_prev, steps) = match self.state[index].as_ref() {
+            Some(s) => (s.m.clone(), s.v.clone(), s.steps),
             None => {
                 let zeros = Tensor::zeros(g.dims(), DType::F32, &g.device())?;
                 (zeros.clone(), zeros, 0)
@@ -98,10 +98,11 @@ impl AdamCore {
         Ok(w.sub(&step)?)
     }
 
-    fn step(&mut self) -> OptimResult<()> {
-        let c = self.config;
-        let mut fused: Vec<(Tensor, Tensor, Moments)> = Vec::new();
-        let mut fused_at: Vec<usize> = Vec::new();
+    fn collect(
+        &mut self,
+        fused: &mut Vec<(Tensor, Tensor, Moments)>,
+        fused_at: &mut Vec<usize>,
+    ) -> OptimResult<()> {
         for index in 0..self.params.len() {
             let param = self.params[index].clone();
             let Some(grad) = param.grad() else { continue };
@@ -130,6 +131,17 @@ impl AdamCore {
             let next = self.update(index, &w.to_dtype(DType::F32)?, &grad.to_dtype(DType::F32)?)?;
             param.set_value(next.to_dtype(w.dtype())?)?;
         }
+        Ok(())
+    }
+
+    fn step(&mut self) -> OptimResult<()> {
+        let c = self.config;
+        let mut fused: Vec<(Tensor, Tensor, Moments)> = Vec::new();
+        let mut fused_at: Vec<usize> = Vec::new();
+        if let Err(error) = self.collect(&mut fused, &mut fused_at) {
+            self.restore(fused_at, fused, 1);
+            return Err(error);
+        }
         if fused.is_empty() {
             return Ok(());
         }
@@ -152,10 +164,16 @@ impl AdamCore {
             })
             .collect();
         let result = adam_update_many(&items, &update);
-        for (index, (_, _, moments)) in fused_at.into_iter().zip(fused) {
+        drop(items);
+        self.restore(fused_at, fused, if result.is_ok() { 0 } else { 1 });
+        Ok(result?)
+    }
+
+    fn restore(&mut self, at: Vec<usize>, taken: Vec<(Tensor, Tensor, Moments)>, undo: i32) {
+        for (index, (_, _, mut moments)) in at.into_iter().zip(taken) {
+            moments.steps -= undo;
             self.state[index] = Some(moments);
         }
-        Ok(result?)
     }
 }
 
@@ -305,6 +323,17 @@ mod tests {
         Adam::new(vec![w.clone()], config).unwrap().step().unwrap();
         let got = read(&w);
         assert!((got[0] - 0.99).abs() < 1e-6 && (got[1] - 2.01).abs() < 1e-6);
+    }
+
+    #[test]
+    fn failed_step_keeps_moments_and_step_count() {
+        let w = param(&[1.0, 2.0]);
+        let mut adam = Adam::new(vec![w.clone()], AdamConfig::default()).unwrap();
+        feed(&w, &[0.5, -0.5]);
+        adam.step().unwrap();
+        feed(&w, &[1.0, 2.0, 3.0]);
+        assert!(adam.step().is_err());
+        assert_eq!(adam.0.state[0].as_ref().map(|s| s.steps), Some(1));
     }
 
     #[test]
