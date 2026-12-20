@@ -102,10 +102,10 @@ fn gather_inputs(env: &[Option<Tensor>], ids: &[ValueId]) -> TraceResult<Vec<Ten
 /// Tensors that `f` captures or creates without reading its arguments become constants
 /// of the graph; host reads inside `f` fail with
 /// [`NotTraceable`](TensorError::NotTraceable).
-pub fn trace(
-    f: impl Fn(&[Tensor]) -> TraceResult<Vec<Tensor>>,
+pub fn trace<E>(
+    f: impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
     inputs: &[Tensor],
-) -> TraceResult<(Graph, Vec<Tensor>)> {
+) -> Result<(Graph, Vec<Tensor>), E> {
     let (recording, placeholders) = Recording::begin(inputs);
     let outputs = f(&placeholders)?;
     let graph = recording.finish(&outputs);
@@ -254,13 +254,13 @@ mod tests {
             Err(TraceError::Tensor(TensorError::NotTraceable { .. }))
         ));
         let nested = |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
-            let (inner, _) = trace(|w| Ok(vec![w[0].exp()?]), v)?;
+            let (inner, _) = trace(|w| Ok::<_, TraceError>(vec![w[0].exp()?]), v)?;
             assert_eq!(inner.compute_nodes(), 1);
             Ok(vec![v[0].neg()?])
         };
         let (outer, _) = trace(nested, from_ref(&x)).unwrap();
         assert_eq!(outer.compute_nodes(), 1);
-        let (graph, _) = trace(|v| Ok(vec![v[0].exp()?]), from_ref(&x)).unwrap();
+        let (graph, _) = trace(|v| Ok::<_, TraceError>(vec![v[0].exp()?]), from_ref(&x)).unwrap();
         assert!(matches!(
             graph.run(&[rand(&[4], 2, &cpu)]),
             Err(TraceError::InputMismatch { index: 0, .. })
@@ -274,7 +274,7 @@ mod tests {
         let cpu = Device::cpu();
         let x = rand(&[3], 1, &cpu);
         let panicked = catch_unwind(AssertUnwindSafe(|| {
-            let _ = trace(|_| panic!("boom"), from_ref(&x));
+            let _: TraceResult<_> = trace(|_| panic!("boom"), from_ref(&x));
         }));
         assert!(panicked.is_err());
         assert!(!tracing());

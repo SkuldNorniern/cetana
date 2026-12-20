@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use numina::{DType, Location};
 
-use crate::tensor::{Tensor, TensorError};
+use super::error::TraceError;
+use crate::tensor::Tensor;
 
 /// A function whose device launches are recorded on the first call for each input
 /// signature and replayed on later calls, skipping every host decision in between.
@@ -24,7 +25,7 @@ pub struct Capture<F> {
 pub fn capture<F, E>(f: F) -> Capture<F>
 where
     F: Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
-    E: From<TensorError>,
+    E: From<TraceError>,
 {
     Capture {
         f,
@@ -35,7 +36,7 @@ where
 impl<F, E> Capture<F>
 where
     F: Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
-    E: From<TensorError>,
+    E: From<TraceError>,
 {
     /// Run the function on `inputs`, by replay when this signature was recorded.
     pub fn call(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>, E> {
@@ -106,7 +107,7 @@ impl Replays {
 
     /// Replay the recording for the signature of `inputs`, or run `run` on what `prepare`
     /// gives and record that run. `prepare` runs outside the recording.
-    pub(super) fn call<P, E: From<TensorError>>(
+    pub(super) fn call<P, E: From<TraceError>>(
         &self,
         inputs: &[Tensor],
         prepare: impl FnOnce() -> Result<P, E>,
@@ -123,7 +124,7 @@ impl Replays {
             #[cfg(feature = "gpu")]
             Some(Entry::Replay(replay)) => {
                 self.replayed.fetch_add(1, Ordering::Relaxed);
-                replay.run(inputs)
+                Ok(replay.run::<TraceError>(inputs)?)
             }
             Some(Entry::Plain) => run(&prepare()?, inputs),
             None => {
@@ -145,13 +146,14 @@ impl Replays {
     }
 
     #[cfg(feature = "gpu")]
-    fn record<E: From<TensorError>>(
+    fn record<E: From<TraceError>>(
         &self,
         key: Vec<InputKey>,
         inputs: &[Tensor],
         run: impl FnOnce(&[Tensor]) -> Result<Vec<Tensor>, E>,
     ) -> Result<Vec<Tensor>, E> {
         use crate::device::{Device, DeviceError};
+        use crate::tensor::TensorError;
 
         let gpu = inputs.iter().find_map(|t| match t.device() {
             Device::Gpu(gpu) => Some(gpu),
@@ -181,7 +183,7 @@ impl Replays {
                 log::debug!("not recording: {fault}");
                 self.store(key, Entry::Plain);
             }
-            Err(error) => return Err(TensorError::Device(error).into()),
+            Err(error) => return Err(TraceError::from(TensorError::Device(error)).into()),
         }
         Ok(outputs)
     }

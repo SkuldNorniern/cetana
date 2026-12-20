@@ -56,7 +56,7 @@ use cetana::optim::{
     clip_grad_norm,
 };
 use cetana::tensor::{SampleParams, Tensor};
-use cetana::trace::{jit, value_and_grad};
+use cetana::trace::{TraceError, jit, value_and_grad};
 
 use model::{Config, Gpt};
 
@@ -369,17 +369,21 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
     }
     let compiled = options.jit.then(|| {
         let model = Arc::clone(&model);
-        jit(move |inputs: &[Tensor]| {
-            let n = inputs.len() - 2;
-            let argnums: Vec<usize> = (0..n).collect();
-            let vg = value_and_grad(
-                |v: &[Tensor]| Ok(vec![model.loss_with(&v[..n], &v[n], &v[n + 1])?]),
-                &argnums,
-            );
-            let (mut outs, grads) = vg(inputs)?;
-            outs.extend(grads);
-            Ok(outs)
-        })
+        jit(
+            move |inputs: &[Tensor]| -> Result<Vec<Tensor>, TraceError> {
+                let n = inputs.len() - 2;
+                let argnums: Vec<usize> = (0..n).collect();
+                let vg = value_and_grad(
+                    |v: &[Tensor]| {
+                        Ok::<_, TraceError>(vec![model.loss_with(&v[..n], &v[n], &v[n + 1])?])
+                    },
+                    &argnums,
+                );
+                let (mut outs, grads) = vg(inputs)?;
+                outs.extend(grads);
+                Ok(outs)
+            },
+        )
     });
 
     let tokens_per_step = batch * world * config.block;

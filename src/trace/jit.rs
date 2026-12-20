@@ -3,24 +3,25 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::capture::Replays;
-use super::error::TraceResult;
+use super::error::TraceError;
 use super::graph::Graph;
 use super::interpret::trace;
 use crate::device::Device;
 use crate::tensor::Tensor;
 
-type Function = dyn Fn(&[Tensor]) -> TraceResult<Vec<Tensor>> + Send + Sync;
+type Function<E> = dyn Fn(&[Tensor]) -> Result<Vec<Tensor>, E> + Send + Sync;
 
 /// Compiled form of a function: one optimised graph per input signature.
 ///
 /// The function is traced the first time it sees a combination of shapes, dtypes and
 /// devices, optimised, and cached. Tensors the function captures are baked into the
 /// graph as constants, so anything that changes between calls must be an argument.
+/// `E` is the error type of the function; it must hold any [`TraceError`].
 ///
 /// On a device the launches of the first run of each graph are recorded and later calls
 /// with the same input layouts replay them, as [`capture`](super::capture) does.
-pub struct Jit {
-    f: Box<Function>,
+pub struct Jit<E = TraceError> {
+    f: Box<Function<E>>,
     cache: Mutex<HashMap<String, Arc<Graph>>>,
     compiles: AtomicUsize,
     hits: AtomicUsize,
@@ -28,7 +29,9 @@ pub struct Jit {
 }
 
 /// Compile `f` for repeated calls.
-pub fn jit(f: impl Fn(&[Tensor]) -> TraceResult<Vec<Tensor>> + Send + Sync + 'static) -> Jit {
+pub fn jit<E: From<TraceError>>(
+    f: impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E> + Send + Sync + 'static,
+) -> Jit<E> {
     Jit {
         f: Box::new(f),
         cache: Mutex::new(HashMap::new()),
@@ -48,9 +51,9 @@ fn signature(inputs: &[Tensor]) -> String {
     )
 }
 
-impl Jit {
+impl<E: From<TraceError>> Jit<E> {
     /// The optimised graph for the signature of `inputs`, compiling it on first use.
-    pub fn graph(&self, inputs: &[Tensor]) -> TraceResult<Arc<Graph>> {
+    pub fn graph(&self, inputs: &[Tensor]) -> Result<Arc<Graph>, E> {
         let key = signature(inputs);
         let cached = self
             .cache
@@ -63,7 +66,7 @@ impl Jit {
             return Ok(graph);
         }
         let (traced, _) = trace(&self.f, inputs)?;
-        let optimized = traced.optimize()?;
+        let optimized = traced.optimize().map_err(E::from)?;
         let on_device = optimized
             .values()
             .iter()
@@ -79,11 +82,11 @@ impl Jit {
     }
 
     /// Run the compiled function on `inputs`.
-    pub fn call(&self, inputs: &[Tensor]) -> TraceResult<Vec<Tensor>> {
+    pub fn call(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>, E> {
         self.replays.call(
             inputs,
             || self.graph(inputs),
-            |graph, inputs| graph.run(inputs),
+            |graph, inputs| Ok(graph.run(inputs)?),
         )
     }
 
@@ -109,6 +112,7 @@ mod tests {
 
     use super::*;
     use crate::device::Device;
+    use crate::trace::TraceResult;
     use crate::trace::check::{assert_close, gpu, rand};
     use crate::trace::{Op, value_and_grad};
 
@@ -155,7 +159,7 @@ mod tests {
     #[test]
     fn cache_hits_on_same_signature_and_recompiles_on_new_shape() {
         let cpu = Device::cpu();
-        let compiled = jit(|v| Ok(vec![v[0].mul(&v[0])?.sum(&[0], false)?]));
+        let compiled = jit(|v| Ok::<_, TraceError>(vec![v[0].mul(&v[0])?.sum(&[0], false)?]));
         let a = rand(&[3, 2], 1, &cpu);
         compiled.call(from_ref(&a)).unwrap();
         assert_eq!((compiled.compiles(), compiled.hits()), (1, 0));
@@ -169,7 +173,7 @@ mod tests {
         );
         assert_eq!(compiled.compiles(), 2);
         let ints = Tensor::from_slice(&[1i32, 2], &[2], &cpu).unwrap();
-        let cast = jit(|v| Ok(vec![v[0].to_dtype(numina::DType::F32)?]));
+        let cast = jit(|v| Ok::<_, TraceError>(vec![v[0].to_dtype(numina::DType::F32)?]));
         cast.call(from_ref(&ints)).unwrap();
         cast.call(&[rand(&[2], 1, &cpu)]).unwrap();
         assert_eq!(cast.compiles(), 2);
@@ -201,7 +205,7 @@ mod tests {
     #[test]
     fn jit_of_value_and_grad_matches_eager() {
         let cpu = Device::cpu();
-        let loss = |v: &[Tensor]| {
+        let loss = |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
             Ok(vec![
                 v[0].matmul(&v[1])?
                     .gelu()?
@@ -209,7 +213,7 @@ mod tests {
                     .mean(&[0, 1], false)?,
             ])
         };
-        let step = move |v: &[Tensor]| {
+        let step = move |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
             let (mut values, grads) = value_and_grad(loss, &[0, 1])(v)?;
             values.extend(grads);
             Ok(values)

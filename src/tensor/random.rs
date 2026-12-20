@@ -191,7 +191,7 @@ impl Tensor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trace::jit;
+    use crate::trace::{TraceError, jit};
 
     #[test]
     fn philox_matches_published_vectors() {
@@ -210,7 +210,7 @@ mod tests {
         let cpu = Device::cpu();
         let masked = jit(|inputs| {
             let mask = Tensor::random(RandomKind::Mask { p: 0.5 }, &[64], DType::F32, &inputs[1])?;
-            Ok(vec![inputs[0].mul(&mask)?])
+            Ok::<_, TraceError>(vec![inputs[0].mul(&mask)?])
         });
         let x = Tensor::ones(&[64], DType::F32, &cpu).unwrap();
         let run = |seed| {

@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::iter::once;
+use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::apply::apply;
@@ -326,18 +327,20 @@ fn move_from_front(t: &Tensor, axis: usize) -> TraceResult<Tensor> {
     Ok(t.permute(&perm)?)
 }
 
-struct Vmapped<F> {
+struct Vmapped<F, E> {
     f: F,
     in_axes: Vec<Option<usize>>,
     out_axes: Vec<usize>,
     cache: Mutex<HashMap<String, Arc<Graph>>>,
+    error: PhantomData<fn() -> E>,
 }
 
-impl<F> Vmapped<F>
+impl<F, E> Vmapped<F, E>
 where
-    F: Fn(&[Tensor]) -> TraceResult<Vec<Tensor>>,
+    F: Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
+    E: From<TraceError>,
 {
-    fn graph_for(&self, examples: &[Tensor]) -> TraceResult<Arc<Graph>> {
+    fn graph_for(&self, examples: &[Tensor]) -> Result<Arc<Graph>, E> {
         let key = format!(
             "{:?}",
             examples
@@ -359,7 +362,13 @@ where
         Ok(Arc::clone(cache.entry(key).or_insert(Arc::new(graph))))
     }
 
-    fn call(&self, inputs: &[Tensor]) -> TraceResult<Vec<Tensor>> {
+    fn call(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>, E> {
+        let (moved, size, examples) = self.split(inputs)?;
+        let graph = self.graph_for(&examples)?;
+        Ok(self.join(&graph, &moved, size)?)
+    }
+
+    fn split(&self, inputs: &[Tensor]) -> TraceResult<(Vec<Batched>, usize, Vec<Tensor>)> {
         if inputs.len() != self.in_axes.len() {
             return Err(TraceError::Arity {
                 expected: self.in_axes.len(),
@@ -394,14 +403,17 @@ where
                 })
                 .collect::<TensorResult<Vec<_>>>()
         })?;
-        let graph = self.graph_for(&examples)?;
+        Ok((moved, size, examples))
+    }
+
+    fn join(&self, graph: &Graph, moved: &[Batched], size: usize) -> TraceResult<Vec<Tensor>> {
         if self.out_axes.len() != graph.outputs.len() {
             return Err(TraceError::OutputAxes {
                 expected: graph.outputs.len(),
                 got: self.out_axes.len(),
             });
         }
-        batch_graph(&graph, &moved, size)?
+        batch_graph(graph, moved, size)?
             .into_iter()
             .zip(&self.out_axes)
             .map(|((t, batched), &axis)| {
@@ -424,16 +436,17 @@ where
 /// once per example signature and replayed with per-operation batching rules;
 /// operations without a rule run once per example and are stacked, which is correct but
 /// slow.
-pub fn vmap(
-    f: impl Fn(&[Tensor]) -> TraceResult<Vec<Tensor>>,
+pub fn vmap<E: From<TraceError>>(
+    f: impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
     in_axes: &[Option<usize>],
     out_axes: &[usize],
-) -> impl Fn(&[Tensor]) -> TraceResult<Vec<Tensor>> {
+) -> impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E> {
     let mapped = Vmapped {
         f,
         in_axes: in_axes.to_vec(),
         out_axes: out_axes.to_vec(),
         cache: Mutex::new(HashMap::new()),
+        error: PhantomData,
     };
     move |inputs| mapped.call(inputs)
 }

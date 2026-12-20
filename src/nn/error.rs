@@ -5,12 +5,14 @@ use numina::DType;
 
 use crate::autodiff::AutodiffError;
 use crate::tensor::TensorError;
+use crate::trace::TraceError;
 
 /// Errors from building or running a [`Module`](super::Module).
 #[derive(Debug)]
 pub enum NnError {
     Autodiff(AutodiffError),
     Tensor(TensorError),
+    Trace(TraceError),
     MissingParameter {
         name: String,
     },
@@ -60,6 +62,7 @@ impl Display for NnError {
         match self {
             NnError::Autodiff(error) => write!(f, "autodiff error: {error}"),
             NnError::Tensor(error) => write!(f, "tensor error: {error}"),
+            NnError::Trace(error) => write!(f, "trace error: {error}"),
             NnError::MissingParameter { name } => write!(f, "state is missing parameter {name}"),
             NnError::UnexpectedParameter { name } => {
                 write!(f, "state has no parameter named {name}")
@@ -104,7 +107,17 @@ impl Error for NnError {
         match self {
             NnError::Autodiff(error) => Some(error),
             NnError::Tensor(error) => Some(error),
+            NnError::Trace(error) => Some(error),
             _ => None,
+        }
+    }
+}
+
+impl From<TraceError> for NnError {
+    fn from(error: TraceError) -> Self {
+        match error {
+            TraceError::Tensor(error) => NnError::Tensor(error),
+            error => NnError::Trace(error),
         }
     }
 }
