@@ -42,6 +42,29 @@ rstd_out[r] = rstd
     )
 }
 
+fn rms_source(ty: &str) -> String {
+    format!(
+        "push P {{ n: u32, inv_n: f32, eps: f32 }}
+@workgroup_size(256)
+kernel rms_norm(x: device buffer<{ty}>, g: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{
+let r = group_id().x
+let lane = local_id().x
+let row = r * p.n
+let chunks = (p.n + 255u32) / 256u32
+let q: f32 = 0.0
+{SUM_LOOP}let v = x[row + j]
+q = q + v * v
+}}
+}}
+let rstd = 1.0 / sqrt(workgroup_reduce_add(q) * p.inv_n + p.eps)
+{SUM_LOOP}out[row + j] = x[row + j] * rstd * g[j]
+}}
+}}
+}}
+"
+    )
+}
+
 fn input_source(ty: &str) -> String {
     format!(
         "push P {{ n: u32, inv_n: f32 }}
@@ -147,6 +170,37 @@ impl Gpu {
             count_u32(op, rows)?,
         )?;
         Ok((out, mean, rstd))
+    }
+
+    /// RMS norm of each of `rows` rows of `n` elements with statistics in `f32`, scaled by
+    /// `gamma`; forward only.
+    pub(crate) fn rms_norm_dev(
+        &self,
+        x: &DeviceBuffer,
+        gamma: &DeviceBuffer,
+        rows: usize,
+        n: usize,
+        eps: f32,
+    ) -> Result<DeviceBuffer> {
+        let op = "rms_norm";
+        let dtype = x.dtype();
+        let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        expect_dtype(op, gamma.dtype(), dtype)?;
+        expect_len(op, x.len(), rows * n)?;
+        expect_len(op, gamma.len(), n)?;
+        let out = self.alloc_dev_dtype(rows * n, dtype)?;
+        if rows * n == 0 {
+            return Ok(out);
+        }
+        let scalars = [count(op, n)?, Scalar::F32(1.0 / n as f32), Scalar::F32(eps)];
+        self.launch_groups(
+            Kernel::new("rms_norm", ty),
+            || Ok(rms_source(ty)),
+            &[x, gamma, &out],
+            &scalars,
+            count_u32(op, rows)?,
+        )?;
+        Ok(out)
     }
 
     /// Gradients of [`Gpu::layer_norm_dev`] with respect to the input, scale and shift.
