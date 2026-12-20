@@ -34,6 +34,7 @@ pub use dense::Tensor;
 pub use error::{TensorError, TensorResult};
 pub(crate) use fused::{clip_factor, scale_many_by, sum_of_squares_tensor};
 pub use fused::{scale_many, sum_of_squares};
+pub(crate) use index::{along_axis_dims, select_index};
 pub use math::{FloatClass, MathOp};
 pub use pool::Pool2dSpec;
 pub use random::RandomKind;

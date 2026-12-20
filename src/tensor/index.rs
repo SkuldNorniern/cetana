@@ -168,6 +168,79 @@ impl Tensor {
     }
 }
 
+/// Shape of `index` spread to `dims` along every axis but `axis`.
+pub(crate) fn along_axis_dims(
+    dims: &[usize],
+    axis: usize,
+    index: &Tensor,
+) -> TensorResult<Vec<usize>> {
+    let rank = dims.len();
+    if axis >= rank {
+        return Err(NuminaError::AxisOutOfRange { axis, rank }.into());
+    }
+    let mut target = dims.to_vec();
+    target[axis] = index.dims().get(axis).copied().unwrap_or(0);
+    Ok(target)
+}
+
+/// The rank-1 `index` shaped to pick along `axis` of a tensor of `dims`.
+pub(crate) fn select_index(dims: &[usize], axis: usize, index: &Tensor) -> TensorResult<Tensor> {
+    let rank = dims.len();
+    if axis >= rank {
+        return Err(NuminaError::AxisOutOfRange { axis, rank }.into());
+    }
+    if index.rank() != 1 {
+        return Err(NuminaError::RankMismatch {
+            expected: 1,
+            got: index.rank(),
+        }
+        .into());
+    }
+    let mut lifted = vec![1; rank];
+    lifted[axis] = index.numel();
+    let mut target = dims.to_vec();
+    target[axis] = index.numel();
+    index.reshape(&lifted)?.broadcast_to(&target)
+}
+
+impl Tensor {
+    /// Slices of `self` along `axis` at the positions in the rank-1 `index`.
+    pub fn index_select(&self, axis: usize, index: &Tensor) -> TensorResult<Tensor> {
+        self.gather(axis, &select_index(self.dims(), axis, index)?)
+    }
+
+    /// [`gather`](Tensor::gather) with `index` broadcast over every axis but `axis`.
+    pub fn take_along_axis(&self, axis: usize, index: &Tensor) -> TensorResult<Tensor> {
+        let target = along_axis_dims(self.dims(), axis, index)?;
+        self.gather(axis, &index.broadcast_to(&target)?)
+    }
+
+    /// `self` with the elements of `src` written at `index` along `axis`; `src` has the
+    /// shape of `index`. A position named more than once gets the sum of its sources.
+    pub fn scatter(&self, axis: usize, index: &Tensor, src: &Tensor) -> TensorResult<Tensor> {
+        let dims = self.dims();
+        let ones = Tensor::full(&[1], 1.0, src.dtype(), &src.device())?.broadcast_to(src.dims())?;
+        let hit = ones.scatter_add(axis, index, dims)?.gt(&Tensor::full(
+            &[1],
+            0.5,
+            src.dtype(),
+            &src.device(),
+        )?)?;
+        hit.where_(&src.scatter_add(axis, index, dims)?, self)
+    }
+
+    /// `1` at each class in the integer tensor `self` along a new last axis of `classes`.
+    pub fn one_hot(&self, classes: usize, dtype: DType) -> TensorResult<Tensor> {
+        let last = self.rank();
+        let mut dims = self.dims().to_vec();
+        dims.push(classes);
+        let index = self.unsqueeze(last)?;
+        Tensor::full(&[1], 1.0, dtype, &self.device())?
+            .broadcast_to(index.dims())?
+            .scatter_add(last, &index, &dims)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
