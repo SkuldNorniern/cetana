@@ -19,6 +19,20 @@ pub enum IoContext {
     Configure,
 }
 
+/// Why a link stopped being usable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkFault {
+    Timeout,
+    PeerClosed,
+    UnexpectedFrame,
+    LengthMismatch,
+    DTypeMismatch,
+    ShapeMismatch,
+    Malformed,
+    Unauthenticated,
+    Io,
+}
+
 /// Errors from collective operations.
 #[derive(Debug)]
 pub enum CollectiveError {
@@ -99,7 +113,32 @@ pub enum CollectiveError {
         name: &'static str,
     },
     GroupClosed,
+    /// An earlier collective failed mid-flight, leaving the ring out of step; the group
+    /// must be rebuilt.
+    GroupBroken {
+        cause: LinkFault,
+    },
     WorkerPanicked,
+}
+
+impl CollectiveError {
+    /// The fault this error leaves a link in, when it interrupted the transfer.
+    pub(super) fn link_fault(&self) -> Option<LinkFault> {
+        match self {
+            Self::Timeout { .. } => Some(LinkFault::Timeout),
+            Self::PeerClosed { .. } => Some(LinkFault::PeerClosed),
+            Self::UnexpectedFrame { .. } => Some(LinkFault::UnexpectedFrame),
+            Self::LengthMismatch { .. } => Some(LinkFault::LengthMismatch),
+            Self::DTypeMismatch { .. } => Some(LinkFault::DTypeMismatch),
+            Self::ShapeMismatch { .. } => Some(LinkFault::ShapeMismatch),
+            Self::BadMagic { .. } | Self::FrameTooLarge { .. } | Self::UnknownFrameKind { .. } => {
+                Some(LinkFault::Malformed)
+            }
+            Self::FrameAuthFailed { .. } => Some(LinkFault::Unauthenticated),
+            Self::Io { .. } => Some(LinkFault::Io),
+            _ => None,
+        }
+    }
 }
 
 impl Display for CollectiveError {
@@ -157,6 +196,9 @@ impl Display for CollectiveError {
             Self::MissingEnv { name } => write!(f, "environment variable {name} is not set"),
             Self::BadEnv { name } => write!(f, "environment variable {name} is malformed"),
             Self::GroupClosed => write!(f, "process group worker is gone"),
+            Self::GroupBroken { cause } => {
+                write!(f, "process group is broken by an earlier {cause:?} fault")
+            }
             Self::WorkerPanicked => write!(f, "collective worker panicked"),
         }
     }

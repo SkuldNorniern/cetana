@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use numina::DType;
 
-use super::error::{CollectiveError, IoContext, Result};
+use super::error::{CollectiveError, IoContext, LinkFault, Result};
 use super::handshake::TcpConfig;
 use super::local::{self, LocalLink};
 use super::reduce::{
@@ -20,10 +20,17 @@ use crate::tensor::{PendingRead, PendingTensor, Tensor, TensorResult};
 
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(120);
 
-enum Link {
+enum Transport {
     Solo,
     Local(LocalLink),
     Tcp(TcpLink),
+}
+
+/// A transport plus the first fault that left it out of step; once set, every collective
+/// fails with [`CollectiveError::GroupBroken`] instead of reusing a half-read stream.
+struct Link {
+    transport: Transport,
+    broken: Option<LinkFault>,
 }
 
 type Job = Box<dyn FnOnce(&mut Link) + Send>;
@@ -44,7 +51,11 @@ pub struct ProcessGroup {
 }
 
 impl ProcessGroup {
-    fn start(rank: usize, world_size: usize, mut link: Link) -> Result<Self> {
+    fn start(rank: usize, world_size: usize, transport: Transport) -> Result<Self> {
+        let mut link = Link {
+            transport,
+            broken: None,
+        };
         let (jobs, queue) = channel::<Job>();
         let (completions, finishing) = channel::<Completion>();
         let configure = |error: IoError| CollectiveError::Io {
@@ -77,7 +88,7 @@ impl ProcessGroup {
 
     /// A group of one rank; every collective is the identity.
     pub fn solo() -> Result<Self> {
-        Self::start(0, 1, Link::Solo)
+        Self::start(0, 1, Transport::Solo)
     }
 
     /// `world_size` ranks inside this process, one handle per rank, to be driven from separate threads.
@@ -97,7 +108,7 @@ impl ProcessGroup {
         }
         local::ring(world_size, timeout)
             .into_iter()
-            .map(|link| Self::start(link.rank, world_size, Link::Local(link)))
+            .map(|link| Self::start(link.rank, world_size, Transport::Local(link)))
             .collect()
     }
 
@@ -116,7 +127,7 @@ impl ProcessGroup {
             return Self::solo();
         }
         let link = tcp::connect(config)?;
-        Self::start(config.rank, config.world_size, Link::Tcp(link))
+        Self::start(config.rank, config.world_size, Transport::Tcp(link))
     }
 
     pub fn rank(&self) -> usize {
@@ -307,7 +318,7 @@ fn buffer(staging: &mut Staging, widened: bool) -> &mut Vec<u8> {
     }
 }
 
-impl Link {
+impl Transport {
     fn all_reduce(
         &mut self,
         t: &Tensor,
@@ -315,7 +326,7 @@ impl Link {
         op: ReduceOp,
     ) -> Result<PendingTensor> {
         check_reduce(op, t.dtype())?;
-        if matches!(self, Link::Solo) {
+        if matches!(self, Transport::Solo) {
             return Ok(PendingTensor::Ready(t.clone()));
         }
         let read = match read {
@@ -323,14 +334,14 @@ impl Link {
             None => t.begin_read(),
         };
         match self {
-            Link::Solo => Ok(PendingTensor::Ready(t.clone())),
-            Link::Local(link) => {
+            Transport::Solo => Ok(PendingTensor::Ready(t.clone())),
+            Transport::Local(link) => {
                 let mut wire = take(&mut link.wire);
                 let result = reduce_staged(link, &mut wire, t, read?, op);
                 link.wire = wire;
                 result
             }
-            Link::Tcp(link) => {
+            Transport::Tcp(link) => {
                 let mut wire = take(&mut link.staging.wire);
                 let result = reduce_staged(link, &mut wire, t, read?, op);
                 link.staging.wire = wire;
@@ -342,9 +353,9 @@ impl Link {
     fn reduce_scatter(&mut self, t: &Tensor, op: ReduceOp) -> Result<Tensor> {
         check_reduce(op, t.dtype())?;
         match self {
-            Link::Solo => Ok(t.contiguous()?.reshape(&[t.numel()])?),
-            Link::Local(link) => link.reduce_scatter(t, op),
-            Link::Tcp(link) => with_staging(link, |link, staging| {
+            Transport::Solo => Ok(t.contiguous()?.reshape(&[t.numel()])?),
+            Transport::Local(link) => link.reduce_scatter(t, op),
+            Transport::Tcp(link) => with_staging(link, |link, staging| {
                 let (wire, widened) = stage(t, staging)?;
                 let es = width(wire)?;
                 let world = link.world_size;
@@ -368,9 +379,9 @@ impl Link {
     fn all_gather(&mut self, t: &Tensor) -> Result<Tensor> {
         width(wire_dtype(t.dtype()))?;
         match self {
-            Link::Solo => Ok(t.clone()),
-            Link::Local(link) => link.all_gather(t),
-            Link::Tcp(link) => with_staging(link, |link, staging| {
+            Transport::Solo => Ok(t.clone()),
+            Transport::Local(link) => link.all_gather(t),
+            Transport::Tcp(link) => with_staging(link, |link, staging| {
                 width(t.dtype())?;
                 let per = t.dtype().byte_len(t.numel())?;
                 let world = link.world_size;
@@ -393,9 +404,9 @@ impl Link {
     fn broadcast(&mut self, t: &Tensor, root: usize) -> Result<Tensor> {
         width(t.dtype())?;
         match self {
-            Link::Solo => Ok(t.clone()),
-            Link::Local(link) => link.broadcast(t, root),
-            Link::Tcp(link) => with_staging(link, |link, staging| {
+            Transport::Solo => Ok(t.clone()),
+            Transport::Local(link) => link.broadcast(t, root),
+            Transport::Tcp(link) => with_staging(link, |link, staging| {
                 staging.raw.resize(t.dtype().byte_len(t.numel())?, 0);
                 if link.rank == root {
                     t.read_into(&mut staging.raw)?;
@@ -413,10 +424,48 @@ impl Link {
 
     fn barrier(&mut self) -> Result<()> {
         match self {
-            Link::Solo => Ok(()),
-            Link::Local(link) => link.barrier(),
-            Link::Tcp(link) => ring::barrier(link),
+            Transport::Solo => Ok(()),
+            Transport::Local(link) => link.barrier(),
+            Transport::Tcp(link) => ring::barrier(link),
         }
+    }
+}
+
+impl Link {
+    fn run<T>(&mut self, op: impl FnOnce(&mut Transport) -> Result<T>) -> Result<T> {
+        if let Some(cause) = self.broken {
+            return Err(CollectiveError::GroupBroken { cause });
+        }
+        let result = op(&mut self.transport);
+        if let Err(error) = &result {
+            self.broken = error.link_fault();
+        }
+        result
+    }
+
+    fn all_reduce(
+        &mut self,
+        t: &Tensor,
+        read: Option<TensorResult<PendingRead>>,
+        op: ReduceOp,
+    ) -> Result<PendingTensor> {
+        self.run(|transport| transport.all_reduce(t, read, op))
+    }
+
+    fn reduce_scatter(&mut self, t: &Tensor, op: ReduceOp) -> Result<Tensor> {
+        self.run(|transport| transport.reduce_scatter(t, op))
+    }
+
+    fn all_gather(&mut self, t: &Tensor) -> Result<Tensor> {
+        self.run(|transport| transport.all_gather(t))
+    }
+
+    fn broadcast(&mut self, t: &Tensor, root: usize) -> Result<Tensor> {
+        self.run(|transport| transport.broadcast(t, root))
+    }
+
+    fn barrier(&mut self) -> Result<()> {
+        self.run(|transport| transport.barrier())
     }
 }
 
@@ -777,6 +826,32 @@ mod tests {
         for world in [2, 3] {
             run_local(world, |group| check_other_collectives(&group));
         }
+    }
+
+    #[test]
+    fn a_failed_collective_breaks_the_group_for_good() {
+        let mut groups = ProcessGroup::local_with_timeout(2, Duration::from_millis(300)).unwrap();
+        let survivor = groups.remove(0);
+        let _idle = groups;
+        let x = Tensor::from_vec(vec![1.0f32; 8], &[8], &Device::cpu()).unwrap();
+        assert!(matches!(
+            survivor.all_reduce(&x, ReduceOp::Sum),
+            Err(CollectiveError::Timeout { .. })
+        ));
+        let started = Instant::now();
+        for _ in 0..2 {
+            assert!(matches!(
+                survivor.all_reduce(&x, ReduceOp::Sum),
+                Err(CollectiveError::GroupBroken {
+                    cause: LinkFault::Timeout
+                })
+            ));
+            assert!(matches!(
+                survivor.barrier(),
+                Err(CollectiveError::GroupBroken { .. })
+            ));
+        }
+        assert!(started.elapsed() < Duration::from_millis(250));
     }
 
     #[test]
