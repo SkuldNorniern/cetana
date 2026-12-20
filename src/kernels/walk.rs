@@ -15,6 +15,7 @@ pub(crate) fn float_buffer(dtype: DType) -> Option<&'static str> {
     match dtype {
         DType::F32 => Some("f32"),
         DType::BF16 => Some("bf16"),
+        DType::F16 => Some("f16"),
         _ => None,
     }
 }

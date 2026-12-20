@@ -10,6 +10,7 @@ fn copy_layout(dtype: DType) -> Option<(&'static str, usize)> {
     match dtype {
         DType::F32 | DType::I32 => Some(("u32", 1)),
         DType::BF16 => Some(("bf16", 1)),
+        DType::F16 => Some(("f16", 1)),
         DType::Bool | DType::U8 => Some(("u8", 1)),
         DType::I64 => Some(("u32", 2)),
         _ => None,
@@ -42,6 +43,7 @@ impl Gpu {
         let (ty, shared) = match x.dtype {
             DType::F32 | DType::I32 => ("u32", "u32"),
             DType::BF16 => ("bf16", "f32"),
+            DType::F16 => ("f16", "f32"),
             _ => return Ok(None),
         };
         let op = "strided_copy";

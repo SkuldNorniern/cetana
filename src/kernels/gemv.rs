@@ -84,6 +84,9 @@ impl Gpu {
         bias: Option<&DeviceBuffer>,
     ) -> Result<bool> {
         let dtype = a.dtype();
+        if dtype == DType::F16 {
+            return Ok(false);
+        }
         let width = if dtype == DType::BF16 { 8 } else { 4 };
         let Gemm { m, n, k, .. } = *shape;
         let aligned = |op: &super::gemm::GemmOperand, strides: usize| {

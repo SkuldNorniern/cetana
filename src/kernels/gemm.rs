@@ -1,6 +1,7 @@
 use numina::DType;
 use zengpu::{Bindings, Scalar};
 
+use super::walk::float_buffer;
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype};
 
 /// One operand of a [`Gemm`]: where it starts, how far apart its batch entries are along
@@ -446,7 +447,7 @@ impl Gpu {
                 return Err(DeviceError::InvalidShape { op });
             }
         }
-        if !matches!(dtype, DType::F32 | DType::BF16) {
+        if !matches!(dtype, DType::F32 | DType::BF16 | DType::F16) {
             return Err(DeviceError::UnsupportedDType { dtype });
         }
         let too_big = || DeviceError::SizeOverflow { op };
@@ -480,7 +481,7 @@ impl Gpu {
             return Ok(c);
         }
         let word = |v: usize| u32::try_from(v).map(Scalar::U32).map_err(|_| too_big());
-        let tag = if dtype == DType::BF16 { "bf16" } else { "f32" };
+        let tag = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         let (ta, tb) = (shape.a.transposed, shape.b.transposed);
         let big = shape.batch[0] * shape.batch[1] * m.div_ceil(128) * n.div_ceil(128) >= 96;
         let name = Kernel::new("gemm", tag).with(

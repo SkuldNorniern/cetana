@@ -11,7 +11,7 @@ pub(in crate::tensor) fn full(
     value: f64,
     dtype: DType,
 ) -> TensorResult<Option<Tensor>> {
-    if !matches!(dtype, DType::F32 | DType::BF16) {
+    if !matches!(dtype, DType::F32 | DType::BF16 | DType::F16) {
         return Ok(None);
     }
     let len = dims.iter().product();

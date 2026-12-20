@@ -69,7 +69,7 @@ fn operand<'a>(t: &'a Tensor, layout: &'a Layout) -> TensorResult<Operand<'a>> {
 
 fn float_dtype(op: &'static str, dtype: DType) -> TensorResult<()> {
     match dtype {
-        DType::F32 | DType::BF16 => Ok(()),
+        DType::F32 | DType::BF16 | DType::F16 => Ok(()),
         _ => Err(unsupported(op, dtype)),
     }
 }
@@ -216,5 +216,49 @@ mod tests {
         assert_eq!(back.to_vec::<f32>().unwrap(), ca.to_vec::<f32>().unwrap());
         let doubles = Tensor::from_slice(&[1.0f64, 2.0], &[2], &dev);
         assert!(doubles.is_err());
+    }
+
+    #[test]
+    fn half_precision_matches_f32_on_rounded_inputs() {
+        let Some(dev) = gpu() else { return };
+        let half = |t: &Tensor| {
+            t.to_dtype(DType::F16)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+        };
+        let (ca, _) = pair(&data(48, 31), &[6, 8], &dev);
+        let (cb, _) = pair(&data(8, 32), &[8], &dev);
+        let (ca, cb) = (half(&ca), half(&cb));
+        let on = |t: &Tensor| t.to_dtype(DType::F16).unwrap().to(&dev).unwrap();
+        let (ga, gb) = (on(&ca), on(&cb));
+        assert_eq!(ga.dtype(), DType::F16);
+        let check = |got: TensorResult<Tensor>, want: TensorResult<Tensor>| {
+            let got = got.unwrap();
+            assert_eq!(got.dtype(), DType::F16);
+            support::close(&got, &want.unwrap(), 2e-3);
+        };
+        check(ga.add(&gb), ca.add(&cb));
+        check(ga.mul(&gb), ca.mul(&cb));
+        check(ga.exp(), ca.exp());
+        check(ga.erf(), ca.erf());
+        check(ga.sum(&[1], false), ca.sum(&[1], false));
+        check(ga.max(&[0], true), ca.max(&[0], true));
+        check(ga.softmax(1), ca.softmax(1));
+        check(ga.cumsum(1), ca.cumsum(1));
+        check(
+            ga.transpose(0, 1).unwrap().contiguous(),
+            ca.transpose(0, 1).unwrap().contiguous(),
+        );
+        check(
+            ga.matmul(&ga.transpose(0, 1).unwrap()),
+            ca.matmul(&ca.transpose(0, 1).unwrap()),
+        );
+        check(
+            Ok(ga.sort(1, false).unwrap().0),
+            Ok(ca.sort(1, false).unwrap().0),
+        );
+        let back = ga.to_dtype(DType::F32).unwrap();
+        assert_eq!(back.to_vec::<f32>().unwrap(), ca.to_vec::<f32>().unwrap());
     }
 }

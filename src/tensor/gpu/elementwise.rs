@@ -146,7 +146,7 @@ pub(in crate::tensor) fn atan2(y: &Tensor, x: &Tensor) -> TensorResult<Tensor> {
 
 pub(in crate::tensor) fn cast(a: &Tensor, to: DType) -> TensorResult<Tensor> {
     match (a.dtype, to) {
-        (DType::F32, DType::BF16) | (DType::BF16, DType::F32) => {}
+        (DType::F32 | DType::BF16 | DType::F16, DType::F32 | DType::BF16 | DType::F16) => {}
         _ => return Err(unsupported("to_dtype", to)),
     }
     let a_dense = dense(a)?;

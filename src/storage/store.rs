@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use numina::{Array, DType, Layout, Location, NdArray};
 #[cfg(feature = "gpu")]
-use numina::{ArrayView, BFloat16, as_bytes};
+use numina::{ArrayView, BFloat16, Float16, as_bytes};
 
 use super::error::Result;
 use crate::device::Device;
@@ -74,6 +74,7 @@ fn upload(gpu: &Arc<Gpu>, array: &Array) -> Result<Storage> {
     let dtype = array.dtype();
     let buf = match dtype {
         DType::BF16 => gpu.upload_dev_bytes(dtype, as_bytes(&array.to_vec::<BFloat16>()?))?,
+        DType::F16 => gpu.upload_dev_bytes(dtype, as_bytes(&array.to_vec::<Float16>()?))?,
         DType::F32 => gpu.upload_dev_bytes(dtype, as_bytes(&array.to_vec::<f32>()?))?,
         DType::I32 => gpu.upload_dev_bytes(dtype, as_bytes(&array.to_vec::<i32>()?))?,
         DType::I64 => gpu.upload_dev_bytes(dtype, as_bytes(&array.to_vec::<i64>()?))?,

@@ -231,5 +231,6 @@ mod tests {
         };
         check_device(&chain, &y, DType::F32, 1e-4);
         check_device(&chain, &y, DType::BF16, 6e-2);
+        check_device(&chain, &y, DType::F16, 1e-2);
     }
 }
