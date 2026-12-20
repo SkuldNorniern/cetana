@@ -117,7 +117,7 @@ impl Var {
                 }
                 continue;
             }
-            let grads = (edge.rule)(&grad)?;
+            let grads = edge.rule.apply(&grad)?;
             for (input, grad) in edge.inputs.iter().zip(grads) {
                 let Some(grad) = grad.filter(|_| input.requires_grad()) else {
                     continue;

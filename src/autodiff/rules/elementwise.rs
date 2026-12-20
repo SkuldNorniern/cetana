@@ -3,25 +3,31 @@ use numina::cpu::BinaryOp;
 use crate::autodiff::error::AutodiffResult;
 use crate::autodiff::var::Var;
 use crate::tensor::Tensor;
-use crate::trace::scalar_like;
-use crate::trace::vjp::elementwise::{binary_scalar_vjp, binary_vjp, where_vjp};
+use crate::trace::{Op, scalar_like};
+
 impl Var {
     fn binary(&self, op: BinaryOp, rhs: &Var) -> AutodiffResult<Var> {
         let (a, b) = (self.value(), rhs.value());
         let value = a.binary(op, &b)?;
-        let saved = value.clone();
-        let need = [self.requires_grad(), rhs.requires_grad()];
-        Ok(Var::from_op(value, &[self, rhs], move |g| {
-            Ok(binary_vjp(op, &a, &b, &saved, g, need)?)
-        }))
+        Ok(Var::recorded(
+            Op::Binary(op),
+            &[self, rhs],
+            vec![a, b],
+            vec![value],
+            None,
+        ))
     }
 
     fn binary_scalar(&self, op: BinaryOp, s: f64) -> AutodiffResult<Var> {
         let a = self.value();
         let value = a.binary_scalar(op, s)?;
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(binary_scalar_vjp(op, &a, s, g)?)])
-        }))
+        Ok(Var::recorded(
+            Op::BinaryScalar(op, s),
+            &[self],
+            vec![a],
+            vec![value],
+            None,
+        ))
     }
 
     /// Sum with broadcasting.
@@ -98,11 +104,14 @@ impl Var {
     /// gradient.
     pub fn where_(mask: &Tensor, on_true: &Var, on_false: &Var) -> AutodiffResult<Var> {
         let value = mask.where_(&on_true.value(), &on_false.value())?;
-        let mask = mask.clone();
-        let need = [on_true.requires_grad(), on_false.requires_grad()];
-        Ok(Var::from_op(value, &[on_true, on_false], move |g| {
-            Ok(where_vjp(&mask, g, need)?)
-        }))
+        let mask_var = Var::new(mask.clone());
+        Ok(Var::recorded(
+            Op::Where,
+            &[&mask_var, on_true, on_false],
+            vec![mask.clone(), on_true.value(), on_false.value()],
+            vec![value],
+            None,
+        ))
     }
 
     /// `value` with the scalar `fill` where the bool `mask` is true; the filled elements

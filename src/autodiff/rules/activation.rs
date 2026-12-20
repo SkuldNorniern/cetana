@@ -2,15 +2,19 @@ use numina::cpu::UnaryOp;
 
 use crate::autodiff::error::AutodiffResult;
 use crate::autodiff::var::Var;
-use crate::trace::vjp::activation::unary_vjp;
+use crate::trace::Op;
+
 impl Var {
     fn unary(&self, op: UnaryOp) -> AutodiffResult<Var> {
         let x = self.value();
         let value = x.unary(op)?;
-        let saved = value.clone();
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(unary_vjp(op, &x, &saved, g)?)])
-        }))
+        Ok(Var::recorded(
+            Op::Unary(op),
+            &[self],
+            vec![x],
+            vec![value],
+            None,
+        ))
     }
 
     /// Negation.

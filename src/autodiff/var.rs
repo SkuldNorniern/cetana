@@ -8,6 +8,7 @@ use numina::{DType, NdArray};
 use super::error::{AutodiffError, AutodiffResult};
 use crate::device::Device;
 use crate::tensor::{Tensor, TensorError};
+use crate::trace::{Op, vjp};
 
 thread_local! {
     static GRAD_ENABLED: Cell<bool> = const { Cell::new(true) };
@@ -47,7 +48,29 @@ pub fn with_no_grad<R>(f: impl FnOnce() -> R) -> R {
 
 /// Maps the gradient of a node's output to gradients of its inputs, `None` for inputs
 /// that need none.
-pub(super) type Rule = Box<dyn Fn(&Tensor) -> AutodiffResult<Vec<Option<Tensor>>> + Send + Sync>;
+pub(super) type Closure = Box<dyn Fn(&Tensor) -> AutodiffResult<Vec<Option<Tensor>>> + Send + Sync>;
+
+/// An operation with the forward values its gradient rule reads.
+pub(super) struct Recorded {
+    op: Op,
+    ins: Vec<Tensor>,
+    outs: Vec<Tensor>,
+    need: Vec<bool>,
+}
+
+pub(super) enum Rule {
+    Closure(Closure),
+    Vjp(Recorded),
+}
+
+impl Rule {
+    pub(super) fn apply(&self, grad: &Tensor) -> AutodiffResult<Vec<Option<Tensor>>> {
+        match self {
+            Rule::Closure(rule) => rule(grad),
+            Rule::Vjp(r) => Ok(vjp(&r.op, &r.ins, &r.outs, grad, &r.need)?),
+        }
+    }
+}
 
 /// Callback run when a leaf's gradient is final for the current backward pass.
 pub type GradHook = Arc<dyn Fn(&Var) + Send + Sync>;
@@ -144,8 +167,35 @@ impl Var {
         }
         let edge = Edge {
             inputs: inputs.iter().map(|&input| input.clone()).collect(),
-            rule: Box::new(rule),
+            rule: Rule::Closure(Box::new(rule)),
             window: None,
+        };
+        Var::build(value, true, Some(edge))
+    }
+
+    /// Result of `op` applied to `ins`, the values of `inputs` and any constants, which
+    /// produced `outs`, the value first. Gradients come from the shared [`vjp`] table.
+    pub(super) fn recorded(
+        op: Op,
+        inputs: &[&Var],
+        ins: Vec<Tensor>,
+        outs: Vec<Tensor>,
+        window: Option<Window>,
+    ) -> Var {
+        let value = outs[0].clone();
+        if !is_grad_enabled() || !inputs.iter().any(|input| input.requires_grad()) {
+            return Var::new(value);
+        }
+        let need = inputs.iter().map(|input| input.requires_grad()).collect();
+        let edge = Edge {
+            inputs: inputs.iter().map(|&input| input.clone()).collect(),
+            rule: Rule::Vjp(Recorded {
+                op,
+                ins,
+                outs,
+                need,
+            }),
+            window,
         };
         Var::build(value, true, Some(edge))
     }
@@ -162,7 +212,7 @@ impl Var {
         }
         let edge = Edge {
             inputs: vec![input.clone()],
-            rule: Box::new(rule),
+            rule: Rule::Closure(Box::new(rule)),
             window: Some(window),
         };
         Var::build(value, true, Some(edge))

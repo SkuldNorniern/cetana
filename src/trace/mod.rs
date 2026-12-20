@@ -28,4 +28,4 @@ pub use vmap::vmap;
 #[cfg(feature = "gpu")]
 pub(crate) use record::forbid;
 pub(crate) use record::{Tag, forbid_read, pair, record, record_many, recording, triple};
-pub(crate) use vjp::{scalar_like, sum_to_dims};
+pub(crate) use vjp::{scalar_like, sum_to_dims, vjp};
