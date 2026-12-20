@@ -1,7 +1,6 @@
 use std::cell::RefCell;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -13,20 +12,12 @@ use super::handshake::{
     Intro, Purpose, TcpConfig, arm, connect_handshake, encode_table, link_id, read_table,
     serve_handshakes,
 };
-use super::ring::RingLink;
+use super::lanes::{Command, ErrorSlot, Staging, Writers, record, stripe};
+use super::ring::{RingLink, StagedLink};
 use super::wire::{
     FrameCipher, HEADER_LEN, Kind, PIECE, TAG_LEN, decode_header, encode_header, map_io,
     read_exact, write_all,
 };
-
-enum Command {
-    Frame {
-        kind: Kind,
-        dtype: DType,
-        payload: Vec<u8>,
-    },
-    Flush(Sender<()>),
-}
 
 struct Request {
     kind: Kind,
@@ -44,104 +35,8 @@ enum Arrival {
     Failed(CollectiveError),
 }
 
-type ErrorSlot = Arc<Mutex<Option<CollectiveError>>>;
-
 /// One end of a TCP connection after its handshake, with the cipher for its frames.
 pub(super) type Authed = (TcpStream, Option<FrameCipher>);
-
-/// Host memory a collective stages tensors through; kept between calls so the hot path
-/// allocates nothing once warm.
-#[derive(Default)]
-pub(super) struct Staging {
-    pub(super) raw: Vec<u8>,
-    pub(super) wire: Vec<u8>,
-}
-
-/// Byte range of stripe `index` when `len` bytes are split over `count` streams. Bounds
-/// fall on multiples of 8 so no element is cut.
-fn stripe(len: usize, count: usize, index: usize) -> (usize, usize) {
-    let units = len / 8;
-    let start = |i: usize| 8 * (i * (units / count) + i.min(units % count));
-    let end = if index + 1 == count {
-        len
-    } else {
-        start(index + 1)
-    };
-    (start(index), end)
-}
-
-/// Writer threads, one per stream to the next rank.
-struct Writers {
-    commands: Vec<Sender<Command>>,
-    spare: Receiver<Vec<u8>>,
-    failure: ErrorSlot,
-}
-
-impl Writers {
-    fn take_failure(&self) -> Result<()> {
-        match self
-            .failure
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
-
-    fn command(&self, stream: usize, command: Command) -> Result<()> {
-        self.take_failure()?;
-        self.commands
-            .get(stream)
-            .ok_or(CollectiveError::GroupClosed)?
-            .send(command)
-            .map_err(|_| CollectiveError::GroupClosed)
-    }
-
-    fn send_frame(&self, stream: usize, kind: Kind, dtype: DType, payload: Vec<u8>) -> Result<()> {
-        self.command(
-            stream,
-            Command::Frame {
-                kind,
-                dtype,
-                payload,
-            },
-        )
-    }
-
-    /// Queue `data` on `stream` as pieces of at most [`PIECE`] bytes, at least one frame.
-    fn send_chunk(&self, stream: usize, kind: Kind, dtype: DType, data: &[u8]) -> Result<()> {
-        if data.is_empty() {
-            return self.send_frame(stream, kind, dtype, Vec::new());
-        }
-        for piece in data.chunks(PIECE) {
-            self.send_frame(stream, kind, dtype, self.frame_from(piece))?;
-        }
-        Ok(())
-    }
-
-    /// A frame payload holding `piece`, reusing a buffer a writer finished with.
-    fn frame_from(&self, piece: &[u8]) -> Vec<u8> {
-        let mut payload = self
-            .spare
-            .try_recv()
-            .unwrap_or_else(|_| Vec::with_capacity(PIECE + TAG_LEN));
-        payload.extend_from_slice(piece);
-        payload
-    }
-
-    fn flush(&self) -> Result<()> {
-        let (tx, rx) = channel();
-        for stream in 0..self.commands.len() {
-            self.command(stream, Command::Flush(tx.clone()))?;
-        }
-        for _ in 0..self.commands.len() {
-            rx.recv().map_err(|_| CollectiveError::GroupClosed)?;
-        }
-        self.take_failure()
-    }
-}
 
 /// Reader threads, one per stream from the previous rank, handing decrypted pieces back
 /// over one channel.
@@ -157,7 +52,6 @@ struct Readers {
 pub(super) struct TcpLink {
     pub(super) rank: usize,
     pub(super) world_size: usize,
-    pub(super) next: usize,
     sockets: Vec<TcpStream>,
     writers: Writers,
     readers: Readers,
@@ -210,8 +104,7 @@ fn run_writer(
                     .and_then(|()| write_all(&mut stream, &payload, IoContext::WriteFrame, peer));
                 if let Err(error) = result {
                     failed = true;
-                    let mut slot = failure.lock().unwrap_or_else(PoisonError::into_inner);
-                    slot.get_or_insert(error);
+                    record(&failure, error);
                 }
                 payload.clear();
                 let _ = spare.send(payload);
@@ -338,21 +231,19 @@ impl TcpLink {
         let mut sockets = Vec::with_capacity(to_next.len() + from_prev.len());
         let mut threads = Vec::with_capacity(to_next.len() + from_prev.len());
 
-        let (spare_tx, spare) = channel();
-        let failure: ErrorSlot = Arc::new(Mutex::new(None));
-        let mut commands = Vec::with_capacity(to_next.len());
+        let (mut writers, spare_tx) = Writers::new(PIECE);
         for (index, (stream, cipher)) in to_next.into_iter().enumerate() {
             sockets.push(stream.try_clone().map_err(io)?);
             let (tx, rx) = channel();
             let spare_tx = spare_tx.clone();
-            let failure = Arc::clone(&failure);
+            let failure = ErrorSlot::clone(&writers.failure);
             threads.push(
                 thread::Builder::new()
                     .name(format!("cetana-tcp-writer-{rank}.{index}"))
                     .spawn(move || run_writer(stream, rx, spare_tx, failure, next, cipher))
                     .map_err(io)?,
             );
-            commands.push(tx);
+            writers.commands.push(tx);
         }
 
         let (arrivals_tx, arrivals) = sync_channel(4 * from_prev.len());
@@ -382,13 +273,8 @@ impl TcpLink {
         Ok(Self {
             rank,
             world_size,
-            next,
             sockets,
-            writers: Writers {
-                commands,
-                spare,
-                failure,
-            },
+            writers,
             readers: Readers {
                 requests,
                 returns,
@@ -399,23 +285,7 @@ impl TcpLink {
         })
     }
 
-    /// Queue `data` striped over the streams; never blocks on the network.
-    pub(super) fn send_chunk(&self, kind: Kind, dtype: DType, data: &[u8]) -> Result<()> {
-        let count = self.writers.commands.len();
-        for index in 0..count {
-            let (start, end) = stripe(data.len(), count, index);
-            self.writers
-                .send_chunk(index, kind, dtype, &data[start..end])?;
-        }
-        Ok(())
-    }
-
-    /// Block until every queued frame was written, reporting a write failure.
-    pub(super) fn flush(&self) -> Result<()> {
-        self.writers.flush()
-    }
-
-    /// Receive a chunk of `len` bytes sent by [`send_chunk`](Self::send_chunk), handing
+    /// Receive a chunk of `len` bytes sent by [`Writers::send_chunk`], handing
     /// every frame to `f` as `(writers, stream, offset, piece)` in arrival order. On an
     /// error the remaining frames are still drained so the streams stay in step.
     fn receive(
@@ -468,10 +338,36 @@ impl TcpLink {
         }
         outcome
     }
+}
 
-    /// Receive a chunk into `buf`, forwarding each frame to the next rank on the same
-    /// stream when `forward` is set.
-    pub(super) fn relay(
+impl RingLink for TcpLink {
+    fn rank(&self) -> usize {
+        self.rank
+    }
+
+    fn world_size(&self) -> usize {
+        self.world_size
+    }
+
+    fn send_bytes(&mut self, kind: Kind, dtype: DType, data: &[u8]) -> Result<()> {
+        self.writers.send_chunk(kind, dtype, data)
+    }
+
+    fn recv_bytes(
+        &mut self,
+        kind: Kind,
+        dtype: DType,
+        len: usize,
+        f: &mut dyn FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.receive(kind, dtype, len, |_, _, offset, piece| f(offset, piece))
+    }
+
+    fn flush_sent(&mut self) -> Result<()> {
+        self.writers.flush()
+    }
+
+    fn relay_bytes(
         &mut self,
         kind: Kind,
         dtype: DType,
@@ -488,31 +384,9 @@ impl TcpLink {
     }
 }
 
-impl RingLink for TcpLink {
-    fn rank(&self) -> usize {
-        self.rank
-    }
-
-    fn world_size(&self) -> usize {
-        self.world_size
-    }
-
-    fn send_bytes(&mut self, kind: Kind, dtype: DType, data: &[u8]) -> Result<()> {
-        self.send_chunk(kind, dtype, data)
-    }
-
-    fn recv_bytes(
-        &mut self,
-        kind: Kind,
-        dtype: DType,
-        len: usize,
-        f: &mut dyn FnMut(usize, &[u8]) -> Result<()>,
-    ) -> Result<()> {
-        self.receive(kind, dtype, len, |_, _, offset, piece| f(offset, piece))
-    }
-
-    fn flush_sent(&mut self) -> Result<()> {
-        self.flush()
+impl StagedLink for TcpLink {
+    fn staging(&mut self) -> &mut Staging {
+        &mut self.staging
     }
 }
 

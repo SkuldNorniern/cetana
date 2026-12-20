@@ -2,6 +2,7 @@ mod ddp;
 mod error;
 mod group;
 mod handshake;
+mod lanes;
 mod local;
 mod reduce;
 mod ring;

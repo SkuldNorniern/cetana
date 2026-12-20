@@ -1,8 +1,8 @@
 use numina::DType;
 
 use super::error::Result;
+use super::lanes::Staging;
 use super::reduce::{ReduceOp, combine_bytes};
-use super::tcp::TcpLink;
 use super::wire::Kind;
 
 /// Ordered byte stream to the next rank and from the previous one, which the ring
@@ -22,6 +22,29 @@ pub(super) trait RingLink {
     ) -> Result<()>;
     /// Block until everything queued by `send_bytes` was handed over.
     fn flush_sent(&mut self) -> Result<()>;
+    /// Receive `buf.len()` bytes into `buf`, also passing them on to the next rank when
+    /// `forward` is set.
+    fn relay_bytes(
+        &mut self,
+        kind: Kind,
+        dtype: DType,
+        buf: &mut [u8],
+        forward: bool,
+    ) -> Result<()> {
+        self.recv_bytes(kind, dtype, buf.len(), &mut |offset, piece| {
+            buf[offset..offset + piece.len()].copy_from_slice(piece);
+            Ok(())
+        })?;
+        if forward {
+            self.send_bytes(kind, dtype, buf)?;
+        }
+        Ok(())
+    }
+}
+
+/// A network link that keeps host staging buffers between collectives.
+pub(super) trait StagedLink: RingLink {
+    fn staging(&mut self) -> &mut Staging;
 }
 
 /// Byte range of each rank's chunk.
@@ -80,18 +103,18 @@ pub(super) fn all_gather(
 
 /// Pipeline `buf` from `root` around the ring, forwarding piece by piece.
 pub(super) fn broadcast(
-    link: &mut TcpLink,
+    link: &mut impl RingLink,
     buf: &mut [u8],
     dtype: DType,
     root: usize,
 ) -> Result<()> {
-    if link.rank == root {
-        link.send_chunk(Kind::Broadcast, dtype, buf)?;
+    if link.rank() == root {
+        link.send_bytes(Kind::Broadcast, dtype, buf)?;
     } else {
-        let forward = link.next != root;
-        link.relay(Kind::Broadcast, dtype, buf, forward)?;
+        let forward = (link.rank() + 1) % link.world_size() != root;
+        link.relay_bytes(Kind::Broadcast, dtype, buf, forward)?;
     }
-    link.flush()
+    link.flush_sent()
 }
 
 /// Two token laps around the ring: all arrived, then all released.
