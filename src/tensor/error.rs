@@ -65,6 +65,63 @@ pub enum TensorError {
     NotDifferentiable {
         op: &'static str,
     },
+    InvalidPad {
+        axis: usize,
+        extent: usize,
+        before: usize,
+        after: usize,
+    },
+    Einsum(EinsumError),
+}
+
+/// What is wrong with an einsum equation or its operands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EinsumError {
+    /// The equation is not `labels,labels->labels` over ASCII letters.
+    Syntax,
+    OperandCount {
+        expected: usize,
+        got: usize,
+    },
+    RankMismatch {
+        operand: usize,
+        labels: usize,
+        rank: usize,
+    },
+    /// A label repeats inside one operand or in the output.
+    RepeatedLabel(char),
+    /// An output label that no operand carries.
+    UnknownLabel(char),
+    ExtentMismatch {
+        label: char,
+        first: usize,
+        other: usize,
+    },
+}
+
+impl Display for EinsumError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        match self {
+            EinsumError::Syntax => write!(f, "equation is not letters, commas and one arrow"),
+            EinsumError::OperandCount { expected, got } => {
+                write!(f, "equation names {expected} operands, got {got}")
+            }
+            EinsumError::RankMismatch {
+                operand,
+                labels,
+                rank,
+            } => write!(f, "operand {operand} has rank {rank} but {labels} labels"),
+            EinsumError::RepeatedLabel(label) => write!(f, "label {label} repeats"),
+            EinsumError::UnknownLabel(label) => {
+                write!(f, "output label {label} is on no operand")
+            }
+            EinsumError::ExtentMismatch {
+                label,
+                first,
+                other,
+            } => write!(f, "label {label} spans {first} and {other}"),
+        }
+    }
 }
 
 impl Display for TensorError {
@@ -114,6 +171,16 @@ impl Display for TensorError {
                 write!(f, "{op} reads or writes data outside the traced graph")
             }
             TensorError::NotDifferentiable { op } => write!(f, "{op} has no gradient rule"),
+            TensorError::InvalidPad {
+                axis,
+                extent,
+                before,
+                after,
+            } => write!(
+                f,
+                "cannot pad axis {axis} of extent {extent} by {before} and {after}"
+            ),
+            TensorError::Einsum(error) => write!(f, "einsum: {error}"),
         }
     }
 }
@@ -127,6 +194,12 @@ impl Error for TensorError {
             TensorError::Device(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+impl From<EinsumError> for TensorError {
+    fn from(error: EinsumError) -> Self {
+        TensorError::Einsum(error)
     }
 }
 

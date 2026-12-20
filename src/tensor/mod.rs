@@ -1,6 +1,7 @@
 mod attention;
 mod bytes;
 mod class_target;
+mod composite;
 mod concat;
 mod conv;
 mod creation;
@@ -28,10 +29,14 @@ mod view;
 mod window;
 
 pub use bytes::{PendingRead, PendingTensor, StagedBytes};
+pub use composite::PadMode;
+pub(crate) use composite::{
+    Composite, diag, einsum, pad, repeat_interleave, tile, upsample_bilinear2d, upsample_nearest2d,
+};
 pub(crate) use concat::chunk_sizes;
 pub use conv::Conv2dSpec;
 pub use dense::Tensor;
-pub use error::{TensorError, TensorResult};
+pub use error::{EinsumError, TensorError, TensorResult};
 pub(crate) use fused::{clip_factor, scale_many_by, sum_of_squares_tensor};
 pub use fused::{scale_many, sum_of_squares};
 pub(crate) use index::{along_axis_dims, select_index};
