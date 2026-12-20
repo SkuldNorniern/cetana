@@ -1,10 +1,9 @@
 use std::env::var;
 use std::fs::File;
-use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{ErrorKind, Read};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::thread::sleep;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use super::error::{CollectiveError, IoContext, Result};
 use super::sha256::{ct_eq, hmac_sha256};
@@ -124,24 +123,15 @@ pub(super) struct Joined {
     pub(super) stream: TcpStream,
 }
 
-fn nonce() -> [u8; NONCE_LEN] {
+fn nonce() -> Result<[u8; NONCE_LEN]> {
     let mut out = [0u8; NONCE_LEN];
-    if File::open("/dev/urandom")
+    File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut out))
-        .is_ok()
-    {
-        return out;
-    }
-    let state = RandomState::new();
-    for (index, chunk) in out.chunks_exact_mut(8).enumerate() {
-        let mut hasher = state.build_hasher();
-        hasher.write_usize(index);
-        if let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) {
-            hasher.write_u128(now.as_nanos());
-        }
-        chunk.copy_from_slice(&hasher.finish().to_le_bytes());
-    }
-    out
+        .map_err(|error| CollectiveError::Io {
+            kind: error.kind(),
+            context: IoContext::Handshake,
+        })?;
+    Ok(out)
 }
 
 fn client_mac(
@@ -235,7 +225,7 @@ pub(super) fn connect_handshake(
         });
     }
     let server_nonce = &hello[6..];
-    let client_nonce = nonce();
+    let client_nonce = nonce()?;
     let body = fields(config.rank, purpose, config.world_size, listen_port);
     let mac = client_mac(&config.token, server_nonce, &client_nonce, &body);
 
@@ -274,7 +264,7 @@ pub(super) fn accept_handshake(
     timeout: Duration,
 ) -> Result<Joined> {
     arm(&stream, timeout)?;
-    let server_nonce = nonce();
+    let server_nonce = nonce()?;
     let mut hello = Vec::with_capacity(4 + 2 + NONCE_LEN);
     hello.extend_from_slice(&HELLO_MAGIC);
     hello.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
