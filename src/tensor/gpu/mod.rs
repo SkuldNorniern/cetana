@@ -15,7 +15,7 @@ use crate::kernels::Operand;
 use crate::storage::Storage;
 use crate::tensor::{Tensor, TensorError, TensorResult};
 
-pub(super) use cache::write_slice;
+pub(super) use cache::{write_slice, write_slice_at};
 pub(super) use copy::{cat0, contiguous, copy, full};
 pub(super) use elementwise::{
     atan2, binary, binary_scalar, cast, classify, compare, fused, math, select, unary,

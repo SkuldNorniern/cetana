@@ -114,4 +114,44 @@ impl Gpu {
             &[],
         )
     }
+
+    /// Writes `values` through the strided view `out`, moved `index[0]` steps of `stride`
+    /// along one axis. Nothing is written when `index[0]` lies outside `0..=limit`.
+    pub(crate) fn copy_into_at_dev(
+        &self,
+        shape: &[usize],
+        values: Operand<'_>,
+        out: Operand<'_>,
+        index: &DeviceBuffer,
+        stride: isize,
+        limit: usize,
+    ) -> Result<()> {
+        let name = "copy_into_at";
+        let dtype = values.buf.dtype();
+        let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        expect_dtype(name, out.buf.dtype(), dtype)?;
+        expect_dtype(name, index.dtype(), DType::I32)?;
+        if index.is_empty() {
+            return Err(DeviceError::InvalidShape { op: name });
+        }
+        let walk = Walk::new(name, shape, &[values.clone(), out.clone()])?;
+        if walk.numel == 0 {
+            return Ok(());
+        }
+        let source = || {
+            Ok(format!(
+                "push P {{ n: u32, rank: u32, stride: u32, limit: u32 }}\n@workgroup_size(256)\nkernel copy_into_at(meta: device buffer<i32>, idx: device buffer<i32>, g: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}let j = idx[0u32]\nif j >= 0 && j <= i32(p.limit) {{\nout[u32(o1 + j * bitcast_i32(p.stride))] = g[u32(o0)]\n}}\n}}\n}}\n",
+                walk_source(2)
+            ))
+        };
+        let scalars = [word(name, stride)?, count(name, limit)?];
+        self.launch_walk(
+            name,
+            Kernel::new("copy_into_at", ty),
+            source,
+            &walk,
+            &[index, values.buf, out.buf],
+            &scalars,
+        )
+    }
 }
