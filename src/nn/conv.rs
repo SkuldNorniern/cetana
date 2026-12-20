@@ -1,6 +1,6 @@
 use numina::DType;
 
-use super::error::NnResult;
+use super::error::{NnError, NnResult};
 use super::init::Init;
 use super::module::{Module, moved};
 use crate::autodiff::{Var, functional};
@@ -110,6 +110,99 @@ impl Module for Conv2d {
     }
 }
 
+/// Shape and options of a [`Conv1d`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Conv1dConfig {
+    pub in_channels: usize,
+    pub out_channels: usize,
+    pub kernel: usize,
+    pub stride: usize,
+    pub padding: usize,
+    pub dilation: usize,
+    pub groups: usize,
+    pub bias: bool,
+}
+
+/// 1-D cross-correlation over `[n, c, l]` with a `[out, in / groups, k]` weight.
+#[derive(Debug)]
+pub struct Conv1d {
+    weight: Var,
+    bias: Option<Var>,
+    spec: Conv2dSpec,
+}
+
+impl Conv1d {
+    /// Weights and bias drawn uniformly from `±1 / sqrt(fan_in)`, where `fan_in` is
+    /// `in_channels / groups * k`.
+    pub fn new(
+        config: &Conv1dConfig,
+        seed: u64,
+        dtype: DType,
+        device: &Device,
+    ) -> NnResult<Conv1d> {
+        let spec = Conv2dSpec {
+            stride: [1, config.stride],
+            padding: [0, config.padding],
+            dilation: [1, config.dilation],
+            groups: config.groups,
+        };
+        let lifted = Conv2dConfig {
+            in_channels: config.in_channels,
+            out_channels: config.out_channels,
+            kernel: [1, config.kernel],
+            spec,
+            bias: config.bias,
+        };
+        let inner = Conv2d::new(&lifted, seed, dtype, device)?;
+        let weight = Var::parameter(inner.weight.value().squeeze(2)?);
+        Ok(Conv1d {
+            weight,
+            bias: inner.bias,
+            spec,
+        })
+    }
+
+    /// The `[out, in / groups, k]` weight.
+    pub fn weight(&self) -> &Var {
+        &self.weight
+    }
+}
+
+impl Module for Conv1d {
+    fn forward(&self, x: &Var) -> NnResult<Var> {
+        let dims = x.dims();
+        if dims.len() != 3 {
+            return Err(NnError::InvalidInput {
+                module: "Conv1d",
+                dims,
+            });
+        }
+        let y = functional::conv2d(
+            &x.unsqueeze(2)?,
+            &self.weight.unsqueeze(2)?,
+            self.bias.as_ref(),
+            &self.spec,
+        )?;
+        Ok(y.squeeze(2)?)
+    }
+
+    fn parameters(&self) -> Vec<(String, Var)> {
+        let mut parameters = vec![("weight".to_string(), self.weight.clone())];
+        if let Some(bias) = &self.bias {
+            parameters.push(("bias".to_string(), bias.clone()));
+        }
+        parameters
+    }
+
+    fn to(&mut self, device: &Device) -> NnResult<()> {
+        self.weight = moved(&self.weight, device)?;
+        if let Some(bias) = &self.bias {
+            self.bias = Some(moved(bias, device)?);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +258,27 @@ mod tests {
         let mut layer = Conv2d::new(&config, 1, DType::F32, &Device::cpu()).unwrap();
         layer.to(&gpu).unwrap();
         assert!(layer.parameters().iter().all(|(_, v)| v.device() == gpu));
+    }
+
+    #[test]
+    fn conv1d_matches_a_hand_computed_correlation() {
+        let cpu = Device::cpu();
+        let config = Conv1dConfig {
+            in_channels: 1,
+            out_channels: 1,
+            kernel: 2,
+            stride: 2,
+            padding: 1,
+            dilation: 1,
+            groups: 1,
+            bias: false,
+        };
+        let mut layer = Conv1d::new(&config, 1, DType::F32, &cpu).unwrap();
+        let w = Tensor::from_vec(vec![1.0f32, 10.0], &[1, 1, 2], &cpu).unwrap();
+        layer.weight = Var::parameter(w);
+        let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], &[1, 1, 4], &cpu).unwrap();
+        let y = layer.forward(&Var::new(x)).unwrap().value();
+        assert_eq!(y.dims(), [1, 1, 3]);
+        assert_eq!(y.to_vec::<f32>().unwrap(), [10.0, 32.0, 4.0]);
     }
 }

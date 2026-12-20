@@ -1,6 +1,7 @@
 mod activation;
 mod cache;
 mod conv;
+mod conv_transpose;
 mod dropout;
 mod embedding;
 mod error;
@@ -25,7 +26,10 @@ use crate::device::Device;
 
 pub use activation::Activation;
 pub use cache::KvCache;
-pub use conv::{Conv2d, Conv2dConfig};
+pub use conv::{Conv1d, Conv1dConfig, Conv2d, Conv2dConfig};
+pub use conv_transpose::{
+    ConvTranspose1d, ConvTranspose1dConfig, ConvTranspose2d, ConvTranspose2dConfig,
+};
 pub use dropout::Dropout;
 pub use embedding::Embedding;
 pub use error::{NnError, NnResult};
