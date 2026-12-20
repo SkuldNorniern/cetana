@@ -63,6 +63,12 @@ pub fn attention(
     ))
 }
 
+/// Whether [`attention`] on `q` and `k` runs fused device kernels; elsewhere composing
+/// matrix products and a softmax is as fast.
+pub fn attention_is_fused(q: &Var, k: &Var) -> bool {
+    q.value().attention_is_fused(&k.value())
+}
+
 /// Result of [`batch_norm_train`]: the normalised value and the statistics it used.
 #[derive(Debug)]
 pub struct BatchNorm {

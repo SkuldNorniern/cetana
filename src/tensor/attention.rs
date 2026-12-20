@@ -269,6 +269,24 @@ impl Tensor {
 }
 
 impl Tensor {
+    /// Whether [`attention`](Tensor::attention) on these operands runs the fused device
+    /// kernels rather than composed tensor ops.
+    pub fn attention_is_fused(&self, k: &Tensor) -> bool {
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() && self.dims().len() == 4 && k.dims().len() == 4 {
+            let e = Extent {
+                batch: self.dims()[0],
+                heads: self.dims()[1],
+                tq: self.dims()[2],
+                tk: k.dims()[2],
+                dim: self.dims()[3],
+            };
+            return device_supported(self.dtype(), e) && self.fused_pays(e, None).unwrap_or(false);
+        }
+        let _ = k;
+        false
+    }
+
     /// Whether the fused kernels should run: always where they use wave matrix
     /// instructions, otherwise only when the composed scores would be large.
     #[cfg(feature = "gpu")]
