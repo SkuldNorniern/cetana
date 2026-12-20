@@ -45,7 +45,7 @@ fn filled(ins: &[Tensor], ts: &[Option<Tensor>]) -> TensorResult<Vec<Tensor>> {
 
 /// `op` applied to the tangents of its inputs: the rule of every operation that is
 /// linear in its float inputs.
-fn linear(op: &Op, ins: &[Tensor], ts: &[Option<Tensor>]) -> TensorResult<Vec<Option<Tensor>>> {
+fn linear(op: &Op, ins: &[Tensor], ts: &[Option<Tensor>]) -> TraceResult<Vec<Option<Tensor>>> {
     let args = filled(ins, ts)?;
     let refs: Vec<&Tensor> = args.iter().collect();
     Ok(apply(op, &refs)?
@@ -249,5 +249,6 @@ pub(crate) fn jvp_rule(
         | Op::CrossEntropyRows
         | Op::CrossEntropyBackward
         | Op::Fused(_) => return decomposed(op, ins, ts),
+        Op::Remat(body) => push(|xs: &[Tensor]| body.0.run(xs), ins, ts)?.1,
     })
 }

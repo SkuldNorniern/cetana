@@ -1,5 +1,6 @@
 use numina::NuminaError;
 
+use super::error::TraceResult;
 use super::graph::{Op, ReduceOp};
 use crate::tensor::{Tensor, TensorError, TensorResult};
 
@@ -13,11 +14,21 @@ fn at<'a>(inputs: &[&'a Tensor], index: usize) -> TensorResult<&'a Tensor> {
 }
 
 /// Run `op` on `inputs` by calling the eager primitive it records.
-pub(crate) fn apply(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
+pub(crate) fn apply(op: &Op, inputs: &[&Tensor]) -> TraceResult<Vec<Tensor>> {
+    if let Op::Remat(body) = op {
+        let args: Vec<Tensor> = inputs.iter().map(|&t| t.clone()).collect();
+        return body.0.run(&args);
+    }
+    Ok(primitive(op, inputs)?)
+}
+
+fn primitive(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
     let x = at(inputs, 0);
     let one = |t: TensorResult<Tensor>| t.map(|t| vec![t]);
     match op {
-        Op::Input(_) | Op::Const(_) => Err(TensorError::NotTraceable { op: op.name() }),
+        Op::Input(_) | Op::Const(_) | Op::Remat(_) => {
+            Err(TensorError::NotTraceable { op: op.name() })
+        }
         Op::Binary(kind) => one(x?.binary(*kind, at(inputs, 1)?)),
         Op::BinaryScalar(kind, s) => one(x?.binary_scalar(*kind, *s)),
         Op::Unary(kind) => one(x?.unary(*kind)),

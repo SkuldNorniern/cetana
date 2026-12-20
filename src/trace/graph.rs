@@ -1,3 +1,4 @@
+use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::Arc;
 
 use numina::DType;
@@ -28,7 +29,34 @@ pub enum ReduceOp {
     Prod,
 }
 
-/// One operation of a [`Graph`]; the same set as the eager [`Tensor`] primitives.
+/// A traced function that one node of an outer [`Graph`] runs.
+#[derive(Clone)]
+pub struct Body(pub(crate) Arc<Graph>);
+
+impl Body {
+    pub(crate) fn new(graph: Graph) -> Body {
+        Body(Arc::new(graph))
+    }
+
+    /// The traced function.
+    pub fn graph(&self) -> &Graph {
+        &self.0
+    }
+}
+
+impl Debug for Body {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        write!(
+            f,
+            "Body({:p}, {} nodes)",
+            Arc::as_ptr(&self.0),
+            self.0.nodes.len()
+        )
+    }
+}
+
+/// One operation of a [`Graph`]; the same set as the eager [`Tensor`] primitives, plus
+/// nodes that run traced functions.
 #[derive(Debug, Clone)]
 pub enum Op {
     /// The `n`-th argument of the traced function.
@@ -161,6 +189,10 @@ pub enum Op {
     },
     /// Elementwise steps compiled into one kernel by [`Graph::fuse_elementwise`].
     Fused(Arc<Fused>),
+    /// A function run as one node whose intermediates are recomputed, not kept, for its
+    /// gradient; inputs are the function's arguments then the values it captured. See
+    /// [`checkpoint`](super::checkpoint).
+    Remat(Body),
 }
 
 impl Op {
@@ -221,6 +253,7 @@ impl Op {
             Op::AdaptiveAvgPool2dBackward { .. } => "adaptive_avg_pool2d_backward",
             Op::Random { .. } => "random",
             Op::Fused(_) => "fused",
+            Op::Remat(_) => "remat",
         }
     }
 
@@ -322,6 +355,17 @@ impl Graph {
             outputs: outputs.clone(),
         });
         outputs
+    }
+
+    /// The graph with `f` applied to the function of every node that runs one.
+    pub(crate) fn map_bodies(&self, f: &dyn Fn(&Graph) -> Graph) -> Graph {
+        let mut graph = self.clone();
+        for node in &mut graph.nodes {
+            if let Op::Remat(body) = &node.op {
+                node.op = Op::Remat(Body::new(f(&body.0)));
+            }
+        }
+        graph
     }
 
     /// Number of nodes that launch work: everything but inputs, constants and views.

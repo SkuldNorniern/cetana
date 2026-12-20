@@ -41,7 +41,7 @@ fn expand(t: &Batched, size: usize) -> TensorResult<Tensor> {
         .contiguous()
 }
 
-fn run(op: &Op, args: &[&Tensor]) -> TensorResult<Option<Vec<Batched>>> {
+fn run(op: &Op, args: &[&Tensor]) -> TraceResult<Option<Vec<Batched>>> {
     Ok(Some(
         apply(op, args)?.into_iter().map(|t| (t, true)).collect(),
     ))
@@ -159,12 +159,13 @@ fn rule(
     node: &Node,
     args: &[Batched],
     size: usize,
-) -> TensorResult<Option<Vec<Batched>>> {
+) -> TraceResult<Option<Vec<Batched>>> {
     let rank = |i: usize| dims_of(graph, &node.inputs, i).len();
     let all = args.iter().all(|a| a.1);
     let first_batched = args.first().is_some_and(|a| a.1);
     let rest_shared = args.iter().skip(1).all(|a| !a.1);
     match &node.op {
+        Op::Remat(body) => Ok(Some(batch_graph(&body.0, args, size)?)),
         Op::GeluBackward => {
             let (x, g) = (expand(&args[0], size)?, expand(&args[1], size)?);
             run(&node.op, &[&x, &g])
@@ -197,7 +198,7 @@ fn rule(
         Op::LayerNorm { .. } if first_batched && rest_shared => {
             let refs: Vec<&Tensor> = args.iter().map(|a| &a.0).collect();
             let outs = apply(&node.op, &refs)?;
-            unflatten(outs, graph, node, size).map(Some)
+            Ok(Some(unflatten(outs, graph, node, size)?))
         }
         Op::CrossEntropyRows | Op::CrossEntropyBackward if all => {
             let flat = args
@@ -210,7 +211,7 @@ fn rule(
                 })
                 .collect::<TensorResult<Vec<_>>>()?;
             let refs: Vec<&Tensor> = flat.iter().collect();
-            unflatten(apply(&node.op, &refs)?, graph, node, size).map(Some)
+            Ok(Some(unflatten(apply(&node.op, &refs)?, graph, node, size)?))
         }
         Op::Conv2d(_) | Op::MaxPool2d(_) | Op::AvgPool2d(_) | Op::AdaptiveAvgPool2d(_)
             if first_batched && rest_shared =>
@@ -220,7 +221,7 @@ fn rule(
             let x = args[0].0.reshape(&dims)?;
             let mut refs: Vec<&Tensor> = vec![&x];
             refs.extend(args[1..].iter().map(|a| &a.0));
-            unflatten(apply(&node.op, &refs)?, graph, node, size).map(Some)
+            Ok(Some(unflatten(apply(&node.op, &refs)?, graph, node, size)?))
         }
         op => match (shifted(op, size), args.first()) {
             (Some(op), Some(a)) if a.1 && args.len() == 1 => run(&op, &[&a.0]),
@@ -230,7 +231,7 @@ fn rule(
 }
 
 /// Slow path: run `node` once per example and stack the results.
-fn per_example(node: &Node, args: &[Batched], size: usize) -> TensorResult<Vec<Batched>> {
+fn per_example(node: &Node, args: &[Batched], size: usize) -> TraceResult<Vec<Batched>> {
     let mut stacks: Vec<Vec<Tensor>> = Vec::new();
     for b in 0..size {
         let picked = args

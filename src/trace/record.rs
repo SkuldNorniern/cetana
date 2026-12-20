@@ -10,7 +10,7 @@ use crate::tensor::{Tensor, TensorError, TensorResult};
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 /// Names a value of one recording session on the tensor that holds it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Tag {
     session: u64,
     value: ValueId,
@@ -23,6 +23,10 @@ pub(crate) struct Session {
     pub(crate) graph: Graph,
     pub(crate) values: Vec<Tensor>,
     consts: HashMap<ConstKey, ValueId>,
+    /// Enclosing sessions whose values become extra inputs instead of constants.
+    outer: Vec<u64>,
+    lifted: HashMap<Tag, ValueId>,
+    captures: Vec<Tensor>,
 }
 
 thread_local! {
@@ -130,6 +134,9 @@ impl Session {
             graph: Graph::default(),
             values: Vec::new(),
             consts: HashMap::new(),
+            outer: Vec::new(),
+            lifted: HashMap::new(),
+            captures: Vec::new(),
         }
     }
 
@@ -147,11 +154,25 @@ impl Session {
         ids
     }
 
-    /// Value of `t`: its own when it came out of this session, otherwise a constant
+    /// Value of `t`: its own when it came out of this session, a new input when it
+    /// came out of an enclosing session this one lifts from, otherwise a constant
     /// holding it.
     pub(crate) fn bind(&mut self, t: &Tensor) -> ValueId {
-        if let Some(tag) = t.trace_tag().filter(|tag| tag.session == self.id) {
-            return tag.value;
+        if let Some(tag) = t.trace_tag() {
+            if tag.session == self.id {
+                return tag.value;
+            }
+            if self.outer.contains(&tag.session) {
+                if let Some(&id) = self.lifted.get(&tag) {
+                    return id;
+                }
+                let index = self.graph.inputs.len();
+                let id = self.add(Op::Input(index), Vec::new(), vec![t.clone()])[0];
+                self.graph.inputs.push(id);
+                self.captures.push(t.clone());
+                self.lifted.insert(tag, id);
+                return id;
+            }
         }
         let key = (t.storage_key(), t.layout().clone());
         if let Some(&id) = self.consts.get(&key) {
@@ -208,9 +229,13 @@ impl Session {
     }
 }
 
-/// Begin a session whose inputs are `examples`; returns them tagged.
-fn begin(examples: &[Tensor]) -> Vec<Tensor> {
+/// Begin a session whose inputs are `examples`; returns them tagged. A closed session
+/// turns values of the sessions around it into extra inputs.
+fn begin(examples: &[Tensor], closed: bool) -> Vec<Tensor> {
     let mut session = Session::new();
+    if closed {
+        session.outer = CURRENT.with(|cell| cell.borrow().iter().map(|s| s.id).collect());
+    }
     let mut ids = Vec::with_capacity(examples.len());
     for (index, example) in examples.iter().enumerate() {
         ids.extend(session.add(Op::Input(index), Vec::new(), vec![example.clone()]));
@@ -222,15 +247,23 @@ fn begin(examples: &[Tensor]) -> Vec<Tensor> {
     inputs
 }
 
-/// End the session, marking `outputs` as the graph results.
-fn finish(outputs: &[Tensor]) -> Graph {
+/// End the session, marking `outputs` as the graph results; also gives the tensors
+/// bound to the inputs it lifted.
+fn finish(outputs: &[Tensor]) -> (Graph, Vec<Tensor>) {
+    let outputs: Vec<ValueId> = CURRENT
+        .with(|cell| {
+            cell.borrow_mut()
+                .last_mut()
+                .map(|session| outputs.iter().map(|t| session.bind(t)).collect())
+        })
+        .unwrap_or_default();
     let session = CURRENT.with(|cell| cell.borrow_mut().pop());
     ACTIVE.with(|depth| depth.set(depth.get().saturating_sub(1)));
     let Some(mut session) = session else {
-        return Graph::default();
+        return (Graph::default(), Vec::new());
     };
-    session.graph.outputs = outputs.iter().map(|t| session.bind(t)).collect();
-    session.graph
+    session.graph.outputs = outputs;
+    (session.graph, session.captures)
 }
 
 /// End the session without a result.
@@ -250,8 +283,18 @@ pub(crate) struct Recording {
 
 impl Recording {
     pub(crate) fn begin(examples: &[Tensor]) -> (Recording, Vec<Tensor>) {
+        Recording::start(examples, false)
+    }
+
+    /// Like [`begin`](Recording::begin) for a session that lifts values of the
+    /// sessions around it into inputs; see [`finish_closed`](Recording::finish_closed).
+    pub(crate) fn begin_closed(examples: &[Tensor]) -> (Recording, Vec<Tensor>) {
+        Recording::start(examples, true)
+    }
+
+    fn start(examples: &[Tensor], closed: bool) -> (Recording, Vec<Tensor>) {
         let suspended = SUSPENDED.with(|depth| depth.replace(0));
-        let inputs = begin(examples);
+        let inputs = begin(examples, closed);
         (
             Recording {
                 open: true,
@@ -262,6 +305,13 @@ impl Recording {
     }
 
     pub(crate) fn finish(mut self, outputs: &[Tensor]) -> Graph {
+        self.open = false;
+        finish(outputs).0
+    }
+
+    /// The graph and the outer tensors bound to the inputs it lifted, in input order
+    /// after the examples.
+    pub(crate) fn finish_closed(mut self, outputs: &[Tensor]) -> (Graph, Vec<Tensor>) {
         self.open = false;
         finish(outputs)
     }

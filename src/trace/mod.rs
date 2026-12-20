@@ -19,6 +19,7 @@ mod jit;
 mod jvp;
 mod optimize;
 mod record;
+mod remat;
 mod vjp;
 mod vmap;
 
@@ -27,10 +28,11 @@ pub use error::{TraceError, TraceResult};
 pub use forward::{Linearized, jvp, linearize};
 pub use fuse::{Fused, Step};
 pub use grad::{grad, value_and_grad, vjp};
-pub use graph::{Graph, Node, Op, ReduceOp, ValueId, ValueInfo};
+pub use graph::{Body, Graph, Node, Op, ReduceOp, ValueId, ValueInfo};
 pub use interpret::trace;
 pub use jacobian::{jacfwd, jacrev};
 pub use jit::{Jit, jit};
+pub use remat::checkpoint;
 pub use vmap::vmap;
 
 #[cfg(feature = "gpu")]

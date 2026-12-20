@@ -70,13 +70,23 @@ fn decomposed(
     gs: &[Option<Tensor>],
     need: &[bool],
 ) -> TraceResult<Vec<Option<Tensor>>> {
+    through(|xs| decompose(op, xs), ins, gs, need)
+}
+
+/// Gradients through `f`, run again on `ins`, for the output cotangents `gs`.
+pub(crate) fn through(
+    f: impl FnOnce(&[Tensor]) -> TraceResult<Vec<Tensor>>,
+    ins: &[Tensor],
+    gs: &[Option<Tensor>],
+    need: &[bool],
+) -> TraceResult<Vec<Option<Tensor>>> {
     let wrt: Vec<bool> = ins
         .iter()
         .enumerate()
         .map(|(i, t)| need.get(i).copied().unwrap_or(false) && is_float(t.dtype()))
         .collect();
     let seeds = |_: &[Tensor]| Ok(gs.to_vec());
-    let (_, grads) = pull(|xs: &[Tensor]| decompose(op, xs), ins, &wrt, seeds)?;
+    let (_, grads) = pull(f, ins, &wrt, seeds)?;
     Ok(grads)
 }
 
@@ -92,6 +102,9 @@ pub(crate) fn vjp_rule(
     gs: &[Option<Tensor>],
     need: &[bool],
 ) -> TraceResult<Vec<Option<Tensor>>> {
+    if let Op::Remat(body) = op {
+        return through(|xs| body.0.run(xs), ins, gs, need);
+    }
     let secondary = gs.iter().skip(1).any(Option::is_some);
     let Some(g) = gs.first().cloned().flatten() else {
         return if secondary {
@@ -279,7 +292,8 @@ fn primary_vjp(
         | Op::GeluBackward
         | Op::SoftmaxBackward { .. }
         | Op::CrossEntropyBackward
-        | Op::Fused(_) => return Ok(None),
+        | Op::Fused(_)
+        | Op::Remat(_) => return Ok(None),
     }
     .map(Some)?)
 }

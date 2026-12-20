@@ -40,3 +40,26 @@ pub(crate) fn gpu() -> Option<Device> {
     }
     None
 }
+
+pub(crate) fn host64(t: &Tensor) -> Vec<f64> {
+    t.to(&Device::cpu())
+        .unwrap()
+        .to_dtype(DType::F64)
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap()
+}
+
+/// Like [`assert_close`] compared in `f64`.
+pub(crate) fn assert_near(got: &[Tensor], want: &[Tensor], tol: f64) {
+    assert_eq!(got.len(), want.len());
+    for (k, (g, w)) in got.iter().zip(want).enumerate() {
+        assert_eq!(g.dims(), w.dims(), "result {k}");
+        for (e, (a, b)) in host64(g).iter().zip(host64(w)).enumerate() {
+            assert!(
+                (a - b).abs() <= tol * (1.0 + b.abs()),
+                "result {k} element {e}: {a} vs {b}"
+            );
+        }
+    }
+}

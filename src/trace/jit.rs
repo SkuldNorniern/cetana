@@ -72,7 +72,9 @@ impl<E: From<TraceError>> Jit<E> {
             .iter()
             .any(|info| !matches!(info.device, Device::Cpu));
         let graph = Arc::new(if on_device {
-            optimized.fuse_elementwise()
+            optimized
+                .map_bodies(&|body| body.fuse_elementwise())
+                .fuse_elementwise()
         } else {
             optimized
         });
