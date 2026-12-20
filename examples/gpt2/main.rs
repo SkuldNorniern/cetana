@@ -21,9 +21,9 @@
 //! `gpu:r` (or all on cpu), and `--ddp tcp` joins a group over TCP from `CETANA_MASTER_ADDR`,
 //! `CETANA_RANK`, `CETANA_WORLD_SIZE` and `CETANA_JOIN_TOKEN` (64 hex digits), one process per
 //! rank on the device given by `--device`. `--batch` is per rank; the global batch is
-//! `batch * ranks`, so the loss curve matches one rank run with the global batch. The TCP
-//! transport is authenticated at join time only and neither encrypted nor integrity protected:
-//! trusted networks only.
+//! `batch * ranks`, so the loss curve matches one rank run with the global batch. `--ddp udp`
+//! joins the same way but carries gradients in sealed UDP datagrams (`CETANA_UDP_SOCKETS`,
+//! `CETANA_UDP_PAYLOAD`, `CETANA_UDP_WINDOW`).
 
 mod data;
 mod model;
@@ -41,7 +41,7 @@ use std::time::Instant;
 use cetana::DType;
 use cetana::autodiff::{Var, no_grad};
 use cetana::checkpoint::{load_module, save_module};
-use cetana::collective::{DEFAULT_BUCKET_BYTES, Ddp, ProcessGroup, ReduceOp, TcpConfig};
+use cetana::collective::{DEFAULT_BUCKET_BYTES, Ddp, ProcessGroup, ReduceOp, TcpConfig, UdpConfig};
 use cetana::data::{DataLoader, DistributedSampler, TokenBuffer, TokenDataset, TokenWidth};
 use cetana::device::Device;
 #[cfg(feature = "gpu")]
@@ -196,6 +196,14 @@ fn run() -> Result<(), Failure> {
         None => train(&options, None, &pick_device()?),
         Some("tcp") => {
             let group = ProcessGroup::tcp(&TcpConfig::from_env()?)?;
+            train(&options, Some(group), &pick_device()?)
+        }
+        Some("udp") => {
+            let mut config = TcpConfig::from_env()?;
+            if config.udp.is_none() {
+                config.udp = Some(UdpConfig::from_env()?);
+            }
+            let group = ProcessGroup::tcp(&config)?;
             train(&options, Some(group), &pick_device()?)
         }
         Some(local) => {
