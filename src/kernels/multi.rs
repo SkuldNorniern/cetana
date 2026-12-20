@@ -425,6 +425,9 @@ impl Gpu {
             slot.weight.note_write();
             slot.m.note_write();
             slot.v.note_write();
+            if let Some(master) = slot.master {
+                master.note_write();
+            }
         }
         self.launch_grid(
             Kernel::new("adam_multi", wt).alt(gt).with(
