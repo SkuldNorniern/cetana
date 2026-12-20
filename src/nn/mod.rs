@@ -5,6 +5,7 @@ mod conv;
 mod conv_transpose;
 mod dropout;
 mod embedding;
+mod embedding_bag;
 mod error;
 mod generate;
 mod group_norm;
@@ -36,6 +37,7 @@ pub use conv_transpose::{
 };
 pub use dropout::Dropout;
 pub use embedding::Embedding;
+pub use embedding_bag::{BagMode, EmbeddingBag};
 pub use error::{NnError, NnResult};
 pub use generate::{BatchGenerated, CausalLm, Generated, generate, generate_batch};
 pub use group_norm::GroupNorm;
