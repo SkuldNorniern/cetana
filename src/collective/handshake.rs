@@ -10,10 +10,11 @@ use log::warn;
 
 use super::error::{CollectiveError, IoContext, Result};
 use super::sha256::{ct_eq, hmac_sha256};
-use super::wire::{map_io, read_exact, write_all};
+use super::wire::{FrameKey, map_io, read_exact, write_all};
 
 pub(super) const HELLO_MAGIC: [u8; 4] = *b"CTNH";
-pub(super) const PROTOCOL_VERSION: u16 = 1;
+pub(super) const PROTOCOL_VERSION: u16 = 2;
+const FRAMES_AUTHENTICATED: u8 = 0x80;
 const NONCE_LEN: usize = 16;
 const JOIN_LEN: usize = 4 + 2 + 4 + 1 + 4 + 2 + NONCE_LEN + 32;
 const REPLY_LEN: usize = 1 + 32;
@@ -40,6 +41,10 @@ pub struct TcpConfig {
     /// Budget for one unauthenticated connection to finish its handshake; a socket that
     /// stays silent longer is dropped.
     pub handshake_timeout: Duration,
+    /// Append a keyed tag to every frame so a tampered, replayed or reordered frame is
+    /// rejected. On by default; turning it off removes that integrity check and is only
+    /// reasonable on a network nobody else can reach. Every rank must use the same value.
+    pub authenticate_frames: bool,
 }
 
 pub(super) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -57,12 +62,14 @@ impl TcpConfig {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             collective_timeout: DEFAULT_COLLECTIVE_TIMEOUT,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            authenticate_frames: true,
         }
     }
 
     /// Read `CETANA_MASTER_ADDR`, `CETANA_RANK`, `CETANA_WORLD_SIZE` and the hex `CETANA_JOIN_TOKEN`.
     /// `CETANA_CONNECT_TIMEOUT_SECS` and `CETANA_COLLECTIVE_TIMEOUT_SECS` and
-    /// `CETANA_HANDSHAKE_TIMEOUT_SECS` override the timeouts.
+    /// `CETANA_HANDSHAKE_TIMEOUT_SECS` override the timeouts;
+    /// `CETANA_AUTHENTICATE_FRAMES=0` turns frame authentication off.
     pub fn from_env() -> Result<Self> {
         let master = env_value("CETANA_MASTER_ADDR")?
             .parse::<SocketAddr>()
@@ -82,6 +89,17 @@ impl TcpConfig {
         }
         if let Some(secs) = env_optional_secs("CETANA_HANDSHAKE_TIMEOUT_SECS")? {
             config.handshake_timeout = secs;
+        }
+        if let Ok(text) = var("CETANA_AUTHENTICATE_FRAMES") {
+            config.authenticate_frames = match text.trim() {
+                "1" => true,
+                "0" => false,
+                _ => {
+                    return Err(CollectiveError::BadEnv {
+                        name: "CETANA_AUTHENTICATE_FRAMES",
+                    });
+                }
+            };
         }
         Ok(config)
     }
@@ -162,6 +180,7 @@ pub(super) struct Joined {
     pub(super) purpose: Purpose,
     pub(super) listen_port: u16,
     pub(super) stream: TcpStream,
+    pub(super) key: Option<FrameKey>,
 }
 
 fn nonce() -> Result<[u8; NONCE_LEN]> {
@@ -199,10 +218,40 @@ fn server_mac(token: &[u8; 32], client_nonce: &[u8], server_nonce: &[u8], rank: 
     )
 }
 
-fn fields(rank: usize, purpose: Purpose, world_size: usize, port: u16) -> [u8; 11] {
+fn frame_key(
+    token: &[u8; 32],
+    server_nonce: &[u8],
+    client_nonce: &[u8],
+    fields: &[u8],
+    server_rank: u32,
+) -> FrameKey {
+    FrameKey::new(hmac_sha256(
+        token,
+        &[
+            b"cetana-frames",
+            server_nonce,
+            client_nonce,
+            fields,
+            &server_rank.to_le_bytes(),
+        ],
+    ))
+}
+
+fn fields(
+    rank: usize,
+    purpose: Purpose,
+    authenticated: bool,
+    world_size: usize,
+    port: u16,
+) -> [u8; 11] {
     let mut out = [0u8; 11];
     out[..4].copy_from_slice(&(rank as u32).to_le_bytes());
-    out[4] = purpose as u8;
+    out[4] = purpose as u8
+        | if authenticated {
+            FRAMES_AUTHENTICATED
+        } else {
+            0
+        };
     out[5..9].copy_from_slice(&(world_size as u32).to_le_bytes());
     out[9..11].copy_from_slice(&port.to_le_bytes());
     out
@@ -225,7 +274,7 @@ pub(super) fn connect_handshake(
     purpose: Purpose,
     listen_port: u16,
     deadline: Instant,
-) -> Result<TcpStream> {
+) -> Result<(TcpStream, Option<FrameKey>)> {
     let mut stream = loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -268,7 +317,13 @@ pub(super) fn connect_handshake(
     }
     let server_nonce = &hello[6..];
     let client_nonce = nonce()?;
-    let body = fields(config.rank, purpose, config.world_size, listen_port);
+    let body = fields(
+        config.rank,
+        purpose,
+        config.authenticate_frames,
+        config.world_size,
+        listen_port,
+    );
     let mac = client_mac(&config.token, server_nonce, &client_nonce, &body);
 
     let mut join = Vec::with_capacity(JOIN_LEN);
@@ -296,7 +351,16 @@ pub(super) fn connect_handshake(
     if reply[0] != 1 || !ct_eq(&reply[1..], &expected) {
         return Err(CollectiveError::AuthFailed { peer: server_rank });
     }
-    Ok(stream)
+    let key = config.authenticate_frames.then(|| {
+        frame_key(
+            &config.token,
+            server_nonce,
+            &client_nonce,
+            &body,
+            server_rank as u32,
+        )
+    });
+    Ok((stream, key))
 }
 
 /// Run the server half on an accepted connection.
@@ -337,11 +401,14 @@ pub(super) fn accept_handshake(
     if !ct_eq(mac, &expected) {
         return Err(CollectiveError::AuthFailed { peer: rank });
     }
-    let purpose = match body[4] {
+    let purpose = match body[4] & !FRAMES_AUTHENTICATED {
         1 => Purpose::Join,
         2 => Purpose::Ring,
         _ => return Err(CollectiveError::AuthFailed { peer: rank }),
     };
+    if (body[4] & FRAMES_AUTHENTICATED != 0) != config.authenticate_frames {
+        return Err(CollectiveError::AuthFailed { peer: rank });
+    }
     if world_size != config.world_size {
         return Err(CollectiveError::BadWorldSize { world_size });
     }
@@ -357,11 +424,21 @@ pub(super) fn accept_handshake(
         config.rank as u32,
     ));
     write_all(&mut stream, &reply, IoContext::Handshake, rank)?;
+    let key = config.authenticate_frames.then(|| {
+        frame_key(
+            &config.token,
+            &server_nonce,
+            client_nonce,
+            body,
+            config.rank as u32,
+        )
+    });
     Ok(Joined {
         rank,
         purpose,
         listen_port,
         stream,
+        key,
     })
 }
 
@@ -539,6 +616,19 @@ mod tests {
     }
 
     #[test]
+    fn frame_authentication_must_match_on_both_sides() {
+        let (addr, server) = serve([7; 32]);
+        let mut loose = config(1, [7; 32]);
+        loose.authenticate_frames = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(connect_handshake(addr, &loose, 0, Purpose::Join, 1, deadline).is_err());
+        assert!(matches!(
+            server.join().unwrap(),
+            Err(CollectiveError::AuthFailed { peer: 1 })
+        ));
+    }
+
+    #[test]
     fn version_mismatch_is_reported() {
         let (addr, server) = serve([7; 32]);
         let mut raw = TcpStream::connect(addr).unwrap();
@@ -550,7 +640,10 @@ mod tests {
         write_all(&mut raw, &join, IoContext::Handshake, 0).unwrap();
         assert!(matches!(
             server.join().unwrap(),
-            Err(CollectiveError::VersionMismatch { ours: 1, theirs: 2 })
+            Err(CollectiveError::VersionMismatch {
+                ours: PROTOCOL_VERSION,
+                theirs: 3
+            })
         ));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -567,7 +660,10 @@ mod tests {
         let client = connect_handshake(addr, &config(1, [7; 32]), 0, Purpose::Join, 1, deadline);
         assert!(matches!(
             client,
-            Err(CollectiveError::VersionMismatch { ours: 1, theirs: 9 })
+            Err(CollectiveError::VersionMismatch {
+                ours: PROTOCOL_VERSION,
+                theirs: 9
+            })
         ));
         fake.join().unwrap();
     }

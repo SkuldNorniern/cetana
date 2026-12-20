@@ -132,7 +132,7 @@ CETANA_RANK=0 cargo run --release --example gpt2 --features gpu -- --ddp tcp --d
 CETANA_RANK=1 cargo run --release --example gpt2 --features gpu -- --ddp tcp --device gpu:0   # on the other node
 ```
 
-`--batch` is per rank. The TCP transport checks the join token when a rank connects and nothing after that: no encryption and no integrity check on the traffic. Use it on a network you trust.
+`--batch` is per rank. The TCP transport checks the join token when a rank connects and tags every frame with a keyed HMAC, so tampering, replay and reordering are rejected. It does not encrypt: traffic is readable on the wire. The tags cost about a third of two-process gpt2 bf16 throughput on loopback; `CETANA_AUTHENTICATE_FRAMES=0` (on every rank) drops them on a network nobody else can reach. `CETANA_CONNECT_TIMEOUT_SECS`, `CETANA_COLLECTIVE_TIMEOUT_SECS` and `CETANA_HANDSHAKE_TIMEOUT_SECS` set the join, per-collective and per-connection handshake bounds.
 
 ## Examples
 

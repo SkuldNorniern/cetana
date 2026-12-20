@@ -43,6 +43,9 @@ pub enum CollectiveError {
     AuthFailed {
         peer: usize,
     },
+    FrameAuthFailed {
+        peer: usize,
+    },
     FrameTooLarge {
         len: usize,
         cap: usize,
@@ -111,6 +114,9 @@ impl Display for CollectiveError {
                 write!(f, "protocol version {ours} here, {theirs} on the peer")
             }
             Self::AuthFailed { peer } => write!(f, "join token rejected by rank {peer}"),
+            Self::FrameAuthFailed { peer } => {
+                write!(f, "frame from rank {peer} failed authentication")
+            }
             Self::FrameTooLarge { len, cap } => {
                 write!(f, "frame of {len} bytes exceeds the {cap} byte cap")
             }

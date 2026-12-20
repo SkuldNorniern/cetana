@@ -4,6 +4,7 @@ use std::net::TcpStream;
 use numina::DType;
 
 use super::error::{CollectiveError, IoContext, Result};
+use super::sha256::hmac_sha256;
 
 pub(super) const FRAME_MAGIC: [u8; 4] = *b"CTNF";
 pub(super) const HEADER_LEN: usize = 20;
@@ -11,6 +12,25 @@ pub(super) const HEADER_LEN: usize = 20;
 pub(super) const FRAME_CAP: usize = 4 << 20;
 /// Payload size the sender splits chunks into so receive, reduce and send overlap.
 pub(super) const PIECE: usize = 1 << 20;
+
+/// Bytes of authentication tag that follow every frame payload.
+pub(super) const TAG_LEN: usize = 16;
+
+/// Key authenticating the frames of one direction of one link.
+pub(super) struct FrameKey([u8; 32]);
+
+impl FrameKey {
+    pub(super) fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub(super) fn tag(&self, header: &[u8], payload: &[u8]) -> [u8; TAG_LEN] {
+        let mac = hmac_sha256(&self.0, &[header, payload]);
+        let mut out = [0u8; TAG_LEN];
+        out.copy_from_slice(&mac[..TAG_LEN]);
+        out
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

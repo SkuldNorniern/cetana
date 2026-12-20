@@ -46,16 +46,12 @@ impl Sha256 {
                 return;
             }
             let block = self.block;
-            compress(&mut self.state, &block);
+            compress_blocks(&mut self.state, &block);
             self.filled = 0;
         }
-        let mut blocks = data.chunks_exact(BLOCK);
-        for block in &mut blocks {
-            let mut fixed = [0u8; BLOCK];
-            fixed.copy_from_slice(block);
-            compress(&mut self.state, &fixed);
-        }
-        let rest = blocks.remainder();
+        let whole = data.len() - data.len() % BLOCK;
+        compress_blocks(&mut self.state, &data[..whole]);
+        let rest = &data[whole..];
         self.block[..rest.len()].copy_from_slice(rest);
         self.filled = rest.len();
     }
@@ -81,7 +77,73 @@ impl Sha256 {
     }
 }
 
-fn compress(state: &mut [u32; 8], block: &[u8; BLOCK]) {
+/// Compress `data`, whose length is a multiple of the block size.
+fn compress_blocks(state: &mut [u32; 8], data: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("sha")
+        && is_x86_feature_detected!("sse4.1")
+        && is_x86_feature_detected!("ssse3")
+    {
+        // SAFETY: the required CPU features were detected above.
+        unsafe { compress_sha_ni(state, data) };
+        return;
+    }
+    compress_soft(state, data);
+}
+
+fn compress_soft(state: &mut [u32; 8], data: &[u8]) {
+    for block in data.chunks_exact(BLOCK) {
+        compress_one(state, block);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+unsafe fn compress_sha_ni(state: &mut [u32; 8], data: &[u8]) {
+    use std::arch::x86_64::*;
+    // SAFETY: loads and stores below stay inside `state`, `data` blocks and `K`.
+    unsafe {
+        let order = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b, 0x0405_0607_0001_0203);
+        let low = _mm_shuffle_epi32(_mm_loadu_si128(state.as_ptr().cast()), 0xB1);
+        let mut high = _mm_shuffle_epi32(_mm_loadu_si128(state.as_ptr().add(4).cast()), 0x1B);
+        let mut abef = _mm_alignr_epi8(low, high, 8);
+        let mut cdgh = _mm_blend_epi16(high, low, 0xF0);
+        for block in data.chunks_exact(BLOCK) {
+            let saved = (abef, cdgh);
+            let mut w = [_mm_setzero_si128(); 4];
+            for (i, slot) in w.iter_mut().enumerate() {
+                let raw = _mm_loadu_si128(block.as_ptr().add(16 * i).cast());
+                *slot = _mm_shuffle_epi8(raw, order);
+            }
+            for group in 0..16 {
+                if group >= 4 {
+                    let next = _mm_sha256msg2_epu32(
+                        _mm_add_epi32(
+                            _mm_sha256msg1_epu32(w[group % 4], w[(group + 1) % 4]),
+                            _mm_alignr_epi8(w[(group + 3) % 4], w[(group + 2) % 4], 4),
+                        ),
+                        w[(group + 3) % 4],
+                    );
+                    w[group % 4] = next;
+                }
+                let k = _mm_loadu_si128(K.as_ptr().add(4 * group).cast());
+                let msg = _mm_add_epi32(w[group % 4], k);
+                cdgh = _mm_sha256rnds2_epu32(cdgh, abef, msg);
+                abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(msg, 0x0E));
+            }
+            abef = _mm_add_epi32(abef, saved.0);
+            cdgh = _mm_add_epi32(cdgh, saved.1);
+        }
+        let feba = _mm_shuffle_epi32(abef, 0x1B);
+        high = _mm_shuffle_epi32(cdgh, 0xB1);
+        let dcba = _mm_blend_epi16(feba, high, 0xF0);
+        let hgfe = _mm_alignr_epi8(high, feba, 8);
+        _mm_storeu_si128(state.as_mut_ptr().cast(), dcba);
+        _mm_storeu_si128(state.as_mut_ptr().add(4).cast(), hgfe);
+    }
+}
+
+fn compress_one(state: &mut [u32; 8], block: &[u8]) {
     let mut w = [0u32; 64];
     for (word, bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
         *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
@@ -191,6 +253,18 @@ mod tests {
             hex(&long.finish()),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
+    }
+
+    #[test]
+    fn hardware_and_software_compression_agree() {
+        let data: Vec<u8> = (0..BLOCK * 37)
+            .map(|i| (i.wrapping_mul(2654435761) >> 7) as u8)
+            .collect();
+        let mut soft = INIT;
+        compress_soft(&mut soft, &data);
+        let mut fast = INIT;
+        compress_blocks(&mut fast, &data);
+        assert_eq!(soft, fast);
     }
 
     #[test]
