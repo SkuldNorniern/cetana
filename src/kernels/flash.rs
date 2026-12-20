@@ -111,7 +111,6 @@ pub(super) fn forward_source(d: usize) -> String {
     t.line(PUSH);
     t.line(format!("@workgroup_size({THREADS})"));
     t.line("kernel attn_fwd(q: device buffer<bf16>, k: device buffer<bf16>, v: device buffer<bf16>, mask: device buffer<bf16>, out: device mut buffer<bf16>, lse: device mut buffer<f32>, p: P, id: global_id) {");
-    shared_array(&mut t, "qs", BLOCK * pitch);
     shared_array(&mut t, "ks", keys * pitch);
     shared_array(&mut t, "vt", d * pitch_t);
     prologue(&mut t);
@@ -128,7 +127,7 @@ let qrow = q0 + wave * 16u32 + lo"
             stride: "p.q_st",
             first: "q0",
             limit: "p.tq",
-            dst: Some(("qs", pitch)),
+            dst: Some(("ks", pitch)),
             dst_t: None,
             d,
         },
@@ -136,7 +135,7 @@ let qrow = q0 + wave * 16u32 + lo"
     t.line("barrier()");
     for c in 0..dc {
         t.line(format!(
-            "let fq{c}: frag<bf16, 16, 16, b> = frag_load_b_t(qs, (wave * 16u32) * {pitch}u32 + {}u32, {pitch}u32)",
+            "let fq{c}: frag<bf16, 16, 16, b> = frag_load_b_t(ks, (wave * 16u32) * {pitch}u32 + {}u32, {pitch}u32)",
             c * 16
         ));
         t.line(format!(
@@ -289,10 +288,8 @@ pub(super) fn dq_source(d: usize) -> String {
     t.line(PUSH);
     t.line(format!("@workgroup_size({THREADS})"));
     t.line("kernel attn_dq(q: device buffer<bf16>, k: device buffer<bf16>, v: device buffer<bf16>, mask: device buffer<bf16>, dout: device buffer<bf16>, lse: device buffer<f32>, delta: device buffer<f32>, dq: device mut buffer<bf16>, p: P, id: global_id) {");
-    shared_array(&mut t, "qs", BLOCK * pitch);
-    shared_array(&mut t, "gs", BLOCK * pitch);
-    shared_array(&mut t, "ks", keys * pitch);
-    shared_array(&mut t, "vs", keys * pitch);
+    shared_array(&mut t, "ks", BLOCK * pitch);
+    shared_array(&mut t, "vs", BLOCK * pitch);
     shared_array(&mut t, "kt", d * pitch_t);
     prologue(&mut t);
     t.line(format!(
@@ -309,7 +306,7 @@ let dbase = bh * p.tq * {d}u32"
             stride: "p.q_st",
             first: "q0",
             limit: "p.tq",
-            dst: Some(("qs", pitch)),
+            dst: Some(("ks", pitch)),
             dst_t: None,
             d,
         },
@@ -323,7 +320,7 @@ let dbase = bh * p.tq * {d}u32"
             stride: &format!("{d}u32"),
             first: "q0",
             limit: "p.tq",
-            dst: Some(("gs", pitch)),
+            dst: Some(("vs", pitch)),
             dst_t: None,
             d,
         },
@@ -331,8 +328,8 @@ let dbase = bh * p.tq * {d}u32"
     t.line("barrier()");
     for c in 0..dc {
         t.line(format!(
-            "let fq{c}: frag<bf16, 16, 16, b> = frag_load_b_t(qs, (wave * 16u32) * {pitch}u32 + {}u32, {pitch}u32)
-let fg{c}: frag<bf16, 16, 16, b> = frag_load_b_t(gs, (wave * 16u32) * {pitch}u32 + {}u32, {pitch}u32)
+            "let fq{c}: frag<bf16, 16, 16, b> = frag_load_b_t(ks, (wave * 16u32) * {pitch}u32 + {}u32, {pitch}u32)
+let fg{c}: frag<bf16, 16, 16, b> = frag_load_b_t(vs, (wave * 16u32) * {pitch}u32 + {}u32, {pitch}u32)
 let dq{c}: frag<f32, 16, 16, acc> = frag_zero_acc()",
             c * 16,
             c * 16
@@ -461,8 +458,6 @@ pub(super) fn dkv_source(d: usize) -> String {
     t.line("kernel attn_dkv(q: device buffer<bf16>, k: device buffer<bf16>, v: device buffer<bf16>, mask: device buffer<bf16>, dout: device buffer<bf16>, lse: device buffer<f32>, delta: device buffer<f32>, dk: device mut buffer<bf16>, dv: device mut buffer<bf16>, p: P, id: global_id) {");
     shared_array(&mut t, "ks", BLOCK * pitch);
     shared_array(&mut t, "vs", BLOCK * pitch);
-    shared_array(&mut t, "qs", queries * pitch);
-    shared_array(&mut t, "gs", queries * pitch);
     t.line(format!(
         "shared ls: array<f32, {queries}>
 shared dls: array<f32, {queries}>"
@@ -529,7 +524,7 @@ barrier()"
             stride: "p.q_st",
             first: "q0",
             limit: "p.tq",
-            dst: Some(("qs", pitch)),
+            dst: Some(("ks", pitch)),
             dst_t: None,
             d,
         },
@@ -543,7 +538,7 @@ barrier()"
             stride: &format!("{d}u32"),
             first: "q0",
             limit: "p.tq",
-            dst: Some(("gs", pitch)),
+            dst: Some(("vs", pitch)),
             dst_t: None,
             d,
         },
@@ -569,9 +564,9 @@ let dp{qb}: frag<f32, 16, 16, acc> = frag_zero_acc()"
         ));
         for c in 0..dc {
             t.line(format!(
-                "let fq{qb}_{c}: frag<bf16, 16, 16, a> = frag_load_a(qs, {}u32 * {pitch}u32 + {}u32, {pitch}u32)
+                "let fq{qb}_{c}: frag<bf16, 16, 16, a> = frag_load_a(ks, {}u32 * {pitch}u32 + {}u32, {pitch}u32)
 s{qb} = mma(fq{qb}_{c}, fk{c}, s{qb})
-let fg{qb}_{c}: frag<bf16, 16, 16, a> = frag_load_a(gs, {}u32 * {pitch}u32 + {}u32, {pitch}u32)
+let fg{qb}_{c}: frag<bf16, 16, 16, a> = frag_load_a(vs, {}u32 * {pitch}u32 + {}u32, {pitch}u32)
 dp{qb} = mma(fg{qb}_{c}, fv{c}, dp{qb})",
                 qb * 16,
                 c * 16,
@@ -580,8 +575,8 @@ dp{qb} = mma(fg{qb}_{c}, fv{c}, dp{qb})",
             ));
         }
         t.line(format!(
-            "let pa{qb}: frag<bf16, 16, 16, a> = frag_load_a(qs, 0u32, {pitch}u32)
-let da{qb}: frag<bf16, 16, 16, a> = frag_load_a(qs, 0u32, {pitch}u32)"
+            "let pa{qb}: frag<bf16, 16, 16, a> = frag_load_a(ks, 0u32, {pitch}u32)
+let da{qb}: frag<bf16, 16, 16, a> = frag_load_a(ks, 0u32, {pitch}u32)"
         ));
         let (mut pv, mut dv) = (Vec::new(), Vec::new());
         for i in 0..8 {
@@ -609,9 +604,9 @@ let ds{qb}_{i} = pj{qb}_{i} * (frag_get(dp{qb}, {i}u32) - dls[ql{qb}_{i}])"
         frag_set_all(&mut t, &format!("da{qb}"), &dv);
         for c in 0..dc {
             t.line(format!(
-                "let fgb{qb}_{c}: frag<bf16, 16, 16, b> = frag_load_b(gs, {}u32 * {pitch}u32 + {}u32, {pitch}u32)
+                "let fgb{qb}_{c}: frag<bf16, 16, 16, b> = frag_load_b(vs, {}u32 * {pitch}u32 + {}u32, {pitch}u32)
 dv{c} = mma(pa{qb}, fgb{qb}_{c}, dv{c})
-let fqb{qb}_{c}: frag<bf16, 16, 16, b> = frag_load_b(qs, {}u32 * {pitch}u32 + {}u32, {pitch}u32)
+let fqb{qb}_{c}: frag<bf16, 16, 16, b> = frag_load_b(ks, {}u32 * {pitch}u32 + {}u32, {pitch}u32)
 dk{c} = mma(da{qb}, fqb{qb}_{c}, dk{c})",
                 qb * 16,
                 c * 16,
