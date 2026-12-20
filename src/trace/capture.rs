@@ -4,10 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use numina::{DType, Location};
 
-use super::error::TraceResult;
-use crate::tensor::Tensor;
-
-type Function = dyn Fn(&[Tensor]) -> TraceResult<Vec<Tensor>> + Send + Sync;
+use crate::tensor::{Tensor, TensorError};
 
 /// A function whose device launches are recorded on the first call for each input
 /// signature and replayed on later calls, skipping every host decision in between.
@@ -18,24 +15,30 @@ type Function = dyn Fn(&[Tensor]) -> TraceResult<Vec<Tensor>> + Send + Sync;
 /// exactly, so it must be a pure function of its inputs plus device state it updates in
 /// place. Calls that read device data on the host, draw host-keyed random numbers or use a
 /// second device are not recorded and run as plain calls every time.
-pub struct Capture {
-    f: Box<Function>,
+pub struct Capture<F> {
+    f: F,
     replays: Replays,
 }
 
 /// Record `f` for replay.
-pub fn capture(
-    f: impl Fn(&[Tensor]) -> TraceResult<Vec<Tensor>> + Send + Sync + 'static,
-) -> Capture {
+pub fn capture<F, E>(f: F) -> Capture<F>
+where
+    F: Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
+    E: From<TensorError>,
+{
     Capture {
-        f: Box::new(f),
+        f,
         replays: Replays::default(),
     }
 }
 
-impl Capture {
+impl<F, E> Capture<F>
+where
+    F: Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
+    E: From<TensorError>,
+{
     /// Run the function on `inputs`, by replay when this signature was recorded.
-    pub fn call(&self, inputs: &[Tensor]) -> TraceResult<Vec<Tensor>> {
+    pub fn call(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>, E> {
         self.replays
             .call(inputs, || Ok(()), |(), inputs| (self.f)(inputs))
     }
@@ -103,12 +106,12 @@ impl Replays {
 
     /// Replay the recording for the signature of `inputs`, or run `run` on what `prepare`
     /// gives and record that run. `prepare` runs outside the recording.
-    pub(super) fn call<P>(
+    pub(super) fn call<P, E: From<TensorError>>(
         &self,
         inputs: &[Tensor],
-        prepare: impl FnOnce() -> TraceResult<P>,
-        run: impl FnOnce(&P, &[Tensor]) -> TraceResult<Vec<Tensor>>,
-    ) -> TraceResult<Vec<Tensor>> {
+        prepare: impl FnOnce() -> Result<P, E>,
+        run: impl FnOnce(&P, &[Tensor]) -> Result<Vec<Tensor>, E>,
+    ) -> Result<Vec<Tensor>, E> {
         let key = signature(inputs);
         let entry = self
             .cache
@@ -131,25 +134,24 @@ impl Replays {
     }
 
     #[cfg(not(feature = "gpu"))]
-    fn record(
+    fn record<E>(
         &self,
         key: Vec<InputKey>,
         inputs: &[Tensor],
-        run: impl FnOnce(&[Tensor]) -> TraceResult<Vec<Tensor>>,
-    ) -> TraceResult<Vec<Tensor>> {
+        run: impl FnOnce(&[Tensor]) -> Result<Vec<Tensor>, E>,
+    ) -> Result<Vec<Tensor>, E> {
         self.store(key, Entry::Plain);
         run(inputs)
     }
 
     #[cfg(feature = "gpu")]
-    fn record(
+    fn record<E: From<TensorError>>(
         &self,
         key: Vec<InputKey>,
         inputs: &[Tensor],
-        run: impl FnOnce(&[Tensor]) -> TraceResult<Vec<Tensor>>,
-    ) -> TraceResult<Vec<Tensor>> {
+        run: impl FnOnce(&[Tensor]) -> Result<Vec<Tensor>, E>,
+    ) -> Result<Vec<Tensor>, E> {
         use crate::device::{Device, DeviceError};
-        use crate::tensor::TensorError;
 
         let gpu = inputs.iter().find_map(|t| match t.device() {
             Device::Gpu(gpu) => Some(gpu),
@@ -196,7 +198,6 @@ impl Replays {
 mod device {
     use zengpu::BufferHandle;
 
-    use super::super::error::TraceResult;
     use crate::device::{DeviceBuffer, Recording};
     use crate::tensor::{Tensor, TensorError};
 
@@ -274,7 +275,10 @@ mod device {
             }
         }
 
-        pub(super) fn run(&self, inputs: &[Tensor]) -> TraceResult<Vec<Tensor>> {
+        pub(super) fn run<E: From<TensorError>>(
+            &self,
+            inputs: &[Tensor],
+        ) -> Result<Vec<Tensor>, E> {
             let missing = || TensorError::NotDeviceResident;
             let mut bindings = Vec::with_capacity(self.inputs.len() + self.groups.len());
             for &at in &self.inputs {
@@ -332,6 +336,7 @@ mod device {
 mod tests {
     use super::*;
     use crate::device::Device;
+    use crate::trace::TraceResult;
     use crate::trace::check::{assert_close, gpu, host, rand};
 
     fn step(v: &[Tensor]) -> TraceResult<Vec<Tensor>> {
@@ -387,7 +392,7 @@ mod tests {
         let mut devices = vec![Device::cpu()];
         devices.extend(gpu());
         for device in devices {
-            let recorded = capture(|v| {
+            let recorded = capture(|v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
                 let total = v[0].sum(&[0, 1], false)?.to(&Device::cpu())?;
                 let scale = f64::from(total.to_vec::<f32>()?[0]);
                 Ok(vec![v[0].mul_scalar(scale)?])
