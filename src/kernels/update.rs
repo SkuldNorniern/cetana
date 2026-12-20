@@ -17,6 +17,11 @@ pub(crate) struct AdamScalars {
     pub keep: f32,
     pub bias1: f32,
     pub bias2: f32,
+    /// One-based step count and `ln beta1`, `ln beta2` for a launch that corrects bias on
+    /// the device from a skipped-step count.
+    pub step: f32,
+    pub ln_beta1: f32,
+    pub ln_beta2: f32,
 }
 
 /// Scalars of one [`Gpu::sgd_update_dev`] step.

@@ -32,6 +32,9 @@ pub struct AdamTensors<'a> {
     pub v: &'a Tensor,
     pub master: Option<&'a Tensor>,
     pub step: i32,
+    /// A one-element `f32` count of the steps among `step` that a device `skip` flag
+    /// turned into no-ops; bias correction then uses `step` minus it, on the device.
+    pub skipped: Option<&'a Tensor>,
 }
 
 /// One SGD step for [`Tensor::sgd_update_`].
@@ -107,8 +110,13 @@ pub fn adam_update_many(
                 items[i].step,
             )
         };
+        let same_count = |i: usize| match (items[i].skipped, items[first].skipped) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.shares_storage(b),
+            _ => false,
+        };
         let group: Vec<usize> = (first..items.len())
-            .filter(|&i| !done[i] && key(i) == key(first))
+            .filter(|&i| !done[i] && key(i) == key(first) && same_count(i))
             .collect();
         let (keep, l2) = if update.decoupled {
             (1.0 - update.lr * update.weight_decay, 0.0)
@@ -125,8 +133,17 @@ pub fn adam_update_many(
             keep: keep as f32,
             bias1: (1.0 - update.beta1.powi(step)) as f32,
             bias2: (1.0 - update.beta2.powi(step)) as f32,
+            step: step as f32,
+            ln_beta1: update.beta1.ln() as f32,
+            ln_beta2: update.beta2.ln() as f32,
         };
-        for chunk in group.chunks(adam_slots(dense_parts[first].3.is_some(), skip.is_some())) {
+        let counted = items[first].skipped.map(dense).transpose()?;
+        let width = adam_slots(
+            dense_parts[first].3.is_some(),
+            skip.is_some(),
+            counted.is_some(),
+        );
+        for chunk in group.chunks(width) {
             let mut slots = Vec::with_capacity(chunk.len());
             for &i in chunk {
                 let (grad, m, v, master) = &dense_parts[i];
@@ -139,10 +156,11 @@ pub fn adam_update_many(
                 });
             }
             let flag = skip.as_ref().map(buffer).transpose()?;
+            let count = counted.as_ref().map(buffer).transpose()?;
             slots[0]
                 .weight
                 .gpu()
-                .adam_group_dev(&slots, scalars, flag)?;
+                .adam_group_dev(&slots, scalars, flag, count)?;
         }
         for &i in &group {
             done[i] = true;

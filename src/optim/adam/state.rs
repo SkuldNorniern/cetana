@@ -18,7 +18,10 @@ impl AdamCore {
             let Some(moments) = moments else { continue };
             out.insert(format!("{EXP_AVG}.{name}"), moments.m.copy()?);
             out.insert(format!("{EXP_AVG_SQ}.{name}"), moments.v.copy()?);
-            out.insert(format!("{STEP}.{name}"), step_tensor(moments.steps)?);
+            out.insert(
+                format!("{STEP}.{name}"),
+                step_tensor(moments.applied_steps()?)?,
+            );
             if let Some(master) = &moments.master {
                 out.insert(format!("{MASTER}.{name}"), master.copy()?);
             }
@@ -54,6 +57,7 @@ impl AdamCore {
                         None
                     },
                     steps: take_step(state, &keys[2])?,
+                    skipped: None,
                 })
             });
         }
