@@ -166,7 +166,7 @@ mod tests {
         let mut a = AdamCore::new(a_params.clone(), config, decoupled).unwrap();
         for round in 0..3 {
             feed(&a_params, round);
-            a.step().unwrap();
+            a.run(None).unwrap();
         }
         let path = temp_path(label);
         let saved = a.state_dict(&names()).unwrap();
@@ -185,16 +185,16 @@ mod tests {
         for round in 3..6 {
             feed(&a_params, round);
             feed(&b_params, round);
-            a.step().unwrap();
-            b.step().unwrap();
+            a.run(None).unwrap();
+            b.run(None).unwrap();
             assert_eq!(values(&a_params), values(&b_params));
         }
         let fresh_params = copies(&a_params);
         let mut fresh = AdamCore::new(fresh_params.clone(), config, decoupled).unwrap();
         feed(&a_params, 6);
         feed(&fresh_params, 6);
-        a.step().unwrap();
-        fresh.step().unwrap();
+        a.run(None).unwrap();
+        fresh.run(None).unwrap();
         assert_ne!(values(&a_params), values(&fresh_params));
         let after: Vec<Vec<f32>> = saved
             .values()

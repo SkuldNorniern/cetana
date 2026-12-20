@@ -78,15 +78,22 @@ impl Tensor {
 }
 
 /// Update every `items` weight in place, sharing launches between tensors with equal
-/// dtypes, master copies and step counts. Moments are updated too; storage is shared with clones and views.
+/// dtypes, master copies and step counts. Moments are updated too; storage is shared with
+/// clones and views. A device `skip` tensor of one `f32` makes the kernels leave everything
+/// untouched when it is not zero, without the host reading it.
 #[cfg(feature = "gpu")]
-pub fn adam_update_many(items: &[AdamTensors<'_>], update: &AdamUpdate) -> TensorResult<()> {
+pub fn adam_update_many(
+    items: &[AdamTensors<'_>],
+    update: &AdamUpdate,
+    skip: Option<&Tensor>,
+) -> TensorResult<()> {
     forbid("adam_update_many")?;
     let mut dense_parts = Vec::with_capacity(items.len());
     for item in items {
         let master = item.master.map(dense).transpose()?;
         dense_parts.push((dense(item.grad)?, dense(item.m)?, dense(item.v)?, master));
     }
+    let skip = skip.map(dense).transpose()?;
     let mut done = vec![false; items.len()];
     for first in 0..items.len() {
         if done[first] {
@@ -119,7 +126,7 @@ pub fn adam_update_many(items: &[AdamTensors<'_>], update: &AdamUpdate) -> Tenso
             bias1: (1.0 - update.beta1.powi(step)) as f32,
             bias2: (1.0 - update.beta2.powi(step)) as f32,
         };
-        for chunk in group.chunks(adam_slots(dense_parts[first].3.is_some())) {
+        for chunk in group.chunks(adam_slots(dense_parts[first].3.is_some(), skip.is_some())) {
             let mut slots = Vec::with_capacity(chunk.len());
             for &i in chunk {
                 let (grad, m, v, master) = &dense_parts[i];
@@ -131,7 +138,11 @@ pub fn adam_update_many(items: &[AdamTensors<'_>], update: &AdamUpdate) -> Tenso
                     v: buffer(v)?,
                 });
             }
-            slots[0].weight.gpu().adam_group_dev(&slots, scalars)?;
+            let flag = skip.as_ref().map(buffer).transpose()?;
+            slots[0]
+                .weight
+                .gpu()
+                .adam_group_dev(&slots, scalars, flag)?;
         }
         for &i in &group {
             done[i] = true;
@@ -165,6 +176,10 @@ impl Tensor {
 
 /// Needs the `gpu` feature.
 #[cfg(not(feature = "gpu"))]
-pub fn adam_update_many(_items: &[AdamTensors<'_>], _update: &AdamUpdate) -> TensorResult<()> {
+pub fn adam_update_many(
+    _items: &[AdamTensors<'_>],
+    _update: &AdamUpdate,
+    _skip: Option<&Tensor>,
+) -> TensorResult<()> {
     Err(TensorError::NotDeviceResident)
 }

@@ -13,9 +13,9 @@ pub(crate) const SCALE_SLOTS: usize = 10;
 const ADAM_SLOTS: usize = 5;
 const ADAM_MASTER_SLOTS: usize = 4;
 
-/// Tensors one Adam launch takes; the master copies leave room for fewer.
-pub(crate) fn adam_slots(master: bool) -> usize {
-    if master {
+/// Tensors one Adam launch takes; master copies and a skip flag leave room for fewer.
+pub(crate) fn adam_slots(master: bool, skip: bool) -> usize {
+    if master || skip {
         ADAM_MASTER_SLOTS
     } else {
         ADAM_SLOTS
@@ -96,8 +96,8 @@ scale[0] = s
     )
 }
 
-fn adam_source(weight: &str, grad: &str, master: bool) -> String {
-    let slots = adam_slots(master);
+fn adam_source(weight: &str, grad: &str, master: bool, skip: bool) -> String {
+    let slots = adam_slots(master, skip);
     let mut s = String::from(
         "push P { step: f32, b1: f32, b2: f32, eps: f32, l2: f32, keep: f32, inv_bias2: f32",
     );
@@ -114,7 +114,11 @@ fn adam_source(weight: &str, grad: &str, master: bool) -> String {
             let _ = write!(s, "s{i}: device mut buffer<f32>, ");
         }
     }
+    if skip {
+        s.push_str("skip: device buffer<f32>, ");
+    }
     s.push_str("p: P, id: global_id) {\nlet t = group_id().y\nlet i = id.x\n");
+    let live = if skip { " && skip[0] == 0.0" } else { "" };
     for k in 0..slots {
         let (read, write) = if master {
             (format!("s{k}[i]"), format!("s{k}[i] = nw\nw{k}[i] = nw"))
@@ -123,7 +127,7 @@ fn adam_source(weight: &str, grad: &str, master: bool) -> String {
         };
         let _ = write!(
             s,
-            "if t == {k}u32 && i < p.n{k} {{
+            "if t == {k}u32 && i < p.n{k}{live} {{
 let wv = {read} * p.keep
 let gv = g{k}[i] + p.l2 * wv
 let mn = p.b1 * m{k}[i] + (1.0 - p.b1) * gv
@@ -301,15 +305,21 @@ impl Gpu {
         Ok(outs)
     }
 
-    /// One Adam step on every slot in place. `slots` must hold at most [`ADAM_SLOTS`]
+    /// One Adam step on every slot in place, doing nothing when the one-element `f32`
+    /// buffer `skip` is not zero. `slots` must hold at most [`ADAM_SLOTS`]
     /// entries that share weight and gradient dtypes and all have a master copy or none do.
-    pub(crate) fn adam_group_dev(&self, slots: &[AdamSlot<'_>], s: AdamScalars) -> Result<()> {
+    pub(crate) fn adam_group_dev(
+        &self,
+        slots: &[AdamSlot<'_>],
+        s: AdamScalars,
+        skip: Option<&DeviceBuffer>,
+    ) -> Result<()> {
         let op = "adam_update";
         let Some(first) = slots.first() else {
             return Ok(());
         };
         let with_master = first.master.is_some();
-        let slot_count = adam_slots(with_master);
+        let slot_count = adam_slots(with_master, skip.is_some());
         let (wd, gd) = (first.weight.dtype(), first.grad.dtype());
         let wt = float_buffer(wd).ok_or(DeviceError::UnsupportedDType { dtype: wd })?;
         let gt = float_buffer(gd).ok_or(DeviceError::UnsupportedDType { dtype: gd })?;
@@ -358,11 +368,18 @@ impl Gpu {
         if widest == 0 {
             return Ok(());
         }
+        if let Some(flag) = skip {
+            expect_dtype(op, flag.dtype(), numina::DType::F32)?;
+            if flag.len() != 1 {
+                return Err(DeviceError::InvalidShape { op });
+            }
+            buffers.push(flag);
+        }
         let blocks =
             u32::try_from(widest.div_ceil(256)).map_err(|_| DeviceError::SizeOverflow { op })?;
         self.launch_grid(
-            &format!("adam_multi_{wt}_{gt}_{with_master}"),
-            &adam_source(wt, gt, with_master),
+            &format!("adam_multi_{wt}_{gt}_{with_master}_{}", skip.is_some()),
+            &adam_source(wt, gt, with_master, skip.is_some()),
             &buffers,
             &scalars,
             [blocks, slot_count as u32, 1],

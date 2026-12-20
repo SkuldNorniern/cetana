@@ -140,6 +140,7 @@ impl AdamCore {
 
     fn collect(
         &mut self,
+        skip: Option<&Tensor>,
         fused: &mut Vec<(Tensor, Tensor, Moments)>,
         fused_at: &mut Vec<usize>,
     ) -> OptimResult<()> {
@@ -175,6 +176,11 @@ impl AdamCore {
                 fused_at.push(index);
                 continue;
             }
+            if let Some(flag) = skip
+                && flag.item::<f32>()? != 0.0
+            {
+                continue;
+            }
             let mut start = w.to_dtype(DType::F32)?;
             if keeps_master {
                 match self.state[index].as_ref().and_then(|s| s.master.clone()) {
@@ -188,11 +194,19 @@ impl AdamCore {
         Ok(())
     }
 
-    fn step(&mut self) -> OptimResult<()> {
+    fn run(&mut self, skip: Option<&Tensor>) -> OptimResult<()> {
         let c = self.config;
+        if let Some(flag) = skip
+            && flag.device().is_cpu()
+        {
+            if flag.item::<f32>()? != 0.0 {
+                return Ok(());
+            }
+            return self.run(None);
+        }
         let mut fused: Vec<(Tensor, Tensor, Moments)> = Vec::new();
         let mut fused_at: Vec<usize> = Vec::new();
-        if let Err(error) = self.collect(&mut fused, &mut fused_at) {
+        if let Err(error) = self.collect(skip, &mut fused, &mut fused_at) {
             self.restore(fused_at, fused, 1);
             return Err(error);
         }
@@ -229,7 +243,7 @@ impl AdamCore {
                     step: s.steps,
                 })
                 .collect();
-            if let Err(error) = adam_update_many(&items, &update) {
+            if let Err(error) = adam_update_many(&items, &update, skip) {
                 failed.push(hyper);
                 result = Err(error);
             }
@@ -292,7 +306,11 @@ impl Adam {
 
 impl Optimizer for Adam {
     fn step(&mut self) -> OptimResult<()> {
-        self.0.step()
+        self.0.run(None)
+    }
+
+    fn step_unless_inf(&mut self, found_inf: &Tensor) -> OptimResult<()> {
+        self.0.run(Some(found_inf))
     }
 
     fn zero_grad(&self) {
@@ -349,7 +367,11 @@ impl AdamW {
 
 impl Optimizer for AdamW {
     fn step(&mut self) -> OptimResult<()> {
-        self.0.step()
+        self.0.run(None)
+    }
+
+    fn step_unless_inf(&mut self, found_inf: &Tensor) -> OptimResult<()> {
+        self.0.run(Some(found_inf))
     }
 
     fn zero_grad(&self) {
@@ -599,8 +621,8 @@ mod tests {
                             var.set_grad(Some(grad));
                         }
                     }
-                    cpu_core.step().unwrap();
-                    gpu_core.step().unwrap();
+                    cpu_core.run(None).unwrap();
+                    gpu_core.run(None).unwrap();
                 }
                 let widen =
                     |var: &Var| read(&Var::parameter(var.value().to_dtype(DType::F32).unwrap()));

@@ -6,6 +6,7 @@ mod adam;
 mod clip;
 mod error;
 mod group;
+mod scaler;
 mod schedule;
 mod sgd;
 mod state;
@@ -14,6 +15,7 @@ pub use adam::{Adam, AdamConfig, AdamW};
 pub use clip::{clip_grad_norm, clip_grad_value};
 pub use error::{OptimError, OptimResult};
 pub use group::ParamGroup;
+pub use scaler::{GradScaler, ScalerConfig};
 pub use schedule::{Constant, Cosine, LinearWarmup, LrSchedule, StepDecay};
 pub use sgd::{Sgd, SgdConfig};
 
@@ -26,6 +28,13 @@ pub use sgd::{Sgd, SgdConfig};
 pub trait Optimizer {
     /// Apply one update to every parameter that has a gradient.
     fn step(&mut self) -> OptimResult<()>;
+
+    /// Like [`step`](Optimizer::step) but changing nothing when the one-element `f32`
+    /// tensor `found_inf` is not zero, as left by [`GradScaler::unscale_`]. Adam and AdamW
+    /// read the flag inside their fused kernels, with no host read, and still count the
+    /// step for bias correction; parameters they update unfused and every SGD parameter
+    /// read the flag on the host.
+    fn step_unless_inf(&mut self, found_inf: &Tensor) -> OptimResult<()>;
 
     /// Drop the gradient of every parameter.
     fn zero_grad(&self);

@@ -142,6 +142,13 @@ impl Optimizer for Sgd {
         Ok(())
     }
 
+    fn step_unless_inf(&mut self, found_inf: &Tensor) -> OptimResult<()> {
+        if found_inf.item::<f32>()? != 0.0 {
+            return Ok(());
+        }
+        self.step()
+    }
+
     fn zero_grad(&self) {
         self.params.iter().for_each(Var::zero_grad);
     }
