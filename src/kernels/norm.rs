@@ -8,20 +8,22 @@ use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype
 const PARAMS_LANES: usize = 16;
 const PARAMS_BLOCK: usize = 32 * PARAMS_LANES;
 
+const ROW_BLOCK: usize = 128;
+
 const SUM_LOOP: &str = "for c in 0..chunks {
-let j = lane + c * 256u32
+let j = lane + c * 128u32
 if j < p.n {
 ";
 
 fn forward_source(ty: &str) -> String {
     format!(
         "push P {{ n: u32, inv_n: f32, eps: f32 }}
-@workgroup_size(256)
+@workgroup_size({ROW_BLOCK})
 kernel layer_norm(x: device buffer<{ty}>, g: device buffer<{ty}>, b: device buffer<{ty}>, out: device mut buffer<{ty}>, mean_out: device mut buffer<f32>, rstd_out: device mut buffer<f32>, p: P, id: global_id) {{
 let r = group_id().x
 let lane = local_id().x
 let row = r * p.n
-let chunks = (p.n + 255u32) / 256u32
+let chunks = (p.n + 127u32) / 128u32
 let s: f32 = 0.0
 {SUM_LOOP}s = s + x[row + j]
 }}
@@ -48,12 +50,12 @@ rstd_out[r] = rstd
 fn rms_source(ty: &str) -> String {
     format!(
         "push P {{ n: u32, inv_n: f32, eps: f32 }}
-@workgroup_size(256)
+@workgroup_size({ROW_BLOCK})
 kernel rms_norm(x: device buffer<{ty}>, g: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{
 let r = group_id().x
 let lane = local_id().x
 let row = r * p.n
-let chunks = (p.n + 255u32) / 256u32
+let chunks = (p.n + 127u32) / 128u32
 let q: f32 = 0.0
 {SUM_LOOP}let v = x[row + j]
 q = q + v * v
@@ -71,14 +73,14 @@ let rstd = 1.0 / sqrt(workgroup_reduce_add(q) * p.inv_n + p.eps)
 fn input_source(ty: &str) -> String {
     format!(
         "push P {{ n: u32, inv_n: f32 }}
-@workgroup_size(256)
+@workgroup_size({ROW_BLOCK})
 kernel layer_norm_dx(dy: device buffer<{ty}>, x: device buffer<{ty}>, g: device buffer<{ty}>, mean: device buffer<f32>, rstd: device buffer<f32>, out: device mut buffer<{ty}>, p: P, id: global_id) {{
 let r = group_id().x
 let lane = local_id().x
 let row = r * p.n
 let mu = mean[r]
 let rs = rstd[r]
-let chunks = (p.n + 255u32) / 256u32
+let chunks = (p.n + 127u32) / 128u32
 let a: f32 = 0.0
 let b: f32 = 0.0
 {SUM_LOOP}let gd = dy[row + j] * g[j]
@@ -166,12 +168,13 @@ impl Gpu {
             return Ok((out, mean, rstd));
         }
         let scalars = [count(op, n)?, Scalar::F32(1.0 / n as f32), Scalar::F32(eps)];
-        self.launch_groups(
+        self.launch_sized(
             Kernel::new("layer_norm", ty),
             || Ok(forward_source(ty)),
+            ROW_BLOCK as u32,
             &[x, gamma, beta, &out, &mean, &rstd],
             &scalars,
-            count_u32(op, rows)?,
+            [count_u32(op, rows)?, 1, 1],
         )?;
         Ok((out, mean, rstd))
     }
@@ -197,12 +200,13 @@ impl Gpu {
             return Ok(out);
         }
         let scalars = [count(op, n)?, Scalar::F32(1.0 / n as f32), Scalar::F32(eps)];
-        self.launch_groups(
+        self.launch_sized(
             Kernel::new("rms_norm", ty),
             || Ok(rms_source(ty)),
+            ROW_BLOCK as u32,
             &[x, gamma, &out],
             &scalars,
-            count_u32(op, rows)?,
+            [count_u32(op, rows)?, 1, 1],
         )?;
         Ok(out)
     }
@@ -234,12 +238,13 @@ impl Gpu {
             return Ok((dx, dg, db));
         }
         if rows != 0 {
-            self.launch_groups(
+            self.launch_sized(
                 Kernel::new("layer_norm_dx", ty),
                 || Ok(input_source(ty)),
+                ROW_BLOCK as u32,
                 &[dy, x, gamma, mean, rstd, &dx],
                 &[count(op, n)?, Scalar::F32(1.0 / n as f32)],
-                count_u32(op, rows)?,
+                [count_u32(op, rows)?, 1, 1],
             )?;
         }
         self.launch_sized(
