@@ -1,33 +1,43 @@
 use crate::autodiff::error::AutodiffResult;
 use crate::autodiff::var::Var;
 use crate::tensor::Pool2dSpec;
+use crate::trace::Op;
 
 impl Var {
     /// Maximum over each window of `[n, c, h, w]`; the gradient goes to the first maximum.
     pub fn max_pool2d(&self, spec: &Pool2dSpec) -> AutodiffResult<Var> {
         let (value, indices) = self.value().max_pool2d(spec)?;
-        let (dims, spec) = (self.dims(), *spec);
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(g.max_pool2d_backward(&indices, &dims, &spec)?)])
-        }))
+        Ok(Var::recorded(
+            Op::MaxPool2d(*spec),
+            &[self],
+            vec![self.value()],
+            vec![value, indices],
+            None,
+        ))
     }
 
     /// Mean over each window of `[n, c, h, w]`, counting zero padding in the divisor.
     pub fn avg_pool2d(&self, spec: &Pool2dSpec) -> AutodiffResult<Var> {
         let value = self.value().avg_pool2d(spec)?;
-        let (dims, spec) = (self.dims(), *spec);
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(g.avg_pool2d_backward(&dims, &spec)?)])
-        }))
+        Ok(Var::recorded(
+            Op::AvgPool2d(*spec),
+            &[self],
+            vec![self.value()],
+            vec![value],
+            None,
+        ))
     }
 
     /// Mean over the `out[0] x out[1]` regions that partition each image.
     pub fn adaptive_avg_pool2d(&self, out: [usize; 2]) -> AutodiffResult<Var> {
         let value = self.value().adaptive_avg_pool2d(out)?;
-        let dims = self.dims();
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(g.adaptive_avg_pool2d_backward(&dims)?)])
-        }))
+        Ok(Var::recorded(
+            Op::AdaptiveAvgPool2d(out),
+            &[self],
+            vec![self.value()],
+            vec![value],
+            None,
+        ))
     }
 }
 

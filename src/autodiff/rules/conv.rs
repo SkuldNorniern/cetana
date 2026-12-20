@@ -1,17 +1,19 @@
 use crate::autodiff::error::AutodiffResult;
 use crate::autodiff::var::Var;
 use crate::tensor::Conv2dSpec;
-use crate::trace::vjp::conv::conv2d_vjp;
+use crate::trace::Op;
 impl Var {
     /// Cross-correlation of `[n, c, h, w]` with `[o, c / groups, kh, kw]` weights.
     pub fn conv2d(&self, weight: &Var, spec: &Conv2dSpec) -> AutodiffResult<Var> {
         let (x, w) = (self.value(), weight.value());
         let value = x.conv2d(&w, spec)?;
-        let need = [self.requires_grad(), weight.requires_grad()];
-        let spec = *spec;
-        Ok(Var::from_op(value, &[self, weight], move |g| {
-            Ok(conv2d_vjp(&x, &w, g, &spec, need)?)
-        }))
+        Ok(Var::recorded(
+            Op::Conv2d(*spec),
+            &[self, weight],
+            vec![x, w],
+            vec![value],
+            None,
+        ))
     }
 }
 

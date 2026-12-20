@@ -1,7 +1,7 @@
 use crate::autodiff::error::AutodiffResult;
 use crate::autodiff::var::Var;
+use crate::trace::Op;
 use crate::trace::ReduceOp;
-use crate::trace::vjp::reduce::{reduce_vjp, softmax_vjp};
 impl Var {
     fn reduce(&self, kind: ReduceOp, axes: &[usize], keepdim: bool) -> AutodiffResult<Var> {
         let x = self.value();
@@ -11,10 +11,12 @@ impl Var {
             ReduceOp::Max => x.max(axes, keepdim)?,
             ReduceOp::Min => x.min(axes, keepdim)?,
         };
-        let (saved, axes) = (value.clone(), axes.to_vec());
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(reduce_vjp(kind, &x, &saved, g, &axes, keepdim)?)])
-        }))
+        let op = Op::Reduce {
+            kind,
+            axes: axes.to_vec(),
+            keepdim,
+        };
+        Ok(Var::recorded(op, &[self], vec![x], vec![value], None))
     }
 
     /// Sum over `axes`.
@@ -40,19 +42,27 @@ impl Var {
     /// Softmax along `axis`.
     pub fn softmax(&self, axis: usize) -> AutodiffResult<Var> {
         let value = self.value().softmax(axis)?;
-        let y = value.clone();
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(softmax_vjp(&y, g, axis, false)?)])
-        }))
+        let op = Op::Softmax { axis, log: false };
+        Ok(Var::recorded(
+            op,
+            &[self],
+            vec![self.value()],
+            vec![value],
+            None,
+        ))
     }
 
     /// Log-softmax along `axis`.
     pub fn log_softmax(&self, axis: usize) -> AutodiffResult<Var> {
         let value = self.value().log_softmax(axis)?;
-        let y = value.clone();
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(softmax_vjp(&y, g, axis, true)?)])
-        }))
+        let op = Op::Softmax { axis, log: true };
+        Ok(Var::recorded(
+            op,
+            &[self],
+            vec![self.value()],
+            vec![value],
+            None,
+        ))
     }
 
     /// Sum of every element as a rank-0 value.

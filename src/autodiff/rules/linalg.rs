@@ -1,7 +1,7 @@
 use crate::autodiff::error::AutodiffResult;
 use crate::autodiff::var::Var;
 use crate::tensor::TensorError;
-use crate::trace::vjp::linalg::matmul_vjp;
+use crate::trace::Op;
 impl Var {
     /// Matrix product over the last two dimensions with batch broadcasting.
     pub fn matmul(&self, rhs: &Var) -> AutodiffResult<Var> {
@@ -14,10 +14,13 @@ impl Var {
             .into());
         }
         let value = a.matmul(&b)?;
-        let need = [self.requires_grad(), rhs.requires_grad()];
-        Ok(Var::from_op(value, &[self, rhs], move |g| {
-            Ok(matmul_vjp(&a, &b, g, need)?)
-        }))
+        Ok(Var::recorded(
+            Op::Matmul,
+            &[self, rhs],
+            vec![a, b],
+            vec![value],
+            None,
+        ))
     }
 }
 
@@ -25,13 +28,15 @@ impl Var {
     /// Matrix product plus `bias` per output column, as one operation.
     pub fn matmul_bias(&self, rhs: &Var, bias: &Var) -> AutodiffResult<Var> {
         let (a, b) = (self.value(), rhs.value());
-        let value = a.matmul_bias(&b, &bias.value())?;
-        let need = [self.requires_grad(), rhs.requires_grad()];
-        Ok(Var::from_op(value, &[self, rhs, bias], move |g| {
-            let mut grads = matmul_vjp(&a, &b, g, need)?;
-            grads.push(Some(g.clone()));
-            Ok(grads)
-        }))
+        let bias_value = bias.value();
+        let value = a.matmul_bias(&b, &bias_value)?;
+        Ok(Var::recorded(
+            Op::MatmulBias,
+            &[self, rhs, bias],
+            vec![a, b, bias_value],
+            vec![value],
+            None,
+        ))
     }
 }
 
