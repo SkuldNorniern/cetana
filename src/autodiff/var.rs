@@ -46,10 +46,6 @@ pub fn with_no_grad<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Maps the gradient of a node's output to gradients of its inputs, `None` for inputs
-/// that need none.
-pub(super) type Closure = Box<dyn Fn(&Tensor) -> AutodiffResult<Vec<Option<Tensor>>> + Send + Sync>;
-
 /// An operation with the forward values its gradient rule reads.
 pub(super) struct Recorded {
     op: Op,
@@ -58,17 +54,11 @@ pub(super) struct Recorded {
     need: Vec<bool>,
 }
 
-pub(super) enum Rule {
-    Closure(Closure),
-    Vjp(Recorded),
-}
-
-impl Rule {
-    pub(super) fn apply(&self, grad: &Tensor) -> AutodiffResult<Vec<Option<Tensor>>> {
-        match self {
-            Rule::Closure(rule) => rule(grad),
-            Rule::Vjp(r) => Ok(vjp(&r.op, &r.ins, &r.outs, grad, &r.need)?),
-        }
+impl Recorded {
+    /// Gradients of the operation's inputs given the gradient of its first output, `None`
+    /// for inputs that need none.
+    pub(super) fn backward(&self, grad: &Tensor) -> AutodiffResult<Vec<Option<Tensor>>> {
+        Ok(vjp(&self.op, &self.ins, &self.outs, grad, &self.need)?)
     }
 }
 
@@ -77,7 +67,7 @@ pub type GradHook = Arc<dyn Fn(&Var) + Send + Sync>;
 
 pub(super) struct Edge {
     pub(super) inputs: Vec<Var>,
-    pub(super) rule: Rule,
+    pub(super) rule: Recorded,
     /// Set when the node is a unit-step slice of its single input along `axis`, so a
     /// backward pass can write several such gradients into one buffer.
     pub(super) window: Option<Window>,
@@ -157,22 +147,6 @@ impl Var {
         Var::build(value, requires_grad, None)
     }
 
-    pub(super) fn from_op(
-        value: Tensor,
-        inputs: &[&Var],
-        rule: impl Fn(&Tensor) -> AutodiffResult<Vec<Option<Tensor>>> + Send + Sync + 'static,
-    ) -> Var {
-        if !is_grad_enabled() || !inputs.iter().any(|input| input.requires_grad()) {
-            return Var::new(value);
-        }
-        let edge = Edge {
-            inputs: inputs.iter().map(|&input| input.clone()).collect(),
-            rule: Rule::Closure(Box::new(rule)),
-            window: None,
-        };
-        Var::build(value, true, Some(edge))
-    }
-
     /// Result of `op` applied to `ins`, the values of `inputs` and any constants, which
     /// produced `outs`, the value first. Gradients come from the shared [`vjp`] table.
     pub(super) fn recorded(
@@ -189,31 +163,13 @@ impl Var {
         let need = inputs.iter().map(|input| input.requires_grad()).collect();
         let edge = Edge {
             inputs: inputs.iter().map(|&input| input.clone()).collect(),
-            rule: Rule::Vjp(Recorded {
+            rule: Recorded {
                 op,
                 ins,
                 outs,
                 need,
-            }),
+            },
             window,
-        };
-        Var::build(value, true, Some(edge))
-    }
-
-    /// Like `from_op` for a unit-step slice of `input`.
-    pub(super) fn from_window(
-        value: Tensor,
-        input: &Var,
-        window: Window,
-        rule: impl Fn(&Tensor) -> AutodiffResult<Vec<Option<Tensor>>> + Send + Sync + 'static,
-    ) -> Var {
-        if !is_grad_enabled() || !input.requires_grad() {
-            return Var::new(value);
-        }
-        let edge = Edge {
-            inputs: vec![input.clone()],
-            rule: Rule::Closure(Box::new(rule)),
-            window: Some(window),
         };
         Var::build(value, true, Some(edge))
     }

@@ -8,6 +8,7 @@ pub use super::loss::{
 use super::var::Var;
 use crate::device::Device;
 use crate::tensor::{Conv2dSpec, Tensor};
+use crate::trace::Op;
 
 /// `x @ w^T + bias` with `w` shaped `[out, in]` and `x` shaped `[.., in]`.
 pub fn linear(x: &Var, w: &Var, bias: Option<&Var>) -> AutodiffResult<Var> {
@@ -29,12 +30,15 @@ pub fn conv2d(x: &Var, w: &Var, bias: Option<&Var>, spec: &Conv2dSpec) -> Autodi
 
 /// Normalise over the last axis, then scale by `gamma` and shift by `beta`.
 pub fn layer_norm(x: &Var, gamma: &Var, beta: &Var, eps: f64) -> AutodiffResult<Var> {
-    let (input, scale) = (x.value(), gamma.value());
-    let (value, mean, rstd) = input.layer_norm(&scale, &beta.value(), eps)?;
-    Ok(Var::from_op(value, &[x, gamma, beta], move |g| {
-        let (dx, dgamma, dbeta) = input.layer_norm_backward(g, &scale, &mean, &rstd)?;
-        Ok(vec![Some(dx), Some(dgamma), Some(dbeta)])
-    }))
+    let (input, scale, shift) = (x.value(), gamma.value(), beta.value());
+    let (value, mean, rstd) = input.layer_norm(&scale, &shift, eps)?;
+    Ok(Var::recorded(
+        Op::LayerNorm { eps },
+        &[x, gamma, beta],
+        vec![input, scale, shift],
+        vec![value, mean, rstd],
+        None,
+    ))
 }
 
 /// Result of [`batch_norm_train`]: the normalised value and the statistics it used.

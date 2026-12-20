@@ -4,7 +4,7 @@ use super::error::{AutodiffError, AutodiffResult};
 use super::var::Var;
 use crate::device::Device;
 use crate::tensor::Tensor;
-use crate::trace::recording;
+use crate::trace::{Op, recording};
 
 /// How per-element losses combine into the result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,9 +175,14 @@ pub fn cross_entropy_with(
     let flat = logits.reshape(&[rows, classes])?;
     let input = flat.value();
     let (loss, lse) = input.cross_entropy_rows(&safe)?;
-    let per_row = Var::from_op(loss, &[&flat], move |g| {
-        Ok(vec![Some(input.cross_entropy_backward(&safe, &lse, g)?)])
-    });
+    let targets_var = Var::new(safe.clone());
+    let per_row = Var::recorded(
+        Op::CrossEntropyRows,
+        &[&flat, &targets_var],
+        vec![input, safe],
+        vec![loss, lse],
+        None,
+    );
     let per_target = per_row.reshape(targets.dims())?;
     match weights {
         Some(weights) => weighted(per_target, weights, options.reduction),

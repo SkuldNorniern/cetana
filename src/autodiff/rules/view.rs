@@ -3,45 +3,62 @@ use numina::{DType, NuminaError};
 use crate::autodiff::error::{AutodiffError, AutodiffResult};
 use crate::autodiff::var::{Var, Window};
 use crate::tensor::{Tensor, TensorError, chunk_sizes};
-use crate::trace::vjp::view::{gather_vjp, permute_vjp, reshape_vjp, slice_vjp};
+use crate::trace::Op;
 
 impl Var {
     /// View with another shape.
     pub fn reshape(&self, shape: &[usize]) -> AutodiffResult<Var> {
         let value = self.value().reshape(shape)?;
-        let dims = self.dims();
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(reshape_vjp(g, &dims)?)])
-        }))
+        Ok(Var::recorded(
+            Op::Reshape(shape.to_vec()),
+            &[self],
+            vec![self.value()],
+            vec![value],
+            None,
+        ))
     }
 
     /// View with dimensions reordered.
     pub fn permute(&self, perm: &[usize]) -> AutodiffResult<Var> {
         let value = self.value().permute(perm)?;
-        let perm = perm.to_vec();
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(permute_vjp(g, &perm)?)])
-        }))
+        Ok(Var::recorded(
+            Op::Permute(perm.to_vec()),
+            &[self],
+            vec![self.value()],
+            vec![value],
+            None,
+        ))
     }
 
     /// View with two dimensions swapped.
     pub fn transpose(&self, a: usize, b: usize) -> AutodiffResult<Var> {
         let value = self.value().transpose(a, b)?;
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(g.transpose(a, b)?)])
-        }))
+        Ok(Var::recorded(
+            Op::Transpose(a, b),
+            &[self],
+            vec![self.value()],
+            vec![value],
+            None,
+        ))
     }
 
     /// View of `start..end` with `step` along `axis`.
     pub fn slice(&self, axis: usize, start: usize, end: usize, step: usize) -> AutodiffResult<Var> {
         let value = self.value().slice(axis, start, end, step)?;
-        let dims = self.dims();
-        let rule = move |g: &Tensor| Ok(vec![Some(slice_vjp(g, &dims, axis, start, end, step)?)]);
-        if step == 1 {
-            let window = Window { axis, start, end };
-            return Ok(Var::from_window(value, self, window, rule));
-        }
-        Ok(Var::from_op(value, &[self], rule))
+        let window = (step == 1).then_some(Window { axis, start, end });
+        let op = Op::Slice {
+            axis,
+            start,
+            end,
+            step,
+        };
+        Ok(Var::recorded(
+            op,
+            &[self],
+            vec![self.value()],
+            vec![value],
+            window,
+        ))
     }
 
     /// View of `len` elements from `start` along `axis`.
@@ -53,18 +70,26 @@ impl Var {
     pub fn cat(parts: &[Var], axis: usize) -> AutodiffResult<Var> {
         let values: Vec<Tensor> = parts.iter().map(Var::value).collect();
         let value = Tensor::cat(&values, axis)?;
-        let lens: Vec<usize> = parts.iter().map(|part| part.dims()[axis]).collect();
         let inputs: Vec<&Var> = parts.iter().collect();
-        Ok(Var::from_op(value, &inputs, move |g| {
+        let op = if axis == 0 {
+            Op::Cat0
+        } else {
             let mut at = 0;
-            lens.iter()
-                .map(|&len| {
-                    let piece = g.narrow(axis, at, len)?;
-                    at += len;
-                    Ok(Some(piece))
+            let ranges = parts
+                .iter()
+                .map(|part| {
+                    let range = (at, at + part.dims()[axis]);
+                    at = range.1;
+                    range
                 })
-                .collect()
-        }))
+                .collect();
+            Op::ScatterSlices {
+                dims: value.dims().to_vec(),
+                axis,
+                ranges,
+            }
+        };
+        Ok(Var::recorded(op, &inputs, values, vec![value], None))
     }
 
     /// Stack `parts` of equal shape along a new `axis`.
@@ -108,29 +133,49 @@ impl Var {
     /// View broadcast to `shape`.
     pub fn broadcast_to(&self, shape: &[usize]) -> AutodiffResult<Var> {
         let value = self.value().broadcast_to(shape)?;
-        Ok(Var::from_op(value, &[self], |g| Ok(vec![Some(g.clone())])))
+        Ok(Var::recorded(
+            Op::BroadcastTo(shape.to_vec()),
+            &[self],
+            vec![self.value()],
+            vec![value],
+            None,
+        ))
     }
 
     /// View with an extent-1 dimension inserted at `axis`.
     pub fn unsqueeze(&self, axis: usize) -> AutodiffResult<Var> {
         let value = self.value().unsqueeze(axis)?;
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(g.squeeze(axis)?)])
-        }))
+        Ok(Var::recorded(
+            Op::Unsqueeze(axis),
+            &[self],
+            vec![self.value()],
+            vec![value],
+            None,
+        ))
     }
 
     /// View without the extent-1 dimension at `axis`.
     pub fn squeeze(&self, axis: usize) -> AutodiffResult<Var> {
         let value = self.value().squeeze(axis)?;
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(g.unsqueeze(axis)?)])
-        }))
+        Ok(Var::recorded(
+            Op::Squeeze(axis),
+            &[self],
+            vec![self.value()],
+            vec![value],
+            None,
+        ))
     }
 
     /// Row-major copy when the value has gaps or a broadcast.
     pub fn contiguous(&self) -> AutodiffResult<Var> {
         let value = self.value().contiguous()?;
-        Ok(Var::from_op(value, &[self], |g| Ok(vec![Some(g.clone())])))
+        Ok(Var::recorded(
+            Op::Contiguous,
+            &[self],
+            vec![self.value()],
+            vec![value],
+            None,
+        ))
     }
 
     /// Value converted to `dtype`; the gradient is converted back.
@@ -144,18 +189,26 @@ impl Var {
             return Err(AutodiffError::NotFloat { op: "to_dtype" });
         }
         let value = self.value().to_dtype(dtype)?;
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(g.to_dtype(source)?)])
-        }))
+        Ok(Var::recorded(
+            Op::ToDType(dtype),
+            &[self],
+            vec![self.value()],
+            vec![value],
+            None,
+        ))
     }
 
     /// Elements `self[.., index[i, ..], ..]` along `axis`; `index` gets no gradient.
     pub fn gather(&self, axis: usize, index: &Tensor) -> AutodiffResult<Var> {
         let value = self.value().gather(axis, index)?;
-        let (dims, index) = (self.dims(), index.clone());
-        Ok(Var::from_op(value, &[self], move |g| {
-            Ok(vec![Some(gather_vjp(g, axis, &index, &dims)?)])
-        }))
+        let index_var = Var::new(index.clone());
+        Ok(Var::recorded(
+            Op::Gather(axis),
+            &[self, &index_var],
+            vec![self.value(), index.clone()],
+            vec![value],
+            None,
+        ))
     }
 }
 
