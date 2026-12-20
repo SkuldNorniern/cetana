@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::env;
 use std::sync::{Arc, Mutex};
 
 use numina::DeviceApi;
@@ -84,7 +85,9 @@ pub(super) fn infos() -> Vec<DeviceInfo> {
 fn build_instance() -> zengpu::Result<(Instance, BackendPreference)> {
     let b = Instance::builder();
 
-    if let Ok(b) = b.try_hip() {
+    if env::var("CETANA_BACKEND").as_deref() != Ok("vulkan")
+        && let Ok(b) = b.try_hip()
+    {
         return Ok((b.build(), BackendPreference::Hip));
     }
 
