@@ -17,6 +17,8 @@
 //! into single kernels on a device); on a device its kernel launches are recorded on the first
 //! step and replayed after that. The optimizer step stays eager.
 //! It does not combine with `--ddp`. The run ends with the mean kernel launches per step.
+//! `--remat` recomputes each transformer block's activations during the backward pass
+//! instead of keeping them, eager or with `--jit`.
 //!
 //! Data-parallel training: `--ddp local:N` runs N ranks as threads of this process, rank `r` on
 //! `gpu:r` (or all on cpu), and `--ddp tcp` joins a group over TCP from `CETANA_MASTER_ADDR`,
@@ -154,6 +156,7 @@ impl Options {
             layers: number("--layers", 4)?,
             heads: number("--heads", 4)?,
             embd: number("--embd", 128)?,
+            remat: env::args().any(|a| a == "--remat"),
         };
         if config.embd % config.heads != 0 {
             return Err(Failure("embd must be divisible by heads".into()));

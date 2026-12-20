@@ -15,6 +15,7 @@ pub struct Config {
     pub layers: usize,
     pub heads: usize,
     pub embd: usize,
+    pub remat: bool,
 }
 
 pub struct Gpt {
@@ -37,6 +38,7 @@ impl Gpt {
                 let seed = 100 + 10 * i as u64;
                 let norm = BlockNorm::Layer(1e-5);
                 TransformerBlock::new(c, config.heads, config.block, norm, seed, dtype, device)
+                    .map(|block| block.with_remat(config.remat))
             })
             .collect::<NnResult<ModuleList<_>>>()?;
         Ok(Gpt {
