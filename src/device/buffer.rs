@@ -15,8 +15,10 @@ pub(crate) fn cast_f32(v: &[f32]) -> &[u8] {
     unsafe { slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
 }
 
-pub(crate) fn cast_u8(v: &[u8]) -> &[f32] {
-    unsafe { slice::from_raw_parts(v.as_ptr() as *const f32, v.len() / 4) }
+pub(crate) fn f32_from_bytes(v: &[u8]) -> Vec<f32> {
+    v.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
 }
 
 pub(crate) fn elem_bytes(dtype: DType) -> Result<usize> {
@@ -85,7 +87,7 @@ impl Gpu {
             DOWNLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         let raw = result?;
-        Ok(cast_u8(&raw).to_vec())
+        Ok(f32_from_bytes(&raw))
     }
 
     pub fn upload_dev(&self, data: &[f32]) -> Result<DeviceBuffer> {
