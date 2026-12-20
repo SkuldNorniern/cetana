@@ -5,10 +5,15 @@ use crate::device::Device;
 use crate::tensor::Tensor;
 
 /// Modules applied in order; parameters are named by position, such as `0.weight`.
-#[derive(Default)]
 pub struct Sequential {
     layers: Vec<Box<dyn Module>>,
     training: bool,
+}
+
+impl Default for Sequential {
+    fn default() -> Sequential {
+        Sequential::new()
+    }
 }
 
 impl Sequential {
@@ -120,6 +125,7 @@ mod tests {
             names,
             ["0.weight", "0.bias", "3.weight", "3.bias", "4.weight"]
         );
+        assert!(Sequential::default().is_training());
         let x = Var::new(Tensor::ones(&[3, 4], DType::F32, &Device::cpu()).unwrap());
         net.train(false);
         assert!(!net.is_training());
