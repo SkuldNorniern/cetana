@@ -95,12 +95,7 @@ fn repeat_kv(x: &Tensor, e: Extent) -> TensorResult<Tensor> {
     if e.kv_heads == e.heads {
         return Ok(x.clone());
     }
-    let group = e.heads / e.kv_heads;
-    let [b, kh, t, d] = [e.batch, e.kv_heads, x.dims()[2], e.dim];
-    x.unsqueeze(2)?
-        .broadcast_to(&[b, kh, group, t, d])?
-        .contiguous()?
-        .reshape(&[b, e.heads, t, d])
+    x.repeat_interleave(e.heads / e.kv_heads, 1)
 }
 
 /// Gradients `[batch, heads, time, dim]` of repeated keys or values summed back to one
