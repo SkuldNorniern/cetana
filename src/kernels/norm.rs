@@ -5,6 +5,9 @@ use super::launch::count;
 use super::walk::float_buffer;
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype, expect_len};
 
+const PARAMS_LANES: usize = 16;
+const PARAMS_BLOCK: usize = 32 * PARAMS_LANES;
+
 const SUM_LOOP: &str = "for c in 0..chunks {
 let j = lane + c * 256u32
 if j < p.n {
@@ -98,20 +101,20 @@ out[row + j] = rs * (gd - m1 - xh * m2)
 fn params_source(ty: &str) -> String {
     format!(
         "push P {{ rows: u32, n: u32 }}
-@workgroup_size(256)
+@workgroup_size({PARAMS_BLOCK})
 kernel layer_norm_params(dy: device buffer<{ty}>, x: device buffer<{ty}>, mean: device buffer<f32>, rstd: device buffer<f32>, dg: device mut buffer<{ty}>, db: device mut buffer<{ty}>, p: P, id: global_id) {{
-shared sg: array<f32, 256>
-shared sb: array<f32, 256>
+shared sg: array<f32, {PARAMS_BLOCK}>
+shared sb: array<f32, {PARAMS_BLOCK}>
 let lane = local_id().x
 let tx = lane % 32u32
 let ty = lane / 32u32
 let col = group_id().x * 32u32 + tx
 let a: f32 = 0.0
 let b: f32 = 0.0
-let steps = (p.rows + 7u32 - ty) / 8u32
+let steps = (p.rows + {lanes_m1}u32 - ty) / {PARAMS_LANES}u32
 if col < p.n {{
 for k in 0..steps {{
-let r = ty + k * 8u32
+let r = ty + k * {PARAMS_LANES}u32
 let d = dy[r * p.n + col]
 a = a + d * (x[r * p.n + col] - mean[r]) * rstd[r]
 b = b + d
@@ -123,7 +126,7 @@ barrier()
 if ty == 0u32 && col < p.n {{
 let ta: f32 = 0.0
 let tb: f32 = 0.0
-for k in 0..8u32 {{
+for k in 0..{PARAMS_LANES}u32 {{
 ta = ta + sg[tx + 32u32 * k]
 tb = tb + sb[tx + 32u32 * k]
 }}
@@ -131,7 +134,8 @@ dg[col] = ta
 db[col] = tb
 }}
 }}
-"
+",
+        lanes_m1 = PARAMS_LANES - 1,
     )
 }
 
@@ -238,12 +242,13 @@ impl Gpu {
                 count_u32(op, rows)?,
             )?;
         }
-        self.launch_groups(
+        self.launch_sized(
             Kernel::new("layer_norm_params", ty),
             || Ok(params_source(ty)),
+            PARAMS_BLOCK as u32,
             &[dy, x, mean, rstd, &dg, &db],
             &[count(op, rows)?, count(op, n)?],
-            count_u32(op, n.div_ceil(32))?,
+            [count_u32(op, n.div_ceil(32))?, 1, 1],
         )?;
         Ok((dx, dg, db))
     }

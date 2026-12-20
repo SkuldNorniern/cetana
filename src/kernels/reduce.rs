@@ -202,19 +202,14 @@ impl Gpu {
         ];
         let groups = u32::try_from(n.div_ceil(32))
             .map_err(|_| DeviceError::SizeOverflow { op: "reduce" })?;
-        let pipeline = self.pipeline_text(
+        self.launch_sized(
             Kernel::new("reduce_outer", ty).with(kind as u64),
             || Ok(outer_source(kind, ty)),
-            [OUTER_BLOCK as u32, 1, 1],
+            OUTER_BLOCK as u32,
+            &[x, &out],
+            &scalars,
+            [groups, 1, 1],
         )?;
-        let indices = [x.buf.index(), out.buf.index()];
-        let bindings = Bindings {
-            buffers: &indices,
-            textures: &[],
-            images: &[],
-            scalars: &scalars,
-        };
-        self.dispatch_profiled(pipeline, bindings, [groups, 1, 1])?;
         Ok(out)
     }
 

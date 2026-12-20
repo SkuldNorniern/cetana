@@ -25,7 +25,20 @@ impl Gpu {
         scalars: &[Scalar],
         grid: [u32; 3],
     ) -> Result<()> {
-        let pipeline = self.pipeline_text(key, source, [BLOCK, 1, 1])?;
+        self.launch_sized(key, source, BLOCK, buffers, scalars, grid)
+    }
+
+    /// Like [`Gpu::launch_grid`] with workgroups of `block` threads.
+    pub(crate) fn launch_sized(
+        &self,
+        key: Kernel,
+        source: impl FnOnce() -> Result<String>,
+        block: u32,
+        buffers: &[&DeviceBuffer],
+        scalars: &[Scalar],
+        grid: [u32; 3],
+    ) -> Result<()> {
+        let pipeline = self.pipeline_text(key, source, [block, 1, 1])?;
         let mut indices = Inline::<u32, MAX_BINDINGS>::new(0);
         indices.extend("launch", buffers.iter().map(|b| b.buf.index()))?;
         let bindings = Bindings {
