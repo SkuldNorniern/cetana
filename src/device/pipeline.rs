@@ -13,6 +13,7 @@ use super::Gpu;
 use super::error::{DeviceError, Result};
 use super::inline::{Inline, MAX_BINDINGS};
 use super::profile::{DISPATCH_NS, N_DISPATCH, count_launches, prof, record_kernel};
+use crate::profiler::{launch_start, record_launch};
 
 /// A compiled kernel kept alive for the device's lifetime.
 pub(super) struct CachedPipeline {
@@ -145,7 +146,7 @@ impl Gpu {
             grid,
         };
         self.note_launch(&op);
-        let traced = crate::profiler::launch_start();
+        let traced = launch_start();
         if !prof() {
             let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             queue.push(op);
@@ -155,7 +156,7 @@ impl Gpu {
                 Ok(())
             };
             if let Some(start) = traced {
-                crate::profiler::record_launch(self.pipeline_name(pipeline), start);
+                record_launch(self.pipeline_name(pipeline), start);
             }
             return result;
         }
@@ -168,7 +169,7 @@ impl Gpu {
             start.elapsed().as_nanos() as u64,
         );
         if let Some(start) = traced {
-            crate::profiler::record_launch(self.pipeline_name(pipeline), start);
+            record_launch(self.pipeline_name(pipeline), start);
         }
         result.map_err(DeviceError::from)
     }
