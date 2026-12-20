@@ -439,6 +439,25 @@ mod tests {
                 }),
                 cube.clone(),
             ),
+            (
+                "trig",
+                Box::new(|v| {
+                    v[0].sin()?
+                        .add(&v[0].cos()?.mul_scalar(2.0)?)?
+                        .clamp(-0.9, 1.2)
+                }),
+                cube.clone(),
+            ),
+            (
+                "assemble",
+                Box::new(|v| {
+                    let parts = v[0].chunk(2, 2)?;
+                    let joined = Var::cat(&[parts[1].clone(), parts[0].clone()], 2)?;
+                    let stacked = Var::stack(&[joined.exp()?, v[0].tanh()?], 1)?;
+                    stacked.tril(0)?.add(&stacked.triu(1)?.mul_scalar(0.5)?)
+                }),
+                cube.clone(),
+            ),
             ("matmul", Box::new(|v| v[0].matmul(&v[1])), mm),
             (
                 "views",

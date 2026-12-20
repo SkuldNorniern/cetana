@@ -1,3 +1,5 @@
+use numina::NuminaError;
+
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
 use crate::trace::{Op, record};
@@ -10,6 +12,82 @@ impl Tensor {
             &parts.iter().collect::<Vec<&Tensor>>(),
             || Self::cat0_run(parts),
         )
+    }
+
+    /// Join `parts` along `axis`. They must share dtype, device and every other dimension.
+    pub fn cat(parts: &[Tensor], axis: usize) -> TensorResult<Tensor> {
+        let first = parts.first().ok_or(TensorError::EmptyConcat)?;
+        if axis >= first.rank() {
+            return Err(NuminaError::AxisOutOfRange {
+                axis,
+                rank: first.rank(),
+            }
+            .into());
+        }
+        if axis == 0 {
+            return Self::cat0(parts);
+        }
+        let mut dims = first.dims().to_vec();
+        let mut ranges = Vec::with_capacity(parts.len());
+        let mut at = 0;
+        for part in parts {
+            let same = part.rank() == first.rank()
+                && (0..part.rank()).all(|d| d == axis || part.dims()[d] == first.dims()[d]);
+            if !same {
+                return Err(TensorError::ConcatShape {
+                    first: first.dims().to_vec(),
+                    other: part.dims().to_vec(),
+                });
+            }
+            ranges.push((at, at + part.dims()[axis]));
+            at += part.dims()[axis];
+        }
+        dims[axis] = at;
+        Self::scatter_slices(parts, &dims, axis, &ranges)
+    }
+
+    /// Stack `parts` of equal shape along a new `axis`.
+    pub fn stack(parts: &[Tensor], axis: usize) -> TensorResult<Tensor> {
+        let lifted = parts
+            .iter()
+            .map(|part| part.unsqueeze(axis))
+            .collect::<TensorResult<Vec<Tensor>>>()?;
+        Self::cat(&lifted, axis)
+    }
+
+    /// Views of consecutive pieces of `sizes` along `axis`; the sizes must add up to the
+    /// extent of the axis.
+    pub fn split(&self, sizes: &[usize], axis: usize) -> TensorResult<Vec<Tensor>> {
+        let extent = *self.dims().get(axis).ok_or(NuminaError::AxisOutOfRange {
+            axis,
+            rank: self.rank(),
+        })?;
+        if sizes.iter().sum::<usize>() != extent {
+            return Err(NuminaError::ShapeMismatch {
+                expected: vec![extent],
+                got: sizes.to_vec(),
+            }
+            .into());
+        }
+        let mut at = 0;
+        sizes
+            .iter()
+            .map(|&len| {
+                let piece = self.narrow(axis, at, len);
+                at += len;
+                piece
+            })
+            .collect()
+    }
+
+    /// Views of `chunks` pieces along `axis`, each `ceil(extent / chunks)` long except a
+    /// shorter last one; fewer pieces come back when the axis is short.
+    pub fn chunk(&self, chunks: usize, axis: usize) -> TensorResult<Vec<Tensor>> {
+        let extent = *self.dims().get(axis).ok_or(NuminaError::AxisOutOfRange {
+            axis,
+            rank: self.rank(),
+        })?;
+        self.split(&chunk_sizes(extent, chunks), axis)
     }
 
     fn cat0_run(parts: &[Tensor]) -> TensorResult<Tensor> {
@@ -49,6 +127,15 @@ impl Tensor {
         }
         Tensor::from_bytes(first.dtype(), &dims, &bytes, &first.device())
     }
+}
+
+pub(crate) fn chunk_sizes(extent: usize, chunks: usize) -> Vec<usize> {
+    let size = extent.div_ceil(chunks.max(1)).max(1);
+    let mut sizes = vec![size; extent / size];
+    if extent % size != 0 {
+        sizes.push(extent % size);
+    }
+    sizes
 }
 
 #[cfg(test)]

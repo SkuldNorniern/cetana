@@ -25,6 +25,8 @@ pub(crate) fn unary_vjp(op: UnaryOp, x: &Tensor, out: &Tensor, g: &Tensor) -> Te
         UnaryOp::Exp => g.mul(out),
         UnaryOp::Log => g.div(x),
         UnaryOp::Sqrt => g.div(&out.mul_scalar(2.0)?),
+        UnaryOp::Sin => g.mul(&x.cos()?),
+        UnaryOp::Cos => g.mul(&x.sin()?.neg()?),
         UnaryOp::Tanh => g.mul(&out.mul(out)?.neg()?.add_scalar(1.0)?),
         UnaryOp::Sigmoid => g.mul(&out.mul(&out.neg()?.add_scalar(1.0)?)?),
         UnaryOp::Relu => {
@@ -70,6 +72,27 @@ impl Var {
     /// Square root.
     pub fn sqrt(&self) -> AutodiffResult<Var> {
         self.unary(UnaryOp::Sqrt)
+    }
+
+    /// Sine.
+    pub fn sin(&self) -> AutodiffResult<Var> {
+        self.unary(UnaryOp::Sin)
+    }
+
+    /// Cosine.
+    pub fn cos(&self) -> AutodiffResult<Var> {
+        self.unary(UnaryOp::Cos)
+    }
+
+    /// Reciprocal square root, `x^-0.5`.
+    pub fn rsqrt(&self) -> AutodiffResult<Var> {
+        self.pow_scalar(-0.5)
+    }
+
+    /// Each element limited to `low..=high`; the gradient is zero outside and splits
+    /// evenly at a bound.
+    pub fn clamp(&self, low: f64, high: f64) -> AutodiffResult<Var> {
+        self.maximum_scalar(low)?.minimum_scalar(high)
     }
 
     /// Hyperbolic tangent.
@@ -119,6 +142,9 @@ mod tests {
         check_numeric(&|v| v[0].silu(), &y, 1e-5);
         check_numeric(&|v| v[0].relu(), &y, 1e-6);
         check_numeric(&|v| v[0].abs(), &y, 1e-6);
+        check_numeric(&|v| v[0].sin()?.add(&v[0].cos()?), &y, 1e-5);
+        check_numeric(&|v| v[0].rsqrt(), &x, 1e-5);
+        check_numeric(&|v| v[0].clamp(-0.7, 1.1), &y, 1e-6);
     }
 
     #[test]
@@ -131,7 +157,8 @@ mod tests {
                 .sigmoid()?
                 .relu()?
                 .add(&v[0].abs()?)?
-                .exp()
+                .exp()?
+                .add(&v[0].sin()?.mul(&v[0].cos()?)?.clamp(-0.4, 0.4)?)
         };
         check_device(&chain, &y, DType::F32, 1e-3);
         check_device(&chain, &y, DType::BF16, 6e-2);

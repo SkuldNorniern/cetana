@@ -1,8 +1,8 @@
-use numina::DType;
+use numina::{DType, NuminaError};
 
 use crate::autodiff::error::{AutodiffError, AutodiffResult};
 use crate::autodiff::var::{Var, Window};
-use crate::tensor::{Tensor, TensorResult};
+use crate::tensor::{Tensor, TensorError, TensorResult, chunk_sizes};
 
 /// Gradient of `reshape` for an input of `dims`.
 pub(crate) fn reshape_vjp(g: &Tensor, dims: &[usize]) -> TensorResult<Tensor> {
@@ -82,6 +82,62 @@ impl Var {
     /// View of `len` elements from `start` along `axis`.
     pub fn narrow(&self, axis: usize, start: usize, len: usize) -> AutodiffResult<Var> {
         self.slice(axis, start, start.saturating_add(len), 1)
+    }
+
+    /// Join `parts` along `axis`.
+    pub fn cat(parts: &[Var], axis: usize) -> AutodiffResult<Var> {
+        let values: Vec<Tensor> = parts.iter().map(Var::value).collect();
+        let value = Tensor::cat(&values, axis)?;
+        let lens: Vec<usize> = parts.iter().map(|part| part.dims()[axis]).collect();
+        let inputs: Vec<&Var> = parts.iter().collect();
+        Ok(Var::from_op(value, &inputs, move |g| {
+            let mut at = 0;
+            lens.iter()
+                .map(|&len| {
+                    let piece = g.narrow(axis, at, len)?;
+                    at += len;
+                    Ok(Some(piece))
+                })
+                .collect()
+        }))
+    }
+
+    /// Stack `parts` of equal shape along a new `axis`.
+    pub fn stack(parts: &[Var], axis: usize) -> AutodiffResult<Var> {
+        let lifted = parts
+            .iter()
+            .map(|part| part.unsqueeze(axis))
+            .collect::<AutodiffResult<Vec<Var>>>()?;
+        Var::cat(&lifted, axis)
+    }
+
+    /// Views of consecutive pieces of `sizes` along `axis`; the sizes must add up to the
+    /// extent of the axis.
+    pub fn split(&self, sizes: &[usize], axis: usize) -> AutodiffResult<Vec<Var>> {
+        let extent = self.dims().get(axis).copied().unwrap_or(0);
+        if sizes.iter().sum::<usize>() != extent {
+            return Err(TensorError::from(NuminaError::ShapeMismatch {
+                expected: vec![extent],
+                got: sizes.to_vec(),
+            })
+            .into());
+        }
+        let mut at = 0;
+        sizes
+            .iter()
+            .map(|&len| {
+                let piece = self.narrow(axis, at, len);
+                at += len;
+                piece
+            })
+            .collect()
+    }
+
+    /// Views of `chunks` pieces along `axis`, each `ceil(extent / chunks)` long except a
+    /// shorter last one.
+    pub fn chunk(&self, chunks: usize, axis: usize) -> AutodiffResult<Vec<Var>> {
+        let extent = self.dims().get(axis).copied().unwrap_or(0);
+        self.split(&chunk_sizes(extent, chunks), axis)
     }
 
     /// View broadcast to `shape`.
@@ -177,6 +233,49 @@ mod tests {
             &[input(&[1, 3, 4], 32, -1.0, 1.0)],
             1e-6,
         );
+    }
+
+    #[test]
+    fn joins_and_splits_match_finite_differences() {
+        let x = [input(&[2, 3, 4], 36, -1.0, 1.0)];
+        let y = [input(&[2, 3, 4], 37, -1.0, 1.0)];
+        let both = [x[0].clone(), y[0].clone()];
+        for axis in 0..3 {
+            check_numeric(
+                &|v| Var::cat(&[v[0].exp()?, v[1].clone(), v[0].tanh()?], axis),
+                &both,
+                1e-6,
+            );
+            check_numeric(
+                &|v| Var::stack(&[v[0].exp()?, v[1].clone()], axis),
+                &both,
+                1e-6,
+            );
+        }
+        check_numeric(
+            &|v| {
+                let parts = v[0].chunk(2, 2)?;
+                parts[1].exp()?.add(&parts[0].sigmoid()?)
+            },
+            &x,
+            1e-6,
+        );
+        check_numeric(
+            &|v| {
+                let parts = v[0].split(&[1, 2], 1)?;
+                parts[1].exp()?.add(&parts[0].broadcast_to(&[2, 2, 4])?)
+            },
+            &x,
+            1e-6,
+        );
+        let op = |v: &[Var]| {
+            Var::cat(&[v[0].exp()?, v[1].clone()], 1)?
+                .mul(&Var::cat(&[v[1].clone(), v[0].clone()], 1)?)
+        };
+        check_device(&op, &both, DType::F32, 1e-4);
+        let var = Var::new(Tensor::zeros(&[2, 3], DType::F32, &Device::cpu()).unwrap());
+        assert!(var.split(&[1, 1], 1).is_err());
+        assert!(Var::cat(&[], 0).is_err());
     }
 
     #[test]

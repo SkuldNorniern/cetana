@@ -10,6 +10,7 @@ mod index;
 #[cfg(feature = "gpu")]
 mod kernel;
 mod linalg;
+mod mask;
 mod ops;
 #[cfg(feature = "gpu")]
 mod peer;
@@ -24,6 +25,7 @@ mod window;
 mod window_kernel;
 
 pub use bytes::{PendingRead, PendingTensor, StagedBytes};
+pub(crate) use concat::chunk_sizes;
 pub use conv::Conv2dSpec;
 pub use dense::Tensor;
 pub use error::{TensorError, TensorResult};

@@ -192,6 +192,36 @@ impl Var {
             Ok(where_vjp(&mask, g, need)?)
         }))
     }
+
+    /// `value` with the scalar `fill` where the bool `mask` is true; the filled elements
+    /// get no gradient.
+    pub fn masked_fill(&self, mask: &Tensor, fill: f64) -> AutodiffResult<Var> {
+        let fill = Var::new(scalar_like(&self.value(), fill)?);
+        Var::where_(mask, &fill, self)
+    }
+
+    /// Lower triangle of the last two dimensions, the rest zero.
+    pub fn tril(&self, diagonal: isize) -> AutodiffResult<Var> {
+        self.triangle(diagonal, true)
+    }
+
+    /// Upper triangle of the last two dimensions, the rest zero.
+    pub fn triu(&self, diagonal: isize) -> AutodiffResult<Var> {
+        self.triangle(diagonal, false)
+    }
+
+    fn triangle(&self, diagonal: isize, lower: bool) -> AutodiffResult<Var> {
+        let dims = self.dims();
+        let rank = dims.len();
+        let (rows, cols) = if rank >= 2 {
+            (dims[rank - 2], dims[rank - 1])
+        } else {
+            (1, dims.first().copied().unwrap_or(1))
+        };
+        let keep = Tensor::triangle_mask(rows, cols, diagonal, lower, &self.device())?;
+        let zero = Var::new(scalar_like(&self.value(), 0.0)?);
+        Var::where_(&keep, self, &zero)
+    }
 }
 
 #[cfg(test)]
@@ -201,6 +231,7 @@ mod tests {
     use crate::autodiff::check::{check_device, check_numeric, input, tensor};
     use crate::autodiff::var::Var;
     use crate::device::Device;
+    use crate::tensor::Tensor;
 
     #[test]
     fn power_and_extremum_match_finite_differences() {
@@ -226,6 +257,32 @@ mod tests {
             &ab,
             DType::F32,
             1e-3,
+        );
+    }
+
+    #[test]
+    fn masking_matches_finite_differences() {
+        let x = [input(&[2, 3, 4], 9, -1.0, 1.0)];
+        let cpu = Device::cpu();
+        let mask = tensor(&input(&[3, 4], 10, 0.0, 1.0), DType::F32, &cpu)
+            .gt(&tensor(&input(&[1], 7, 0.5, 0.5), DType::F32, &cpu))
+            .unwrap();
+        check_numeric(&|v| v[0].exp()?.masked_fill(&mask, -3.0), &x, 1e-6);
+        check_numeric(&|v| v[0].exp()?.tril(0), &x, 1e-6);
+        check_numeric(&|v| v[0].exp()?.triu(1), &x, 1e-6);
+        let on_device = |v: &[Var]| {
+            let keep = Tensor::triangle_mask(3, 4, 0, true, &v[0].device())?;
+            v[0].exp()?.masked_fill(&keep, -3.0)?.tril(1)
+        };
+        check_device(&on_device, &x, DType::F32, 1e-4);
+        let ones = Tensor::ones(&[3, 4], DType::F32, &cpu).unwrap();
+        assert_eq!(
+            ones.tril(0).unwrap().to_vec::<f32>().unwrap(),
+            [1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0]
+        );
+        assert_eq!(
+            ones.triu(1).unwrap().to_vec::<f32>().unwrap(),
+            [0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0]
         );
     }
 

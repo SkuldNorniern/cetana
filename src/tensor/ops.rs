@@ -183,6 +183,26 @@ impl Tensor {
         self.unary(UnaryOp::Sqrt)
     }
 
+    /// Sine.
+    pub fn sin(&self) -> TensorResult<Tensor> {
+        self.unary(UnaryOp::Sin)
+    }
+
+    /// Cosine.
+    pub fn cos(&self) -> TensorResult<Tensor> {
+        self.unary(UnaryOp::Cos)
+    }
+
+    /// Reciprocal square root, `x^-0.5`.
+    pub fn rsqrt(&self) -> TensorResult<Tensor> {
+        self.pow_scalar(-0.5)
+    }
+
+    /// Each element limited to `low..=high`.
+    pub fn clamp(&self, low: f64, high: f64) -> TensorResult<Tensor> {
+        self.maximum_scalar(low)?.minimum_scalar(high)
+    }
+
     /// Hyperbolic tangent.
     pub fn tanh(&self) -> TensorResult<Tensor> {
         self.unary(UnaryOp::Tanh)
