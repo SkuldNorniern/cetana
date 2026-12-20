@@ -2,6 +2,7 @@ use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::mem::take;
 use std::result::Result as StdResult;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use numina::DType;
@@ -101,6 +102,7 @@ struct Bucket {
 #[derive(Default)]
 struct Window {
     active: bool,
+    skipped: bool,
     grads: Vec<Option<Tensor>>,
     remaining: Vec<usize>,
     next: usize,
@@ -113,6 +115,7 @@ struct Shared {
     buckets: Vec<Bucket>,
     bucket_of: Vec<usize>,
     window: Mutex<Window>,
+    no_sync: AtomicUsize,
 }
 
 /// Data-parallel training over a [`ProcessGroup`]: every rank holds a full replica,
@@ -124,7 +127,8 @@ struct Shared {
 /// gradient in it is final, so communication overlaps the rest of backward.
 ///
 /// Per step on every rank: [`prepare`](Self::prepare), forward, `backward`,
-/// [`finish`](Self::finish), optimizer step. Every rank must run the same graph. Build it
+/// [`finish`](Self::finish), optimizer step. To accumulate gradients over several
+/// micro-batches, run all but the last under [`no_sync`](Self::no_sync). Every rank must run the same graph. Build it
 /// after the module is on its device and before the optimizer is used; it installs grad-ready
 /// hooks on the parameters.
 pub struct Ddp {
@@ -202,6 +206,7 @@ impl Ddp {
             buckets,
             bucket_of,
             window: Mutex::new(Window::default()),
+            no_sync: AtomicUsize::new(0),
         });
         for (slot, param) in params.iter().enumerate() {
             let shared = Arc::clone(&shared);
@@ -233,9 +238,26 @@ impl Ddp {
             .collect()
     }
 
+    /// While the returned guard lives, [`prepare`](Self::prepare) and
+    /// [`finish`](Self::finish) leave gradients local, so `backward` passes accumulate on the
+    /// parameters. The first window opened after the guard drops reduces the accumulated sum:
+    /// every rank must run the same number of micro-batches, and the loss of each should be
+    /// divided by that number for the result to equal one pass over the whole batch.
+    pub fn no_sync(&self) -> NoSync<'_> {
+        self.shared.no_sync.fetch_add(1, Ordering::SeqCst);
+        NoSync { ddp: self }
+    }
+
     /// Start a reduction window; call before `backward`.
     pub fn prepare(&self) {
         let mut window = self.shared.lock();
+        if self.shared.no_sync.load(Ordering::SeqCst) > 0 {
+            *window = Window {
+                skipped: true,
+                ..Window::default()
+            };
+            return;
+        }
         let buckets = &self.shared.buckets;
         *window = Window {
             active: true,
@@ -250,6 +272,10 @@ impl Ddp {
     pub fn finish(&self) -> Result<()> {
         let (works, error) = {
             let mut window = self.shared.lock();
+            if window.skipped {
+                window.skipped = false;
+                return Ok(());
+            }
             if !window.active {
                 return Err(DdpError::NotPrepared);
             }
@@ -279,6 +305,17 @@ impl Ddp {
             }
         }
         Ok(())
+    }
+}
+
+/// Guard returned by [`Ddp::no_sync`].
+pub struct NoSync<'a> {
+    ddp: &'a Ddp,
+}
+
+impl Drop for NoSync<'_> {
+    fn drop(&mut self) {
+        self.ddp.shared.no_sync.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -498,6 +535,54 @@ mod tests {
                         train_rank(group, 64, &Device::cpu())
                     })
                 })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        close(&got[0], &want);
+        close(&got[1], &want);
+    }
+
+    fn train_accumulating(group: ProcessGroup) -> Vec<f32> {
+        const MICRO: usize = 2;
+        let net = model();
+        let ddp = Ddp::new(&group, &net, 64).unwrap();
+        let mut sgd = Sgd::new(
+            net.parameter_vars(),
+            SgdConfig {
+                lr: 0.1,
+                ..SgdConfig::default()
+            },
+        )
+        .unwrap();
+        let half = BATCH / group.world_size();
+        let per = half / MICRO;
+        for step in 0..STEPS {
+            sgd.zero_grad();
+            for micro in 0..MICRO {
+                let start = group.rank() * half + micro * per;
+                let (x, y) = batch(step, start..start + per, &Device::cpu());
+                let _skip = (micro + 1 < MICRO).then(|| ddp.no_sync());
+                ddp.prepare();
+                let loss = functional::mse(&net.forward(&x).unwrap(), &y).unwrap();
+                loss.mul_scalar(1.0 / MICRO as f64)
+                    .unwrap()
+                    .backward()
+                    .unwrap();
+                ddp.finish().unwrap();
+            }
+            sgd.step().unwrap();
+        }
+        weights(&net)
+    }
+
+    #[test]
+    fn no_sync_accumulation_matches_one_rank_with_the_whole_batch() {
+        let want = single_rank();
+        let groups = ProcessGroup::local(2).unwrap();
+        let got: Vec<Vec<f32>> = thread::scope(|scope| {
+            let handles: Vec<_> = groups
+                .into_iter()
+                .map(|group| scope.spawn(move || train_accumulating(group)))
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
