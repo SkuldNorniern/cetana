@@ -51,6 +51,7 @@ pub(crate) fn apply(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
         Op::Reshape(dims) => one(x?.reshape(dims)),
         Op::Permute(perm) => one(x?.permute(perm)),
         Op::Transpose(a, b) => one(x?.transpose(*a, *b)),
+        Op::Flip(axes) => one(x?.flip(axes)),
         Op::Slice {
             axis,
             start,

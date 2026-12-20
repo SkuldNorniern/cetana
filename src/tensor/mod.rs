@@ -37,3 +37,4 @@ pub use pool::Pool2dSpec;
 pub use random::RandomKind;
 pub use sample::SampleParams;
 pub use update::{AdamTensors, AdamUpdate, SgdUpdate, adam_update_many};
+pub(crate) use view::roll_split;

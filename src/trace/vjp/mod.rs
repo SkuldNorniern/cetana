@@ -119,6 +119,7 @@ pub(crate) fn vjp(
         Op::Reshape(_) => some(reshape_vjp(g, arg(ins, 0)?.dims())),
         Op::Permute(perm) => some(permute_vjp(g, perm)),
         Op::Transpose(a, b) => some(g.transpose(*a, *b)),
+        Op::Flip(axes) => some(g.flip(axes)),
         Op::Slice {
             axis,
             start,

@@ -4,6 +4,14 @@ use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
 use crate::trace::{Op, record};
 
+/// Elements a roll of `shift` over an axis of `n` moves from the end to the front.
+pub(crate) fn roll_split(shift: isize, n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    shift.rem_euclid(n as isize) as usize
+}
+
 impl Tensor {
     /// View with another shape; copies only when the strides cannot express it.
     pub fn reshape(&self, shape: &[usize]) -> TensorResult<Tensor> {
@@ -93,6 +101,55 @@ impl Tensor {
     fn broadcast_to_run(&self, shape: &[usize]) -> TensorResult<Tensor> {
         let shape = Shape::try_from(shape)?;
         Ok(self.view_of(self.layout.broadcast_to(&shape)?))
+    }
+
+    /// View with the elements of each of `axes` in reverse order.
+    pub fn flip(&self, axes: &[usize]) -> TensorResult<Tensor> {
+        record(|| Op::Flip(axes.to_vec()), &[self], || self.flip_run(axes))
+    }
+
+    fn flip_run(&self, axes: &[usize]) -> TensorResult<Tensor> {
+        let rank = self.rank();
+        let mut strides = self.layout.strides().to_vec();
+        let mut offset = self.layout.offset();
+        let mut seen = vec![false; rank];
+        for &axis in axes {
+            let flag = seen
+                .get_mut(axis)
+                .ok_or(NuminaError::AxisOutOfRange { axis, rank })?;
+            if *flag {
+                return Err(NuminaError::DuplicateAxis { axis }.into());
+            }
+            *flag = true;
+            let last = self.dims()[axis].saturating_sub(1);
+            if last == 0 {
+                continue;
+            }
+            let span = strides[axis] * last as isize;
+            offset = offset
+                .checked_add_signed(span)
+                .ok_or(NuminaError::InvalidOperand { op: "flip" })?;
+            strides[axis] = -strides[axis];
+        }
+        let layout = Layout::from_parts(self.shape().clone(), strides, offset)?;
+        Ok(self.view_of(layout))
+    }
+
+    /// Elements shifted by `shift` places along `axis`, wrapping around the end.
+    pub fn roll(&self, shift: isize, axis: usize) -> TensorResult<Tensor> {
+        let rank = self.rank();
+        let n = *self
+            .dims()
+            .get(axis)
+            .ok_or(NuminaError::AxisOutOfRange { axis, rank })?;
+        let s = roll_split(shift, n);
+        if s == 0 {
+            return Ok(self.clone());
+        }
+        Tensor::cat(
+            &[self.narrow(axis, n - s, s)?, self.narrow(axis, 0, n - s)?],
+            axis,
+        )
     }
 
     /// View with an extent-1 dimension inserted at `axis`.

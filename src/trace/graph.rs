@@ -61,6 +61,7 @@ pub enum Op {
     Reshape(Vec<usize>),
     Permute(Vec<usize>),
     Transpose(usize, usize),
+    Flip(Vec<usize>),
     Slice {
         axis: usize,
         start: usize,
@@ -174,6 +175,7 @@ impl Op {
             Op::Reshape(_) => "reshape",
             Op::Permute(_) => "permute",
             Op::Transpose(..) => "transpose",
+            Op::Flip(_) => "flip",
             Op::Slice { .. } => "slice",
             Op::BroadcastTo(_) => "broadcast_to",
             Op::Unsqueeze(_) => "unsqueeze",

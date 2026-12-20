@@ -75,6 +75,7 @@ fn shifted(op: &Op, size: usize) -> Option<Op> {
         Op::BroadcastTo(dims) => Op::BroadcastTo(with_batch(size, dims)),
         Op::Permute(perm) => Op::Permute(once(0).chain(bump(perm)).collect()),
         Op::Transpose(a, b) => Op::Transpose(a + 1, b + 1),
+        Op::Flip(axes) => Op::Flip(bump(axes)),
         Op::Slice {
             axis,
             start,

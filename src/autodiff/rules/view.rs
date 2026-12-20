@@ -2,7 +2,7 @@ use numina::{DType, NuminaError};
 
 use crate::autodiff::error::{AutodiffError, AutodiffResult};
 use crate::autodiff::var::{Var, Window};
-use crate::tensor::{Tensor, TensorError, chunk_sizes};
+use crate::tensor::{Tensor, TensorError, chunk_sizes, roll_split};
 use crate::trace::Op;
 
 impl Var {
@@ -140,6 +140,31 @@ impl Var {
             vec![value],
             None,
         ))
+    }
+
+    /// View with the elements of each of `axes` in reverse order.
+    pub fn flip(&self, axes: &[usize]) -> AutodiffResult<Var> {
+        let value = self.value().flip(axes)?;
+        Ok(Var::recorded(
+            Op::Flip(axes.to_vec()),
+            &[self],
+            vec![self.value()],
+            vec![value],
+            None,
+        ))
+    }
+
+    /// Elements shifted by `shift` places along `axis`, wrapping around the end.
+    pub fn roll(&self, shift: isize, axis: usize) -> AutodiffResult<Var> {
+        let n = self.dims().get(axis).copied().unwrap_or(0);
+        let s = roll_split(shift, n);
+        if s == 0 {
+            return Ok(self.clone());
+        }
+        Var::cat(
+            &[self.narrow(axis, n - s, s)?, self.narrow(axis, 0, n - s)?],
+            axis,
+        )
     }
 
     /// View with an extent-1 dimension inserted at `axis`.
@@ -341,5 +366,29 @@ mod tests {
             v[0].gather(1, &index)?.mul_scalar(2.0)
         };
         check_device(&picked, &[input(&[2, 4], 35, -1.0, 1.0)], DType::F32, 1e-5);
+    }
+
+    #[test]
+    fn flip_and_roll_match_finite_differences() {
+        let x = [input(&[2, 3, 4], 38, -1.0, 1.0)];
+        check_numeric(&|v| v[0].flip(&[0, 2])?.exp()?.mul(&v[0]), &x, 1e-6);
+        check_numeric(&|v| v[0].roll(-5, 2)?.exp()?.mul(&v[0]), &x, 1e-6);
+        let op = |v: &[Var]| {
+            v[0].flip(&[1])?
+                .roll(2, 1)?
+                .exp()?
+                .mul(&v[0].flip(&[0, 2])?)
+        };
+        check_device(&op, &x, DType::F32, 1e-5);
+        let t = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0], &[4], &Device::cpu()).unwrap();
+        assert_eq!(
+            t.flip(&[0]).unwrap().to_vec::<f32>().unwrap(),
+            [4.0, 3.0, 2.0, 1.0]
+        );
+        assert_eq!(
+            t.roll(1, 0).unwrap().to_vec::<f32>().unwrap(),
+            [4.0, 1.0, 2.0, 3.0]
+        );
+        assert!(t.flip(&[0, 0]).is_err());
     }
 }
