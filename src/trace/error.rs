@@ -44,6 +44,36 @@ pub enum TraceError {
         expected: usize,
         got: usize,
     },
+    /// A loop body changed the shape or dtype of carry value `index`.
+    CarryMismatch {
+        index: usize,
+        expected_dims: Vec<usize>,
+        expected_dtype: DType,
+        got_dims: Vec<usize>,
+        got_dtype: DType,
+    },
+    /// Output `index` of the two branches of a conditional differ in shape or dtype.
+    BranchMismatch {
+        index: usize,
+        on_true: Vec<usize>,
+        on_false: Vec<usize>,
+    },
+    NothingToScan,
+    ScanLength {
+        expected: usize,
+        got: usize,
+    },
+    /// A predicate must be one bool element.
+    NotPredicate {
+        dims: Vec<usize>,
+        dtype: DType,
+    },
+    /// Gradient `index` from a custom rule does not match its input.
+    RuleGradient {
+        index: usize,
+        expected: Vec<usize>,
+        got: Vec<usize>,
+    },
 }
 
 impl Display for TraceError {
@@ -82,6 +112,39 @@ impl Display for TraceError {
             TraceError::OutputAxes { expected, got } => {
                 write!(f, "expected {expected} output axes, got {got}")
             }
+            TraceError::CarryMismatch {
+                index,
+                expected_dims,
+                expected_dtype,
+                got_dims,
+                got_dtype,
+            } => write!(
+                f,
+                "loop carry {index} entered as {expected_dtype:?}{expected_dims:?} and left as {got_dtype:?}{got_dims:?}"
+            ),
+            TraceError::BranchMismatch {
+                index,
+                on_true,
+                on_false,
+            } => write!(
+                f,
+                "branch output {index} is {on_true:?} when true and {on_false:?} when false"
+            ),
+            TraceError::NothingToScan => write!(f, "scan needs at least one scanned input"),
+            TraceError::ScanLength { expected, got } => {
+                write!(f, "scanned input of length {got} differs from {expected}")
+            }
+            TraceError::NotPredicate { dims, dtype } => {
+                write!(f, "predicate must be one bool, got {dtype:?}{dims:?}")
+            }
+            TraceError::RuleGradient {
+                index,
+                expected,
+                got,
+            } => write!(
+                f,
+                "custom rule gradient {index} has shape {got:?}, its input {expected:?}"
+            ),
         }
     }
 }

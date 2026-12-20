@@ -9,6 +9,8 @@ mod view;
 
 use numina::NuminaError;
 
+use super::control::{cond_vjp, scan_loop_vjp};
+use super::custom::custom_vjp_rule;
 use super::decompose::decompose;
 use super::error::TraceResult;
 use super::grad::{is_float, pull};
@@ -102,8 +104,15 @@ pub(crate) fn vjp_rule(
     gs: &[Option<Tensor>],
     need: &[bool],
 ) -> TraceResult<Vec<Option<Tensor>>> {
-    if let Op::Remat(body) = op {
-        return through(|xs| body.0.run(xs), ins, gs, need);
+    match op {
+        Op::Remat(body) => return through(|xs| body.0.run(xs), ins, gs, need),
+        Op::ScanLoop { .. } => return scan_loop_vjp(op, ins, gs, need),
+        Op::Cond { .. } => return cond_vjp(op, ins, outs, gs),
+        Op::CustomVjp { .. } | Op::CustomJvp { .. } => {
+            return custom_vjp_rule(op, ins, outs, gs, need);
+        }
+        Op::While { .. } => return Err(TensorError::NotDifferentiable { op: op.name() }.into()),
+        _ => {}
     }
     let secondary = gs.iter().skip(1).any(Option::is_some);
     let Some(g) = gs.first().cloned().flatten() else {
@@ -293,7 +302,12 @@ fn primary_vjp(
         | Op::SoftmaxBackward { .. }
         | Op::CrossEntropyBackward
         | Op::Fused(_)
-        | Op::Remat(_) => return Ok(None),
+        | Op::Remat(_)
+        | Op::ScanLoop { .. }
+        | Op::Cond { .. }
+        | Op::While { .. }
+        | Op::CustomVjp { .. }
+        | Op::CustomJvp { .. } => return Ok(None),
     }
     .map(Some)?)
 }

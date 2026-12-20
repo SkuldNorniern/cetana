@@ -166,6 +166,76 @@ fn rule(
     let rest_shared = args.iter().skip(1).all(|a| !a.1);
     match &node.op {
         Op::Remat(body) => Ok(Some(batch_graph(&body.0, args, size)?)),
+        Op::CustomVjp { forward: body, .. } | Op::CustomJvp { function: body, .. } => Ok(Some(
+            batch_graph(&body.0, &args[..body.0.inputs.len()], size)?,
+        )),
+        Op::ScanLoop {
+            body,
+            carry,
+            xs,
+            length,
+        } => {
+            let (state, rest) = args.split_at(*carry);
+            let (scanned, captures) = rest.split_at(*xs);
+            let mut state = state.to_vec();
+            let mut steps: Vec<Vec<Batched>> = Vec::with_capacity(*length);
+            for at in 0..*length {
+                let mut step = state.clone();
+                for (x, batched) in scanned {
+                    let axis = usize::from(*batched);
+                    step.push((x.narrow(axis, at, 1)?.squeeze(axis)?, *batched));
+                }
+                step.extend_from_slice(captures);
+                let mut outs = batch_graph(&body.0, &step, size)?;
+                steps.push(outs.split_off(*carry));
+                state = outs;
+            }
+            let count = steps.first().map_or(0, Vec::len);
+            for k in 0..count {
+                let batched = steps.iter().any(|s| s[k].1);
+                let parts = steps
+                    .iter()
+                    .map(|s| {
+                        let t = if batched {
+                            expand(&s[k], size)?
+                        } else {
+                            s[k].0.clone()
+                        };
+                        t.unsqueeze(usize::from(batched))
+                    })
+                    .collect::<TensorResult<Vec<_>>>()?;
+                state.push((Tensor::cat(&parts, usize::from(batched))?, batched));
+            }
+            Ok(Some(state))
+        }
+        Op::Cond { branches } => {
+            let first = branches[0].0.inputs.len();
+            let yes = batch_graph(&branches[0].0, &args[1..1 + first], size)?;
+            let no = batch_graph(&branches[1].0, &args[1 + first..], size)?;
+            let pred = &args[0];
+            yes.iter()
+                .zip(&no)
+                .map(|(a, b)| -> TraceResult<Batched> {
+                    let batched = pred.1 || a.1 || b.1;
+                    let (a, b) = if batched {
+                        (expand(a, size)?, expand(b, size)?)
+                    } else {
+                        (a.0.clone(), b.0.clone())
+                    };
+                    let mut dims = vec![1; a.rank()];
+                    if pred.1 {
+                        dims[0] = size;
+                    }
+                    let choice = if dims.is_empty() {
+                        pred.0.reshape(&[])?
+                    } else {
+                        pred.0.reshape(&dims)?
+                    };
+                    Ok((choice.where_(&a, &b)?, batched))
+                })
+                .collect::<TraceResult<Vec<_>>>()
+                .map(Some)
+        }
         Op::GeluBackward => {
             let (x, g) = (expand(&args[0], size)?, expand(&args[1], size)?);
             run(&node.op, &[&x, &g])

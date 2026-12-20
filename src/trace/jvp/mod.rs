@@ -1,6 +1,8 @@
 //! The tangent rule of every [`Op`], for forward-mode differentiation.
 
 use super::apply::apply;
+use super::control::{cond_jvp, scan_loop_jvp};
+use super::custom::custom_jvp_rule;
 use super::decompose::decompose;
 use super::error::TraceResult;
 use super::forward::push;
@@ -250,5 +252,9 @@ pub(crate) fn jvp_rule(
         | Op::CrossEntropyBackward
         | Op::Fused(_) => return decomposed(op, ins, ts),
         Op::Remat(body) => push(|xs: &[Tensor]| body.0.run(xs), ins, ts)?.1,
+        Op::ScanLoop { .. } => return scan_loop_jvp(op, ins, ts),
+        Op::Cond { .. } => return cond_jvp(op, ins, ts),
+        Op::CustomVjp { .. } | Op::CustomJvp { .. } => return custom_jvp_rule(op, ins, outs, ts),
+        Op::While { .. } => return Err(TensorError::NotDifferentiable { op: op.name() }.into()),
     })
 }

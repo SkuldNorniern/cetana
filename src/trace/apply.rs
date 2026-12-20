@@ -1,7 +1,9 @@
 use numina::NuminaError;
 
+use super::control::run_body;
 use super::error::TraceResult;
 use super::graph::{Op, ReduceOp};
+use super::record::record_node_with;
 use crate::tensor::{Tensor, TensorError, TensorResult};
 
 fn at<'a>(inputs: &[&'a Tensor], index: usize) -> TensorResult<&'a Tensor> {
@@ -14,10 +16,13 @@ fn at<'a>(inputs: &[&'a Tensor], index: usize) -> TensorResult<&'a Tensor> {
 }
 
 /// Run `op` on `inputs` by calling the eager primitive it records.
+///
+/// A node that runs traced functions is recorded as one node again inside an active
+/// recording.
 pub(crate) fn apply(op: &Op, inputs: &[&Tensor]) -> TraceResult<Vec<Tensor>> {
-    if let Op::Remat(body) = op {
+    if op.runs_body() {
         let args: Vec<Tensor> = inputs.iter().map(|&t| t.clone()).collect();
-        return body.0.run(&args);
+        return record_node_with(|| op.clone(), inputs, || run_body(op, &args));
     }
     Ok(primitive(op, inputs)?)
 }
@@ -26,9 +31,14 @@ fn primitive(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
     let x = at(inputs, 0);
     let one = |t: TensorResult<Tensor>| t.map(|t| vec![t]);
     match op {
-        Op::Input(_) | Op::Const(_) | Op::Remat(_) => {
-            Err(TensorError::NotTraceable { op: op.name() })
-        }
+        Op::Input(_)
+        | Op::Const(_)
+        | Op::Remat(_)
+        | Op::ScanLoop { .. }
+        | Op::Cond { .. }
+        | Op::While { .. }
+        | Op::CustomVjp { .. }
+        | Op::CustomJvp { .. } => Err(TensorError::NotTraceable { op: op.name() }),
         Op::Binary(kind) => one(x?.binary(*kind, at(inputs, 1)?)),
         Op::BinaryScalar(kind, s) => one(x?.binary_scalar(*kind, *s)),
         Op::Unary(kind) => one(x?.unary(*kind)),

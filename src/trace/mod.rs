@@ -7,6 +7,8 @@ mod apply;
 mod capture;
 #[cfg(test)]
 mod check;
+mod control;
+mod custom;
 mod decompose;
 mod error;
 mod forward;
@@ -24,6 +26,8 @@ mod vjp;
 mod vmap;
 
 pub use capture::{Capture, capture};
+pub use control::{cond, scan, while_loop};
+pub use custom::{custom_jvp, custom_vjp};
 pub use error::{TraceError, TraceResult};
 pub use forward::{Linearized, jvp, linearize};
 pub use fuse::{Fused, Step};

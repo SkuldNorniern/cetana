@@ -113,6 +113,15 @@ pub(crate) fn record_many(
     inputs: &[&Tensor],
     run: impl FnOnce() -> TensorResult<Vec<Tensor>>,
 ) -> TensorResult<Vec<Tensor>> {
+    record_node_with(op, inputs, run)
+}
+
+/// Like [`record_many`] for a run that can fail with any error.
+pub(crate) fn record_node_with<E>(
+    op: impl FnOnce() -> Op,
+    inputs: &[&Tensor],
+    run: impl FnOnce() -> Result<Vec<Tensor>, E>,
+) -> Result<Vec<Tensor>, E> {
     if !recording() {
         return run();
     }
@@ -218,6 +227,7 @@ impl Session {
     fn record(&mut self, op: Op, inputs: &[&Tensor], outs: Vec<Tensor>) -> Vec<Tensor> {
         let ids: Vec<ValueId> = inputs.iter().map(|t| self.bind(t)).collect();
         if let ([out], Some(&first)) = (outs.as_slice(), inputs.first())
+            && !op.runs_body()
             && out.shares_storage(first)
             && out.layout() == first.layout()
             && out.dtype() == first.dtype()

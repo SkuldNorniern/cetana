@@ -193,6 +193,43 @@ pub enum Op {
     /// gradient; inputs are the function's arguments then the values it captured. See
     /// [`checkpoint`](super::checkpoint).
     Remat(Body),
+    /// [`scan`](super::scan): `body` over `carry` values and one slice of each of `xs`
+    /// scanned inputs per step for `length` steps, then the values it captured; gives the
+    /// final carry and the stacked per-step outputs.
+    ScanLoop {
+        body: Body,
+        carry: usize,
+        xs: usize,
+        length: usize,
+    },
+    /// [`cond`](super::cond): a bool predicate, then the arguments of the first branch,
+    /// then those of the second; runs one branch.
+    Cond {
+        branches: [Body; 2],
+    },
+    /// [`while_loop`](super::while_loop): `carry` values, then the values the predicate
+    /// captured, then those the body captured.
+    While {
+        cond: Body,
+        body: Body,
+        carry: usize,
+    },
+    /// [`custom_vjp`](super::custom_vjp): the function's `inputs` and the values its
+    /// forward captured, then those its backward captured; gives the outputs, the first
+    /// `outputs` of them, then the residuals the backward reads.
+    CustomVjp {
+        forward: Body,
+        backward: Body,
+        inputs: usize,
+        outputs: usize,
+    },
+    /// [`custom_jvp`](super::custom_jvp): the function's `inputs` and the values it
+    /// captured, then those its tangent rule captured.
+    CustomJvp {
+        function: Body,
+        tangent: Body,
+        inputs: usize,
+    },
 }
 
 impl Op {
@@ -254,7 +291,25 @@ impl Op {
             Op::Random { .. } => "random",
             Op::Fused(_) => "fused",
             Op::Remat(_) => "remat",
+            Op::ScanLoop { .. } => "scan",
+            Op::Cond { .. } => "cond",
+            Op::While { .. } => "while_loop",
+            Op::CustomVjp { .. } => "custom_vjp",
+            Op::CustomJvp { .. } => "custom_jvp",
         }
+    }
+
+    /// True for nodes that run traced functions rather than one primitive.
+    pub fn runs_body(&self) -> bool {
+        matches!(
+            self,
+            Op::Remat(_)
+                | Op::ScanLoop { .. }
+                | Op::Cond { .. }
+                | Op::While { .. }
+                | Op::CustomVjp { .. }
+                | Op::CustomJvp { .. }
+        )
     }
 
     /// True for operations that only reinterpret strides and launch no kernel.
@@ -359,11 +414,32 @@ impl Graph {
 
     /// The graph with `f` applied to the function of every node that runs one.
     pub(crate) fn map_bodies(&self, f: &dyn Fn(&Graph) -> Graph) -> Graph {
+        let map = |body: &Body| Body::new(f(&body.0));
         let mut graph = self.clone();
         for node in &mut graph.nodes {
-            if let Op::Remat(body) = &node.op {
-                node.op = Op::Remat(Body::new(f(&body.0)));
-            }
+            node.op = match &node.op {
+                Op::Remat(body) => Op::Remat(map(body)),
+                Op::ScanLoop {
+                    body,
+                    carry,
+                    xs,
+                    length,
+                } => Op::ScanLoop {
+                    body: map(body),
+                    carry: *carry,
+                    xs: *xs,
+                    length: *length,
+                },
+                Op::Cond { branches } => Op::Cond {
+                    branches: [map(&branches[0]), map(&branches[1])],
+                },
+                Op::While { cond, body, carry } => Op::While {
+                    cond: map(cond),
+                    body: map(body),
+                    carry: *carry,
+                },
+                op => op.clone(),
+            };
         }
         graph
     }
