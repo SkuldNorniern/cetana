@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Error, ErrorKind, Write as _};
+use std::path::Path;
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::error::{CheckpointError, CheckpointResult};
 use super::header::{METADATA_KEY, dtype_name};
@@ -82,24 +85,57 @@ pub(super) fn encode(
     Ok(out)
 }
 
-/// Write `tensors` to `path` as a safetensors file. The file is written beside `path` and
-/// renamed, so a failed save leaves any earlier file intact.
+static NEXT_STAGING: AtomicU64 = AtomicU64::new(0);
+
+/// Write `bytes` to `path` through a uniquely named file beside it, flushed to disk before
+/// the rename, and flush the directory afterwards. A failed write leaves any earlier file
+/// intact and removes its own staging file.
+pub(super) fn write_atomically(path: &Path, bytes: &[u8]) -> CheckpointResult<()> {
+    let io = |source| CheckpointError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| io(Error::new(ErrorKind::InvalidInput, "path has no file name")))?;
+    let mut staging_name = name.to_owned();
+    staging_name.push(format!(
+        ".{}.{}.tmp",
+        process::id(),
+        NEXT_STAGING.fetch_add(1, Ordering::Relaxed)
+    ));
+    let staging = parent.join(staging_name);
+    let written = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&staging, path)?;
+        File::open(parent)?.sync_all()
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&staging);
+    }
+    written.map_err(io)
+}
+
+/// Write `tensors` to `path` as a safetensors file, atomically: the data is flushed to a
+/// uniquely named file beside `path` which then replaces it, so a failed or interrupted
+/// save leaves any earlier file intact.
 pub fn save(
     path: impl AsRef<Path>,
     tensors: &BTreeMap<String, Tensor>,
     metadata: Option<&BTreeMap<String, String>>,
 ) -> CheckpointResult<()> {
-    let path = path.as_ref();
     let bytes = encode(tensors, metadata)?;
-    let io = |source| CheckpointError::Io {
-        path: path.to_path_buf(),
-        source,
-    };
-    let mut staging = path.as_os_str().to_owned();
-    staging.push(".tmp");
-    let staging = PathBuf::from(staging);
-    fs::write(&staging, &bytes).map_err(io)?;
-    fs::rename(&staging, path).map_err(io)
+    write_atomically(path.as_ref(), &bytes)
 }
 
 #[cfg(test)]
@@ -276,6 +312,27 @@ mod tests {
         assert!(matches!(
             encode(&int8, None),
             Err(CheckpointError::UnsupportedDType { .. })
+        ));
+    }
+
+    #[test]
+    fn save_replaces_whole_file_and_reports_missing_directory() {
+        let cpu = Device::cpu();
+        let path = temp_path("replace");
+        for value in [1.0f32, 2.0] {
+            let tensors = BTreeMap::from([(
+                "x".to_owned(),
+                Tensor::from_vec(vec![value], &[1], &cpu).unwrap(),
+            )]);
+            save(&path, &tensors, None).unwrap();
+        }
+        let (loaded, _) = super::super::load(&path, &cpu).unwrap();
+        assert_eq!(loaded["x"].to_vec::<f32>().unwrap(), [2.0]);
+        let _ = fs::remove_file(&path);
+        let missing = temp_path("absent-dir").join("file.safetensors");
+        assert!(matches!(
+            save(&missing, &BTreeMap::new(), None),
+            Err(CheckpointError::Io { .. })
         ));
     }
 }
