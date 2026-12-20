@@ -6,6 +6,7 @@ pub mod device;
 pub mod json;
 #[cfg(feature = "gpu")]
 mod kernels;
+pub mod llama;
 pub mod nn;
 pub mod optim;
 pub mod prelude;
