@@ -78,7 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Traced once per input signature, then replayed. `jit` fuses elementwise chains on the GPU.
+Traced once per input signature, then replayed. `jit` fuses elementwise chains on the GPU, and on the GPU it records the kernel launches of the first run and replays them on later calls with the same input layouts: no graph walk, kernel lookup or allocation per call, inputs rebound and results written to fresh buffers. `trace::capture` does the same for any function, including ones that update device state in place; `nn::generate` uses it for the per-token decode step. A function that reads device data on the host, or draws random numbers from a host seed, is never recorded and runs as plain calls.
 
 ## Also in the box
 

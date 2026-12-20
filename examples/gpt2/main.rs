@@ -14,7 +14,8 @@
 //! prefill and decode speed.
 //!
 //! `--jit` traces forward and backward once into an optimised graph (elementwise chains fused
-//! into single kernels on a device) and replays it each step; the optimizer step stays eager.
+//! into single kernels on a device); on a device its kernel launches are recorded on the first
+//! step and replayed after that. The optimizer step stays eager.
 //! It does not combine with `--ddp`. The run ends with the mean kernel launches per step.
 //!
 //! Data-parallel training: `--ddp local:N` runs N ranks as threads of this process, rank `r` on
