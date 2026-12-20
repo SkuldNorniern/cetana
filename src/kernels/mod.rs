@@ -1,3 +1,4 @@
+mod attention;
 mod broadcast;
 mod cast;
 mod compare;
@@ -20,6 +21,7 @@ mod unary;
 mod update;
 mod walk;
 
+pub(crate) use attention::{AttentionShape, AttentionView, MAX_HEAD_DIM};
 pub(crate) use conv::Window;
 pub(crate) use gemm::{Gemm, GemmOperand};
 pub(crate) use multi::{AdamSlot, SCALE_SLOTS, SUM_SQ_SLOTS, adam_slots};

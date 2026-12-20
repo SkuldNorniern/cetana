@@ -1,3 +1,4 @@
+mod attention;
 mod bytes;
 mod class_target;
 mod concat;

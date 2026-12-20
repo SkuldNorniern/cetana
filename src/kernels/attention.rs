@@ -1,0 +1,583 @@
+use zengpu::{Bindings, Scalar};
+
+use super::launch::{count, groups_for};
+use super::walk::float_buffer;
+use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype};
+
+pub(crate) const MAX_HEAD_DIM: usize = 128;
+const MAX_GROUPS_Y: usize = 65535;
+
+/// Where one `[batch, heads, time, dim]` operand lives in its buffer: the offset of its
+/// first element and the element strides of its batch, head and time axes. The `dim` axis
+/// is contiguous.
+#[derive(Clone, Copy)]
+pub(crate) struct AttentionView<'a> {
+    pub buf: &'a DeviceBuffer,
+    pub offset: usize,
+    pub strides: [usize; 3],
+}
+
+/// Extents and options shared by the attention kernels.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AttentionShape {
+    pub batch: usize,
+    pub heads: usize,
+    pub tq: usize,
+    pub tk: usize,
+    pub dim: usize,
+    pub causal: bool,
+    pub scale: f32,
+}
+
+const PUSH: &str = "push P { heads: u32, tq: u32, tk: u32, scale: f32, causal: u32, has_mask: u32, q_off: u32, q_sb: u32, q_sh: u32, q_st: u32, k_off: u32, k_sb: u32, k_sh: u32, k_st: u32, v_off: u32, v_sb: u32, v_sh: u32, v_st: u32 }";
+
+const NEG: &str = "-1.0e30";
+
+const PROLOGUE: &str = "let tid = local_id().x
+let bh = group_id().y
+let b = bh / p.heads
+let h = bh - b * p.heads
+let shift = p.tk - p.tq
+let q_base = p.q_off + b * p.q_sb + h * p.q_sh
+let k_base = p.k_off + b * p.k_sb + h * p.k_sh
+let v_base = p.v_off + b * p.v_sb + h * p.v_sh
+";
+
+fn forward_source(ty: &str, d: usize, rows: usize, keys: usize) -> String {
+    let loads = keys * d / rows;
+    format!(
+        "{PUSH}
+@workgroup_size({rows})
+kernel attn_fwd(q: device buffer<{ty}>, k: device buffer<{ty}>, v: device buffer<{ty}>, mask: device buffer<{ty}>, out: device mut buffer<{ty}>, lse: device mut buffer<f32>, p: P, id: global_id) {{
+shared ks: array<f32, {kv}>
+shared vs: array<f32, {kv}>
+{PROLOGUE}let row = group_id().x * {rows}u32 + tid
+let qr: array<f32, {d}>
+let o: array<f32, {d}>
+if row < p.tq {{
+for d in 0..{d}u32 {{
+qr[d] = q[q_base + row * p.q_st + d]
+}}
+}}
+let m: f32 = {NEG}
+let denom: f32 = 0.0
+let last = min(group_id().x * {rows}u32 + {rows}u32, p.tq)
+let limit = select(p.causal == 1u32, min(p.tk, last + shift), p.tk)
+let tiles = (limit + {keys}u32 - 1u32) / {keys}u32
+for t in 0..tiles {{
+let j0 = t * {keys}u32
+for l in 0..{loads}u32 {{
+let idx = tid + l * {rows}u32
+let kr = idx / {d}u32
+let dd = idx - kr * {d}u32
+let key = j0 + kr
+let kv: f32 = 0.0
+let vv: f32 = 0.0
+if key < p.tk {{
+kv = k[k_base + key * p.k_st + dd]
+vv = v[v_base + key * p.v_st + dd]
+}}
+ks[idx] = kv
+vs[idx] = vv
+}}
+barrier()
+let sc: array<f32, {keys}>
+let mt: f32 = {NEG}
+for jj in 0..{keys}u32 {{
+let key = j0 + jj
+let dot: f32 = 0.0
+for d in 0..{d}u32 {{
+dot = dot + qr[d] * ks[jj * {d}u32 + d]
+}}
+let s = dot * p.scale
+if p.has_mask == 1u32 {{
+if row < p.tq && key < p.tk {{
+s = s + mask[row * p.tk + key]
+}}
+}}
+let ok = key < p.tk && row < p.tq && (p.causal == 0u32 || key <= row + shift)
+s = select(ok, s, {NEG})
+sc[jj] = s
+mt = max(mt, s)
+}}
+let mn = max(m, mt)
+let alpha = exp(m - mn)
+denom = denom * alpha
+for d in 0..{d}u32 {{
+o[d] = o[d] * alpha
+}}
+for jj in 0..{keys}u32 {{
+let s = sc[jj]
+let pj = select(s > -1.0e29, exp(s - mn), 0.0)
+denom = denom + pj
+for d in 0..{d}u32 {{
+o[d] = o[d] + pj * vs[jj * {d}u32 + d]
+}}
+}}
+m = mn
+barrier()
+}}
+if row < p.tq {{
+let inv = 1.0 / max(denom, 1.0e-30)
+let ob = (bh * p.tq + row) * {d}u32
+for d in 0..{d}u32 {{
+out[ob + d] = o[d] * inv
+}}
+lse[bh * p.tq + row] = m + log(max(denom, 1.0e-30))
+}}
+}}
+",
+        kv = keys * d
+    )
+}
+
+fn delta_source(ty: &str, d: usize) -> String {
+    format!(
+        "push P {{ n: u32 }}
+@workgroup_size(256)
+kernel attn_delta(dout: device buffer<{ty}>, out: device buffer<{ty}>, delta: device mut buffer<f32>, p: P, id: global_id) {{
+let i = id.x
+if i < p.n {{
+let acc: f32 = 0.0
+for d in 0..{d}u32 {{
+acc = acc + dout[i * {d}u32 + d] * out[i * {d}u32 + d]
+}}
+delta[i] = acc
+}}
+}}
+"
+    )
+}
+
+fn dq_source(ty: &str, d: usize, rows: usize, keys: usize) -> String {
+    let loads = keys * d / rows;
+    format!(
+        "{PUSH}
+@workgroup_size({rows})
+kernel attn_dq(q: device buffer<{ty}>, k: device buffer<{ty}>, v: device buffer<{ty}>, mask: device buffer<{ty}>, dout: device buffer<{ty}>, lse: device buffer<f32>, delta: device buffer<f32>, dq: device mut buffer<{ty}>, p: P, id: global_id) {{
+shared ks: array<f32, {kv}>
+shared vs: array<f32, {kv}>
+{PROLOGUE}let row = group_id().x * {rows}u32 + tid
+let qr: array<f32, {d}>
+let dor: array<f32, {d}>
+let acc: array<f32, {d}>
+let lr: f32 = 0.0
+let dl: f32 = 0.0
+if row < p.tq {{
+for d in 0..{d}u32 {{
+qr[d] = q[q_base + row * p.q_st + d]
+dor[d] = dout[(bh * p.tq + row) * {d}u32 + d]
+}}
+lr = lse[bh * p.tq + row]
+dl = delta[bh * p.tq + row]
+}}
+let last = min(group_id().x * {rows}u32 + {rows}u32, p.tq)
+let limit = select(p.causal == 1u32, min(p.tk, last + shift), p.tk)
+let tiles = (limit + {keys}u32 - 1u32) / {keys}u32
+for t in 0..tiles {{
+let j0 = t * {keys}u32
+for l in 0..{loads}u32 {{
+let idx = tid + l * {rows}u32
+let kr = idx / {d}u32
+let dd = idx - kr * {d}u32
+let key = j0 + kr
+let kv: f32 = 0.0
+let vv: f32 = 0.0
+if key < p.tk {{
+kv = k[k_base + key * p.k_st + dd]
+vv = v[v_base + key * p.v_st + dd]
+}}
+ks[idx] = kv
+vs[idx] = vv
+}}
+barrier()
+for jj in 0..{keys}u32 {{
+let key = j0 + jj
+let dot: f32 = 0.0
+let dp: f32 = 0.0
+for d in 0..{d}u32 {{
+dot = dot + qr[d] * ks[jj * {d}u32 + d]
+dp = dp + dor[d] * vs[jj * {d}u32 + d]
+}}
+let s = dot * p.scale
+if p.has_mask == 1u32 {{
+if row < p.tq && key < p.tk {{
+s = s + mask[row * p.tk + key]
+}}
+}}
+let ok = key < p.tk && row < p.tq && (p.causal == 0u32 || key <= row + shift)
+let pj = select(ok, exp(s - lr), 0.0)
+let ds = pj * (dp - dl)
+for d in 0..{d}u32 {{
+acc[d] = acc[d] + ds * ks[jj * {d}u32 + d]
+}}
+}}
+barrier()
+}}
+if row < p.tq {{
+for d in 0..{d}u32 {{
+dq[(bh * p.tq + row) * {d}u32 + d] = acc[d] * p.scale
+}}
+}}
+}}
+",
+        kv = keys * d
+    )
+}
+
+fn dkv_source(ty: &str, d: usize, rows: usize, queries: usize) -> String {
+    let pitch = d + 1;
+    let loads = queries * d / rows;
+    format!(
+        "{PUSH}
+@workgroup_size({rows})
+kernel attn_dkv(q: device buffer<{ty}>, k: device buffer<{ty}>, v: device buffer<{ty}>, mask: device buffer<{ty}>, dout: device buffer<{ty}>, lse: device buffer<f32>, delta: device buffer<f32>, dk: device mut buffer<{ty}>, dv: device mut buffer<{ty}>, p: P, id: global_id) {{
+shared ksh: array<f32, {kr}>
+shared vsh: array<f32, {kr}>
+shared qs: array<f32, {qd}>
+shared dos: array<f32, {qd}>
+shared ls: array<f32, {queries}>
+shared dls: array<f32, {queries}>
+{PROLOGUE}let col = group_id().x * {rows}u32 + tid
+let dka: array<f32, {d}>
+let dva: array<f32, {d}>
+for d in 0..{d}u32 {{
+let kx: f32 = 0.0
+let vx: f32 = 0.0
+if col < p.tk {{
+kx = k[k_base + col * p.k_st + d]
+vx = v[v_base + col * p.v_st + d]
+}}
+ksh[tid * {pitch}u32 + d] = kx
+vsh[tid * {pitch}u32 + d] = vx
+}}
+let first = group_id().x * {rows}u32
+let start = select(p.causal == 1u32 && first > shift, first - shift, 0u32)
+let t0 = start / {queries}u32
+let tiles = (p.tq + {queries}u32 - 1u32) / {queries}u32
+for tt in 0..(tiles - min(t0, tiles)) {{
+let t = t0 + tt
+for l in 0..{loads}u32 {{
+let idx = tid + l * {rows}u32
+let qi = idx / {d}u32
+let dd = idx - qi * {d}u32
+let r = t * {queries}u32 + qi
+let qx: f32 = 0.0
+let gx: f32 = 0.0
+if r < p.tq {{
+qx = q[q_base + r * p.q_st + dd]
+gx = dout[(bh * p.tq + r) * {d}u32 + dd]
+}}
+qs[idx] = qx
+dos[idx] = gx
+}}
+if tid < {queries}u32 {{
+let r = t * {queries}u32 + tid
+let lv: f32 = 0.0
+let dv2: f32 = 0.0
+if r < p.tq {{
+lv = lse[bh * p.tq + r]
+dv2 = delta[bh * p.tq + r]
+}}
+ls[tid] = lv
+dls[tid] = dv2
+}}
+barrier()
+for ii in 0..{queries}u32 {{
+let r = t * {queries}u32 + ii
+let dot: f32 = 0.0
+let dp: f32 = 0.0
+for d in 0..{d}u32 {{
+dot = dot + ksh[tid * {pitch}u32 + d] * qs[ii * {d}u32 + d]
+dp = dp + vsh[tid * {pitch}u32 + d] * dos[ii * {d}u32 + d]
+}}
+let s = dot * p.scale
+if p.has_mask == 1u32 {{
+if r < p.tq && col < p.tk {{
+s = s + mask[r * p.tk + col]
+}}
+}}
+let ok = col < p.tk && r < p.tq && (p.causal == 0u32 || col <= r + shift)
+let pj = select(ok, exp(s - ls[ii]), 0.0)
+let ds = pj * (dp - dls[ii])
+for d in 0..{d}u32 {{
+dva[d] = dva[d] + pj * dos[ii * {d}u32 + d]
+dka[d] = dka[d] + ds * qs[ii * {d}u32 + d]
+}}
+}}
+barrier()
+}}
+if col < p.tk {{
+for d in 0..{d}u32 {{
+dk[(bh * p.tk + col) * {d}u32 + d] = dka[d] * p.scale
+dv[(bh * p.tk + col) * {d}u32 + d] = dva[d]
+}}
+}}
+}}
+",
+        kr = rows * pitch,
+        qd = queries * d,
+    )
+}
+
+fn fits(view: &AttentionView<'_>, [batch, heads, time]: [usize; 3], dim: usize) -> bool {
+    if batch == 0 || heads == 0 || time == 0 || dim == 0 {
+        return true;
+    }
+    let reach = || {
+        let mut last = view.offset;
+        for (extent, stride) in [batch, heads, time].iter().zip(&view.strides) {
+            last = last.checked_add((extent - 1).checked_mul(*stride)?)?;
+        }
+        last.checked_add(dim - 1)
+    };
+    reach().is_some_and(|last| last < view.buf.len() && u32::try_from(last).is_ok())
+}
+
+fn words(op: &'static str, view: &AttentionView<'_>) -> Result<[Scalar; 4]> {
+    let word = |v: usize| count(op, v);
+    Ok([
+        word(view.offset)?,
+        word(view.strides[0])?,
+        word(view.strides[1])?,
+        word(view.strides[2])?,
+    ])
+}
+
+struct Plan {
+    ty: &'static str,
+    scalars: Vec<Scalar>,
+    rows: usize,
+}
+
+impl Gpu {
+    fn attention_plan(
+        &self,
+        op: &'static str,
+        shape: &AttentionShape,
+        [q, k, v]: [&AttentionView<'_>; 3],
+        mask: Option<&DeviceBuffer>,
+    ) -> Result<Plan> {
+        let dtype = q.buf.dtype();
+        let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        expect_dtype(op, k.buf.dtype(), dtype)?;
+        expect_dtype(op, v.buf.dtype(), dtype)?;
+        let AttentionShape {
+            batch,
+            heads,
+            tq,
+            tk,
+            dim,
+            causal,
+            scale,
+        } = *shape;
+        let bad = || DeviceError::InvalidShape { op };
+        if dim == 0 || dim > MAX_HEAD_DIM || dim % 8 != 0 || (causal && tk < tq) {
+            return Err(bad());
+        }
+        let groups = batch.checked_mul(heads).ok_or(bad())?;
+        if groups > MAX_GROUPS_Y
+            || batch
+                .checked_mul(heads)
+                .and_then(|g| g.checked_mul(tq.max(tk)))
+                .and_then(|g| g.checked_mul(dim))
+                .is_none_or(|n| u32::try_from(n).is_err())
+        {
+            return Err(bad());
+        }
+        if !fits(q, [batch, heads, tq], dim)
+            || !fits(k, [batch, heads, tk], dim)
+            || !fits(v, [batch, heads, tk], dim)
+        {
+            return Err(bad());
+        }
+        if let Some(mask) = mask {
+            expect_dtype(op, mask.dtype(), dtype)?;
+            if mask.len() != tq * tk {
+                return Err(bad());
+            }
+        }
+        let mut scalars = vec![
+            count(op, heads)?,
+            count(op, tq)?,
+            count(op, tk)?,
+            Scalar::F32(scale),
+            Scalar::U32(u32::from(causal)),
+            Scalar::U32(u32::from(mask.is_some())),
+        ];
+        for view in [q, k, v] {
+            scalars.extend(words(op, view)?);
+        }
+        Ok(Plan {
+            ty,
+            scalars,
+            rows: if dim <= 64 { 64 } else { 32 },
+        })
+    }
+
+    /// Scaled dot-product attention over `[batch, heads, time, dim]` operands with an
+    /// optional causal mask, aligned so the last query sees every key, and an optional
+    /// additive `[tq, tk]` mask. Gives the output and each row's log-sum-exp in `f32`.
+    pub(crate) fn attention_dev(
+        &self,
+        views: [&AttentionView<'_>; 3],
+        mask: Option<&DeviceBuffer>,
+        shape: &AttentionShape,
+    ) -> Result<(DeviceBuffer, DeviceBuffer)> {
+        let op = "attention";
+        let plan = self.attention_plan(op, shape, views, mask)?;
+        let AttentionShape {
+            batch,
+            heads,
+            tq,
+            dim,
+            ..
+        } = *shape;
+        let dtype = views[0].buf.dtype();
+        let out = self.alloc_dev_dtype(batch * heads * tq * dim, dtype)?;
+        let lse = self.alloc_dev_dtype(batch * heads * tq, numina::DType::F32)?;
+        if batch * heads * tq * dim == 0 {
+            return Ok((out, lse));
+        }
+        if shape.tk == 0 {
+            self.zero_dev(&out)?;
+            return Ok((out, lse));
+        }
+        let keys = if dim <= 64 { 32 } else { 16 };
+        let pipeline = self.pipeline_text(
+            Kernel::new("attn_fwd", plan.ty).with(dim as u64),
+            || Ok(forward_source(plan.ty, dim, plan.rows, keys)),
+            [plan.rows as u32, 1, 1],
+        )?;
+        let mask_buf = mask.unwrap_or(views[0].buf);
+        let indices = [
+            views[0].buf.buf.index(),
+            views[1].buf.buf.index(),
+            views[2].buf.buf.index(),
+            mask_buf.buf.index(),
+            out.buf.index(),
+            lse.buf.index(),
+        ];
+        let bindings = Bindings {
+            buffers: &indices,
+            textures: &[],
+            images: &[],
+            scalars: &plan.scalars,
+        };
+        let grid = [
+            u32::try_from(tq.div_ceil(plan.rows)).map_err(|_| DeviceError::SizeOverflow { op })?,
+            (batch * heads) as u32,
+            1,
+        ];
+        self.dispatch_profiled(pipeline, bindings, grid)?;
+        Ok((out, lse))
+    }
+
+    /// Gradients of [`Gpu::attention_dev`] with respect to the queries, keys and values,
+    /// recomputed from the saved output and log-sum-exp.
+    pub(crate) fn attention_backward_dev(
+        &self,
+        views: [&AttentionView<'_>; 3],
+        mask: Option<&DeviceBuffer>,
+        saved: [&DeviceBuffer; 3],
+        shape: &AttentionShape,
+    ) -> Result<(DeviceBuffer, DeviceBuffer, DeviceBuffer)> {
+        let op = "attention_backward";
+        let [out, lse, dout] = saved;
+        let plan = self.attention_plan(op, shape, views, mask)?;
+        let AttentionShape {
+            batch,
+            heads,
+            tq,
+            tk,
+            dim,
+            ..
+        } = *shape;
+        let dtype = views[0].buf.dtype();
+        expect_dtype(op, out.dtype(), dtype)?;
+        expect_dtype(op, dout.dtype(), dtype)?;
+        expect_dtype(op, lse.dtype(), numina::DType::F32)?;
+        let rows_q = batch * heads * tq;
+        if out.len() != rows_q * dim || dout.len() != rows_q * dim || lse.len() != rows_q {
+            return Err(DeviceError::InvalidShape { op });
+        }
+        let dq = self.alloc_dev_dtype(rows_q * dim, dtype)?;
+        let dk = self.alloc_dev_dtype(batch * heads * tk * dim, dtype)?;
+        let dv = self.alloc_dev_dtype(batch * heads * tk * dim, dtype)?;
+        if rows_q * dim == 0 || tk == 0 {
+            self.zero_dev(&dq)?;
+            self.zero_dev(&dk)?;
+            self.zero_dev(&dv)?;
+            return Ok((dq, dk, dv));
+        }
+        let delta = self.alloc_dev_dtype(rows_q, numina::DType::F32)?;
+        self.launch_groups(
+            Kernel::new("attn_delta", plan.ty).with(dim as u64),
+            || Ok(delta_source(plan.ty, dim)),
+            &[dout, out, &delta],
+            &[count(op, rows_q)?],
+            groups_for(op, rows_q)?,
+        )?;
+        let mask_buf = mask.unwrap_or(views[0].buf);
+        let too_big = || DeviceError::SizeOverflow { op };
+        let grid_y = (batch * heads) as u32;
+        let keys = if dim <= 64 { 32 } else { 16 };
+        let pipeline = self.pipeline_text(
+            Kernel::new("attn_dq", plan.ty).with(dim as u64),
+            || Ok(dq_source(plan.ty, dim, plan.rows, keys)),
+            [plan.rows as u32, 1, 1],
+        )?;
+        let indices = [
+            views[0].buf.buf.index(),
+            views[1].buf.buf.index(),
+            views[2].buf.buf.index(),
+            mask_buf.buf.index(),
+            dout.buf.index(),
+            lse.buf.index(),
+            delta.buf.index(),
+            dq.buf.index(),
+        ];
+        let bindings = Bindings {
+            buffers: &indices,
+            textures: &[],
+            images: &[],
+            scalars: &plan.scalars,
+        };
+        let grid = [
+            u32::try_from(tq.div_ceil(plan.rows)).map_err(|_| too_big())?,
+            grid_y,
+            1,
+        ];
+        self.dispatch_profiled(pipeline, bindings, grid)?;
+        let queries = if dim <= 64 { 32 } else { 16 };
+        let pipeline = self.pipeline_text(
+            Kernel::new("attn_dkv", plan.ty).with(dim as u64),
+            || Ok(dkv_source(plan.ty, dim, plan.rows, queries)),
+            [plan.rows as u32, 1, 1],
+        )?;
+        let indices = [
+            views[0].buf.buf.index(),
+            views[1].buf.buf.index(),
+            views[2].buf.buf.index(),
+            mask_buf.buf.index(),
+            dout.buf.index(),
+            lse.buf.index(),
+            delta.buf.index(),
+            dk.buf.index(),
+            dv.buf.index(),
+        ];
+        let bindings = Bindings {
+            buffers: &indices,
+            textures: &[],
+            images: &[],
+            scalars: &plan.scalars,
+        };
+        let grid = [
+            u32::try_from(tk.div_ceil(plan.rows)).map_err(|_| too_big())?,
+            grid_y,
+            1,
+        ];
+        self.dispatch_profiled(pipeline, bindings, grid)?;
+        Ok((dq, dk, dv))
+    }
+}

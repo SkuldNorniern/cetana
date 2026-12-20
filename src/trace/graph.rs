@@ -93,6 +93,17 @@ pub enum Op {
         eps: f64,
     },
     LayerNormBackward,
+    /// Scaled dot-product attention over `[batch, heads, time, dim]` queries, keys and
+    /// values with an optional `[tq, tk]` additive mask as a fourth input; gives the output
+    /// and the log-sum-exp of each row.
+    Attention {
+        causal: bool,
+        scale: f64,
+    },
+    AttentionBackward {
+        causal: bool,
+        scale: f64,
+    },
     GeluBackward,
     SoftmaxBackward {
         axis: usize,
@@ -172,6 +183,8 @@ impl Op {
             Op::Cat0 => "cat0",
             Op::LayerNorm { .. } => "layer_norm",
             Op::LayerNormBackward => "layer_norm_backward",
+            Op::Attention { .. } => "attention",
+            Op::AttentionBackward { .. } => "attention_backward",
             Op::GeluBackward => "gelu_backward",
             Op::SoftmaxBackward { .. } => "softmax_backward",
             Op::CrossEntropyRows => "cross_entropy_rows",

@@ -166,6 +166,19 @@ pub(crate) fn vjp(
                 arg(ins, 0)?.layer_norm_backward(g, arg(ins, 1)?, arg(outs, 1)?, arg(outs, 2)?)?;
             Ok(vec![Some(dx), Some(dgamma), Some(dbeta)])
         }
+        Op::Attention { causal, scale } => {
+            let (dq, dk, dv) = arg(ins, 0)?.attention_backward(
+                arg(ins, 1)?,
+                arg(ins, 2)?,
+                ins.get(3),
+                [arg(outs, 0)?, arg(outs, 1)?, g],
+                *causal,
+                *scale,
+            )?;
+            let mut grads = vec![Some(dq), Some(dk), Some(dv)];
+            grads.resize(ins.len(), None);
+            Ok(grads)
+        }
         Op::CrossEntropyRows => {
             let dx = arg(ins, 0)?.cross_entropy_backward(arg(ins, 1)?, arg(outs, 1)?, g)?;
             Ok(vec![Some(dx), None])
@@ -177,6 +190,7 @@ pub(crate) fn vjp(
         Op::AvgPool2d(spec) => some(g.avg_pool2d_backward(arg(ins, 0)?.dims(), spec)),
         Op::AdaptiveAvgPool2d(_) => some(g.adaptive_avg_pool2d_backward(arg(ins, 0)?.dims())),
         Op::LayerNormBackward
+        | Op::AttentionBackward { .. }
         | Op::GeluBackward
         | Op::SoftmaxBackward { .. }
         | Op::CrossEntropyBackward

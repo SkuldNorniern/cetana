@@ -38,6 +38,31 @@ pub fn layer_norm(x: &Var, gamma: &Var, beta: &Var, eps: f64) -> AutodiffResult<
     ))
 }
 
+/// Scaled dot-product attention of `q` over `k` and `v`, all shaped
+/// `[batch, heads, time, dim]`, without storing the score matrix on a device. With
+/// `causal` query `i` sees keys up to `i + tk - tq`; `mask`, shaped `[tq, tk]`, is a
+/// constant added to the scores.
+pub fn attention(
+    q: &Var,
+    k: &Var,
+    v: &Var,
+    mask: Option<&Tensor>,
+    causal: bool,
+    scale: f64,
+) -> AutodiffResult<Var> {
+    let (qv, kv, vv) = (q.value(), k.value(), v.value());
+    let (out, lse) = qv.attention(&kv, &vv, mask, causal, scale)?;
+    let mut saved = vec![qv, kv, vv];
+    saved.extend(mask.cloned());
+    Ok(Var::recorded(
+        Op::Attention { causal, scale },
+        &[q, k, v],
+        saved,
+        vec![out, lse],
+        None,
+    ))
+}
+
 /// Result of [`batch_norm_train`]: the normalised value and the statistics it used.
 #[derive(Debug)]
 pub struct BatchNorm {
@@ -212,6 +237,28 @@ mod tests {
         check_numeric(&|v| cross_entropy(&v[0], &targets), &[logits], 1e-6);
         let (p, t) = (input(&[3, 2], 69, -1.0, 1.0), input(&[3, 2], 70, -1.0, 1.0));
         check_numeric(&|v| mse(&v[0], &v[1]), &[p, t], 1e-6);
+    }
+
+    #[test]
+    fn attention_matches_finite_differences_and_the_device() {
+        let dims = [2, 2, 5, 8];
+        let all = [
+            input(&dims, 150, -1.0, 1.0),
+            input(&dims, 151, -1.0, 1.0),
+            input(&dims, 152, -1.0, 1.0),
+        ];
+        let cpu = Device::cpu();
+        let bias = Tensor::from_vec(values(25, 153, -1.0, 1.0), &[5, 5], &cpu).unwrap();
+        let masked = |v: &[Var]| {
+            let bias = bias.to_dtype(v[0].dtype())?.to(&v[0].device())?;
+            attention(&v[0], &v[1], &v[2], Some(&bias), false, 0.35)
+        };
+        let causal = |v: &[Var]| attention(&v[0], &v[1], &v[2], None, true, 0.35);
+        check_numeric(&causal, &all, 1e-5);
+        check_numeric(&masked, &all, 1e-5);
+        check_device(&causal, &all, DType::F32, 1e-3);
+        check_device(&masked, &all, DType::F32, 1e-3);
+        check_device(&causal, &all, DType::BF16, 1e-1);
     }
 
     #[test]

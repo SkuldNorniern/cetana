@@ -91,6 +91,27 @@ pub(crate) fn apply(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
             )?;
             Ok(vec![dx, dgamma, dbeta])
         }
+        Op::Attention { causal, scale } => {
+            let (out, lse) = x?.attention(
+                at(inputs, 1)?,
+                at(inputs, 2)?,
+                inputs.get(3).copied(),
+                *causal,
+                *scale,
+            )?;
+            Ok(vec![out, lse])
+        }
+        Op::AttentionBackward { causal, scale } => {
+            let (dq, dk, dv) = x?.attention_backward(
+                at(inputs, 1)?,
+                at(inputs, 2)?,
+                inputs.get(6).copied(),
+                [at(inputs, 3)?, at(inputs, 4)?, at(inputs, 5)?],
+                *causal,
+                *scale,
+            )?;
+            Ok(vec![dq, dk, dv])
+        }
         Op::GeluBackward => one(x?.gelu_backward(at(inputs, 1)?)),
         Op::SoftmaxBackward { axis, log } => one(x?.softmax_backward(at(inputs, 1)?, *axis, *log)),
         Op::CrossEntropyRows => {
