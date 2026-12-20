@@ -9,6 +9,9 @@ mod view;
 
 use numina::NuminaError;
 
+use super::decompose::decompose;
+use super::error::TraceResult;
+use super::grad::{is_float, pull};
 use super::graph::Op;
 use crate::tensor::{Tensor, TensorError, TensorResult};
 use activation::{atan2_vjp, math_vjp, unary_vjp};
@@ -57,15 +60,59 @@ fn arg(items: &[Tensor], at: usize) -> TensorResult<&Tensor> {
         .ok_or(TensorError::NotDifferentiable { op: "graph node" })
 }
 
-/// Gradients of `op` with respect to each input given the gradient `g` of its first
-/// output, from the forward values `ins` and `outs`.
-pub(crate) fn vjp(
+/// Gradients through `op` computed from its decomposition into primitives.
+fn decomposed(
+    op: &Op,
+    ins: &[Tensor],
+    gs: &[Option<Tensor>],
+    need: &[bool],
+) -> TraceResult<Vec<Option<Tensor>>> {
+    let wrt: Vec<bool> = ins
+        .iter()
+        .enumerate()
+        .map(|(i, t)| need.get(i).copied().unwrap_or(false) && is_float(t.dtype()))
+        .collect();
+    let seeds = |_: &[Tensor]| Ok(gs.to_vec());
+    let (_, grads) = pull(|xs: &[Tensor]| decompose(op, xs), ins, &wrt, seeds)?;
+    Ok(grads)
+}
+
+/// Gradients of `op` with respect to each input given the cotangent of each of its
+/// outputs, `None` where an output has none, from the forward values `ins` and `outs`.
+///
+/// Every rule is built from primitives that have rules of their own, so the gradient
+/// can itself be differentiated.
+pub(crate) fn vjp_rule(
+    op: &Op,
+    ins: &[Tensor],
+    outs: &[Tensor],
+    gs: &[Option<Tensor>],
+    need: &[bool],
+) -> TraceResult<Vec<Option<Tensor>>> {
+    let secondary = gs.iter().skip(1).any(Option::is_some);
+    let Some(g) = gs.first().cloned().flatten() else {
+        return if secondary {
+            decomposed(op, ins, gs, need)
+        } else {
+            Ok(vec![None; ins.len()])
+        };
+    };
+    if secondary {
+        return decomposed(op, ins, gs, need);
+    }
+    match primary_vjp(op, ins, outs, &g, need)? {
+        Some(grads) => Ok(grads),
+        None => decomposed(op, ins, gs, need),
+    }
+}
+
+fn primary_vjp(
     op: &Op,
     ins: &[Tensor],
     outs: &[Tensor],
     g: &Tensor,
     need: &[bool],
-) -> TensorResult<Vec<Option<Tensor>>> {
+) -> TraceResult<Option<Vec<Option<Tensor>>>> {
     let need2 = |at: usize| {
         [
             need.get(at).copied().unwrap_or(false),
@@ -73,7 +120,7 @@ pub(crate) fn vjp(
         ]
     };
     let some = |t: TensorResult<Tensor>| t.map(|t| vec![Some(t)]);
-    match op {
+    Ok(match op {
         Op::Input(_)
         | Op::Const(_)
         | Op::Random { .. }
@@ -198,16 +245,38 @@ pub(crate) fn vjp(
         }
         Op::AvgPool2d(spec) => some(g.avg_pool2d_backward(arg(ins, 0)?.dims(), spec)),
         Op::AdaptiveAvgPool2d(_) => some(g.adaptive_avg_pool2d_backward(arg(ins, 0)?.dims())),
+        Op::Conv2dBackwardInput { spec, .. } => {
+            let (dy, w) = (arg(ins, 0)?, arg(ins, 1)?);
+            Ok(vec![
+                when(need2(0)[0], || g.conv2d(w, spec))?,
+                when(need2(0)[1], || dy.conv2d_backward_weight(g, w.dims(), spec))?,
+            ])
+        }
+        Op::Conv2dBackwardWeight { spec, .. } => {
+            let (dy, x) = (arg(ins, 0)?, arg(ins, 1)?);
+            Ok(vec![
+                when(need2(0)[0], || x.conv2d(g, spec))?,
+                when(need2(0)[1], || dy.conv2d_backward_input(g, x.dims(), spec))?,
+            ])
+        }
+        Op::MaxPool2dBackward { .. } => {
+            let (dy, indices) = (arg(ins, 0)?, arg(ins, 1)?);
+            let d = dy.dims();
+            let plane = |t: &Tensor| t.reshape(&[d[0], d[1], t.numel() / (d[0] * d[1]).max(1)]);
+            let picked = plane(g)?.gather(2, &plane(indices)?)?.reshape(d);
+            Ok(vec![Some(picked?), None])
+        }
+        Op::AvgPool2dBackward { spec, .. } => some(g.avg_pool2d(spec)),
+        Op::AdaptiveAvgPool2dBackward { .. } => {
+            let d = arg(ins, 0)?.dims();
+            some(g.adaptive_avg_pool2d([d[2], d[3]]))
+        }
         Op::LayerNormBackward
         | Op::AttentionBackward { .. }
         | Op::GeluBackward
         | Op::SoftmaxBackward { .. }
         | Op::CrossEntropyBackward
-        | Op::Conv2dBackwardInput { .. }
-        | Op::Conv2dBackwardWeight { .. }
-        | Op::MaxPool2dBackward { .. }
-        | Op::AvgPool2dBackward { .. }
-        | Op::AdaptiveAvgPool2dBackward { .. }
-        | Op::Fused(_) => Err(TensorError::NotDifferentiable { op: op.name() }),
+        | Op::Fused(_) => return Ok(None),
     }
+    .map(Some)?)
 }

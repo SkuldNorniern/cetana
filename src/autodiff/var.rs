@@ -9,7 +9,7 @@ use super::error::{AutodiffError, AutodiffResult};
 use crate::device::Device;
 use crate::storage::Storage;
 use crate::tensor::{Tensor, TensorError};
-use crate::trace::{Op, vjp};
+use crate::trace::{Op, vjp_rule};
 
 thread_local! {
     static GRAD_ENABLED: Cell<bool> = const { Cell::new(true) };
@@ -64,7 +64,13 @@ impl Recorded {
         if self.ins.iter().any(stale) || self.outs.iter().any(stale) {
             return Err(AutodiffError::SavedTensorModified { op: self.op.name() });
         }
-        Ok(vjp(&self.op, &self.ins, &self.outs, grad, &self.need)?)
+        Ok(vjp_rule(
+            &self.op,
+            &self.ins,
+            &self.outs,
+            &[Some(grad.clone())],
+            &self.need,
+        )?)
     }
 }
 
@@ -154,7 +160,7 @@ impl Var {
     }
 
     /// Result of `op` applied to `ins`, the values of `inputs` and any constants, which
-    /// produced `outs`, the value first. Gradients come from the shared [`vjp`] table.
+    /// produced `outs`, the value first. Gradients come from the shared [`vjp_rule`] table.
     pub(super) fn recorded(
         op: Op,
         inputs: &[&Var],

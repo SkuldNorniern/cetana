@@ -52,6 +52,7 @@ pub(crate) fn recording() -> bool {
 }
 
 /// True while a session exists on this thread, even inside a primitive.
+#[cfg(test)]
 pub(crate) fn tracing() -> bool {
     ACTIVE.with(Cell::get) > 0
 }
@@ -226,14 +227,25 @@ fn abort() {
 }
 
 /// An open recording session that is aborted on drop unless it was finished.
+///
+/// A session records even when it begins inside an unrecorded primitive; the enclosing
+/// suspension resumes when it ends.
 pub(crate) struct Recording {
     open: bool,
+    suspended: u32,
 }
 
 impl Recording {
     pub(crate) fn begin(examples: &[Tensor]) -> (Recording, Vec<Tensor>) {
+        let suspended = SUSPENDED.with(|depth| depth.replace(0));
         let inputs = begin(examples);
-        (Recording { open: true }, inputs)
+        (
+            Recording {
+                open: true,
+                suspended,
+            },
+            inputs,
+        )
     }
 
     pub(crate) fn finish(mut self, outputs: &[Tensor]) -> Graph {
@@ -247,6 +259,7 @@ impl Drop for Recording {
         if self.open {
             abort();
         }
+        SUSPENDED.with(|depth| depth.set(self.suspended));
     }
 }
 

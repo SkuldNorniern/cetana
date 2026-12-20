@@ -4,25 +4,26 @@ use numina::DType;
 
 use super::error::{TraceError, TraceResult};
 use super::graph::{Node, ValueId};
-use super::record::{Recording, tracing, unrecorded, with_session};
-use super::vjp::{sum_to_dims, vjp};
-use crate::tensor::{Tensor, TensorError};
+use super::record::{Recording, recording, unrecorded, with_session};
+use super::vjp::{sum_to_dims, vjp_rule};
+use crate::tensor::Tensor;
 
 /// Outputs of a function together with gradients of its inputs.
 type OutsAndGrads = (Vec<Tensor>, Vec<Tensor>);
 
-fn is_float(dtype: DType) -> bool {
+pub(crate) fn is_float(dtype: DType) -> bool {
     matches!(dtype, DType::F16 | DType::BF16 | DType::F32 | DType::F64)
 }
 
 #[derive(Default)]
-struct Tape {
-    nodes: Vec<Node>,
-    ins: Vec<Vec<Tensor>>,
-    outs: Vec<Vec<Tensor>>,
+pub(crate) struct Tape {
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) ins: Vec<Vec<Tensor>>,
+    pub(crate) outs: Vec<Vec<Tensor>>,
 }
 
-fn capture(start: usize) -> Option<Tape> {
+/// The nodes the active session recorded from `start` on, with their values.
+pub(crate) fn capture(start: usize) -> Tape {
     with_session(|session| {
         let nodes: Vec<Node> = session.graph.nodes[start..].to_vec();
         let ins = nodes
@@ -35,15 +36,35 @@ fn capture(start: usize) -> Option<Tape> {
             .collect();
         Tape { nodes, ins, outs }
     })
+    .unwrap_or_default()
 }
 
-fn backward(start: usize, root: &Tensor, wrt: &[Tensor]) -> TraceResult<Vec<Tensor>> {
-    let tape = capture(start).unwrap_or_default();
-    let ids = |ts: &[&Tensor]| -> Vec<Option<ValueId>> {
-        with_session(|s| ts.iter().map(|t| s.value_of(t)).collect()).unwrap_or_default()
+/// Session value of each tensor, `None` for tensors the active session never saw.
+pub(crate) fn ids_of(ts: &[Tensor]) -> Vec<Option<ValueId>> {
+    with_session(|s| ts.iter().map(|t| s.value_of(t)).collect())
+        .unwrap_or_else(|| vec![None; ts.len()])
+}
+
+fn accumulate(grads: &mut HashMap<ValueId, Tensor>, id: ValueId, grad: Tensor) -> TraceResult<()> {
+    let total = match grads.remove(&id) {
+        Some(total) => total.add(&grad)?,
+        None => grad,
     };
-    let wrt_ids = ids(&wrt.iter().collect::<Vec<_>>());
-    let root_id = ids(&[root])[0];
+    grads.insert(id, total);
+    Ok(())
+}
+
+/// Reverse sweep over the nodes recorded from `start`: cotangents of `wrt` given a
+/// cotangent for each of `roots`, `None` where `wrt` does not reach a root.
+fn backward(
+    start: usize,
+    roots: &[Tensor],
+    seeds: &[Option<Tensor>],
+    wrt: &[Tensor],
+) -> TraceResult<Vec<Option<Tensor>>> {
+    let tape = capture(start);
+    let wrt_ids = ids_of(wrt);
+    let root_ids = ids_of(roots);
 
     let mut requires: HashSet<ValueId> = wrt_ids.iter().flatten().copied().collect();
     for (node, outs) in tape.nodes.iter().zip(&tape.outs) {
@@ -57,75 +78,116 @@ fn backward(start: usize, root: &Tensor, wrt: &[Tensor]) -> TraceResult<Vec<Tens
     }
 
     let mut grads: HashMap<ValueId, Tensor> = HashMap::new();
-    if let Some(root_id) = root_id.filter(|id| requires.contains(id)) {
-        let seed = Tensor::ones(root.dims(), root.dtype(), &root.device())?;
-        grads.insert(root_id, seed);
-        for ((node, ins), outs) in tape.nodes.iter().zip(&tape.ins).zip(&tape.outs).rev() {
-            for id in node.outputs.iter().skip(1) {
-                if grads.remove(id).is_some() {
-                    return Err(TensorError::NotDifferentiable {
-                        op: "secondary output",
-                    }
-                    .into());
-                }
-            }
-            let Some(g) = node.outputs.first().and_then(|id| grads.remove(id)) else {
+    for (id, seed) in root_ids.iter().zip(seeds) {
+        if let (Some(id), Some(seed)) = (id, seed)
+            && requires.contains(id)
+        {
+            accumulate(&mut grads, *id, seed.clone())?;
+        }
+    }
+    for ((node, ins), outs) in tape.nodes.iter().zip(&tape.ins).zip(&tape.outs).rev() {
+        if grads.is_empty() {
+            break;
+        }
+        let gs: Vec<Option<Tensor>> = node.outputs.iter().map(|id| grads.remove(id)).collect();
+        if gs.iter().all(Option::is_none) {
+            continue;
+        }
+        let need: Vec<bool> = node.inputs.iter().map(|id| requires.contains(id)).collect();
+        let input_grads = vjp_rule(&node.op, ins, outs, &gs, &need)?;
+        for ((id, input), grad) in node.inputs.iter().zip(ins).zip(input_grads) {
+            let Some(grad) = grad.filter(|_| requires.contains(id)) else {
                 continue;
             };
-            let need: Vec<bool> = node.inputs.iter().map(|id| requires.contains(id)).collect();
-            let input_grads = vjp(&node.op, ins, outs, &g, &need)?;
-            for ((id, input), grad) in node.inputs.iter().zip(ins).zip(input_grads) {
-                let Some(grad) = grad.filter(|_| requires.contains(id)) else {
-                    continue;
-                };
-                let grad = sum_to_dims(&grad, input.dims())?;
-                let total = match grads.remove(id) {
-                    Some(total) => total.add(&grad)?,
-                    None => grad,
-                };
-                grads.insert(*id, total);
-            }
+            accumulate(&mut grads, *id, sum_to_dims(&grad, input.dims())?)?;
         }
     }
-    wrt.iter()
-        .zip(&wrt_ids)
-        .map(|(t, id)| match id.and_then(|id| grads.get(&id)) {
-            Some(grad) => Ok(grad.clone()),
-            None => Ok(Tensor::zeros(t.dims(), t.dtype(), &t.device())?),
-        })
-        .collect()
+    Ok(wrt_ids
+        .iter()
+        .map(|id| id.and_then(|id| grads.get(&id).cloned()))
+        .collect())
 }
 
-fn run<E: From<TraceError>>(
-    f: &impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
-    argnums: &[usize],
+/// Run `f` on `inputs` and pull the cotangents `seeds(outputs)` back to the inputs
+/// marked in `wrt`.
+///
+/// Inside an active recording every primitive, forward and backward, lands in it, so
+/// the result can be differentiated again; otherwise a private session holds the
+/// forward pass and the results come back untagged.
+pub(crate) fn pull<E: From<TraceError>>(
+    f: impl FnOnce(&[Tensor]) -> Result<Vec<Tensor>, E>,
     inputs: &[Tensor],
-) -> Result<(Vec<Tensor>, Vec<Tensor>), E> {
-    for &argnum in argnums {
-        let input = inputs.get(argnum).ok_or(TraceError::ArgNumOutOfRange {
-            argnum,
-            inputs: inputs.len(),
-        })?;
-        if !is_float(input.dtype()) {
-            return Err(TraceError::NotFloat {
-                argnum,
-                dtype: input.dtype(),
-            }
-            .into());
-        }
-    }
-    let own = !tracing();
-    let (recording, placeholders) = if own {
-        let (recording, placeholders) = Recording::begin(inputs);
-        (Some(recording), placeholders)
+    wrt: &[bool],
+    seeds: impl FnOnce(&[Tensor]) -> TraceResult<Vec<Option<Tensor>>>,
+) -> Result<(Vec<Tensor>, Vec<Option<Tensor>>), E> {
+    let own = !recording();
+    let (session, placeholders) = if own {
+        let (session, placeholders) = Recording::begin(inputs);
+        (Some(session), placeholders)
     } else {
         let placeholders =
             with_session(|s| inputs.iter().map(|t| s.adopt(t)).collect()).unwrap_or_default();
         (None, placeholders)
     };
     let start = with_session(|s| s.graph.nodes.len()).unwrap_or(0);
-    let result = (|| -> Result<_, E> {
-        let outs = f(&placeholders)?;
+    let outs = f(&placeholders)?;
+    let seeds = seeds(&outs)?;
+    let targets: Vec<Tensor> = placeholders
+        .iter()
+        .zip(wrt)
+        .filter(|(_, wanted)| **wanted)
+        .map(|(t, _)| t.clone())
+        .collect();
+    let sweep = || backward(start, &outs, &seeds, &targets);
+    let found = if own { unrecorded(sweep)? } else { sweep()? };
+    let mut found = found.into_iter();
+    let grads: Vec<Option<Tensor>> = wrt
+        .iter()
+        .map(|&wanted| if wanted { found.next().flatten() } else { None })
+        .collect();
+    let Some(session) = session else {
+        return Ok((outs, grads));
+    };
+    session.finish(&[]);
+    let outs = outs.iter().map(Tensor::detached).collect();
+    let grads = grads.into_iter().map(|g| g.map(|g| g.detached())).collect();
+    Ok((outs, grads))
+}
+
+fn check_float(argnum: usize, inputs: &[Tensor]) -> TraceResult<()> {
+    let input = inputs.get(argnum).ok_or(TraceError::ArgNumOutOfRange {
+        argnum,
+        inputs: inputs.len(),
+    })?;
+    if !is_float(input.dtype()) {
+        return Err(TraceError::NotFloat {
+            argnum,
+            dtype: input.dtype(),
+        });
+    }
+    Ok(())
+}
+
+fn zeros_for(grad: Option<Tensor>, like: &Tensor) -> TraceResult<Tensor> {
+    match grad {
+        Some(grad) => Ok(grad),
+        None => Ok(Tensor::zeros(like.dims(), like.dtype(), &like.device())?),
+    }
+}
+
+fn run<E: From<TraceError>>(
+    f: &impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
+    argnums: &[usize],
+    inputs: &[Tensor],
+) -> Result<OutsAndGrads, E> {
+    for &argnum in argnums {
+        check_float(argnum, inputs)?;
+    }
+    let mut wrt = vec![false; inputs.len()];
+    for &argnum in argnums {
+        wrt[argnum] = true;
+    }
+    let seed = |outs: &[Tensor]| -> TraceResult<Vec<Option<Tensor>>> {
         let root = outs.first().ok_or(TraceError::Arity {
             expected: 1,
             got: 0,
@@ -133,26 +195,20 @@ fn run<E: From<TraceError>>(
         if root.numel() != 1 {
             return Err(TraceError::NotScalar {
                 dims: root.dims().to_vec(),
-            }
-            .into());
+            });
         }
-        let wrt: Vec<Tensor> = argnums.iter().map(|&a| placeholders[a].clone()).collect();
-        let grads = if own {
-            unrecorded(|| backward(start, root, &wrt))?
-        } else {
-            backward(start, root, &wrt)?
-        };
-        Ok((outs, grads))
-    })();
-    let (outs, grads) = result?;
-    if let Some(recording) = recording {
-        recording.finish(&[]);
-    }
-    if !own {
-        return Ok((outs, grads));
-    }
-    let strip = |ts: Vec<Tensor>| ts.iter().map(Tensor::detached).collect();
-    Ok((strip(outs), strip(grads)))
+        Ok(vec![Some(Tensor::ones(
+            root.dims(),
+            root.dtype(),
+            &root.device(),
+        )?)])
+    };
+    let (outs, grads) = pull(f, inputs, &wrt, seed)?;
+    let grads = argnums
+        .iter()
+        .map(|&a| zeros_for(grads[a].clone(), &inputs[a]))
+        .collect::<TraceResult<Vec<_>>>()?;
+    Ok((outs, grads))
 }
 
 /// Function computing `f` and the gradient of its first output, which must have one
@@ -160,7 +216,8 @@ fn run<E: From<TraceError>>(
 ///
 /// Returns every output of `f` and one gradient per argnum, each shaped like its input.
 /// The backward pass uses the same rules as [`Var`](crate::autodiff::Var). Inside
-/// [`trace`](super::trace) or a [`Jit`](super::Jit) the backward ops are recorded too.
+/// [`trace`](super::trace), a [`Jit`](super::Jit) or another transform the backward ops
+/// are recorded too, so gradients nest: `grad(grad(f))` is the second derivative.
 pub fn value_and_grad<E: From<TraceError>>(
     f: impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
     argnums: &[usize],
@@ -178,6 +235,45 @@ pub fn grad<E: From<TraceError>>(
     move |inputs| run(&f, &argnums, inputs).map(|(_, grads)| grads)
 }
 
+/// Outputs of `f` at `primals` and the vector-Jacobian product of `cotangents`, one per
+/// output and shaped like it, with every primal; all primals must be floating point.
+pub fn vjp<E: From<TraceError>>(
+    f: impl FnOnce(&[Tensor]) -> Result<Vec<Tensor>, E>,
+    primals: &[Tensor],
+    cotangents: &[Tensor],
+) -> Result<OutsAndGrads, E> {
+    for argnum in 0..primals.len() {
+        check_float(argnum, primals)?;
+    }
+    let seed = |outs: &[Tensor]| -> TraceResult<Vec<Option<Tensor>>> {
+        if outs.len() != cotangents.len() {
+            return Err(TraceError::Arity {
+                expected: outs.len(),
+                got: cotangents.len(),
+            });
+        }
+        for (index, (out, cot)) in outs.iter().zip(cotangents).enumerate() {
+            if out.dims() != cot.dims() || out.dtype() != cot.dtype() {
+                return Err(TraceError::InputMismatch {
+                    index,
+                    expected_dims: out.dims().to_vec(),
+                    expected_dtype: out.dtype(),
+                    got_dims: cot.dims().to_vec(),
+                    got_dtype: cot.dtype(),
+                });
+            }
+        }
+        Ok(cotangents.iter().cloned().map(Some).collect())
+    };
+    let (outs, grads) = pull(f, primals, &vec![true; primals.len()], seed)?;
+    let grads = grads
+        .into_iter()
+        .zip(primals)
+        .map(|(g, p)| zeros_for(g, p))
+        .collect::<TraceResult<Vec<_>>>()?;
+    Ok((outs, grads))
+}
+
 #[cfg(test)]
 mod tests {
     use numina::DType;
@@ -187,6 +283,7 @@ mod tests {
     use crate::autodiff::{AutodiffError, AutodiffResult, Var, functional};
     use crate::device::Device;
     use crate::tensor::{Conv2dSpec, Pool2dSpec};
+    use crate::tensor::{TensorError, TensorResult};
     use crate::trace::Op as GraphOp;
     use crate::trace::check::assert_close;
     use crate::trace::trace;
@@ -578,15 +675,17 @@ mod tests {
         ));
         let gamma = Tensor::ones(&[3], DType::F32, &cpu).unwrap();
         let beta = Tensor::zeros(&[3], DType::F32, &cpu).unwrap();
-        let stats = |v: &[Tensor]| {
+        let stats = |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
             let x = v[0].reshape(&[1, 3])?;
             let (_, mean, _) = x.layer_norm(&gamma, &beta, 1e-5)?;
             Ok(vec![mean.sum(&[0], false)?])
         };
-        assert!(matches!(
-            grad(stats, &[0])(from_ref(&x)),
-            Err(TraceError::Tensor(TensorError::NotDifferentiable { .. }))
-        ));
+        let spread = grad(stats, &[0])(from_ref(&x)).unwrap();
+        assert!(
+            host64(&spread[0])
+                .iter()
+                .all(|v| (v - 1.0 / 3.0).abs() < 1e-6)
+        );
         let ids = Tensor::from_slice(&[1i32, 2], &[2], &cpu).unwrap();
         let int = |v: &[Tensor]| Ok(vec![v[0].to_dtype(DType::F32)?.sum(&[0], false)?]);
         assert!(matches!(
@@ -598,6 +697,216 @@ mod tests {
     }
 
     use std::slice::from_ref;
+
+    type Loss = Box<dyn Fn(&[Tensor]) -> TensorResult<Tensor>>;
+
+    fn total(t: &Tensor) -> TensorResult<Tensor> {
+        let axes: Vec<usize> = (0..t.rank()).collect();
+        t.sum(&axes, false)
+    }
+
+    fn weigh(t: &Tensor, seed: u64) -> TensorResult<Tensor> {
+        let w = tensor(&input(t.dims(), seed, -1.0, 1.0), DType::F64, &t.device());
+        total(&t.to_dtype(DType::F64)?.mul(&w)?)
+    }
+
+    fn second_order_cases() -> Vec<(&'static str, Loss, Vec<Input>)> {
+        let cpu = Device::cpu();
+        let targets = Tensor::from_slice(&[1i32, 0, 3], &[3], &cpu).unwrap();
+        let ids = Tensor::from_slice(&[2i32, 0, 1, 1, 3, 0], &[2, 3], &cpu).unwrap();
+        let spec = Conv2dSpec {
+            stride: [2, 1],
+            padding: [1, 1],
+            ..Conv2dSpec::default()
+        };
+        let mask = tensor(&input(&[3, 4], 90, -0.5, 0.5), DType::F64, &cpu);
+        let qkv = vec![
+            input(&[1, 2, 3, 4], 81, -1.0, 1.0),
+            input(&[1, 2, 4, 4], 82, -1.0, 1.0),
+            input(&[1, 2, 4, 4], 83, -1.0, 1.0),
+        ];
+        vec![
+            (
+                "elementwise",
+                Box::new(|v| {
+                    let h = v[0].tanh()?.mul(&v[1])?.add(&v[0].exp()?.mul(&v[0])?)?;
+                    let h = h.div(&v[1].add_scalar(2.0)?)?.gelu()?.sigmoid()?.silu()?;
+                    let r = v[1]
+                        .sqrt()?
+                        .log()?
+                        .mul(&v[0].sin()?)?
+                        .add(&v[0].pow(&v[1])?)?;
+                    weigh(&h.add(&r.pow_scalar(2.0)?)?.sub(&v[0].cos()?)?, 1)
+                }),
+                vec![input(&[2, 3], 1, 0.2, 1.5), input(&[2, 3], 2, 0.5, 2.0)],
+            ),
+            (
+                "matmul",
+                Box::new(|v| weigh(&v[0].matmul(&v[1])?.tanh()?, 2)),
+                vec![
+                    input(&[2, 3, 4], 3, -1.0, 1.0),
+                    input(&[4, 5], 4, -1.0, 1.0),
+                ],
+            ),
+            (
+                "softmax",
+                Box::new(|v| {
+                    let a = v[0].softmax(1)?.mul(&v[0])?;
+                    weigh(&a.add(&v[0].log_softmax(2)?.exp()?.log_softmax(0)?)?, 3)
+                }),
+                vec![input(&[2, 3, 4], 5, -2.0, 2.0)],
+            ),
+            (
+                "layer_norm",
+                Box::new(|v| {
+                    let (y, mean, rstd) = v[0].layer_norm(&v[1], &v[2], 1e-5)?;
+                    let stats = weigh(&mean, 4)?.add(&weigh(&rstd, 5)?)?;
+                    weigh(&y.mul(&y)?, 6)?.add(&stats)
+                }),
+                vec![
+                    input(&[3, 5], 6, -2.0, 2.0),
+                    input(&[5], 7, 0.5, 1.5),
+                    input(&[5], 8, -0.5, 0.5),
+                ],
+            ),
+            (
+                "conv",
+                Box::new(move |v| {
+                    let y = v[0].conv2d(&v[1], &spec)?;
+                    weigh(&y.mul(&y)?, 7)
+                }),
+                vec![
+                    input(&[2, 2, 5, 4], 9, -1.0, 1.0),
+                    input(&[3, 2, 2, 3], 10, -1.0, 1.0),
+                ],
+            ),
+            (
+                "attention",
+                Box::new(move |v| {
+                    let (out, lse) = v[0].attention(&v[1], &v[2], Some(&mask), true, 0.5)?;
+                    weigh(&out.mul(&out)?, 8)?.add(&weigh(&lse, 9)?)
+                }),
+                qkv,
+            ),
+            (
+                "cross_entropy",
+                Box::new(move |v| {
+                    let (loss, lse) = v[0].tanh()?.cross_entropy_rows(&targets)?;
+                    weigh(&loss, 10)?.add(&weigh(&lse, 11)?)
+                }),
+                vec![input(&[3, 4], 12, -1.0, 1.0)],
+            ),
+            (
+                "pool",
+                Box::new(|v| {
+                    let (top, _) = v[0].max_pool2d(&Pool2dSpec::new(2))?;
+                    let avg = v[0]
+                        .avg_pool2d(&Pool2dSpec::new(2))?
+                        .adaptive_avg_pool2d([1, 2])?;
+                    weigh(&top.mul(&top)?, 12)?.add(&weigh(&avg.exp()?, 13)?)
+                }),
+                vec![input(&[1, 2, 4, 4], 14, -1.0, 1.0)],
+            ),
+            (
+                "assorted",
+                Box::new(|v| {
+                    let a = v[0].narrow(1, 0, 2)?.exp()?;
+                    let b = v[0].narrow(1, 2, 2)?.mul(&v[0].narrow(1, 1, 2)?)?;
+                    let joined =
+                        Tensor::cat(&[a, b.transpose(0, 1)?.contiguous()?.transpose(0, 1)?], 0)?;
+                    let picked = joined.gt(&v[1])?.where_(&joined, &v[1].mul(&v[1])?)?;
+                    let top = picked.max(&[1], true)?.add(&picked.min(&[0], true)?)?;
+                    let mixed = v[0].matmul_bias(&v[2], &v[1].narrow(0, 0, 1)?.squeeze(0)?)?;
+                    let tail = mixed.abs()?.add(&mixed.relu()?.maximum_scalar(0.1)?)?;
+                    weigh(&top.mul(&top)?, 15)?.add(&weigh(&tail.mul(&mixed)?, 16)?)
+                }),
+                vec![
+                    input(&[2, 4], 16, -1.0, 1.0),
+                    input(&[4, 2], 17, -1.0, 1.0),
+                    input(&[4, 2], 18, -1.0, 1.0),
+                ],
+            ),
+            (
+                "gather",
+                Box::new(move |v| {
+                    let picked = v[0].gather(1, &ids)?;
+                    weigh(&picked.mul(&picked)?.exp()?, 14)
+                }),
+                vec![input(&[2, 4], 15, -1.0, 1.0)],
+            ),
+        ]
+    }
+
+    fn all_grads(f: &Loss, xs: &[Tensor]) -> TraceResult<Vec<Tensor>> {
+        let argnums: Vec<usize> = (0..xs.len()).collect();
+        grad(|v: &[Tensor]| Ok::<_, TraceError>(vec![f(v)?]), &argnums)(xs)
+    }
+
+    #[test]
+    fn second_derivatives_match_finite_differences_of_gradient() {
+        let cpu = Device::cpu();
+        for (name, f, inputs) in second_order_cases() {
+            let xs: Vec<Tensor> = inputs.iter().map(|i| tensor(i, DType::F64, &cpu)).collect();
+            let directions: Vec<Input> = inputs
+                .iter()
+                .enumerate()
+                .map(|(k, i)| input(&i.dims, 500 + k as u64, -1.0, 1.0))
+                .collect();
+            let vs: Vec<Tensor> = directions
+                .iter()
+                .map(|d| tensor(d, DType::F64, &cpu))
+                .collect();
+            let argnums: Vec<usize> = (0..xs.len()).collect();
+            let along = |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
+                let g = all_grads(&f, v)?;
+                let mut sum = total(&g[0].mul(&vs[0])?)?;
+                for (gk, vk) in g.iter().zip(&vs).skip(1) {
+                    sum = sum.add(&total(&gk.mul(vk)?)?)?;
+                }
+                Ok(vec![sum])
+            };
+            let hvp = grad(&along, &argnums)(&xs).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (graph, _) = trace(grad(&along, &argnums), &xs).unwrap();
+            assert_close(&graph.run(&xs).unwrap(), &hvp, 1e-9);
+            let eps = 1e-4;
+            let shifted = |sign: f64| -> Vec<Vec<f64>> {
+                let moved: Vec<Tensor> = inputs
+                    .iter()
+                    .zip(&directions)
+                    .map(|(i, d)| {
+                        let mut i = i.clone();
+                        for (x, dx) in i.values.iter_mut().zip(&d.values) {
+                            *x += sign * eps * dx;
+                        }
+                        tensor(&i, DType::F64, &cpu)
+                    })
+                    .collect();
+                all_grads(&f, &moved).unwrap().iter().map(host64).collect()
+            };
+            let (up, down) = (shifted(1.0), shifted(-1.0));
+            for (k, h) in hvp.iter().enumerate() {
+                let numeric: Vec<f64> = up[k]
+                    .iter()
+                    .zip(&down[k])
+                    .map(|(a, b)| (a - b) / (2.0 * eps))
+                    .collect();
+                close(&host64(h), &numeric, 1e-4, &format!("{name} hvp input {k}"));
+            }
+        }
+    }
+
+    #[test]
+    fn nested_gradients_reach_third_order() {
+        let cpu = Device::cpu();
+        let x = tensor(&input(&[4], 1, -2.0, 2.0), DType::F64, &cpu);
+        let sin = |v: &[Tensor]| Ok::<_, TraceError>(vec![total(&v[0].sin()?)?]);
+        let sum = |t: Tensor| -> TraceResult<Vec<Tensor>> { Ok(vec![total(&t)?]) };
+        let d1 = |v: &[Tensor]| sum(grad(sin, &[0])(v)?.remove(0));
+        let d2 = |v: &[Tensor]| sum(grad(d1, &[0])(v)?.remove(0));
+        let d3 = grad(d2, &[0])(from_ref(&x)).unwrap();
+        let want: Vec<f64> = host64(&x).iter().map(|v| -v.cos()).collect();
+        close(&host64(&d3[0]), &want, 1e-12, "third derivative of sin");
+    }
 
     #[derive(Debug)]
     enum ModelError {

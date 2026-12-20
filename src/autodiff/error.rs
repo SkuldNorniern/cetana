@@ -2,11 +2,13 @@ use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use crate::tensor::TensorError;
+use crate::trace::TraceError;
 
 /// Errors from building or differentiating a [`Var`](super::Var) graph.
 #[derive(Debug)]
 pub enum AutodiffError {
     Tensor(TensorError),
+    Trace(TraceError),
     NonScalarRoot {
         dims: Vec<usize>,
     },
@@ -38,6 +40,7 @@ impl Display for AutodiffError {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
             AutodiffError::Tensor(error) => write!(f, "tensor error: {error}"),
+            AutodiffError::Trace(error) => write!(f, "transform error: {error}"),
             AutodiffError::NonScalarRoot { dims } => {
                 write!(f, "backward from shape {dims:?} needs a seed gradient")
             }
@@ -69,6 +72,7 @@ impl Error for AutodiffError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             AutodiffError::Tensor(error) => Some(error),
+            AutodiffError::Trace(error) => Some(error),
             _ => None,
         }
     }
@@ -77,6 +81,15 @@ impl Error for AutodiffError {
 impl From<TensorError> for AutodiffError {
     fn from(error: TensorError) -> Self {
         AutodiffError::Tensor(error)
+    }
+}
+
+impl From<TraceError> for AutodiffError {
+    fn from(error: TraceError) -> Self {
+        match error {
+            TraceError::Tensor(error) => AutodiffError::Tensor(error),
+            error => AutodiffError::Trace(error),
+        }
     }
 }
 
