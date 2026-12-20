@@ -5,11 +5,8 @@ use super::error::{NnError, NnResult};
 use super::linear::Linear;
 use super::module::Module;
 use super::norm::{LayerNorm, RMSNorm};
-use crate::autodiff::Var;
+use crate::autodiff::{Var, functional};
 use crate::device::Device;
-use crate::tensor::Tensor;
-
-const MASKED: f64 = -1e9;
 
 /// Multi-head scaled dot-product self-attention over `[batch, time, embd]` with one fused
 /// query-key-value projection. [`forward`](Module::forward) lets each position attend to
@@ -20,7 +17,6 @@ pub struct CausalSelfAttention {
     qkv: Linear,
     proj: Linear,
     heads: usize,
-    mask: Var,
     max_seq: usize,
 }
 
@@ -39,13 +35,10 @@ impl CausalSelfAttention {
         if heads == 0 || embd % heads != 0 {
             return Err(NnError::HeadsDoNotDivide { embd, heads });
         }
-        let future = Tensor::triangle_mask(max_seq, max_seq, 1, false, device)?;
-        let zeros = Tensor::zeros(&[max_seq, max_seq], dtype, device)?;
         Ok(CausalSelfAttention {
             qkv: Linear::new(embd, 3 * embd, true, seed, dtype, device)?,
             proj: Linear::new(embd, embd, true, seed + 2, dtype, device)?,
             heads,
-            mask: Var::new(future.masked_fill(&zeros, MASKED)?),
             max_seq,
         })
     }
@@ -54,6 +47,11 @@ impl CausalSelfAttention {
     /// `[batch, heads, time, time]`.
     pub fn forward_with_mask(&self, x: &Var, mask: &Var) -> NnResult<Var> {
         self.attend(x, Some(mask))
+    }
+
+    fn compose(&self, q: &Var, k: &Var, v: &Var, mask: &Var, scale: f64) -> NnResult<Var> {
+        let scores = q.matmul(&k.transpose(2, 3)?)?.mul_scalar(scale)?;
+        Ok(scores.add(mask)?.softmax(3)?.matmul(v)?)
     }
 
     fn attend(&self, x: &Var, mask: Option<&Var>) -> NnResult<Var> {
@@ -67,24 +65,28 @@ impl CausalSelfAttention {
             .permute(&[2, 0, 3, 1, 4])?;
         let split = |i: usize| -> NnResult<Var> { Ok(qkv.narrow(0, i, 1)?.squeeze(0)?) };
         let (q, k, v) = (split(0)?, split(1)?, split(2)?);
-        let scores = q
-            .matmul(&k.transpose(2, 3)?)?
-            .mul_scalar(1.0 / (head_dim as f64).sqrt())?;
-        let scores = match mask {
-            Some(mask) => scores.add(mask)?,
-            None => {
-                if t > self.max_seq {
-                    return Err(NnError::SequenceTooLong {
-                        len: t,
-                        max: self.max_seq,
-                    });
-                }
-                scores.add(&self.mask.narrow(0, 0, t)?.narrow(1, 0, t)?)?
+        let scale = 1.0 / (head_dim as f64).sqrt();
+        if mask.is_none() && t > self.max_seq {
+            return Err(NnError::SequenceTooLong {
+                len: t,
+                max: self.max_seq,
+            });
+        }
+        let attended = match mask {
+            Some(mask)
+                if mask.requires_grad()
+                    || mask.dims() != [t, t]
+                    || mask.dtype() != x.dtype()
+                    || mask.device() != x.device() =>
+            {
+                self.compose(&q, &k, &v, mask, scale)?
+            }
+            _ => {
+                let bias = mask.map(Var::value);
+                functional::attention(&q, &k, &v, bias.as_ref(), mask.is_none(), scale)?
             }
         };
-        let merged = scores
-            .softmax(3)?
-            .matmul(&v)?
+        let merged = attended
             .permute(&[0, 2, 1, 3])?
             .contiguous()?
             .reshape(&[b, t, c])?;
@@ -114,7 +116,6 @@ impl Module for CausalSelfAttention {
     fn to(&mut self, device: &Device) -> NnResult<()> {
         self.qkv.to(device)?;
         self.proj.to(device)?;
-        self.mask = Var::new(self.mask.value().to(device)?);
         Ok(())
     }
 }
@@ -203,6 +204,7 @@ mod tests {
     use super::*;
     use crate::autodiff::check::values;
     use crate::nn::{ModuleList, gpu_device};
+    use crate::tensor::Tensor;
 
     fn input(seed: u64, t: usize, embd: usize, device: &Device) -> Var {
         let values = values(2 * t * embd, seed, -1.0, 1.0);
