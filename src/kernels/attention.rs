@@ -1,5 +1,6 @@
 use zengpu::{Bindings, Scalar};
 
+use super::flash;
 use super::launch::{count, groups_for};
 use super::walk::float_buffer;
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype};
@@ -348,9 +349,18 @@ struct Plan {
     ty: &'static str,
     scalars: Vec<Scalar>,
     rows: usize,
+    wmma: bool,
 }
 
 impl Gpu {
+    /// Whether attention of `dim`-wide heads in `dtype` runs on wave matrix instructions.
+    pub(crate) fn attention_wmma(&self, dtype: numina::DType, dim: usize) -> bool {
+        dtype == numina::DType::BF16
+            && flash::supported_dim(dim)
+            && self.backend == zengpu::BackendPreference::Hip
+            && self.bf16_wmma()
+    }
+
     fn attention_plan(
         &self,
         op: &'static str,
@@ -408,10 +418,18 @@ impl Gpu {
         for view in [q, k, v] {
             scalars.extend(words(op, view)?);
         }
+        let wmma = self.attention_wmma(dtype, dim);
         Ok(Plan {
             ty,
             scalars,
-            rows: if dim <= 64 { 64 } else { 32 },
+            rows: if wmma {
+                flash::ROWS
+            } else if dim <= 64 {
+                64
+            } else {
+                32
+            },
+            wmma,
         })
     }
 
@@ -444,11 +462,19 @@ impl Gpu {
             return Ok((out, lse));
         }
         let keys = if dim <= 64 { 32 } else { 16 };
-        let pipeline = self.pipeline_text(
-            Kernel::new("attn_fwd", plan.ty).with(dim as u64),
-            || Ok(forward_source(plan.ty, dim, plan.rows, keys)),
-            [plan.rows as u32, 1, 1],
-        )?;
+        let pipeline = if plan.wmma {
+            self.pipeline_text(
+                Kernel::new("attn_fwd_wmma", "bf16").with(dim as u64),
+                || Ok(flash::forward_source(dim)),
+                [flash::THREADS as u32, 1, 1],
+            )?
+        } else {
+            self.pipeline_text(
+                Kernel::new("attn_fwd", plan.ty).with(dim as u64),
+                || Ok(forward_source(plan.ty, dim, plan.rows, keys)),
+                [plan.rows as u32, 1, 1],
+            )?
+        };
         let mask_buf = mask.unwrap_or(views[0].buf);
         let indices = [
             views[0].buf.buf.index(),
@@ -522,11 +548,19 @@ impl Gpu {
         let too_big = || DeviceError::SizeOverflow { op };
         let grid_y = (batch * heads) as u32;
         let keys = if dim <= 64 { 32 } else { 16 };
-        let pipeline = self.pipeline_text(
-            Kernel::new("attn_dq", plan.ty).with(dim as u64),
-            || Ok(dq_source(plan.ty, dim, plan.rows, keys)),
-            [plan.rows as u32, 1, 1],
-        )?;
+        let pipeline = if plan.wmma {
+            self.pipeline_text(
+                Kernel::new("attn_dq_wmma", "bf16").with(dim as u64),
+                || Ok(flash::dq_source(dim)),
+                [flash::THREADS as u32, 1, 1],
+            )?
+        } else {
+            self.pipeline_text(
+                Kernel::new("attn_dq", plan.ty).with(dim as u64),
+                || Ok(dq_source(plan.ty, dim, plan.rows, keys)),
+                [plan.rows as u32, 1, 1],
+            )?
+        };
         let indices = [
             views[0].buf.buf.index(),
             views[1].buf.buf.index(),
@@ -550,11 +584,19 @@ impl Gpu {
         ];
         self.dispatch_profiled(pipeline, bindings, grid)?;
         let queries = if dim <= 64 { 32 } else { 16 };
-        let pipeline = self.pipeline_text(
-            Kernel::new("attn_dkv", plan.ty).with(dim as u64),
-            || Ok(dkv_source(plan.ty, dim, plan.rows, queries)),
-            [plan.rows as u32, 1, 1],
-        )?;
+        let pipeline = if plan.wmma {
+            self.pipeline_text(
+                Kernel::new("attn_dkv_wmma", "bf16").with(dim as u64),
+                || Ok(flash::dkv_source(dim)),
+                [flash::THREADS as u32, 1, 1],
+            )?
+        } else {
+            self.pipeline_text(
+                Kernel::new("attn_dkv", plan.ty).with(dim as u64),
+                || Ok(dkv_source(plan.ty, dim, plan.rows, queries)),
+                [plan.rows as u32, 1, 1],
+            )?
+        };
         let indices = [
             views[0].buf.buf.index(),
             views[1].buf.buf.index(),

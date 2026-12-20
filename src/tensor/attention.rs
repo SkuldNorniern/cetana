@@ -9,9 +9,28 @@ use crate::kernels::{AttentionShape, AttentionView, MAX_HEAD_DIM};
 use crate::trace::{Op, pair, record_many, triple};
 
 const MASKED: f64 = -1e30;
+#[cfg(feature = "gpu")]
+const LARGE_SCORES: usize = 1 << 25;
+
+fn auto(causal: bool, scale: f64) -> RunOptions {
+    RunOptions {
+        causal,
+        scale,
+        fused: None,
+    }
+}
 
 fn invalid(op: &'static str) -> TensorError {
     TensorError::Numina(NuminaError::InvalidOperand { op })
+}
+
+/// How one attention call runs: `fused` forces the device kernels on or off, and `None`
+/// leaves the choice to the size of the problem.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RunOptions {
+    pub causal: bool,
+    pub scale: f64,
+    pub fused: Option<bool>,
 }
 
 /// Extents of attention over `[batch, heads, time, dim]` operands.
@@ -109,25 +128,31 @@ impl Tensor {
             || Op::Attention { causal, scale },
             &inputs,
             || {
-                let (out, lse) = self.attention_run(k, v, mask, causal, scale)?;
+                let (out, lse) = self.attention_run(k, v, mask, auto(causal, scale))?;
                 Ok(vec![out, lse])
             },
         )?;
         pair(outs)
     }
 
-    fn attention_run(
+    pub(super) fn attention_run(
         &self,
         k: &Tensor,
         v: &Tensor,
         mask: Option<&Tensor>,
-        causal: bool,
-        scale: f64,
+        options: RunOptions,
     ) -> TensorResult<(Tensor, Tensor)> {
+        let RunOptions {
+            causal,
+            scale,
+            fused,
+        } = options;
+        #[cfg(not(feature = "gpu"))]
+        let _ = fused;
         let e = extent("attention", self, k, v)?;
         check_mask("attention", self, mask, e, causal)?;
         #[cfg(feature = "gpu")]
-        if self.on_gpu() && device_supported(self.dtype(), e) {
+        if self.on_gpu() && device_supported(self.dtype(), e) && self.fused_pays(e, fused)? {
             let (q, k, v) = (strided(self)?, strided(k)?, strided(v)?);
             let mask = mask.map(dense).transpose()?;
             let (qv, kv, vv) = (view(&q)?, view(&k)?, view(&v)?);
@@ -170,22 +195,29 @@ impl Tensor {
             || Op::AttentionBackward { causal, scale },
             &inputs,
             || {
-                let (dq, dk, dv) = self.attention_backward_run(k, v, mask, saved, causal, scale)?;
+                let (dq, dk, dv) =
+                    self.attention_backward_run(k, v, mask, saved, auto(causal, scale))?;
                 Ok(vec![dq, dk, dv])
             },
         )?;
         triple(outs)
     }
 
-    fn attention_backward_run(
+    pub(super) fn attention_backward_run(
         &self,
         k: &Tensor,
         v: &Tensor,
         mask: Option<&Tensor>,
         saved: [&Tensor; 3],
-        causal: bool,
-        scale: f64,
+        options: RunOptions,
     ) -> TensorResult<(Tensor, Tensor, Tensor)> {
+        let RunOptions {
+            causal,
+            scale,
+            fused,
+        } = options;
+        #[cfg(not(feature = "gpu"))]
+        let _ = fused;
         let [out, lse, dout] = saved;
         let e = extent("attention_backward", self, k, v)?;
         check_mask("attention_backward", self, mask, e, causal)?;
@@ -203,7 +235,7 @@ impl Tensor {
         self.same_dtype("attention_backward", out)?;
         self.same_dtype("attention_backward", dout)?;
         #[cfg(feature = "gpu")]
-        if self.on_gpu() && device_supported(self.dtype(), e) {
+        if self.on_gpu() && device_supported(self.dtype(), e) && self.fused_pays(e, fused)? {
             let (q, k, v) = (strided(self)?, strided(k)?, strided(v)?);
             let mask = mask.map(dense).transpose()?;
             let (out, lse, dout) = (dense(out)?, dense(lse)?, dense(dout)?);
@@ -233,6 +265,20 @@ impl Tensor {
         let dq = ds.matmul(k)?.mul_scalar(scale)?;
         let dk = ds.transpose(2, 3)?.matmul(self)?.mul_scalar(scale)?;
         Ok((dq, dk, dv))
+    }
+}
+
+impl Tensor {
+    /// Whether the fused kernels should run: always where they use wave matrix
+    /// instructions, otherwise only when the composed scores would be large.
+    #[cfg(feature = "gpu")]
+    fn fused_pays(&self, e: Extent, force: Option<bool>) -> TensorResult<bool> {
+        if let Some(force) = force {
+            return Ok(force);
+        }
+        let wmma = buffer(self)?.gpu().attention_wmma(self.dtype(), e.dim);
+        let scores = e.batch * e.heads * e.tq * e.tk;
+        Ok(wmma || scores >= LARGE_SCORES)
     }
 }
 
@@ -331,7 +377,7 @@ mod tests {
                 .unwrap()
         };
         let scale = 1.0 / (dim as f64).sqrt();
-        let tol = if dtype == DType::BF16 { 5e-2 } else { 2e-4 };
+        let tol = if dtype == DType::BF16 { 4e-2 } else { 2e-4 };
         let run = |device: &Device| {
             let (q, k, v) = (
                 make(tq, 1, device),
@@ -340,9 +386,31 @@ mod tests {
             );
             let mask = masked.then(|| mask(device));
             let dout = make(tq, 4, device);
-            let (out, lse) = q.attention(&k, &v, mask.as_ref(), causal, scale).unwrap();
+            let force = Some(*device != Device::cpu());
+            let (out, lse) = q
+                .attention_run(
+                    &k,
+                    &v,
+                    mask.as_ref(),
+                    RunOptions {
+                        causal,
+                        scale,
+                        fused: force,
+                    },
+                )
+                .unwrap();
             let grads = q
-                .attention_backward(&k, &v, mask.as_ref(), [&out, &lse, &dout], causal, scale)
+                .attention_backward_run(
+                    &k,
+                    &v,
+                    mask.as_ref(),
+                    [&out, &lse, &dout],
+                    RunOptions {
+                        causal,
+                        scale,
+                        fused: force,
+                    },
+                )
                 .unwrap();
             (out, lse, grads)
         };
@@ -362,6 +430,10 @@ mod tests {
         compare(64, 5, 77, true, false, DType::F32);
         compare(128, 40, 40, true, true, DType::F32);
         compare(32, 70, 70, true, false, DType::BF16);
+        compare(64, 150, 150, true, false, DType::BF16);
+        compare(64, 33, 101, false, true, DType::BF16);
+        compare(64, 7, 77, true, false, DType::BF16);
+        compare(128, 70, 70, true, true, DType::BF16);
     }
 
     #[cfg(feature = "gpu")]
@@ -381,13 +453,35 @@ mod tests {
                 .unwrap()
         };
         let (q, k, v) = (part(0), part(1), part(2));
-        let (got, _) = q.attention(&k, &v, None, true, 0.25).unwrap();
+        let (got, _) = q
+            .attention_run(
+                &k,
+                &v,
+                None,
+                RunOptions {
+                    causal: true,
+                    scale: 0.25,
+                    fused: Some(true),
+                },
+            )
+            .unwrap();
         let (qc, kc, vc) = (
             q.contiguous().unwrap(),
             k.contiguous().unwrap(),
             v.contiguous().unwrap(),
         );
-        let (want, _) = qc.attention(&kc, &vc, None, true, 0.25).unwrap();
+        let (want, _) = qc
+            .attention_run(
+                &kc,
+                &vc,
+                None,
+                RunOptions {
+                    causal: true,
+                    scale: 0.25,
+                    fused: Some(false),
+                },
+            )
+            .unwrap();
         close(&want, &got, 1e-6);
     }
 }

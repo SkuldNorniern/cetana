@@ -1,0 +1,649 @@
+//! Attention on wave matrix instructions for `bf16`. A wave owns 16 queries (forward and
+//! `dq`) or 16 keys (`dk`, `dv`). The forward and `dq` kernels hold scores transposed, a lane
+//! holding one query and eight keys, so the softmax statistics are lane-local and the
+//! probabilities feed the next product from registers.
+
+const WAVES: usize = 4;
+pub(super) const THREADS: usize = 32 * WAVES;
+pub(super) const ROWS: usize = 16 * WAVES;
+const BLOCK: usize = ROWS;
+const NEG: &str = "-1.0e30";
+
+pub(super) fn supported_dim(d: usize) -> bool {
+    d % 16 == 0 && (16..=128).contains(&d)
+}
+
+struct Text(String);
+
+impl Text {
+    fn line(&mut self, s: impl AsRef<str>) {
+        self.0.push_str(s.as_ref());
+        self.0.push('\n');
+    }
+}
+
+const PUSH: &str = "push P { heads: u32, tq: u32, tk: u32, scale: f32, causal: u32, has_mask: u32, q_off: u32, q_sb: u32, q_sh: u32, q_st: u32, k_off: u32, k_sb: u32, k_sh: u32, k_st: u32, v_off: u32, v_sb: u32, v_sh: u32, v_st: u32 }";
+
+fn prologue(t: &mut Text) {
+    t.line(
+        "let tid = local_id().x
+let wave = tid / 32u32
+let lane = tid % 32u32
+let hi = lane / 16u32
+let lo = lane % 16u32
+let bh = group_id().y
+let b = bh / p.heads
+let h = bh - b * p.heads
+let shift = p.tk - p.tq
+let q_base = p.q_off + b * p.q_sb + h * p.q_sh
+let k_base = p.k_off + b * p.k_sb + h * p.k_sh
+let v_base = p.v_off + b * p.v_sb + h * p.v_sh",
+    );
+}
+
+/// Rows `BLOCK` of a `[rows, d]` operand staged into `dst`, row-major with `pitch`, and
+/// optionally transposed into `dst_t` with `pitch_t`; rows at or past `limit` are zero.
+struct Stage<'a> {
+    rows: usize,
+    src: &'a str,
+    base: &'a str,
+    stride: &'a str,
+    first: &'a str,
+    limit: &'a str,
+    dst: Option<(&'a str, usize)>,
+    dst_t: Option<(&'a str, usize)>,
+    d: usize,
+}
+
+fn stage(t: &mut Text, s: &Stage<'_>) {
+    let d = s.d;
+    let loads = s.rows * d / THREADS;
+    t.line(format!(
+        "for l in 0..{loads}u32 {{
+let idx = tid + l * {THREADS}u32
+let r = idx / {d}u32
+let c = idx - r * {d}u32
+let row = {first} + r
+let x: f32 = 0.0
+if row < {limit} {{
+x = {src}[{base} + row * {stride} + c]
+}}",
+        first = s.first,
+        limit = s.limit,
+        src = s.src,
+        base = s.base,
+        stride = s.stride
+    ));
+    if let Some((dst, pitch)) = s.dst {
+        t.line(format!("{dst}[r * {pitch}u32 + c] = x"));
+    }
+    if let Some((dst, pitch)) = s.dst_t {
+        t.line(format!("{dst}[c * {pitch}u32 + r] = x"));
+    }
+    t.line("}");
+}
+
+fn shared_array(t: &mut Text, name: &str, len: usize) {
+    t.line(format!("shared {name}: array<bf16, {len}>"));
+}
+
+fn frag_set_all(t: &mut Text, frag: &str, vals: &[String]) {
+    for (i, v) in vals.iter().enumerate() {
+        t.line(format!("{frag} = frag_set({frag}, {i}u32, {v})"));
+    }
+}
+
+fn mask_term(t: &mut Text, var: &str, mask_at: &str, guard: &str) {
+    t.line(format!(
+        "if p.has_mask == 1u32 {{
+if {guard} {{
+{var} = {var} + mask[{mask_at}]
+}}
+}}"
+    ));
+}
+
+pub(super) fn forward_source(d: usize) -> String {
+    let keys = BLOCK;
+    let (pitch, pitch_t) = (d + 8, keys + 8);
+    let dc = d / 16;
+    let mut t = Text(String::new());
+    t.line(PUSH);
+    t.line(format!("@workgroup_size({THREADS})"));
+    t.line("kernel attn_fwd(q: device buffer<bf16>, k: device buffer<bf16>, v: device buffer<bf16>, mask: device buffer<bf16>, out: device mut buffer<bf16>, lse: device mut buffer<f32>, p: P, id: global_id) {");
+    shared_array(&mut t, "qs", BLOCK * pitch);
+    shared_array(&mut t, "ks", keys * pitch);
+    shared_array(&mut t, "vt", d * pitch_t);
+    prologue(&mut t);
+    t.line(format!(
+        "let q0 = group_id().x * {BLOCK}u32
+let qrow = q0 + wave * 16u32 + lo"
+    ));
+    stage(
+        &mut t,
+        &Stage {
+            rows: BLOCK,
+            src: "q",
+            base: "q_base",
+            stride: "p.q_st",
+            first: "q0",
+            limit: "p.tq",
+            dst: Some(("qs", pitch)),
+            dst_t: None,
+            d,
+        },
+    );
+    t.line("barrier()");
+    for c in 0..dc {
+        t.line(format!(
+            "let fq{c}: frag<bf16, 16, 16, b> = frag_load_b_t(qs, (wave * 16u32) * {pitch}u32 + {}u32, {pitch}u32)",
+            c * 16
+        ));
+        t.line(format!(
+            "let o{c}: frag<f32, 16, 16, acc> = frag_zero_acc()"
+        ));
+    }
+    t.line(format!(
+        "let m: f32 = {NEG}
+let denom: f32 = 0.0
+let last = min(q0 + {BLOCK}u32, p.tq)
+let limit = select(p.causal == 1u32, min(p.tk, last + shift), p.tk)
+let tiles = (limit + {keys}u32 - 1u32) / {keys}u32
+for tile in 0..tiles {{
+let j0 = tile * {keys}u32
+barrier()"
+    ));
+    stage(
+        &mut t,
+        &Stage {
+            rows: BLOCK,
+            src: "k",
+            base: "k_base",
+            stride: "p.k_st",
+            first: "j0",
+            limit: "p.tk",
+            dst: Some(("ks", pitch)),
+            dst_t: None,
+            d,
+        },
+    );
+    stage(
+        &mut t,
+        &Stage {
+            rows: BLOCK,
+            src: "v",
+            base: "v_base",
+            stride: "p.v_st",
+            first: "j0",
+            limit: "p.tk",
+            dst: None,
+            dst_t: Some(("vt", pitch_t)),
+            d,
+        },
+    );
+    t.line("barrier()");
+    t.line(format!("let tmax: f32 = {NEG}"));
+    for kb in 0..WAVES {
+        t.line(format!(
+            "let s{kb}: frag<f32, 16, 16, acc> = frag_zero_acc()"
+        ));
+        for c in 0..dc {
+            t.line(format!(
+                "let fk{kb}_{c}: frag<bf16, 16, 16, a> = frag_load_a(ks, {}u32 * {pitch}u32 + {}u32, {pitch}u32)",
+                kb * 16,
+                c * 16
+            ));
+            t.line(format!("s{kb} = mma(fk{kb}_{c}, fq{c}, s{kb})"));
+        }
+        for i in 0..8 {
+            t.line(format!(
+                "let key{kb}_{i} = j0 + {}u32 + 8u32 * hi + {i}u32
+let sc{kb}_{i} = frag_get(s{kb}, {i}u32) * p.scale",
+                kb * 16
+            ));
+            mask_term(
+                &mut t,
+                &format!("sc{kb}_{i}"),
+                &format!("qrow * p.tk + key{kb}_{i}"),
+                &format!("qrow < p.tq && key{kb}_{i} < p.tk"),
+            );
+            t.line(format!(
+                "let ok{kb}_{i} = key{kb}_{i} < p.tk && qrow < p.tq && (p.causal == 0u32 || key{kb}_{i} <= qrow + shift)
+let v{kb}_{i} = select(ok{kb}_{i}, sc{kb}_{i}, {NEG})
+tmax = max(tmax, v{kb}_{i})"
+            ));
+        }
+    }
+    t.line(
+        "tmax = max(tmax, subgroup_shuffle_xor(tmax, 16u32))
+let mn = max(m, tmax)
+let alpha = exp(m - mn)
+denom = denom * alpha",
+    );
+    for c in 0..dc {
+        for i in 0..8 {
+            t.line(format!(
+                "o{c} = frag_set(o{c}, {i}u32, frag_get(o{c}, {i}u32) * alpha)"
+            ));
+        }
+    }
+    for kb in 0..WAVES {
+        t.line(format!(
+            "let pb{kb}: frag<bf16, 16, 16, b> = frag_load_b(vt, 0u32, {pitch_t}u32)"
+        ));
+        let mut vals = Vec::new();
+        for i in 0..8 {
+            t.line(format!(
+                "let pj{kb}_{i} = select(v{kb}_{i} > -1.0e29, exp(v{kb}_{i} - mn), 0.0)
+denom = denom + pj{kb}_{i}"
+            ));
+            vals.push(format!("pj{kb}_{i}"));
+        }
+        frag_set_all(&mut t, &format!("pb{kb}"), &vals);
+        for c in 0..dc {
+            t.line(format!(
+                "let fv{kb}_{c}: frag<bf16, 16, 16, a> = frag_load_a(vt, {}u32 * {pitch_t}u32 + {}u32, {pitch_t}u32)
+o{c} = mma(fv{kb}_{c}, pb{kb}, o{c})",
+                c * 16,
+                kb * 16
+            ));
+        }
+    }
+    t.line(
+        "m = mn
+}
+denom = denom + subgroup_shuffle_xor(denom, 16u32)
+let safe = max(denom, 1.0e-30)
+let inv = 1.0 / safe",
+    );
+    for c in 0..dc {
+        for i in 0..8 {
+            t.line(format!("let ov{c}_{i} = frag_get(o{c}, {i}u32) * inv"));
+        }
+    }
+    t.line("if qrow < p.tq {");
+    t.line(format!("let ob = (bh * p.tq + qrow) * {d}u32"));
+    for c in 0..dc {
+        for i in 0..8 {
+            t.line(format!(
+                "out[ob + {}u32 + 8u32 * hi + {i}u32] = ov{c}_{i}",
+                c * 16
+            ));
+        }
+    }
+    t.line(
+        "if hi == 0u32 {
+lse[bh * p.tq + qrow] = m + log(safe)
+}
+}
+}",
+    );
+    t.0
+}
+
+pub(super) fn dq_source(d: usize) -> String {
+    let keys = if d > 64 { 32 } else { BLOCK };
+    let (pitch, pitch_t) = (d + 8, keys + 8);
+    let dc = d / 16;
+    let mut t = Text(String::new());
+    t.line(PUSH);
+    t.line(format!("@workgroup_size({THREADS})"));
+    t.line("kernel attn_dq(q: device buffer<bf16>, k: device buffer<bf16>, v: device buffer<bf16>, mask: device buffer<bf16>, dout: device buffer<bf16>, lse: device buffer<f32>, delta: device buffer<f32>, dq: device mut buffer<bf16>, p: P, id: global_id) {");
+    shared_array(&mut t, "qs", BLOCK * pitch);
+    shared_array(&mut t, "gs", BLOCK * pitch);
+    shared_array(&mut t, "ks", keys * pitch);
+    shared_array(&mut t, "vs", keys * pitch);
+    shared_array(&mut t, "kt", d * pitch_t);
+    prologue(&mut t);
+    t.line(format!(
+        "let q0 = group_id().x * {BLOCK}u32
+let qrow = q0 + wave * 16u32 + lo
+let dbase = bh * p.tq * {d}u32"
+    ));
+    stage(
+        &mut t,
+        &Stage {
+            rows: BLOCK,
+            src: "q",
+            base: "q_base",
+            stride: "p.q_st",
+            first: "q0",
+            limit: "p.tq",
+            dst: Some(("qs", pitch)),
+            dst_t: None,
+            d,
+        },
+    );
+    stage(
+        &mut t,
+        &Stage {
+            rows: BLOCK,
+            src: "dout",
+            base: "dbase",
+            stride: &format!("{d}u32"),
+            first: "q0",
+            limit: "p.tq",
+            dst: Some(("gs", pitch)),
+            dst_t: None,
+            d,
+        },
+    );
+    t.line("barrier()");
+    for c in 0..dc {
+        t.line(format!(
+            "let fq{c}: frag<bf16, 16, 16, b> = frag_load_b_t(qs, (wave * 16u32) * {pitch}u32 + {}u32, {pitch}u32)
+let fg{c}: frag<bf16, 16, 16, b> = frag_load_b_t(gs, (wave * 16u32) * {pitch}u32 + {}u32, {pitch}u32)
+let dq{c}: frag<f32, 16, 16, acc> = frag_zero_acc()",
+            c * 16,
+            c * 16
+        ));
+    }
+    t.line(format!(
+        "let lr: f32 = 0.0
+let dl: f32 = 0.0
+if qrow < p.tq {{
+lr = lse[bh * p.tq + qrow]
+dl = delta[bh * p.tq + qrow]
+}}
+let last = min(q0 + {BLOCK}u32, p.tq)
+let limit = select(p.causal == 1u32, min(p.tk, last + shift), p.tk)
+let tiles = (limit + {keys}u32 - 1u32) / {keys}u32
+for tile in 0..tiles {{
+let j0 = tile * {keys}u32
+barrier()"
+    ));
+    stage(
+        &mut t,
+        &Stage {
+            rows: keys,
+            src: "k",
+            base: "k_base",
+            stride: "p.k_st",
+            first: "j0",
+            limit: "p.tk",
+            dst: Some(("ks", pitch)),
+            dst_t: Some(("kt", pitch_t)),
+            d,
+        },
+    );
+    stage(
+        &mut t,
+        &Stage {
+            rows: keys,
+            src: "v",
+            base: "v_base",
+            stride: "p.v_st",
+            first: "j0",
+            limit: "p.tk",
+            dst: Some(("vs", pitch)),
+            dst_t: None,
+            d,
+        },
+    );
+    t.line("barrier()");
+    for kb in 0..keys / 16 {
+        t.line(format!(
+            "let s{kb}: frag<f32, 16, 16, acc> = frag_zero_acc()
+let dp{kb}: frag<f32, 16, 16, acc> = frag_zero_acc()"
+        ));
+        for c in 0..dc {
+            t.line(format!(
+                "let fk{kb}_{c}: frag<bf16, 16, 16, a> = frag_load_a(ks, {}u32 * {pitch}u32 + {}u32, {pitch}u32)
+s{kb} = mma(fk{kb}_{c}, fq{c}, s{kb})
+let fv{kb}_{c}: frag<bf16, 16, 16, a> = frag_load_a(vs, {}u32 * {pitch}u32 + {}u32, {pitch}u32)
+dp{kb} = mma(fv{kb}_{c}, fg{c}, dp{kb})",
+                kb * 16,
+                c * 16,
+                kb * 16,
+                c * 16
+            ));
+        }
+        t.line(format!(
+            "let db{kb}: frag<bf16, 16, 16, b> = frag_load_b(kt, 0u32, {pitch_t}u32)"
+        ));
+        let mut vals = Vec::new();
+        for i in 0..8 {
+            t.line(format!(
+                "let key{kb}_{i} = j0 + {}u32 + 8u32 * hi + {i}u32
+let sc{kb}_{i} = frag_get(s{kb}, {i}u32) * p.scale",
+                kb * 16
+            ));
+            mask_term(
+                &mut t,
+                &format!("sc{kb}_{i}"),
+                &format!("qrow * p.tk + key{kb}_{i}"),
+                &format!("qrow < p.tq && key{kb}_{i} < p.tk"),
+            );
+            t.line(format!(
+                "let ok{kb}_{i} = key{kb}_{i} < p.tk && qrow < p.tq && (p.causal == 0u32 || key{kb}_{i} <= qrow + shift)
+let pj{kb}_{i} = select(ok{kb}_{i}, exp(sc{kb}_{i} - lr), 0.0)
+let ds{kb}_{i} = pj{kb}_{i} * (frag_get(dp{kb}, {i}u32) - dl)"
+            ));
+            vals.push(format!("ds{kb}_{i}"));
+        }
+        frag_set_all(&mut t, &format!("db{kb}"), &vals);
+        for c in 0..dc {
+            t.line(format!(
+                "let fkt{kb}_{c}: frag<bf16, 16, 16, a> = frag_load_a(kt, {}u32 * {pitch_t}u32 + {}u32, {pitch_t}u32)
+dq{c} = mma(fkt{kb}_{c}, db{kb}, dq{c})",
+                c * 16,
+                kb * 16
+            ));
+        }
+    }
+    t.line("}");
+    for c in 0..dc {
+        for i in 0..8 {
+            t.line(format!("let ov{c}_{i} = frag_get(dq{c}, {i}u32) * p.scale"));
+        }
+    }
+    t.line("if qrow < p.tq {");
+    t.line(format!("let ob = (bh * p.tq + qrow) * {d}u32"));
+    for c in 0..dc {
+        for i in 0..8 {
+            t.line(format!(
+                "dq[ob + {}u32 + 8u32 * hi + {i}u32] = ov{c}_{i}",
+                c * 16
+            ));
+        }
+    }
+    t.line("}\n}");
+    t.0
+}
+
+pub(super) fn dkv_source(d: usize) -> String {
+    let queries = if d > 64 { 32 } else { BLOCK };
+    let pitch = d + 8;
+    let dc = d / 16;
+    let mut t = Text(String::new());
+    t.line(PUSH);
+    t.line(format!("@workgroup_size({THREADS})"));
+    t.line("kernel attn_dkv(q: device buffer<bf16>, k: device buffer<bf16>, v: device buffer<bf16>, mask: device buffer<bf16>, dout: device buffer<bf16>, lse: device buffer<f32>, delta: device buffer<f32>, dk: device mut buffer<bf16>, dv: device mut buffer<bf16>, p: P, id: global_id) {");
+    shared_array(&mut t, "ks", BLOCK * pitch);
+    shared_array(&mut t, "vs", BLOCK * pitch);
+    shared_array(&mut t, "qs", queries * pitch);
+    shared_array(&mut t, "gs", queries * pitch);
+    t.line(format!(
+        "shared ls: array<f32, {queries}>
+shared dls: array<f32, {queries}>"
+    ));
+    prologue(&mut t);
+    t.line(format!(
+        "let k0 = group_id().x * {BLOCK}u32
+let key = k0 + wave * 16u32 + lo
+let dbase = bh * p.tq * {d}u32"
+    ));
+    stage(
+        &mut t,
+        &Stage {
+            rows: BLOCK,
+            src: "k",
+            base: "k_base",
+            stride: "p.k_st",
+            first: "k0",
+            limit: "p.tk",
+            dst: Some(("ks", pitch)),
+            dst_t: None,
+            d,
+        },
+    );
+    stage(
+        &mut t,
+        &Stage {
+            rows: BLOCK,
+            src: "v",
+            base: "v_base",
+            stride: "p.v_st",
+            first: "k0",
+            limit: "p.tk",
+            dst: Some(("vs", pitch)),
+            dst_t: None,
+            d,
+        },
+    );
+    t.line("barrier()");
+    for c in 0..dc {
+        t.line(format!(
+            "let fk{c}: frag<bf16, 16, 16, b> = frag_load_b_t(ks, (wave * 16u32) * {pitch}u32 + {}u32, {pitch}u32)
+let fv{c}: frag<bf16, 16, 16, b> = frag_load_b_t(vs, (wave * 16u32) * {pitch}u32 + {}u32, {pitch}u32)
+let dk{c}: frag<f32, 16, 16, acc> = frag_zero_acc()
+let dv{c}: frag<f32, 16, 16, acc> = frag_zero_acc()",
+            c * 16,
+            c * 16
+        ));
+    }
+    t.line(format!(
+        "let start = select(p.causal == 1u32 && k0 > shift, k0 - shift, 0u32)
+let t0 = start / {queries}u32
+let tiles = (p.tq + {queries}u32 - 1u32) / {queries}u32
+for tt in 0..(tiles - min(t0, tiles)) {{
+let q0 = (t0 + tt) * {queries}u32
+barrier()"
+    ));
+    stage(
+        &mut t,
+        &Stage {
+            rows: queries,
+            src: "q",
+            base: "q_base",
+            stride: "p.q_st",
+            first: "q0",
+            limit: "p.tq",
+            dst: Some(("qs", pitch)),
+            dst_t: None,
+            d,
+        },
+    );
+    stage(
+        &mut t,
+        &Stage {
+            rows: queries,
+            src: "dout",
+            base: "dbase",
+            stride: &format!("{d}u32"),
+            first: "q0",
+            limit: "p.tq",
+            dst: Some(("gs", pitch)),
+            dst_t: None,
+            d,
+        },
+    );
+    t.line(format!(
+        "if tid < {queries}u32 {{
+let r = q0 + tid
+let lv: f32 = 0.0
+let dv2: f32 = 0.0
+if r < p.tq {{
+lv = lse[bh * p.tq + r]
+dv2 = delta[bh * p.tq + r]
+}}
+ls[tid] = lv
+dls[tid] = dv2
+}}
+barrier()"
+    ));
+    for qb in 0..queries / 16 {
+        t.line(format!(
+            "let s{qb}: frag<f32, 16, 16, acc> = frag_zero_acc()
+let dp{qb}: frag<f32, 16, 16, acc> = frag_zero_acc()"
+        ));
+        for c in 0..dc {
+            t.line(format!(
+                "let fq{qb}_{c}: frag<bf16, 16, 16, a> = frag_load_a(qs, {}u32 * {pitch}u32 + {}u32, {pitch}u32)
+s{qb} = mma(fq{qb}_{c}, fk{c}, s{qb})
+let fg{qb}_{c}: frag<bf16, 16, 16, a> = frag_load_a(gs, {}u32 * {pitch}u32 + {}u32, {pitch}u32)
+dp{qb} = mma(fg{qb}_{c}, fv{c}, dp{qb})",
+                qb * 16,
+                c * 16,
+                qb * 16,
+                c * 16
+            ));
+        }
+        t.line(format!(
+            "let pa{qb}: frag<bf16, 16, 16, a> = frag_load_a(qs, 0u32, {pitch}u32)
+let da{qb}: frag<bf16, 16, 16, a> = frag_load_a(qs, 0u32, {pitch}u32)"
+        ));
+        let (mut pv, mut dv) = (Vec::new(), Vec::new());
+        for i in 0..8 {
+            t.line(format!(
+                "let ql{qb}_{i} = {}u32 + 8u32 * hi + {i}u32
+let qi{qb}_{i} = q0 + ql{qb}_{i}
+let sc{qb}_{i} = frag_get(s{qb}, {i}u32) * p.scale",
+                qb * 16
+            ));
+            mask_term(
+                &mut t,
+                &format!("sc{qb}_{i}"),
+                &format!("qi{qb}_{i} * p.tk + key"),
+                &format!("qi{qb}_{i} < p.tq && key < p.tk"),
+            );
+            t.line(format!(
+                "let ok{qb}_{i} = key < p.tk && qi{qb}_{i} < p.tq && (p.causal == 0u32 || key <= qi{qb}_{i} + shift)
+let pj{qb}_{i} = select(ok{qb}_{i}, exp(sc{qb}_{i} - ls[ql{qb}_{i}]), 0.0)
+let ds{qb}_{i} = pj{qb}_{i} * (frag_get(dp{qb}, {i}u32) - dls[ql{qb}_{i}])"
+            ));
+            pv.push(format!("pj{qb}_{i}"));
+            dv.push(format!("ds{qb}_{i}"));
+        }
+        frag_set_all(&mut t, &format!("pa{qb}"), &pv);
+        frag_set_all(&mut t, &format!("da{qb}"), &dv);
+        for c in 0..dc {
+            t.line(format!(
+                "let fgb{qb}_{c}: frag<bf16, 16, 16, b> = frag_load_b(gs, {}u32 * {pitch}u32 + {}u32, {pitch}u32)
+dv{c} = mma(pa{qb}, fgb{qb}_{c}, dv{c})
+let fqb{qb}_{c}: frag<bf16, 16, 16, b> = frag_load_b(qs, {}u32 * {pitch}u32 + {}u32, {pitch}u32)
+dk{c} = mma(da{qb}, fqb{qb}_{c}, dk{c})",
+                qb * 16,
+                c * 16,
+                qb * 16,
+                c * 16
+            ));
+        }
+    }
+    t.line("}");
+    t.line("let kw = k0 + wave * 16u32 + 8u32 * hi");
+    for c in 0..dc {
+        for e in 0..8 {
+            t.line(format!(
+                "let kv{c}_{e} = frag_get(dk{c}, {e}u32) * p.scale
+let vv{c}_{e} = frag_get(dv{c}, {e}u32)"
+            ));
+        }
+    }
+    for e in 0..8 {
+        t.line(format!(
+            "if kw + {e}u32 < p.tk {{
+let ob = (bh * p.tk + kw + {e}u32) * {d}u32 + lo"
+        ));
+        for c in 0..dc {
+            t.line(format!(
+                "dk[ob + {o}u32] = kv{c}_{e}
+dv[ob + {o}u32] = vv{c}_{e}",
+                o = c * 16
+            ));
+        }
+        t.line("}");
+    }
+    t.line("}");
+    t.0
+}

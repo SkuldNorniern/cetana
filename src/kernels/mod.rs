@@ -4,6 +4,7 @@ mod cast;
 mod compare;
 mod conv;
 mod elementwise;
+mod flash;
 mod fused;
 mod gemm;
 mod gradient;
