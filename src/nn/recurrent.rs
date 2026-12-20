@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use numina::DType;
 
 use super::error::{NnError, NnResult};
@@ -29,6 +31,18 @@ impl Cell {
     }
 }
 
+/// Shape of a recurrent stack beyond its sizes.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RecurrentOptions {
+    /// Run a second pass over the sequence backwards in every layer and concatenate both
+    /// outputs, so a layer yields `2 * hidden` features and the state has one entry per
+    /// layer and direction, ordered layer by layer, forward then reverse.
+    pub bidirectional: bool,
+    /// Probability of zeroing the outputs of every layer but the last while training, in
+    /// `[0, 1)`.
+    pub dropout: f64,
+}
+
 #[derive(Debug)]
 struct Layer {
     w_ih: Var,
@@ -49,16 +63,23 @@ struct Stack {
     cell: Cell,
     layers: Vec<Layer>,
     hidden: usize,
+    directions: usize,
+    dropout: f64,
+    seed: u64,
+    calls: AtomicU64,
+    training: bool,
 }
 
 type Cells = (Vec<Var>, Vec<Var>);
 
 impl Stack {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         cell: Cell,
         input: usize,
         hidden: usize,
         layers: usize,
+        options: RecurrentOptions,
         seed: u64,
         dtype: DType,
         device: &Device,
@@ -69,16 +90,27 @@ impl Stack {
                 field: "size",
             });
         }
+        if !(0.0..1.0).contains(&options.dropout) {
+            return Err(NnError::InvalidConfig {
+                module: cell.module(),
+                field: "dropout",
+            });
+        }
+        let directions = if options.bidirectional { 2 } else { 1 };
         let bound = 1.0 / (hidden as f64).sqrt();
         let init = Init::Uniform {
             low: -bound,
             high: bound,
         };
         let gh = cell.gates() * hidden;
-        let mut stack = Vec::with_capacity(layers);
-        for layer in 0..layers {
-            let seed = seed + 4 * layer as u64;
-            let width = if layer == 0 { input } else { hidden };
+        let mut stack = Vec::with_capacity(layers * directions);
+        for index in 0..layers * directions {
+            let seed = seed + 4 * index as u64;
+            let width = if index < directions {
+                input
+            } else {
+                hidden * directions
+            };
             let make = |shape: &[usize], offset: u64| -> NnResult<Var> {
                 Ok(Var::parameter(init.tensor(
                     shape,
@@ -98,6 +130,11 @@ impl Stack {
             cell,
             layers: stack,
             hidden,
+            directions,
+            dropout: options.dropout,
+            seed: seed.wrapping_add(0x9e37_79b9),
+            calls: AtomicU64::new(0),
+            training: true,
         })
     }
 
@@ -163,17 +200,41 @@ impl Stack {
             });
         }
         let mut current = x.clone();
-        for (index, layer) in self.layers.iter().enumerate() {
-            let projected = functional::linear(&current, &layer.w_ih, Some(&layer.b_ih))?;
-            let mut outputs = Vec::with_capacity(time);
-            for t in 0..time {
-                let x_proj = projected.narrow(1, t, 1)?.squeeze(1)?;
-                let (next_h, next_c) = self.step(layer, &x_proj, &h[index], &c[index])?;
-                outputs.push(next_h.clone());
-                h[index] = next_h;
-                c[index] = next_c;
+        let depth = self.layers.len() / self.directions;
+        for depth_index in 0..depth {
+            let mut sides = Vec::with_capacity(self.directions);
+            for direction in 0..self.directions {
+                let index = depth_index * self.directions + direction;
+                let layer = &self.layers[index];
+                let projected = functional::linear(&current, &layer.w_ih, Some(&layer.b_ih))?;
+                let mut outputs = Vec::with_capacity(time);
+                for step in 0..time {
+                    let t = if direction == 0 {
+                        step
+                    } else {
+                        time - 1 - step
+                    };
+                    let x_proj = projected.narrow(1, t, 1)?.squeeze(1)?;
+                    let (next_h, next_c) = self.step(layer, &x_proj, &h[index], &c[index])?;
+                    outputs.push(next_h.clone());
+                    h[index] = next_h;
+                    c[index] = next_c;
+                }
+                if direction == 1 {
+                    outputs.reverse();
+                }
+                sides.push(Var::stack(&outputs, 1)?);
             }
-            current = Var::stack(&outputs, 1)?;
+            current = match &sides[..] {
+                [only] => only.clone(),
+                _ => Var::cat(&sides, 2)?,
+            };
+            if self.training && self.dropout > 0.0 && depth_index + 1 < depth {
+                let seed = self
+                    .seed
+                    .wrapping_add(self.calls.fetch_add(1, Ordering::Relaxed));
+                current = functional::dropout(&current, self.dropout, seed, true)?;
+            }
         }
         Ok((current, (h, c)))
     }
@@ -181,13 +242,15 @@ impl Stack {
     fn parameters(&self) -> Vec<(String, Var)> {
         let mut parameters = Vec::new();
         for (index, layer) in self.layers.iter().enumerate() {
+            let (depth, direction) = (index / self.directions, index % self.directions);
+            let suffix = if direction == 1 { "_reverse" } else { "" };
             for (name, var) in [
                 ("weight_ih", &layer.w_ih),
                 ("weight_hh", &layer.w_hh),
                 ("bias_ih", &layer.b_ih),
                 ("bias_hh", &layer.b_hh),
             ] {
-                parameters.push((format!("{name}_l{index}"), var.clone()));
+                parameters.push((format!("{name}_l{depth}{suffix}"), var.clone()));
             }
         }
         parameters
@@ -204,7 +267,7 @@ impl Stack {
     }
 }
 
-/// Stacked unidirectional LSTM over `[batch, time, features]`, with parameters named as
+/// Stacked LSTM over `[batch, time, features]`, with parameters named as
 /// in PyTorch (`weight_ih_l0`, ...) and gates ordered input, forget, cell, output.
 #[derive(Debug)]
 pub struct Lstm {
@@ -222,7 +285,37 @@ impl Lstm {
         dtype: DType,
         device: &Device,
     ) -> NnResult<Lstm> {
-        let stack = Stack::new(Cell::Lstm, input, hidden, layers, seed, dtype, device)?;
+        Lstm::with_options(
+            input,
+            hidden,
+            layers,
+            RecurrentOptions::default(),
+            seed,
+            dtype,
+            device,
+        )
+    }
+
+    /// [`new`](Self::new) with bidirectional layers and dropout between layers.
+    pub fn with_options(
+        input: usize,
+        hidden: usize,
+        layers: usize,
+        options: RecurrentOptions,
+        seed: u64,
+        dtype: DType,
+        device: &Device,
+    ) -> NnResult<Lstm> {
+        let stack = Stack::new(
+            Cell::Lstm,
+            input,
+            hidden,
+            layers,
+            options,
+            seed,
+            dtype,
+            device,
+        )?;
         Ok(Lstm { stack })
     }
 
@@ -244,12 +337,20 @@ impl Module for Lstm {
         self.stack.parameters()
     }
 
+    fn train(&mut self, training: bool) {
+        self.stack.training = training;
+    }
+
+    fn is_training(&self) -> bool {
+        self.stack.training
+    }
+
     fn to(&mut self, device: &Device) -> NnResult<()> {
         self.stack.to(device)
     }
 }
 
-/// Stacked unidirectional GRU over `[batch, time, features]`, with parameters named as
+/// Stacked GRU over `[batch, time, features]`, with parameters named as
 /// in PyTorch and gates ordered reset, update, new.
 #[derive(Debug)]
 pub struct Gru {
@@ -267,7 +368,37 @@ impl Gru {
         dtype: DType,
         device: &Device,
     ) -> NnResult<Gru> {
-        let stack = Stack::new(Cell::Gru, input, hidden, layers, seed, dtype, device)?;
+        Gru::with_options(
+            input,
+            hidden,
+            layers,
+            RecurrentOptions::default(),
+            seed,
+            dtype,
+            device,
+        )
+    }
+
+    /// [`new`](Self::new) with bidirectional layers and dropout between layers.
+    pub fn with_options(
+        input: usize,
+        hidden: usize,
+        layers: usize,
+        options: RecurrentOptions,
+        seed: u64,
+        dtype: DType,
+        device: &Device,
+    ) -> NnResult<Gru> {
+        let stack = Stack::new(
+            Cell::Gru,
+            input,
+            hidden,
+            layers,
+            options,
+            seed,
+            dtype,
+            device,
+        )?;
         Ok(Gru { stack })
     }
 
@@ -294,6 +425,14 @@ impl Module for Gru {
 
     fn parameters(&self) -> Vec<(String, Var)> {
         self.stack.parameters()
+    }
+
+    fn train(&mut self, training: bool) {
+        self.stack.training = training;
+    }
+
+    fn is_training(&self) -> bool {
+        self.stack.training
     }
 
     fn to(&mut self, device: &Device) -> NnResult<()> {
@@ -408,5 +547,69 @@ mod tests {
         ];
         check_numeric(&op, &inputs, 1e-5);
         check_device(&op, &inputs, DType::F32, 5e-3);
+    }
+
+    #[test]
+    fn bidirectional_halves_match_one_way_runs_and_dropout_guards_hold() {
+        let cpu = Device::cpu();
+        let options = RecurrentOptions {
+            bidirectional: true,
+            dropout: 0.0,
+        };
+        let bi = Lstm::with_options(3, 2, 1, options, 4, DType::F32, &cpu).unwrap();
+        let params = bi.parameters();
+        assert_eq!(params[4].0, "weight_ih_l0_reverse");
+        let data: Vec<f32> = (0..18).map(|i| (i as f32 * 0.41).cos()).collect();
+        let x = Tensor::from_vec(data.clone(), &[2, 3, 3], &cpu).unwrap();
+        let (out, state) = bi.run(&Var::new(x.clone()), None).unwrap();
+        assert_eq!((out.dims(), state.h.len()), (vec![2, 3, 4], 2));
+        let direct = out.value().to_vec::<f32>().unwrap();
+        let mut flipped = vec![0.0f32; 18];
+        for row in 0..6 {
+            let (b, t) = (row / 3, row % 3);
+            let dst = (b * 3 + (2 - t)) * 3;
+            flipped[dst..dst + 3].copy_from_slice(&data[row * 3..row * 3 + 3]);
+        }
+        let mirrored = Var::new(Tensor::from_vec(flipped, &[2, 3, 3], &cpu).unwrap());
+        for (side, input) in [(0usize, Var::new(x)), (1, mirrored)] {
+            let one = Lstm::new(3, 2, 1, 1, DType::F32, &cpu).unwrap();
+            for (mine, theirs) in one.parameters().iter().zip(&params[side * 4..side * 4 + 4]) {
+                mine.1.set_value(theirs.1.value()).unwrap();
+            }
+            let got = one
+                .forward(&input)
+                .unwrap()
+                .value()
+                .to_vec::<f32>()
+                .unwrap();
+            for row in 0..6 {
+                let (b, t) = (row / 3, row % 3);
+                let at = if side == 0 { t } else { 2 - t };
+                for f in 0..2 {
+                    let want = direct[row * 4 + side * 2 + f];
+                    assert!((got[(b * 3 + at) * 2 + f] - want).abs() < 1e-6);
+                }
+            }
+        }
+
+        let dropped = RecurrentOptions {
+            bidirectional: false,
+            dropout: 0.5,
+        };
+        let mut gru = Gru::with_options(3, 4, 2, dropped, 1, DType::F32, &cpu).unwrap();
+        let x = Var::new(Tensor::from_vec(data, &[2, 3, 3], &cpu).unwrap());
+        let train = gru.forward(&x).unwrap().value().to_vec::<f32>().unwrap();
+        gru.train(false);
+        let first = gru.forward(&x).unwrap().value().to_vec::<f32>().unwrap();
+        assert_eq!(
+            first,
+            gru.forward(&x).unwrap().value().to_vec::<f32>().unwrap()
+        );
+        assert_ne!(train, first);
+        let bad = RecurrentOptions {
+            bidirectional: false,
+            dropout: 1.0,
+        };
+        assert!(Lstm::with_options(3, 2, 2, bad, 1, DType::F32, &cpu).is_err());
     }
 }
