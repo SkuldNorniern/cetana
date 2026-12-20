@@ -165,7 +165,11 @@ fn rule(
     let first_batched = args.first().is_some_and(|a| a.1);
     let rest_shared = args.iter().skip(1).all(|a| !a.1);
     match &node.op {
-        Op::Binary(_) | Op::Atan2 | Op::Compare(_) | Op::Where | Op::Matmul | Op::GeluBackward => {
+        Op::GeluBackward => {
+            let (x, g) = (expand(&args[0], size)?, expand(&args[1], size)?);
+            run(&node.op, &[&x, &g])
+        }
+        Op::Binary(_) | Op::Atan2 | Op::Compare(_) | Op::Where | Op::Matmul => {
             let target = (0..args.len()).map(rank).max().unwrap_or(0);
             let lifted = args
                 .iter()
