@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use numina::{DType, NdArray};
 
-use super::error::{AutodiffError, AutodiffResult};
+use super::anomaly::check;
+use super::error::{AnomalyPhase, AutodiffError, AutodiffResult};
 use crate::device::Device;
 use crate::storage::Storage;
 use crate::tensor::{Tensor, TensorError};
@@ -87,6 +88,13 @@ pub(super) enum Rule {
 }
 
 impl Rule {
+    pub(super) fn name(&self) -> &'static str {
+        match self {
+            Rule::Recorded(recorded) => recorded.op.name(),
+            Rule::Custom(_) => "custom",
+        }
+    }
+
     pub(super) fn backward(&self, grad: &Tensor) -> AutodiffResult<Vec<Option<Tensor>>> {
         match self {
             Rule::Recorded(recorded) => recorded.backward(grad),
@@ -180,6 +188,20 @@ impl Var {
     /// Result of `op` applied to `ins`, the values of `inputs` and any constants, which
     /// produced `outs`, the value first. Gradients come from the shared [`vjp_rule`] table.
     pub(super) fn recorded(
+        op: Op,
+        inputs: &[&Var],
+        ins: Vec<Tensor>,
+        outs: Vec<Tensor>,
+        window: Option<Window>,
+    ) -> AutodiffResult<Var> {
+        for out in &outs {
+            check(op.name(), AnomalyPhase::Forward, out)?;
+        }
+        Ok(Var::recorded_unchecked(op, inputs, ins, outs, window))
+    }
+
+    /// [`Var::recorded`] without the anomaly check.
+    pub(super) fn recorded_unchecked(
         op: Op,
         inputs: &[&Var],
         ins: Vec<Tensor>,

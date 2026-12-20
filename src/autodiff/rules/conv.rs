@@ -7,13 +7,13 @@ impl Var {
     pub fn conv2d(&self, weight: &Var, spec: &Conv2dSpec) -> AutodiffResult<Var> {
         let (x, w) = (self.value(), weight.value());
         let value = x.conv2d(&w, spec)?;
-        Ok(Var::recorded(
+        Var::recorded(
             Op::Conv2d(*spec),
             &[self, weight],
             vec![x, w],
             vec![value],
             None,
-        ))
+        )
     }
 }
 

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
-use super::error::{AutodiffError, AutodiffResult};
+use super::anomaly::check;
+use super::error::{AnomalyPhase, AutodiffError, AutodiffResult};
 use super::var::Var;
 use crate::tensor::{Tensor, TensorResult};
 use crate::trace::sum_to_dims;
@@ -118,6 +119,9 @@ impl Var {
                 continue;
             }
             let grads = edge.rule.backward(&grad)?;
+            for grad in grads.iter().flatten() {
+                check(edge.rule.name(), AnomalyPhase::Backward, grad)?;
+            }
             for (input, grad) in edge.inputs.iter().zip(grads) {
                 let Some(grad) = grad.filter(|_| input.requires_grad()) else {
                     continue;

@@ -9,13 +9,7 @@ impl Var {
     fn unary(&self, op: UnaryOp) -> AutodiffResult<Var> {
         let x = self.value();
         let value = x.unary(op)?;
-        Ok(Var::recorded(
-            Op::Unary(op),
-            &[self],
-            vec![x],
-            vec![value],
-            None,
-        ))
+        Var::recorded(Op::Unary(op), &[self], vec![x], vec![value], None)
     }
 
     /// Negation.
@@ -93,26 +87,14 @@ impl Var {
     pub fn math(&self, op: MathOp) -> AutodiffResult<Var> {
         let x = self.value();
         let value = x.math(op)?;
-        Ok(Var::recorded(
-            Op::Math(op),
-            &[self],
-            vec![x],
-            vec![value],
-            None,
-        ))
+        Var::recorded(Op::Math(op), &[self], vec![x], vec![value], None)
     }
 
     /// `atan2(self, x)` with broadcasting.
     pub fn atan2(&self, x: &Var) -> AutodiffResult<Var> {
         let (a, b) = (self.value(), x.value());
         let value = a.atan2(&b)?;
-        Ok(Var::recorded(
-            Op::Atan2,
-            &[self, x],
-            vec![a, b],
-            vec![value],
-            None,
-        ))
+        Var::recorded(Op::Atan2, &[self, x], vec![a, b], vec![value], None)
     }
 
     /// Gauss error function.

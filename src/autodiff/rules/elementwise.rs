@@ -9,25 +9,13 @@ impl Var {
     fn binary(&self, op: BinaryOp, rhs: &Var) -> AutodiffResult<Var> {
         let (a, b) = (self.value(), rhs.value());
         let value = a.binary(op, &b)?;
-        Ok(Var::recorded(
-            Op::Binary(op),
-            &[self, rhs],
-            vec![a, b],
-            vec![value],
-            None,
-        ))
+        Var::recorded(Op::Binary(op), &[self, rhs], vec![a, b], vec![value], None)
     }
 
     fn binary_scalar(&self, op: BinaryOp, s: f64) -> AutodiffResult<Var> {
         let a = self.value();
         let value = a.binary_scalar(op, s)?;
-        Ok(Var::recorded(
-            Op::BinaryScalar(op, s),
-            &[self],
-            vec![a],
-            vec![value],
-            None,
-        ))
+        Var::recorded(Op::BinaryScalar(op, s), &[self], vec![a], vec![value], None)
     }
 
     /// Sum with broadcasting.
@@ -105,13 +93,13 @@ impl Var {
     pub fn where_(mask: &Tensor, on_true: &Var, on_false: &Var) -> AutodiffResult<Var> {
         let value = mask.where_(&on_true.value(), &on_false.value())?;
         let mask_var = Var::new(mask.clone());
-        Ok(Var::recorded(
+        Var::recorded(
             Op::Where,
             &[&mask_var, on_true, on_false],
             vec![mask.clone(), on_true.value(), on_false.value()],
             vec![value],
             None,
-        ))
+        )
     }
 
     /// `value` with the scalar `fill` where the bool `mask` is true; the filled elements

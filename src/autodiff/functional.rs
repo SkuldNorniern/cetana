@@ -39,7 +39,13 @@ pub fn checkpoint<E: From<TraceError>>(
         return Ok(Var::new(value));
     }
     let refs: Vec<&Var> = inputs.iter().collect();
-    Ok(Var::recorded(Op::Remat(body), &refs, args, outs, None))
+    Ok(Var::recorded_unchecked(
+        Op::Remat(body),
+        &refs,
+        args,
+        outs,
+        None,
+    ))
 }
 
 /// `x @ w^T + bias` with `w` shaped `[out, in]` and `x` shaped `[.., in]`.
@@ -64,13 +70,13 @@ pub fn conv2d(x: &Var, w: &Var, bias: Option<&Var>, spec: &Conv2dSpec) -> Autodi
 pub fn layer_norm(x: &Var, gamma: &Var, beta: &Var, eps: f64) -> AutodiffResult<Var> {
     let (input, scale, shift) = (x.value(), gamma.value(), beta.value());
     let (value, mean, rstd) = input.layer_norm(&scale, &shift, eps)?;
-    Ok(Var::recorded(
+    Var::recorded(
         Op::LayerNorm { eps },
         &[x, gamma, beta],
         vec![input, scale, shift],
         vec![value, mean, rstd],
         None,
-    ))
+    )
 }
 
 /// Scaled dot-product attention of `q` over `k` and `v`, all shaped
@@ -89,13 +95,13 @@ pub fn attention(
     let (out, lse) = qv.attention(&kv, &vv, mask, causal, scale)?;
     let mut saved = vec![qv, kv, vv];
     saved.extend(mask.cloned());
-    Ok(Var::recorded(
+    Var::recorded(
         Op::Attention { causal, scale },
         &[q, k, v],
         saved,
         vec![out, lse],
         None,
-    ))
+    )
 }
 
 /// Whether [`attention`] on `q` and `k` runs fused device kernels; elsewhere composing

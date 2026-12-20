@@ -1,3 +1,4 @@
+mod anomaly;
 #[cfg(test)]
 pub(crate) mod check;
 mod error;
@@ -7,5 +8,6 @@ mod loss;
 pub(crate) mod rules;
 mod var;
 
-pub use error::{AutodiffError, AutodiffResult};
+pub use anomaly::{AnomalyGuard, detect_anomaly, detect_anomaly_guard, set_detect_anomaly};
+pub use error::{AnomalyPhase, AutodiffError, AutodiffResult, NonFinite};
 pub use var::{BackwardFn, GradHook, NoGradGuard, Var, is_grad_enabled, no_grad, with_no_grad};

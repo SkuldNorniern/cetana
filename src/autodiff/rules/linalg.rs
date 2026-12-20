@@ -14,13 +14,7 @@ impl Var {
             .into());
         }
         let value = a.matmul(&b)?;
-        Ok(Var::recorded(
-            Op::Matmul,
-            &[self, rhs],
-            vec![a, b],
-            vec![value],
-            None,
-        ))
+        Var::recorded(Op::Matmul, &[self, rhs], vec![a, b], vec![value], None)
     }
 }
 
@@ -30,13 +24,13 @@ impl Var {
         let (a, b) = (self.value(), rhs.value());
         let bias_value = bias.value();
         let value = a.matmul_bias(&b, &bias_value)?;
-        Ok(Var::recorded(
+        Var::recorded(
             Op::MatmulBias,
             &[self, rhs, bias],
             vec![a, b, bias_value],
             vec![value],
             None,
-        ))
+        )
     }
 }
 

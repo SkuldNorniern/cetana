@@ -18,7 +18,7 @@ impl Var {
             axes: axes.to_vec(),
             keepdim,
         };
-        Ok(Var::recorded(op, &[self], vec![x], vec![value], None))
+        Var::recorded(op, &[self], vec![x], vec![value], None)
     }
 
     /// Sum over `axes`.
@@ -45,26 +45,14 @@ impl Var {
     pub fn softmax(&self, axis: usize) -> AutodiffResult<Var> {
         let value = self.value().softmax(axis)?;
         let op = Op::Softmax { axis, log: false };
-        Ok(Var::recorded(
-            op,
-            &[self],
-            vec![self.value()],
-            vec![value],
-            None,
-        ))
+        Var::recorded(op, &[self], vec![self.value()], vec![value], None)
     }
 
     /// Log-softmax along `axis`.
     pub fn log_softmax(&self, axis: usize) -> AutodiffResult<Var> {
         let value = self.value().log_softmax(axis)?;
         let op = Op::Softmax { axis, log: true };
-        Ok(Var::recorded(
-            op,
-            &[self],
-            vec![self.value()],
-            vec![value],
-            None,
-        ))
+        Var::recorded(op, &[self], vec![self.value()], vec![value], None)
     }
 
     /// Sum of every element as a rank-0 value.
@@ -88,13 +76,7 @@ impl Var {
     pub fn scan(&self, kind: ScanOp, axis: usize) -> AutodiffResult<Var> {
         let x = self.value();
         let value = x.scan(kind, axis)?;
-        Ok(Var::recorded(
-            Op::Scan { kind, axis },
-            &[self],
-            vec![x],
-            vec![value],
-            None,
-        ))
+        Var::recorded(Op::Scan { kind, axis }, &[self], vec![x], vec![value], None)
     }
 
     /// Running sum along `axis`.
@@ -162,7 +144,7 @@ impl Var {
             vec![x],
             vec![values, index.clone()],
             None,
-        );
+        )?;
         Ok((out, index))
     }
 

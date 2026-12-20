@@ -182,7 +182,7 @@ pub fn cross_entropy_with(
         vec![input, safe],
         vec![loss, lse],
         None,
-    );
+    )?;
     let per_target = per_row.reshape(targets.dims())?;
     match weights {
         Some(weights) => weighted(per_target, weights, options.reduction),

@@ -7,37 +7,37 @@ impl Var {
     /// Maximum over each window of `[n, c, h, w]`; the gradient goes to the first maximum.
     pub fn max_pool2d(&self, spec: &Pool2dSpec) -> AutodiffResult<Var> {
         let (value, indices) = self.value().max_pool2d(spec)?;
-        Ok(Var::recorded(
+        Var::recorded(
             Op::MaxPool2d(*spec),
             &[self],
             vec![self.value()],
             vec![value, indices],
             None,
-        ))
+        )
     }
 
     /// Mean over each window of `[n, c, h, w]`, counting zero padding in the divisor.
     pub fn avg_pool2d(&self, spec: &Pool2dSpec) -> AutodiffResult<Var> {
         let value = self.value().avg_pool2d(spec)?;
-        Ok(Var::recorded(
+        Var::recorded(
             Op::AvgPool2d(*spec),
             &[self],
             vec![self.value()],
             vec![value],
             None,
-        ))
+        )
     }
 
     /// Mean over the `out[0] x out[1]` regions that partition each image.
     pub fn adaptive_avg_pool2d(&self, out: [usize; 2]) -> AutodiffResult<Var> {
         let value = self.value().adaptive_avg_pool2d(out)?;
-        Ok(Var::recorded(
+        Var::recorded(
             Op::AdaptiveAvgPool2d(out),
             &[self],
             vec![self.value()],
             vec![value],
             None,
-        ))
+        )
     }
 }
 
