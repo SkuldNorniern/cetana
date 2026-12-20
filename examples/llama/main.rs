@@ -8,7 +8,8 @@
 //!
 //! Flags: `--device cpu|gpu|gpu:N`, `--dtype f32|bf16` (bf16 by default on a gpu),
 //! `--context N` (cache length, default 2048), `--prompt TEXT` (repeat for a batch),
-//! `--max-new N`, `--temperature T` (0 is greedy), `--top-p P`, `--top-k K`, `--seed S`.
+//! `--max-new N`, `--temperature T` (0 is greedy), `--top-p P`, `--top-k K`, `--seed S`;
+//! `--warmup` runs the prompts once first so the timings leave out kernel compilation.
 //! `--logits FILE` writes the `f32` logits of the first prompt, `[time, vocab]`, and its
 //! greedy next tokens.
 //!
@@ -26,11 +27,23 @@ use std::time::Instant;
 use cetana::DType;
 use cetana::autodiff::{functional, no_grad};
 use cetana::device::Device;
+#[cfg(feature = "gpu")]
+use cetana::device::launches;
 use cetana::llama::{Llama, LlamaOptions};
 use cetana::nn::{CausalLm, generate_batch};
 use cetana::optim::{AdamConfig, AdamW, Optimizer, clip_grad_norm};
 use cetana::tensor::{SampleParams, Tensor};
 use cetana::tokenizer::Tokenizer;
+
+#[cfg(feature = "gpu")]
+fn launch_count() -> u64 {
+    launches()
+}
+
+#[cfg(not(feature = "gpu"))]
+fn launch_count() -> u64 {
+    0
+}
 
 struct Failure(String);
 
@@ -209,7 +222,12 @@ fn run() -> Result<(), Failure> {
     let max_new: usize = number("--max-new", 32)?;
     let stop = model.config().eos_tokens.clone();
     let rows: Vec<&[i32]> = encoded.iter().map(Vec::as_slice).collect();
+    if env::args().any(|a| a == "--warmup") {
+        generate_batch(&model, &rows, 2, &params, &[])?;
+    }
+    let launched = launch_count();
     let out = generate_batch(&model, &rows, max_new, &params, &stop)?;
+    let launched = launch_count() - launched;
     for (prompt, tokens) in prompts.iter().zip(&out.tokens) {
         let ids: Vec<u32> = tokens.iter().map(|&t| t as u32).collect();
         println!("--- {prompt}{}", tokenizer.decode(&ids, true));
@@ -228,6 +246,12 @@ fn run() -> Result<(), Failure> {
         drawn.saturating_sub(1) as f64 / decode,
         (rows.len() * drawn.saturating_sub(1)) as f64 / decode,
     );
+    if launched > 0 {
+        println!(
+            "{:.0} kernel launches per forward pass",
+            launched as f64 / drawn.max(1) as f64
+        );
+    }
     Ok(())
 }
 
