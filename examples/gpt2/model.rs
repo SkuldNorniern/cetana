@@ -147,6 +147,18 @@ impl CausalLm for Gpt {
         self.head.forward(&self.ln_f.forward(&x)?)
     }
 
+    fn forward_at(&self, ids: &Tensor, pos: &Tensor, cache: &KvCache) -> NnResult<Var> {
+        let bias = cache.bias_at(pos)?;
+        let mut x = self
+            .tokens
+            .lookup(ids)?
+            .add(&self.positions.lookup(&pos.reshape(&[1, 1])?)?)?;
+        for (layer, block) in self.blocks.iter().enumerate() {
+            x = block.forward_at(&x, cache, layer, pos, &bias)?;
+        }
+        self.head.forward(&self.ln_f.forward(&x)?)
+    }
+
     fn device(&self) -> Device {
         self.device.clone()
     }

@@ -5,6 +5,7 @@ use super::error::{NnError, NnResult};
 use crate::autodiff::{Var, no_grad};
 use crate::device::Device;
 use crate::tensor::{SampleParams, Tensor};
+use crate::trace::capture;
 
 /// A decoder that predicts the next token of every position and keeps the keys and values
 /// of the positions it has seen in a [`KvCache`].
@@ -16,6 +17,15 @@ pub trait CausalLm {
     /// positions `cache` holds, or only those of the last position, `[batch, 1, vocab]`,
     /// when `last_only`. Advances the cache past the ids.
     fn forward_cached(&self, ids: &Tensor, cache: &mut KvCache, last_only: bool) -> NnResult<Var>;
+
+    /// Logits `[batch, 1, vocab]` for one `I32` token id per sequence, `[batch, 1]`, at the
+    /// position held in the `I32` tensor `pos`, from a cache after
+    /// [`KvCache::fix_positions`]. Every call has the same shapes, so [`generate`] records
+    /// it once and replays it for each token. Does not advance the cache.
+    fn forward_at(&self, ids: &Tensor, pos: &Tensor, cache: &KvCache) -> NnResult<Var> {
+        let _ = (ids, pos, cache);
+        Err(NnError::NoFixedStep)
+    }
 
     /// Device the model runs on.
     fn device(&self) -> Device;
@@ -34,7 +44,8 @@ pub struct Generated {
 /// Continue `prompt` by `new_tokens` tokens, drawn as `params` says; `params.step` is
 /// ignored. The prompt runs through the model once; every further token is one pass over
 /// a single position. Tokens are drawn on the model's device and one id per token comes
-/// back to the host.
+/// back to the host. On a device, a model with a [`CausalLm::forward_at`] step has that
+/// step recorded once and replayed for every later token.
 pub fn generate(
     model: &dyn CausalLm,
     prompt: &[i32],
@@ -63,27 +74,62 @@ pub fn generate(
         });
     }
     let started = Instant::now();
-    let mut ids = Tensor::from_slice(prompt, &[1, prompt.len()], &device)?;
-    let mut prefill = Duration::ZERO;
-    for step in 0..new_tokens {
-        let logits = model.forward_cached(&ids, &mut cache, true)?.value();
-        let vocab = logits.dims()[2];
-        let draw = SampleParams {
-            step: step as u64,
-            ..*params
-        };
-        let next = logits.reshape(&[1, vocab])?.sample_logits(&draw)?;
-        tokens.extend(next.to(&Device::cpu())?.to_vec::<i32>()?);
-        if step == 0 {
-            prefill = started.elapsed();
+    let ids = Tensor::from_slice(prompt, &[1, prompt.len()], &device)?;
+    let logits = model.forward_cached(&ids, &mut cache, true)?.value();
+    let mut ids = draw(&logits, params, 0, &mut tokens)?;
+    let prefill = started.elapsed();
+    let mut step = 1;
+    if device != Device::cpu() && cache.fix_positions().is_ok() {
+        let cache = &cache;
+        let fixed = capture(|inputs: &[Tensor]| -> NnResult<Vec<Tensor>> {
+            Ok(vec![
+                model.forward_at(&inputs[0], &inputs[1], cache)?.value(),
+            ])
+        });
+        while step < new_tokens {
+            let at =
+                i32::try_from(prompt.len() + step - 1).map_err(|_| NnError::SequenceTooLong {
+                    len: wanted,
+                    max: cache.max_seq(),
+                })?;
+            let pos = Tensor::from_slice(&[at], &[1], &device)?;
+            let logits = match fixed.call(&[ids.clone(), pos]) {
+                Ok(mut outputs) => outputs.swap_remove(0),
+                Err(NnError::NoFixedStep) if step == 1 => break,
+                Err(error) => return Err(error),
+            };
+            ids = draw(&logits, params, step, &mut tokens)?;
+            step += 1;
         }
-        ids = next.reshape(&[1, 1])?;
+    }
+    while step < new_tokens {
+        let logits = model.forward_cached(&ids, &mut cache, true)?.value();
+        ids = draw(&logits, params, step, &mut tokens)?;
+        step += 1;
     }
     Ok(Generated {
         tokens,
         prefill,
         decode: started.elapsed() - prefill,
     })
+}
+
+/// Draw the next token from the last-position `logits`, append it to `tokens` and give it as
+/// the `[1, 1]` ids of the next step.
+fn draw(
+    logits: &Tensor,
+    params: &SampleParams,
+    step: usize,
+    tokens: &mut Vec<i32>,
+) -> NnResult<Tensor> {
+    let vocab = logits.dims()[2];
+    let params = SampleParams {
+        step: step as u64,
+        ..*params
+    };
+    let next = logits.reshape(&[1, vocab])?.sample_logits(&params)?;
+    tokens.extend(next.to(&Device::cpu())?.to_vec::<i32>()?);
+    Ok(next.reshape(&[1, 1])?)
 }
 
 #[cfg(test)]
@@ -147,6 +193,15 @@ mod tests {
             }
             cache.advance(t)?;
             let x = if last_only { x.narrow(1, t - 1, 1)? } else { x };
+            self.head.forward(&x)
+        }
+
+        fn forward_at(&self, ids: &Tensor, pos: &Tensor, cache: &KvCache) -> NnResult<Var> {
+            let bias = cache.bias_at(pos)?;
+            let mut x = self.tokens.lookup(ids)?;
+            for (layer, block) in self.blocks.iter().enumerate() {
+                x = block.forward_at(&x, cache, layer, pos, &bias)?;
+            }
             self.head.forward(&x)
         }
 
