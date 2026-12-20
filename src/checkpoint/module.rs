@@ -6,6 +6,7 @@ use super::read::load;
 use super::write::save;
 use crate::device::Device;
 use crate::nn::Module;
+use crate::tensor::Tensor;
 
 /// Save the parameters and buffers of `module` by their dotted names.
 pub fn save_module(
@@ -25,6 +26,16 @@ pub fn load_module(
     device: &Device,
 ) -> CheckpointResult<BTreeMap<String, String>> {
     let (tensors, metadata) = load(path, device)?;
+    check_module_state(&tensors, module)?;
+    module.load_state_dict(&tensors)?;
+    Ok(metadata)
+}
+
+/// Fail unless `tensors` holds exactly the state of `module`, with matching shapes and dtypes.
+pub(super) fn check_module_state(
+    tensors: &BTreeMap<String, Tensor>,
+    module: &(impl Module + ?Sized),
+) -> CheckpointResult<()> {
     let expected = module.state_dict();
     for (name, want) in &expected {
         let tensor = tensors
@@ -48,8 +59,7 @@ pub fn load_module(
     if let Some(name) = tensors.keys().find(|name| !expected.contains_key(*name)) {
         return Err(CheckpointError::UnexpectedTensor { name: name.clone() });
     }
-    module.load_state_dict(&tensors)?;
-    Ok(metadata)
+    Ok(())
 }
 
 #[cfg(test)]

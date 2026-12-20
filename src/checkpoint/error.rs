@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use numina::DType;
 
 use crate::nn::NnError;
+use crate::optim::OptimError;
 use crate::tensor::TensorError;
 
 /// What went wrong while parsing the JSON header.
@@ -48,6 +49,13 @@ pub enum CheckpointError {
     },
     Tensor(TensorError),
     Module(NnError),
+    Optim(OptimError),
+    MissingMetadata {
+        key: &'static str,
+    },
+    BadMetadata {
+        key: &'static str,
+    },
     FileTooShort {
         len: usize,
     },
@@ -126,6 +134,9 @@ impl Display for CheckpointError {
             CheckpointError::Io { path, source } => write!(f, "{}: {source}", path.display()),
             CheckpointError::Tensor(error) => write!(f, "tensor error: {error}"),
             CheckpointError::Module(error) => write!(f, "module error: {error}"),
+            CheckpointError::Optim(error) => write!(f, "optimizer error: {error}"),
+            CheckpointError::MissingMetadata { key } => write!(f, "missing metadata {key}"),
+            CheckpointError::BadMetadata { key } => write!(f, "metadata {key} is not valid"),
             CheckpointError::FileTooShort { len } => {
                 write!(f, "file of {len} bytes has no header length")
             }
@@ -195,6 +206,7 @@ impl Error for CheckpointError {
             CheckpointError::Io { source, .. } => Some(source),
             CheckpointError::Tensor(error) => Some(error),
             CheckpointError::Module(error) => Some(error),
+            CheckpointError::Optim(error) => Some(error),
             _ => None,
         }
     }
@@ -203,6 +215,12 @@ impl Error for CheckpointError {
 impl From<TensorError> for CheckpointError {
     fn from(error: TensorError) -> Self {
         CheckpointError::Tensor(error)
+    }
+}
+
+impl From<OptimError> for CheckpointError {
+    fn from(error: OptimError) -> Self {
+        CheckpointError::Optim(error)
     }
 }
 

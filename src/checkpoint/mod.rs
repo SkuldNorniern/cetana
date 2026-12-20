@@ -4,11 +4,13 @@ mod error;
 mod header;
 mod module;
 mod read;
+mod train;
 mod write;
 
 pub use error::{CheckpointError, CheckpointResult, Field, JsonError, JsonErrorKind};
 pub use module::{load_module, save_module};
 pub use read::{Loaded, load};
+pub use train::{TrainParts, TrainProgress, load_train_state, save_train_state};
 pub use write::save;
 
 #[cfg(test)]
