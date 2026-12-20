@@ -12,6 +12,7 @@ pub mod optim;
 pub mod prelude;
 pub mod storage;
 pub mod tensor;
+pub mod tokenizer;
 pub mod trace;
 
 pub use numina::{BFloat16, DType, DTypeInfo, Float16};
