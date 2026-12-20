@@ -97,6 +97,7 @@ struct Member {
 
 struct Bucket {
     members: Vec<Member>,
+    set: usize,
 }
 
 #[derive(Default)]
@@ -112,6 +113,7 @@ struct Window {
 
 struct Shared {
     group: ProcessGroup,
+    scatter: bool,
     buckets: Vec<Bucket>,
     bucket_of: Vec<usize>,
     window: Mutex<Window>,
@@ -140,7 +142,7 @@ fn dtype_bytes(dtype: DType) -> usize {
     dtype.byte_len(1).unwrap_or(8)
 }
 
-fn plan(params: &[Var], bucket_bytes: usize) -> Vec<Bucket> {
+fn plan(params: &[Var], sets: &[usize], bucket_bytes: usize) -> Vec<Bucket> {
     let mut buckets: Vec<Bucket> = Vec::new();
     let mut size = 0usize;
     for slot in (0..params.len()).rev() {
@@ -157,6 +159,7 @@ fn plan(params: &[Var], bucket_bytes: usize) -> Vec<Bucket> {
             let last = &bucket.members[0];
             last.dtype == member.dtype
                 && last.device == member.device
+                && bucket.set == sets[slot]
                 && size + bytes <= bucket_bytes
         });
         if fits {
@@ -168,6 +171,7 @@ fn plan(params: &[Var], bucket_bytes: usize) -> Vec<Bucket> {
             size = bytes;
             buckets.push(Bucket {
                 members: vec![member],
+                set: sets[slot],
             });
         }
     }
@@ -187,7 +191,31 @@ impl Ddp {
     /// rank 0 and hook them. Parameters that do not require grad are left out.
     pub fn from_params(group: &ProcessGroup, params: Vec<Var>, bucket_bytes: usize) -> Result<Ddp> {
         let params: Vec<Var> = params.into_iter().filter(Var::requires_grad).collect();
-        let buckets = plan(&params, bucket_bytes);
+        let sets = vec![0; params.len()];
+        Self::build(group, params, &sets, bucket_bytes, false)
+    }
+
+    /// Hook `params`, which must all require grad, so that every bucket holds parameters of
+    /// one entry of `sets`. With `scatter`, gradients are reduce-scattered into shards and
+    /// freed from the parameters rather than all-reduced.
+    pub(super) fn by_sets(
+        group: &ProcessGroup,
+        params: Vec<Var>,
+        sets: &[usize],
+        bucket_bytes: usize,
+        scatter: bool,
+    ) -> Result<Ddp> {
+        Self::build(group, params, sets, bucket_bytes, scatter)
+    }
+
+    fn build(
+        group: &ProcessGroup,
+        params: Vec<Var>,
+        sets: &[usize],
+        bucket_bytes: usize,
+        scatter: bool,
+    ) -> Result<Ddp> {
+        let buckets = plan(&params, sets, bucket_bytes);
         let mut bucket_of = vec![0; params.len()];
         for (index, bucket) in buckets.iter().enumerate() {
             for member in &bucket.members {
@@ -203,6 +231,7 @@ impl Ddp {
         }
         let shared = Arc::new(Shared {
             group: group.clone(),
+            scatter,
             buckets,
             bucket_of,
             window: Mutex::new(Window::default()),
@@ -270,11 +299,36 @@ impl Ddp {
     /// Wait for every bucket and store the averaged gradients on the parameters. A
     /// parameter that received no gradient takes part as zeros.
     pub fn finish(&self) -> Result<()> {
+        if let Some(reduced) = self.reduce()? {
+            self.store(reduced)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn members(&self, bucket: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.shared.buckets[bucket]
+            .members
+            .iter()
+            .map(|member| (member.slot, member.numel))
+    }
+
+    pub(super) fn bucket_set(&self, bucket: usize) -> usize {
+        self.shared.buckets[bucket].set
+    }
+
+    pub(super) fn bucket_count(&self) -> usize {
+        self.shared.buckets.len()
+    }
+
+    /// Wait for every bucket's reduction; `None` when the window was a `no_sync` one. For a
+    /// scattering reducer each result is this rank's shard of the bucket, otherwise the whole
+    /// bucket.
+    pub(super) fn reduce(&self) -> Result<Option<Vec<Tensor>>> {
         let (works, error) = {
             let mut window = self.shared.lock();
             if window.skipped {
                 window.skipped = false;
-                return Ok(());
+                return Ok(None);
             }
             if !window.active {
                 return Err(DdpError::NotPrepared);
@@ -296,6 +350,10 @@ impl Ddp {
         if let Some(error) = first_error {
             return Err(error);
         }
+        Ok(Some(reduced))
+    }
+
+    fn store(&self, reduced: Vec<Tensor>) -> Result<()> {
         for (bucket, flat) in self.shared.buckets.iter().zip(reduced) {
             let mut at = 0;
             for member in &bucket.members {
@@ -342,6 +400,9 @@ impl Shared {
             window.error = Some(DdpError::GradReadyTwice { index: slot });
             return;
         }
+        if self.scatter {
+            leaf.set_grad(None);
+        }
         window.grads[slot] = Some(grad);
         window.remaining[self.bucket_of[slot]] -= 1;
         self.launch(&mut window, false);
@@ -376,7 +437,19 @@ impl Shared {
             [only] => only.clone(),
             _ => Tensor::cat0(&parts)?,
         };
-        Ok(self.group.all_reduce_async(&flat, ReduceOp::Mean))
+        if !self.scatter {
+            return Ok(self.group.all_reduce_async(&flat, ReduceOp::Mean));
+        }
+        let world = self.group.world_size();
+        let numel = flat.numel();
+        let padded = numel.div_ceil(world) * world;
+        let flat = if padded == numel {
+            flat
+        } else {
+            let pad = Tensor::zeros(&[padded - numel], flat.dtype(), &flat.device())?;
+            Tensor::cat0(&[flat, pad])?
+        };
+        Ok(self.group.reduce_scatter_async(&flat, ReduceOp::Mean))
     }
 }
 
