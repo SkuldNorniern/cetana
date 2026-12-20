@@ -327,6 +327,25 @@ mod tests {
                 }),
                 vec![input(&[2, 4], 16, -1.0, 1.0)],
             ),
+            (
+                "math_scan_sort",
+                Box::new(|v| {
+                    let smooth = v[0].erf()?.add(&v[0].erfc()?.mul(&v[0].gelu_erf()?)?)?;
+                    let logs = v[0].abs()?.log1p()?.add(&v[0].expm1()?)?;
+                    let angle = v[0].atan2(&v[1])?.add(&v[0].floor()?.mul(&v[0].sign()?)?)?;
+                    let (sorted, _) = v[0].sort(1, true)?;
+                    let runs = v[1].cumprod(1)?.add(&v[0].flip(&[1])?.cumsum(0)?)?;
+                    Ok(vec![
+                        smooth,
+                        logs,
+                        angle,
+                        sorted,
+                        runs,
+                        v[1].prod(&[0, 1], false)?,
+                    ])
+                }),
+                vec![input(&[2, 4], 17, -1.0, 1.0), input(&[2, 4], 18, 0.5, 1.5)],
+            ),
         ]
     }
 
