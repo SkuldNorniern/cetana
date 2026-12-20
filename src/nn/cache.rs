@@ -4,6 +4,8 @@ use super::error::{NnError, NnResult};
 use crate::device::Device;
 use crate::tensor::Tensor;
 
+const MASKED: f64 = -1e30;
+
 #[derive(Debug)]
 struct LayerKv {
     k: Option<Tensor>,
@@ -22,6 +24,8 @@ pub struct KvCache {
     shape: [usize; 3],
     dtype: DType,
     in_place: bool,
+    /// Additive attention bias over all positions once fixed: zero where cached.
+    bias: Option<Tensor>,
 }
 
 impl KvCache {
@@ -57,6 +61,7 @@ impl KvCache {
             shape: [batch, heads, head_dim],
             dtype,
             in_place: on_device,
+            bias: None,
         })
     }
 
@@ -83,6 +88,7 @@ impl KvCache {
     /// Forget every position; device storage is kept.
     pub fn clear(&mut self) {
         self.len = 0;
+        self.bias = None;
         if !self.in_place {
             for layer in &mut self.layers {
                 layer.k = None;
@@ -147,5 +153,68 @@ impl KvCache {
             Ok(all)
         };
         Ok((join(&mut slot.k, k)?, join(&mut slot.v, v)?))
+    }
+
+    /// Switch to decoding at positions held on the device: from here on
+    /// [`write_at`](KvCache::write_at) and [`bias_at`](KvCache::bias_at) take the position
+    /// from a tensor, so every step has the same shapes and can be replayed. Positions the
+    /// cache already holds stay visible. Only device caches can do this.
+    pub fn fix_positions(&mut self) -> NnResult<()> {
+        if !self.in_place {
+            return Err(NnError::CacheNotFixed);
+        }
+        let Some(LayerKv { k: Some(held), .. }) = self.layers.first() else {
+            return Err(NnError::CacheNotFixed);
+        };
+        let device = held.device();
+        let bias = Tensor::full(&[1, self.max_seq], MASKED, self.dtype, &device)?;
+        if self.len > 0 {
+            bias.write_slice_(&Tensor::zeros(&[1, self.len], self.dtype, &device)?, 1, 0)?;
+        }
+        self.bias = Some(bias);
+        Ok(())
+    }
+
+    /// Store the `[batch, heads, 1, head_dim]` key and value of `layer` at the position held
+    /// in the `I32` tensor `pos`; gives every key and value of the layer, all `max_seq`
+    /// positions, for attention under [`bias_at`](KvCache::bias_at).
+    pub fn write_at(
+        &self,
+        layer: usize,
+        k: &Tensor,
+        v: &Tensor,
+        pos: &Tensor,
+    ) -> NnResult<(Tensor, Tensor)> {
+        let [batch, heads, dim] = self.shape;
+        let expected = vec![batch, heads, 1, dim];
+        for got in [k.dims(), v.dims()] {
+            if got != expected || k.dtype() != self.dtype || v.dtype() != self.dtype {
+                return Err(NnError::CacheShape {
+                    expected,
+                    got: got.to_vec(),
+                });
+            }
+        }
+        let layers = self.layers.len();
+        let (Some(held_k), Some(held_v)) = self
+            .layers
+            .get(layer)
+            .map(|slot| (slot.k.clone(), slot.v.clone()))
+            .ok_or(NnError::CacheLayer { layer, layers })?
+        else {
+            return Err(NnError::CacheNotFixed);
+        };
+        held_k.write_slice_at_(k, 2, pos)?;
+        held_v.write_slice_at_(v, 2, pos)?;
+        Ok((held_k, held_v))
+    }
+
+    /// Make the position held in `pos` visible and give the `[1, max_seq]` attention bias:
+    /// zero up to and including it, a large negative number after.
+    pub fn bias_at(&self, pos: &Tensor) -> NnResult<Tensor> {
+        let bias = self.bias.as_ref().ok_or(NnError::CacheNotFixed)?;
+        let open = Tensor::zeros(&[1, 1], self.dtype, &bias.device())?;
+        bias.write_slice_at_(&open, 1, pos)?;
+        Ok(bias.clone())
     }
 }

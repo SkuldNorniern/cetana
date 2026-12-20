@@ -49,6 +49,10 @@ pub enum NnError {
         got: Vec<usize>,
     },
     EmptyPrompt,
+    /// The cache was not prepared with [`KvCache::fix_positions`](super::KvCache::fix_positions).
+    CacheNotFixed,
+    /// The model has no fixed-shape decoding step.
+    NoFixedStep,
 }
 
 impl Display for NnError {
@@ -89,6 +93,8 @@ impl Display for NnError {
                 write!(f, "cached tensor has shape {got:?}, expected {expected:?}")
             }
             NnError::EmptyPrompt => write!(f, "generation needs at least one prompt token"),
+            NnError::CacheNotFixed => write!(f, "cache positions are not fixed on the device"),
+            NnError::NoFixedStep => write!(f, "model has no fixed-shape decoding step"),
         }
     }
 }

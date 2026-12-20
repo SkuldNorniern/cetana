@@ -105,6 +105,31 @@ impl CausalSelfAttention {
         self.merge_heads(&attended)
     }
 
+    /// Like [`forward_cached`](Self::forward_cached) for one position per sequence, held on
+    /// the device in `pos`, attending over the whole cache under `bias` from
+    /// [`KvCache::bias_at`].
+    pub fn forward_at(
+        &self,
+        x: &Var,
+        cache: &KvCache,
+        layer: usize,
+        pos: &Tensor,
+        bias: &Tensor,
+    ) -> NnResult<Var> {
+        let (q, k, v) = self.split_heads(x)?;
+        let (keys, values) = cache.write_at(layer, &k.value(), &v.value(), pos)?;
+        let scale = 1.0 / (q.dims()[3] as f64).sqrt();
+        let attended = functional::attention(
+            &q,
+            &Var::new(keys),
+            &Var::new(values),
+            Some(bias),
+            false,
+            scale,
+        )?;
+        self.merge_heads(&attended)
+    }
+
     fn attend(&self, x: &Var, mask: Option<&Var>) -> NnResult<Var> {
         let t = x.dims()[1];
         let (q, k, v) = self.split_heads(x)?;
@@ -224,6 +249,24 @@ impl TransformerBlock {
         let attended = self
             .attn
             .forward_cached(&self.ln1.forward(x)?, cache, layer)?;
+        let x = x.add(&attended)?;
+        let hidden = Activation::Gelu.forward(&self.up.forward(&self.ln2.forward(&x)?)?)?;
+        Ok(x.add(&self.down.forward(&hidden)?)?)
+    }
+
+    /// Like [`forward_cached`](Self::forward_cached) at the position held in `pos`; see
+    /// [`CausalSelfAttention::forward_at`].
+    pub fn forward_at(
+        &self,
+        x: &Var,
+        cache: &KvCache,
+        layer: usize,
+        pos: &Tensor,
+        bias: &Tensor,
+    ) -> NnResult<Var> {
+        let attended = self
+            .attn
+            .forward_at(&self.ln1.forward(x)?, cache, layer, pos, bias)?;
         let x = x.add(&attended)?;
         let hidden = Activation::Gelu.forward(&self.up.forward(&self.ln2.forward(&x)?)?)?;
         Ok(x.add(&self.down.forward(&hidden)?)?)
