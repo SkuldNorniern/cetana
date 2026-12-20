@@ -1,4 +1,3 @@
-use std::env;
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -62,48 +61,14 @@ impl Gpu {
         Ok(pipeline)
     }
 
-    /// Compiled raw HIP pipeline, building and caching it under `name` on first use.
-    pub(crate) fn pipeline_hip(
-        &self,
-        name: &str,
-        src: &str,
-        block: [u32; 3],
-    ) -> Result<PipelineHandle> {
-        if let Some(cached) = self
-            .pipelines
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(name)
-        {
-            return Ok(cached.pipeline);
-        }
-        let desc = zengpu::ShaderDesc::hip(src);
-        let entry = "zsl_kernel";
-        let sh = self.device.create_shader(desc)?;
-        let pipeline = self.device.create_compute_pipeline(ComputePipelineDesc {
-            shader: sh,
-            entry,
-            block,
-        })?;
-        self.pipelines
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                name.to_owned(),
-                CachedPipeline {
-                    shader: sh,
-                    pipeline,
-                },
-            );
-        Ok(pipeline)
-    }
-
-    /// Whether `bf16` products can run on the raw HIP wave-matrix kernel: a HIP device with
-    /// matrix units. `ZEN_FORCE_ZSL` selects the portable kernel instead.
+    /// Whether `bf16` products can run on wave matrix instructions: the device reports a
+    /// `bf16` matrix shape.
     pub(crate) fn bf16_wmma(&self) -> bool {
-        self.backend == BackendPreference::Hip
-            && !self.device.compute_caps().mma.is_empty()
-            && env::var("ZEN_FORCE_ZSL").is_err()
+        self.device
+            .compute_caps()
+            .mma
+            .iter()
+            .any(|shape| shape.a == zengpu::DType::Bf16 && shape.b == zengpu::DType::Bf16)
     }
 
     fn pipeline_name(&self, pipeline: PipelineHandle) -> String {

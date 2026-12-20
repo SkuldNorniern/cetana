@@ -75,174 +75,240 @@ fn operand_fits(op: &GemmOperand, batch: [usize; 2], rows: usize, cols: usize, l
     reach().is_some_and(|last| last < len)
 }
 
-fn hip_bf16_source(ta: bool, tb: bool, big: bool, bias: bool) -> String {
-    let defines = format!(
-        "#define TA {}\n#define TB {}\n#define BIAS {}\n",
-        ta as u8, tb as u8, bias as u8
-    );
-    let tile = if big {
-        "#define BM 128\n#define BN 128\n#define WAVES_M 2\n#define WAVES_N 4\n"
-    } else {
-        "#define BM 64\n#define BN 64\n#define WAVES_M 2\n#define WAVES_N 2\n"
-    };
-    format!("{defines}{tile}{BF16_PRELUDE}")
+const WMMA_BK: usize = 32;
+const WMMA_PITCH: usize = WMMA_BK + 8;
+
+struct WmmaTile {
+    bm: usize,
+    bn: usize,
+    waves_m: usize,
+    waves_n: usize,
 }
 
-const BF16_PRELUDE: &str = r#"
-#define BK 32
-#define PAD 8
-#define THREADS (32 * WAVES_M * WAVES_N)
-#define MI (BM / (16 * WAVES_M))
-#define NI (BN / (16 * WAVES_N))
-__device__ __forceinline__ float bf16_to_f32(unsigned short x) {
-    return __uint_as_float(((unsigned int)x) << 16);
-}
-__device__ __forceinline__ unsigned short f32_to_bf16(float x) {
-    unsigned int bits = __float_as_uint(x);
-    unsigned int bias = 0x7fffu + ((bits >> 16) & 1u);
-    if ((bits & 0x7fffffffu) > 0x7f800000u) return (unsigned short)((bits >> 16) | 0x40u);
-    return (unsigned short)((bits + bias) >> 16);
-}
-typedef __bf16 bf8 __attribute__((ext_vector_type(8)));
-typedef float f8 __attribute__((ext_vector_type(8)));
-extern "C" __global__ __launch_bounds__(THREADS)
-void zsl_kernel(const unsigned short* __restrict__ A, const unsigned short* __restrict__ B,
-                unsigned short* __restrict__ C,
-#if BIAS
-                const unsigned short* __restrict__ bias,
-#endif
-                unsigned int M, unsigned int N, unsigned int K,
-                unsigned int n1, unsigned int aOff, unsigned int aS0, unsigned int aS1, unsigned int aLd,
-                unsigned int bOff, unsigned int bS0, unsigned int bS1, unsigned int bLd) {
-    __shared__ __attribute__((aligned(16))) unsigned short As[BM][BK + PAD];
-    __shared__ __attribute__((aligned(16))) unsigned short Bs[BN][BK + PAD];
-    unsigned int tid = threadIdx.x;
-    unsigned int blockRow = blockIdx.y * BM;
-    unsigned int blockCol = blockIdx.x * BN;
-    unsigned int batch = blockIdx.z;
-    unsigned int z0 = batch / n1, z1 = batch % n1;
-    const unsigned short* Ab = A + aOff + (size_t)z0 * aS0 + (size_t)z1 * aS1;
-    const unsigned short* Bb = B + bOff + (size_t)z0 * bS0 + (size_t)z1 * bS1;
-    const bool alignA = ((aOff | aS0 | aS1 | aLd) & 7u) == 0;
-    const bool alignB = ((bOff | bS0 | bS1 | bLd) & 7u) == 0;
-    unsigned short* Cb = C + (size_t)batch * M * N;
-    unsigned int wave = tid >> 5, lane = tid & 31u;
-    unsigned int wm = wave / WAVES_N, wn = wave % WAVES_N;
-    f8 acc[MI][NI];
-    for (int i = 0; i < MI; ++i)
-        for (int j = 0; j < NI; ++j)
-            for (int e = 0; e < 8; ++e) acc[i][j][e] = 0.0f;
-    for (unsigned int tileK = 0; tileK < K; tileK += BK) {
-#if TA
-        const bool vecA = alignA;
-        #pragma unroll
-        for (unsigned int load = 0; load < (BM * BK / 8) / THREADS; ++load) {
-            unsigned int v = tid + load * THREADS;
-            unsigned int k = v / (BM / 8), m0 = (v % (BM / 8)) * 8;
-            unsigned int gk = tileK + k, gr = blockRow + m0;
-            unsigned short t[8];
-            if (gk < K && vecA && gr + 8 <= M) {
-                *(uint4*)t = *(const uint4*)&Ab[(size_t)gk * aLd + gr];
-            } else {
-                for (int e = 0; e < 8; ++e)
-                    t[e] = (gk < K && gr + e < M) ? Ab[(size_t)gk * aLd + gr + e] : (unsigned short)0;
-            }
-            for (int e = 0; e < 8; ++e) As[m0 + e][k] = t[e];
+impl WmmaTile {
+    fn new(big: bool) -> WmmaTile {
+        let (bm, bn, waves_m, waves_n) = if big {
+            (128, 128, 2, 4)
+        } else {
+            (64, 64, 2, 2)
+        };
+        WmmaTile {
+            bm,
+            bn,
+            waves_m,
+            waves_n,
         }
-#else
-        const bool vecA = alignA;
-        #pragma unroll
-        for (unsigned int load = 0; load < (BM * BK / 8) / THREADS; ++load) {
-            unsigned int v = tid + load * THREADS;
-            unsigned int row = v / (BK / 8), k0 = (v % (BK / 8)) * 8;
-            unsigned int gr = blockRow + row, gk = tileK + k0;
-            uint4 t;
-            if (gr < M && vecA && gk + 8 <= K) {
-                t = *(const uint4*)&Ab[(size_t)gr * aLd + gk];
-            } else {
-                unsigned short s[8];
-                for (int e = 0; e < 8; ++e)
-                    s[e] = (gr < M && gk + e < K) ? Ab[(size_t)gr * aLd + gk + e] : (unsigned short)0;
-                t = *(uint4*)s;
-            }
-            *(uint4*)&As[row][k0] = t;
-        }
-#endif
-#if TB
-        const bool vecB = alignB;
-        #pragma unroll
-        for (unsigned int load = 0; load < (BN * BK / 8) / THREADS; ++load) {
-            unsigned int v = tid + load * THREADS;
-            unsigned int n = v / (BK / 8), k0 = (v % (BK / 8)) * 8;
-            unsigned int gc = blockCol + n, gk = tileK + k0;
-            uint4 t;
-            if (gc < N && vecB && gk + 8 <= K) {
-                t = *(const uint4*)&Bb[(size_t)gc * bLd + gk];
-            } else {
-                unsigned short s[8];
-                for (int e = 0; e < 8; ++e)
-                    s[e] = (gc < N && gk + e < K) ? Bb[(size_t)gc * bLd + gk + e] : (unsigned short)0;
-                t = *(uint4*)s;
-            }
-            *(uint4*)&Bs[n][k0] = t;
-        }
-#else
-        const bool vecB = alignB;
-        #pragma unroll
-        for (unsigned int load = 0; load < (BN * BK / 8) / THREADS; ++load) {
-            unsigned int v = tid + load * THREADS;
-            unsigned int k = v / (BN / 8), n0 = (v % (BN / 8)) * 8;
-            unsigned int gk = tileK + k, gc = blockCol + n0;
-            unsigned short t[8];
-            if (gk < K && vecB && gc + 8 <= N) {
-                *(uint4*)t = *(const uint4*)&Bb[(size_t)gk * bLd + gc];
-            } else {
-                for (int e = 0; e < 8; ++e)
-                    t[e] = (gk < K && gc + e < N) ? Bb[(size_t)gk * bLd + gc + e] : (unsigned short)0;
-            }
-            for (int e = 0; e < 8; ++e) Bs[n0 + e][k] = t[e];
-        }
-#endif
-        __syncthreads();
-        #pragma unroll
-        for (unsigned int kk = 0; kk < BK; kk += 16) {
-            bf8 a[MI], b[NI];
-            #pragma unroll
-            for (unsigned int mi = 0; mi < MI; ++mi) {
-                const uint4* src = (const uint4*)&As[wm * (MI * 16) + mi * 16 + (lane & 15u)][kk + 8u * (lane >> 4)];
-                a[mi] = __builtin_bit_cast(bf8, *src);
-            }
-            #pragma unroll
-            for (unsigned int ni = 0; ni < NI; ++ni) {
-                const uint4* src = (const uint4*)&Bs[wn * (NI * 16) + ni * 16 + (lane & 15u)][kk + 8u * (lane >> 4)];
-                b[ni] = __builtin_bit_cast(bf8, *src);
-            }
-            #pragma unroll
-            for (unsigned int mi = 0; mi < MI; ++mi)
-                #pragma unroll
-                for (unsigned int ni = 0; ni < NI; ++ni)
-                    acc[mi][ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a[mi], b[ni], acc[mi][ni]);
-        }
-        __syncthreads();
     }
-    #pragma unroll
-    for (unsigned int mi = 0; mi < MI; ++mi)
-        #pragma unroll
-        for (unsigned int ni = 0; ni < NI; ++ni)
-            #pragma unroll
-            for (unsigned int e = 0; e < 8; ++e) {
-                unsigned int row = blockRow + wm * (MI * 16) + mi * 16 + 8u * (lane >> 4) + e;
-                unsigned int col = blockCol + wn * (NI * 16) + ni * 16 + (lane & 15u);
-                if (row < M && col < N) {
-                    float v = acc[mi][ni][e];
-#if BIAS
-                    v += bf16_to_f32(bias[col]);
-#endif
-                    Cb[(size_t)row * N + col] = f32_to_bf16(v);
-                }
-            }
+
+    fn threads(&self) -> usize {
+        32 * self.waves_m * self.waves_n
+    }
 }
-"#;
+
+/// Stages one operand tile into `dst`, laid out `[row][k]` with the shared pitch, from a
+/// global matrix whose `k` axis is contiguous (`k_major`) or whose row axis is.
+struct WmmaStage<'a> {
+    x: &'a str,
+    dst: &'a str,
+    k_major: bool,
+    rows: usize,
+    threads: usize,
+    block: &'a str,
+    row_limit: &'a str,
+}
+
+impl WmmaStage<'_> {
+    fn source(&self) -> String {
+        let WmmaStage {
+            x,
+            dst,
+            k_major,
+            rows,
+            threads,
+            block,
+            row_limit,
+        } = self;
+        let loads = rows * WMMA_BK / 8 / threads;
+        let base = format!("{x}_base");
+        let pitch = WMMA_PITCH;
+        let words = pitch / 8;
+        let mut out = format!("for l in 0..{loads}u32 {{\nlet v = tid + l * {threads}u32\n");
+        if *k_major {
+            out.push_str(&format!(
+                "let r = v / 4u32
+let k0 = (v % 4u32) * 8u32
+let gr = {block} + r
+let gk = t * {WMMA_BK}u32 + k0
+if gr < {row_limit} && gk + 8u32 <= p.k && {x}_vec == 0u32 {{
+{dst}4[r * {words}u32 + k0 / 8u32] = {x}4[({base} + gr * p.{x}_ld + gk) / 8u32]
+}} else {{
+"
+            ));
+            for e in 0..8 {
+                out.push_str(&format!(
+                    "let {x}v{e}: f32 = 0.0
+if gr < {row_limit} && gk + {e}u32 < p.k {{
+{x}v{e} = {x}[{base} + gr * p.{x}_ld + gk + {e}u32]
+}}
+{dst}[r * {pitch}u32 + k0 + {e}u32] = {x}v{e}
+"
+                ));
+            }
+            out.push_str("}\n");
+        } else {
+            let per = rows / 8;
+            out.push_str(&format!(
+                "let k = v / {per}u32
+let r0 = (v % {per}u32) * 8u32
+let gk = t * {WMMA_BK}u32 + k
+let gr = {block} + r0
+if gk < p.k && gr + 8u32 <= {row_limit} && {x}_vec == 0u32 {{
+let w = {x}4[({base} + gk * p.{x}_ld + gr) / 8u32]
+"
+            ));
+            for e in 0..8 {
+                let comp = ["x", "y", "z", "w"][e / 2];
+                let val = if e % 2 == 0 {
+                    format!("bitcast_f32((w.{comp} & 65535u32) << 16u32)")
+                } else {
+                    format!("bitcast_f32(w.{comp} & 4294901760u32)")
+                };
+                out.push_str(&format!("{dst}[(r0 + {e}u32) * {pitch}u32 + k] = {val}\n"));
+            }
+            out.push_str("} else {\n");
+            for e in 0..8 {
+                out.push_str(&format!(
+                    "let {x}v{e}: f32 = 0.0
+if gk < p.k && gr + {e}u32 < {row_limit} {{
+{x}v{e} = {x}[{base} + gk * p.{x}_ld + gr + {e}u32]
+}}
+{dst}[(r0 + {e}u32) * {pitch}u32 + k] = {x}v{e}
+"
+                ));
+            }
+            out.push_str("}\n");
+        }
+        out.push_str("}\n");
+        out
+    }
+}
+
+fn wmma_source(ta: bool, tb: bool, tile: &WmmaTile, bias: bool) -> String {
+    let (bm, bn) = (tile.bm, tile.bn);
+    let threads = tile.threads();
+    let mi = bm / (16 * tile.waves_m);
+    let ni = bn / (16 * tile.waves_n);
+    let pitch = WMMA_PITCH;
+    let bias_param = if bias {
+        "bias: device buffer<bf16>, "
+    } else {
+        ""
+    };
+    let bias_add = if bias { "v = v + bias[col]\n" } else { "" };
+    let stage_a = WmmaStage {
+        x: "a",
+        dst: "a_s",
+        k_major: !ta,
+        rows: bm,
+        threads,
+        block: "block_row",
+        row_limit: "p.m",
+    }
+    .source();
+    let stage_b = WmmaStage {
+        x: "b",
+        dst: "b_s",
+        k_major: tb,
+        rows: bn,
+        threads,
+        block: "block_col",
+        row_limit: "p.n",
+    }
+    .source();
+    let mut zero = String::new();
+    for i in 0..mi {
+        for j in 0..ni {
+            zero.push_str(&format!(
+                "let acc{i}_{j}: frag<f32, 16, 16, acc> = frag_zero_acc()\n"
+            ));
+        }
+    }
+    let mut steps = String::new();
+    for kk in (0..WMMA_BK).step_by(16) {
+        for i in 0..mi {
+            steps.push_str(&format!(
+                "let fa{i}_{kk}: frag<bf16, 16, 16, a> = frag_load_a(a_s, (wave_row + {}u32) * {pitch}u32 + {kk}u32, {pitch}u32)\n",
+                i * 16
+            ));
+        }
+        for j in 0..ni {
+            steps.push_str(&format!(
+                "let fb{j}_{kk}: frag<bf16, 16, 16, b> = frag_load_b_t(b_s, (wave_col + {}u32) * {pitch}u32 + {kk}u32, {pitch}u32)\n",
+                j * 16
+            ));
+        }
+        for i in 0..mi {
+            for j in 0..ni {
+                steps.push_str(&format!(
+                    "acc{i}_{j} = mma(fa{i}_{kk}, fb{j}_{kk}, acc{i}_{j})\n"
+                ));
+            }
+        }
+    }
+    let mut store = String::new();
+    for i in 0..mi {
+        for j in 0..ni {
+            store.push_str(&format!(
+                "for e in 0..8 {{
+let row = block_row + wave_row + {}u32 + frag_row(acc{i}_{j}, e)
+let col = block_col + wave_col + {}u32 + frag_col(acc{i}_{j}, e)
+let v = frag_get(acc{i}_{j}, e)
+if row < p.m && col < p.n {{
+{bias_add}c[batch * p.m * p.n + row * p.n + col] = v
+}}
+}}
+",
+                i * 16,
+                j * 16
+            ));
+        }
+    }
+    format!(
+        "push P {{ m: u32, n: u32, k: u32, n1: u32, a_off: u32, a_s0: u32, a_s1: u32, a_ld: u32, b_off: u32, b_s0: u32, b_s1: u32, b_ld: u32 }}
+@workgroup_size({threads})
+kernel gemm(a: device buffer<bf16>, b: device buffer<bf16>, c: device mut buffer<bf16>, {bias_param}a4: device buffer<u32x4>, b4: device buffer<u32x4>, p: P) {{
+shared a_s: array<bf16, {}>
+shared b_s: array<bf16, {}>
+view a_s4: array<u32x4> = a_s
+view b_s4: array<u32x4> = b_s
+let tid = local_id().x
+let block_row = group_id().y * {bm}u32
+let block_col = group_id().x * {bn}u32
+let batch = group_id().z
+let z0 = batch / p.n1
+let z1 = batch - z0 * p.n1
+let a_base = p.a_off + z0 * p.a_s0 + z1 * p.a_s1
+let b_base = p.b_off + z0 * p.b_s0 + z1 * p.b_s1
+let a_vec = (p.a_off | p.a_s0 | p.a_s1 | p.a_ld) & 7u32
+let b_vec = (p.b_off | p.b_s0 | p.b_s1 | p.b_ld) & 7u32
+let wave = tid / 32u32
+let wave_row = (wave / {}u32) * {}u32
+let wave_col = (wave % {}u32) * {}u32
+{zero}let tiles = (p.k + {WMMA_BK}u32 - 1u32) / {WMMA_BK}u32
+for t in 0..tiles {{
+{stage_a}{stage_b}barrier()
+{steps}barrier()
+}}
+{store}}}
+",
+        bm * pitch,
+        bn * pitch,
+        tile.waves_n,
+        mi * 16,
+        tile.waves_n,
+        ni * 16,
+    )
+}
 
 const BK: usize = 16;
 const THREADS: usize = 256;
@@ -422,13 +488,17 @@ impl Gpu {
             if bias.is_some() { "_bias" } else { "" }
         );
         let tile = if big { 128 } else { 64 };
+        let wmma = dtype == DType::BF16 && self.bf16_wmma();
         let pipeline = match self.cached_pipeline(&name) {
             Some(pipeline) => pipeline,
-            None if dtype == DType::BF16 && self.bf16_wmma() => self.pipeline_hip(
-                &name,
-                &hip_bf16_source(ta, tb, big, bias.is_some()),
-                if big { [256, 1, 1] } else { [128, 1, 1] },
-            )?,
+            None if wmma => {
+                let layout = WmmaTile::new(big);
+                self.pipeline_text(
+                    &name,
+                    &wmma_source(ta, tb, &layout, bias.is_some()),
+                    [layout.threads() as u32, 1, 1],
+                )?
+            }
             None => self.pipeline_text(
                 &name,
                 &zsl_source(tag, ta, tb, tile, bias.is_some()),
@@ -451,6 +521,9 @@ impl Gpu {
         ];
         let mut indices = vec![a.buf.index(), b.buf.index(), c.buf.index()];
         indices.extend(bias.map(|bias| bias.buf.index()));
+        if wmma {
+            indices.extend([a.buf.index(), b.buf.index()]);
+        }
         let bindings = Bindings {
             buffers: &indices,
             textures: &[],
@@ -500,61 +573,62 @@ mod tests {
                 return Ok(());
             }
         };
-        let (batch, m, n, k) = (3, 37, 29, 41);
-        for dtype in [DType::F32, DType::BF16] {
-            let quant = |x: &f32| {
-                if dtype == DType::BF16 {
-                    bf16_round(*x)
-                } else {
-                    *x
-                }
-            };
-            for (ta, tb, with_bias) in [
-                (false, false, false),
-                (true, false, true),
-                (false, true, true),
-                (true, true, false),
-            ] {
-                let a: Vec<f32> = values(batch * m * k, 1).iter().map(quant).collect();
-                let b: Vec<f32> = values(batch * k * n, 2).iter().map(quant).collect();
-                let bias: Vec<f32> = values(n, 3).iter().map(quant).collect();
-                let da = upload(&gpu, dtype, &a)?;
-                let db = upload(&gpu, dtype, &b)?;
-                let dbias = upload(&gpu, dtype, &bias)?;
-                let shape = Gemm::dense(batch, [m, n, k], ta, tb);
-                let out = gpu.gemm_bias_dev(&da, &db, shape, with_bias.then_some(&dbias))?;
-                assert_eq!(out.dtype(), dtype);
-                let got = gpu.download_dev_f32(&out)?;
-                for z in 0..batch {
-                    for r in 0..m {
-                        for c in 0..n {
-                            let mut sum = if with_bias { f64::from(bias[c]) } else { 0.0 };
-                            for q in 0..k {
-                                let av = if ta {
-                                    a[z * m * k + q * m + r]
+        for (batch, m, n, k) in [(3, 37, 29, 41), (2, 64, 72, 80), (24, 130, 130, 24)] {
+            for dtype in [DType::F32, DType::BF16] {
+                let quant = |x: &f32| {
+                    if dtype == DType::BF16 {
+                        bf16_round(*x)
+                    } else {
+                        *x
+                    }
+                };
+                for (ta, tb, with_bias) in [
+                    (false, false, false),
+                    (true, false, true),
+                    (false, true, true),
+                    (true, true, false),
+                ] {
+                    let a: Vec<f32> = values(batch * m * k, 1).iter().map(quant).collect();
+                    let b: Vec<f32> = values(batch * k * n, 2).iter().map(quant).collect();
+                    let bias: Vec<f32> = values(n, 3).iter().map(quant).collect();
+                    let da = upload(&gpu, dtype, &a)?;
+                    let db = upload(&gpu, dtype, &b)?;
+                    let dbias = upload(&gpu, dtype, &bias)?;
+                    let shape = Gemm::dense(batch, [m, n, k], ta, tb);
+                    let out = gpu.gemm_bias_dev(&da, &db, shape, with_bias.then_some(&dbias))?;
+                    assert_eq!(out.dtype(), dtype);
+                    let got = gpu.download_dev_f32(&out)?;
+                    for z in 0..batch {
+                        for r in 0..m {
+                            for c in 0..n {
+                                let mut sum = if with_bias { f64::from(bias[c]) } else { 0.0 };
+                                for q in 0..k {
+                                    let av = if ta {
+                                        a[z * m * k + q * m + r]
+                                    } else {
+                                        a[z * m * k + r * k + q]
+                                    };
+                                    let bv = if tb {
+                                        b[z * k * n + c * k + q]
+                                    } else {
+                                        b[z * k * n + q * n + c]
+                                    };
+                                    sum += f64::from(av) * f64::from(bv);
+                                }
+                                let want = sum as f32;
+                                let want = if dtype == DType::BF16 {
+                                    bf16_round(want)
                                 } else {
-                                    a[z * m * k + r * k + q]
+                                    want
                                 };
-                                let bv = if tb {
-                                    b[z * k * n + c * k + q]
-                                } else {
-                                    b[z * k * n + q * n + c]
-                                };
-                                sum += f64::from(av) * f64::from(bv);
+                                let at = z * m * n + r * n + c;
+                                let tol = if dtype == DType::BF16 { 1.6e-2 } else { 1e-4 };
+                                assert!(
+                                    (got[at] - want).abs() <= tol * want.abs().max(1.0),
+                                    "{dtype:?} ta={ta} tb={tb} bias={with_bias} at {at}: {} vs {want}",
+                                    got[at]
+                                );
                             }
-                            let want = sum as f32;
-                            let want = if dtype == DType::BF16 {
-                                bf16_round(want)
-                            } else {
-                                want
-                            };
-                            let at = z * m * n + r * n + c;
-                            let tol = if dtype == DType::BF16 { 1.6e-2 } else { 1e-4 };
-                            assert!(
-                                (got[at] - want).abs() <= tol * want.abs().max(1.0),
-                                "{dtype:?} ta={ta} tb={tb} bias={with_bias} at {at}: {} vs {want}",
-                                got[at]
-                            );
                         }
                     }
                 }
