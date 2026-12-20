@@ -4,6 +4,7 @@ use numina::DType;
 
 use super::error::{NnError, NnResult};
 use crate::autodiff::Var;
+use crate::autodiff::functional::checkpoint;
 use crate::device::Device;
 use crate::tensor::Tensor;
 
@@ -175,4 +176,26 @@ pub(super) fn prefixed_buffers(
         .into_iter()
         .map(|(name, tensor)| (format!("{prefix}.{name}"), tensor))
         .collect()
+}
+
+/// [`Module::forward`] of `module` with its intermediates recomputed during the backward
+/// pass instead of kept, trading one more forward for activation memory; see
+/// [`checkpoint`](crate::autodiff::functional::checkpoint). The module's parameters get
+/// their gradients as usual.
+pub fn forward_checkpointed(module: &dyn Module, x: &Var) -> NnResult<Var> {
+    let params = module.parameter_vars();
+    let mut inputs = vec![x.clone()];
+    inputs.extend(params.iter().cloned());
+    let run = |vs: &[Var]| -> NnResult<Var> {
+        let saved: Vec<Tensor> = params.iter().map(Var::value).collect();
+        for (param, v) in params.iter().zip(&vs[1..]) {
+            param.set_value(v.value())?;
+        }
+        let out = module.forward(&vs[0]);
+        for (param, value) in params.iter().zip(saved) {
+            param.set_value(value)?;
+        }
+        out
+    };
+    checkpoint(run, &inputs)
 }

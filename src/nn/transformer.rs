@@ -4,7 +4,7 @@ use super::activation::Activation;
 use super::cache::KvCache;
 use super::error::{NnError, NnResult};
 use super::linear::Linear;
-use super::module::Module;
+use super::module::{Module, forward_checkpointed};
 use super::norm::{LayerNorm, RMSNorm};
 use crate::autodiff::{Var, functional};
 use crate::device::Device;
@@ -217,6 +217,7 @@ pub struct TransformerBlock {
     ln2: Box<dyn Module>,
     up: Linear,
     down: Linear,
+    remat: bool,
 }
 
 impl TransformerBlock {
@@ -238,7 +239,21 @@ impl TransformerBlock {
             ln2: norm.build(embd, dtype, device)?,
             up: Linear::new(embd, 4 * embd, true, seed + 4, dtype, device)?,
             down: Linear::new(4 * embd, embd, true, seed + 6, dtype, device)?,
+            remat: false,
         })
+    }
+
+    /// The block recomputing its activations during the backward pass instead of keeping
+    /// them, when `on`; see [`forward_checkpointed`].
+    pub fn with_remat(mut self, on: bool) -> TransformerBlock {
+        self.remat = on;
+        self
+    }
+
+    fn forward_kept(&self, x: &Var) -> NnResult<Var> {
+        let x = x.add(&self.attn.forward(&self.ln1.forward(x)?)?)?;
+        let hidden = Activation::Gelu.forward(&self.up.forward(&self.ln2.forward(&x)?)?)?;
+        Ok(x.add(&self.down.forward(&hidden)?)?)
     }
 }
 
@@ -273,11 +288,24 @@ impl TransformerBlock {
     }
 }
 
+struct Kept<'a>(&'a TransformerBlock);
+
+impl Module for Kept<'_> {
+    fn forward(&self, x: &Var) -> NnResult<Var> {
+        self.0.forward_kept(x)
+    }
+
+    fn children(&self) -> Vec<(String, &dyn Module)> {
+        self.0.children()
+    }
+}
+
 impl Module for TransformerBlock {
     fn forward(&self, x: &Var) -> NnResult<Var> {
-        let x = x.add(&self.attn.forward(&self.ln1.forward(x)?)?)?;
-        let hidden = Activation::Gelu.forward(&self.up.forward(&self.ln2.forward(&x)?)?)?;
-        Ok(x.add(&self.down.forward(&hidden)?)?)
+        if self.remat {
+            return forward_checkpointed(&Kept(self), x);
+        }
+        self.forward_kept(x)
     }
 
     fn children(&self) -> Vec<(String, &dyn Module)> {
@@ -320,6 +348,62 @@ mod tests {
 
     fn host(var: &Var) -> Vec<f32> {
         var.value().to_vec::<f32>().unwrap()
+    }
+
+    #[test]
+    fn remat_block_matches_kept_activations() {
+        use crate::autodiff::with_no_grad;
+        use crate::trace::{grad, trace};
+
+        let cpu = Device::cpu();
+        let make = |remat: bool| {
+            TransformerBlock::new(8, 2, 6, BlockNorm::Layer(1e-5), 3, DType::F64, &cpu)
+                .unwrap()
+                .with_remat(remat)
+        };
+        let (kept, remat) = (make(false), make(true));
+        let x = Var::parameter(input(1, 5, 8, &cpu).value().to_dtype(DType::F64).unwrap());
+        let eager = |block: &TransformerBlock| {
+            x.zero_grad();
+            let params = block.parameter_vars();
+            params.iter().for_each(Var::zero_grad);
+            let out = block.forward(&x).unwrap();
+            out.mul(&out)
+                .unwrap()
+                .mean_all()
+                .unwrap()
+                .backward()
+                .unwrap();
+            let mut grads = vec![out.value(), x.grad().unwrap()];
+            grads.extend(params.iter().map(|p| p.grad().unwrap()));
+            grads
+        };
+        let host = |ts: Vec<Tensor>| -> Vec<Vec<f64>> {
+            ts.iter().map(|t| t.to_vec::<f64>().unwrap()).collect()
+        };
+        let (want, got) = (host(eager(&kept)), host(eager(&remat)));
+        assert_eq!(want.len(), 2 + 12);
+        for (w, g) in want.iter().zip(&got) {
+            for (a, b) in w.iter().zip(g) {
+                assert!((a - b).abs() <= 1e-12 * (1.0 + a.abs()), "{a} vs {b}");
+            }
+        }
+        let traced = |block: &TransformerBlock| {
+            let loss = |v: &[Tensor]| -> NnResult<Vec<Tensor>> {
+                let out = with_no_grad(|| block.forward(&Var::new(v[0].clone())))?.value();
+                Ok(vec![out.mul(&out)?.mean(&[0, 1, 2], false)?])
+            };
+            let (graph, _) = trace(grad(loss, &[0]), &[x.value()]).unwrap();
+            (
+                graph.run(&[x.value()]).unwrap()[0].to_vec::<f64>().unwrap(),
+                graph,
+            )
+        };
+        let ((want, _), (got, graph)) = (traced(&kept), traced(&remat));
+        assert!(graph.nodes().iter().any(|n| n.op.name() == "remat"));
+        for (a, b) in want.iter().zip(&got) {
+            assert!((a - b).abs() <= 1e-12 * (1.0 + a.abs()), "{a} vs {b}");
+        }
     }
 
     #[test]

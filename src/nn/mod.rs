@@ -26,7 +26,7 @@ pub use error::{NnError, NnResult};
 pub use generate::{CausalLm, Generated, generate};
 pub use init::Init;
 pub use linear::Linear;
-pub use module::Module;
+pub use module::{Module, forward_checkpointed};
 pub use module_list::ModuleList;
 pub use norm::{BatchNorm2d, LayerNorm, RMSNorm};
 pub use pool::{AdaptiveAvgPool2d, AvgPool2d, Flatten, MaxPool2d};
