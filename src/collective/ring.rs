@@ -22,6 +22,20 @@ pub(super) trait RingLink {
     ) -> Result<()>;
     /// Block until everything queued by `send_bytes` was handed over.
     fn flush_sent(&mut self) -> Result<()>;
+    /// Send `data` to the next rank while receiving `len` bytes from the previous one,
+    /// handing them to `f` as in [`recv_bytes`](Self::recv_bytes).
+    fn exchange(
+        &mut self,
+        kind: Kind,
+        dtype: DType,
+        data: &[u8],
+        len: usize,
+        f: &mut dyn FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.send_bytes(kind, dtype, data)?;
+        self.recv_bytes(kind, dtype, len, f)
+    }
+
     /// Receive `buf.len()` bytes into `buf`, also passing them on to the next rank when
     /// `forward` is set.
     fn relay_bytes(
@@ -50,6 +64,17 @@ pub(super) trait StagedLink: RingLink {
 /// Byte range of each rank's chunk.
 pub(super) type Bounds<'a> = &'a dyn Fn(usize) -> (usize, usize);
 
+/// The chunk at `send` to read and the disjoint chunk at `recv` to write.
+fn split(buf: &mut [u8], send: (usize, usize), recv: (usize, usize)) -> (&[u8], &mut [u8]) {
+    if send.1 <= recv.0 {
+        let (head, tail) = buf.split_at_mut(recv.0);
+        (&head[send.0..send.1], &mut tail[..recv.1 - recv.0])
+    } else {
+        let (head, tail) = buf.split_at_mut(send.0);
+        (&tail[..send.1 - send.0], &mut head[recv.0..recv.1])
+    }
+}
+
 /// Ring reduce-scatter: afterwards chunk `rank` of `buf` holds the reduction of every rank's chunk.
 pub(super) fn reduce_scatter(
     link: &mut impl RingLink,
@@ -62,14 +87,12 @@ pub(super) fn reduce_scatter(
     for step in 0..world - 1 {
         let send = (link.rank() + 2 * world - 1 - step) % world;
         let recv = (link.rank() + 2 * world - 2 - step) % world;
-        let (start, end) = bounds(send);
-        link.send_bytes(Kind::ReduceScatter, dtype, &buf[start..end])?;
-        let (start, end) = bounds(recv);
-        let target = &mut buf[start..end];
-        link.recv_bytes(
+        let (data, target) = split(buf, bounds(send), bounds(recv));
+        link.exchange(
             Kind::ReduceScatter,
             dtype,
-            end - start,
+            data,
+            target.len(),
             &mut |offset, piece| {
                 combine_bytes(&mut target[offset..offset + piece.len()], piece, dtype, op)
             },
@@ -89,11 +112,9 @@ pub(super) fn all_gather(
     for step in 0..world - 1 {
         let send = (link.rank() + world - step) % world;
         let recv = (link.rank() + 2 * world - 1 - step) % world;
-        let (start, end) = bounds(send);
-        link.send_bytes(Kind::AllGather, dtype, &buf[start..end])?;
-        let (start, end) = bounds(recv);
-        let target = &mut buf[start..end];
-        link.recv_bytes(Kind::AllGather, dtype, end - start, &mut |offset, piece| {
+        let (data, target) = split(buf, bounds(send), bounds(recv));
+        let len = target.len();
+        link.exchange(Kind::AllGather, dtype, data, len, &mut |offset, piece| {
             target[offset..offset + piece.len()].copy_from_slice(piece);
             Ok(())
         })?;
