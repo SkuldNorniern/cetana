@@ -30,6 +30,8 @@ pub use error::{DeviceError, Result};
 pub use gpu::Gpu;
 pub use placement::{Device, DeviceInfo, devices};
 #[cfg(feature = "gpu")]
+pub use pool::MemoryStats;
+#[cfg(feature = "gpu")]
 pub use profile::{downloads, launches, prof_report};
 #[cfg(feature = "gpu")]
 pub use recording::CaptureFault;

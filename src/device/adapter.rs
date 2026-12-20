@@ -9,6 +9,7 @@ use zengpu::{BackendPreference, Instance};
 use super::DeviceInfo;
 use super::Gpu;
 use super::error::{DeviceError, Result};
+use super::pool::PoolStats;
 
 impl Gpu {
     pub fn new() -> Result<Arc<Self>> {
@@ -49,6 +50,7 @@ impl Gpu {
             host_pinned: Mutex::new(HashMap::new()),
             holds: Mutex::new(HashMap::default()),
             holding: AtomicUsize::new(0),
+            stats: PoolStats::default(),
         }))
     }
 

@@ -1,5 +1,5 @@
 use std::sync::PoisonError;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use zengpu::{BufferDesc, BufferUsage, MemoryUsage};
@@ -10,7 +10,62 @@ use super::profile::{ALLOC_NS, prof};
 /// Max recycled buffers kept per size bucket.
 const POOL_BUCKET_CAP: usize = 32;
 
+#[derive(Default)]
+pub(super) struct PoolStats {
+    live: AtomicU64,
+    peak: AtomicU64,
+    reserved: AtomicU64,
+    allocations: AtomicU64,
+    device_allocations: AtomicU64,
+}
+
+/// Device memory counters, like `torch.cuda.memory_stats` reduced to what training needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MemoryStats {
+    /// Bytes held by buffers handed out and not yet dropped.
+    pub allocated_bytes: u64,
+    /// Highest `allocated_bytes` since creation or the last peak reset.
+    pub peak_allocated_bytes: u64,
+    /// Bytes owned by the device, in use or idle in the pool.
+    pub reserved_bytes: u64,
+    /// Buffers handed out since creation.
+    pub allocation_count: u64,
+    /// Buffers created on the device because the pool had none to reuse.
+    pub device_allocation_count: u64,
+}
+
+impl PoolStats {
+    fn take(&self, byte_size: usize) {
+        let bytes = byte_size as u64;
+        let live = self.live.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.peak.fetch_max(live, Ordering::Relaxed);
+        self.allocations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn give(&self, byte_size: usize) {
+        self.live.fetch_sub(byte_size as u64, Ordering::Relaxed);
+    }
+}
+
 impl Gpu {
+    /// Current memory counters for this device.
+    pub fn memory_stats(&self) -> MemoryStats {
+        let stats = &self.stats;
+        MemoryStats {
+            allocated_bytes: stats.live.load(Ordering::Relaxed),
+            peak_allocated_bytes: stats.peak.load(Ordering::Relaxed),
+            reserved_bytes: stats.reserved.load(Ordering::Relaxed),
+            allocation_count: stats.allocations.load(Ordering::Relaxed),
+            device_allocation_count: stats.device_allocations.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Set the peak back to the bytes allocated now.
+    pub fn reset_peak_memory_stats(&self) {
+        let live = self.stats.live.load(Ordering::Relaxed);
+        self.stats.peak.store(live, Ordering::Relaxed);
+    }
+
     /// Take a pooled `byte_size` buffer or create one. Callers must return it
     /// with [`Self::recycle`] instead of destroying it.
     pub(crate) fn alloc(&self, byte_size: usize) -> zengpu::Result<zengpu::BufferHandle> {
@@ -18,6 +73,7 @@ impl Gpu {
             Some(buf) => buf,
             None => self.take_or_create(byte_size)?,
         };
+        self.stats.take(byte_size);
         self.note_alloc(buf);
         Ok(buf)
     }
@@ -41,10 +97,23 @@ impl Gpu {
         if let Some(start) = start {
             ALLOC_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
+        if result.is_ok() {
+            self.stats
+                .reserved
+                .fetch_add(byte_size as u64, Ordering::Relaxed);
+            self.stats
+                .device_allocations
+                .fetch_add(1, Ordering::Relaxed);
+        }
         result
     }
 
     pub(crate) fn recycle(&self, buf: zengpu::BufferHandle, byte_size: usize) {
+        self.stats.give(byte_size);
+        self.pool_buffer(buf, byte_size);
+    }
+
+    pub(super) fn pool_buffer(&self, buf: zengpu::BufferHandle, byte_size: usize) {
         if self.keep_held(buf, byte_size) {
             return;
         }
@@ -69,6 +138,9 @@ impl Gpu {
             drop(pool);
             let _ = self.flush();
             self.device.destroy_buffer(buf);
+            self.stats
+                .reserved
+                .fetch_sub(byte_size as u64, Ordering::Relaxed);
         }
     }
 }

@@ -8,6 +8,7 @@ use zengpu::{BackendPreference, Instance};
 use super::error::{DeviceError, Result};
 use super::inline::FastBuild;
 use super::pipeline::{CachedPipeline, Kernel, Queued};
+use super::pool::PoolStats;
 use super::recording::Held;
 
 pub struct Gpu {
@@ -48,6 +49,7 @@ pub struct Gpu {
     pub(super) holds: Mutex<HashMap<u32, Held, FastBuild>>,
     /// Number of entries in `holds`, read without the lock when buffers are freed.
     pub(super) holding: AtomicUsize,
+    pub(super) stats: PoolStats,
 }
 
 impl Gpu {
@@ -142,5 +144,29 @@ mod tests {
         drop(first);
         let second = gpu.alloc_dev(64).unwrap();
         assert_eq!(second.buf, handle);
+    }
+
+    #[test]
+    fn memory_stats_track_live_peak_and_reserved() {
+        let Ok(gpu) = Gpu::new() else {
+            println!("skipping memory_stats_track_live_peak_and_reserved: no adapter");
+            return;
+        };
+        let base = gpu.memory_stats();
+        let buf = gpu.alloc_dev(1 << 20).unwrap();
+        let held = gpu.memory_stats();
+        assert_eq!(held.allocated_bytes, base.allocated_bytes + (4 << 20));
+        assert!(held.reserved_bytes >= held.allocated_bytes);
+        assert_eq!(held.allocation_count, base.allocation_count + 1);
+        drop(buf);
+        let freed = gpu.memory_stats();
+        assert_eq!(freed.allocated_bytes, base.allocated_bytes);
+        assert!(freed.peak_allocated_bytes >= held.allocated_bytes);
+        assert_eq!(freed.reserved_bytes, held.reserved_bytes);
+        gpu.reset_peak_memory_stats();
+        assert_eq!(
+            gpu.memory_stats().peak_allocated_bytes,
+            freed.allocated_bytes
+        );
     }
 }

@@ -186,7 +186,7 @@ impl Gpu {
             self.holding.store(holds.len(), Ordering::Release);
         }
         for (buf, byte_size) in freed {
-            self.recycle(buf, byte_size);
+            self.pool_buffer(buf, byte_size);
         }
     }
 
