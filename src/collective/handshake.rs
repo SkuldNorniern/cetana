@@ -10,12 +10,16 @@ use log::warn;
 
 use super::error::{CollectiveError, IoContext, Result};
 use super::sha256::{ct_eq, hmac_sha256};
+use super::udp::UdpConfig;
 use super::wire::{FrameCipher, map_io, read_exact, write_all};
 
 pub(super) const HELLO_MAGIC: [u8; 4] = *b"CTNH";
 pub(super) const PROTOCOL_VERSION: u16 = 4;
 const FRAMES_SECURED: u8 = 0x80;
+const DATA_OVER_UDP: u8 = 0x40;
 const FRAMES_CLIENT_TO_SERVER: &[u8] = b"cetana frames client to server";
+pub(super) const UDP_DATA: &[u8] = b"cetana udp data client to server";
+pub(super) const UDP_ACKS: &[u8] = b"cetana udp acks server to client";
 const NONCE_LEN: usize = 16;
 const LINK_ID_LEN: usize = 16;
 const FIELDS_LEN: usize = 4 + 1 + 4 + 2 + 1 + 1 + LINK_ID_LEN;
@@ -24,7 +28,7 @@ const REPLY_LEN: usize = 1 + 32;
 const TABLE_MAGIC: [u8; 4] = *b"CTNT";
 const ENTRY_LEN: usize = 1 + 16 + 2;
 const MAX_WORLD: usize = 1 << 16;
-/// Most TCP connections per ring link.
+/// Most TCP connections or UDP sockets per ring link.
 pub(super) const MAX_STREAMS: usize = 16;
 
 /// Settings for joining a TCP process group.
@@ -54,8 +58,12 @@ pub struct TcpConfig {
     pub secure_frames: bool,
     /// TCP connections per ring link, 1 to 16. Each chunk is split into one contiguous
     /// stripe per connection, sent and sealed on its own thread. Every rank must use the
-    /// same value.
+    /// same value. Unused when `udp` is set.
     pub streams: usize,
+    /// Carry collective data in UDP datagrams instead of the TCP streams; joining still
+    /// runs over TCP. Datagrams are always sealed, whatever `secure_frames` says. Every
+    /// rank must agree on whether this is set and on its socket count.
+    pub udp: Option<UdpConfig>,
 }
 
 pub(super) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -75,6 +83,7 @@ impl TcpConfig {
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             secure_frames: true,
             streams: 1,
+            udp: None,
         }
     }
 
@@ -83,6 +92,7 @@ impl TcpConfig {
     /// `CETANA_HANDSHAKE_TIMEOUT_SECS` override the timeouts;
     /// `CETANA_SECURE_FRAMES=0` (or the older `CETANA_AUTHENTICATE_FRAMES=0`) turns frame
     /// encryption off; `CETANA_TCP_STREAMS` sets [`streams`](Self::streams).
+    /// `CETANA_TRANSPORT=udp` sets [`udp`](Self::udp) from [`UdpConfig::from_env`].
     pub fn from_env() -> Result<Self> {
         let master = env_value("CETANA_MASTER_ADDR")?
             .parse::<SocketAddr>()
@@ -105,6 +115,17 @@ impl TcpConfig {
         }
         if var("CETANA_TCP_STREAMS").is_ok() {
             config.streams = env_number("CETANA_TCP_STREAMS")?;
+        }
+        if let Ok(text) = var("CETANA_TRANSPORT") {
+            config.udp = match text.trim() {
+                "tcp" => None,
+                "udp" => Some(UdpConfig::from_env()?),
+                _ => {
+                    return Err(CollectiveError::BadEnv {
+                        name: "CETANA_TRANSPORT",
+                    });
+                }
+            };
         }
         for name in ["CETANA_AUTHENTICATE_FRAMES", "CETANA_SECURE_FRAMES"] {
             if let Ok(text) = var(name) {
@@ -130,13 +151,22 @@ impl TcpConfig {
                 world_size: self.world_size,
             });
         }
-        if self.streams == 0 || self.streams > MAX_STREAMS {
+        let lanes = self.lanes();
+        if lanes == 0 || lanes > MAX_STREAMS {
             return Err(CollectiveError::BadStreamCount {
-                streams: self.streams,
+                streams: lanes,
                 max: MAX_STREAMS,
             });
         }
-        Ok(())
+        match &self.udp {
+            Some(udp) => udp.validate(),
+            None => Ok(()),
+        }
+    }
+
+    /// Connections, or UDP sockets, per ring link.
+    pub(super) fn lanes(&self) -> usize {
+        self.udp.map_or(self.streams, |udp| udp.sockets)
     }
 }
 
@@ -154,7 +184,7 @@ fn env_value(name: &'static str) -> Result<String> {
     var(name).map_err(|_| CollectiveError::MissingEnv { name })
 }
 
-fn env_number(name: &'static str) -> Result<usize> {
+pub(super) fn env_number(name: &'static str) -> Result<usize> {
     env_value(name)?
         .trim()
         .parse()
@@ -224,7 +254,24 @@ pub(super) struct Joined {
     pub(super) index: usize,
     pub(super) link: [u8; LINK_ID_LEN],
     pub(super) stream: TcpStream,
-    pub(super) cipher: Option<FrameCipher>,
+    pub(super) session: Session,
+}
+
+/// Secret both ends of one handshake share, from which per-direction keys are expanded.
+pub(super) struct Session([u8; 32]);
+
+impl Session {
+    /// HKDF-SHA-256 expand of the session secret for `label`.
+    pub(super) fn cipher(&self, label: &[u8]) -> FrameCipher {
+        FrameCipher::new(hmac_sha256(&self.0, &[label, &[1]]))
+    }
+
+    /// The TCP frame cipher, when `config` seals frames.
+    pub(super) fn frames(&self, config: &TcpConfig) -> Option<FrameCipher> {
+        config
+            .secure_frames
+            .then(|| self.cipher(FRAMES_CLIENT_TO_SERVER))
+    }
 }
 
 fn nonce() -> Result<[u8; NONCE_LEN]> {
@@ -266,17 +313,15 @@ fn server_mac(token: &[u8; 32], client_nonce: &[u8], server_nonce: &[u8], rank: 
     )
 }
 
-/// HKDF-SHA-256 over the handshake transcript: extract a session key with the token,
-/// then expand it once per `label`.
-fn frame_cipher(
+/// HKDF-SHA-256 extract over the handshake transcript, keyed by the token.
+fn session(
     token: &[u8; 32],
     server_nonce: &[u8],
     client_nonce: &[u8],
     fields: &[u8],
     server_rank: u32,
-    label: &[u8],
-) -> FrameCipher {
-    let session = hmac_sha256(
+) -> Session {
+    Session(hmac_sha256(
         token,
         &[
             b"cetana session",
@@ -285,8 +330,7 @@ fn frame_cipher(
             fields,
             &server_rank.to_le_bytes(),
         ],
-    );
-    FrameCipher::new(hmac_sha256(&session, &[label, &[1]]))
+    ))
 }
 
 fn fields(config: &TcpConfig, intro: Intro) -> [u8; FIELDS_LEN] {
@@ -297,10 +341,15 @@ fn fields(config: &TcpConfig, intro: Intro) -> [u8; FIELDS_LEN] {
             FRAMES_SECURED
         } else {
             0
+        }
+        | if config.udp.is_some() {
+            DATA_OVER_UDP
+        } else {
+            0
         };
     out[5..9].copy_from_slice(&(config.world_size as u32).to_le_bytes());
     out[9..11].copy_from_slice(&intro.listen_port.to_le_bytes());
-    out[11] = config.streams as u8;
+    out[11] = config.lanes() as u8;
     out[12] = intro.index as u8;
     out[13..].copy_from_slice(&intro.link);
     out
@@ -322,7 +371,7 @@ pub(super) fn connect_handshake(
     server_rank: usize,
     intro: Intro,
     deadline: Instant,
-) -> Result<(TcpStream, Option<FrameCipher>)> {
+) -> Result<(TcpStream, Session)> {
     let mut stream = loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -393,17 +442,14 @@ pub(super) fn connect_handshake(
     if reply[0] != 1 || !ct_eq(&reply[1..], &expected) {
         return Err(CollectiveError::AuthFailed { peer: server_rank });
     }
-    let cipher = config.secure_frames.then(|| {
-        frame_cipher(
-            &config.token,
-            server_nonce,
-            &client_nonce,
-            &body,
-            server_rank as u32,
-            FRAMES_CLIENT_TO_SERVER,
-        )
-    });
-    Ok((stream, cipher))
+    let session = session(
+        &config.token,
+        server_nonce,
+        &client_nonce,
+        &body,
+        server_rank as u32,
+    );
+    Ok((stream, session))
 }
 
 /// Run the server half on an accepted connection.
@@ -448,12 +494,14 @@ pub(super) fn accept_handshake(
     if !ct_eq(mac, &expected) {
         return Err(CollectiveError::AuthFailed { peer: rank });
     }
-    let purpose = match body[4] & !FRAMES_SECURED {
+    let purpose = match body[4] & !(FRAMES_SECURED | DATA_OVER_UDP) {
         1 => Purpose::Join,
         2 => Purpose::Ring,
         _ => return Err(CollectiveError::AuthFailed { peer: rank }),
     };
-    if (body[4] & FRAMES_SECURED != 0) != config.secure_frames {
+    if (body[4] & FRAMES_SECURED != 0) != config.secure_frames
+        || (body[4] & DATA_OVER_UDP != 0) != config.udp.is_some()
+    {
         return Err(CollectiveError::AuthFailed { peer: rank });
     }
     if world_size != config.world_size {
@@ -462,9 +510,9 @@ pub(super) fn accept_handshake(
     if rank >= world_size {
         return Err(CollectiveError::RankOutOfRange { rank, world_size });
     }
-    if streams != config.streams {
+    if streams != config.lanes() {
         return Err(CollectiveError::StreamCountMismatch {
-            ours: config.streams,
+            ours: config.lanes(),
             theirs: streams,
         });
     }
@@ -480,16 +528,13 @@ pub(super) fn accept_handshake(
         config.rank as u32,
     ));
     write_all(&mut stream, &reply, IoContext::Handshake, rank)?;
-    let cipher = config.secure_frames.then(|| {
-        frame_cipher(
-            &config.token,
-            &server_nonce,
-            client_nonce,
-            body,
-            config.rank as u32,
-            FRAMES_CLIENT_TO_SERVER,
-        )
-    });
+    let session = session(
+        &config.token,
+        &server_nonce,
+        client_nonce,
+        body,
+        config.rank as u32,
+    );
     Ok(Joined {
         rank,
         purpose,
@@ -497,7 +542,7 @@ pub(super) fn accept_handshake(
         index,
         link,
         stream,
-        cipher,
+        session,
     })
 }
 

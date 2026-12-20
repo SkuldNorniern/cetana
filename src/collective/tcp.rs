@@ -9,7 +9,7 @@ use numina::DType;
 
 use super::error::{CollectiveError, IoContext, Result};
 use super::handshake::{
-    Intro, Purpose, TcpConfig, arm, connect_handshake, encode_table, link_id, read_table,
+    Intro, Purpose, Session, TcpConfig, arm, connect_handshake, encode_table, link_id, read_table,
     serve_handshakes,
 };
 use super::lanes::{Command, ErrorSlot, Staging, Writers, record, stripe};
@@ -390,8 +390,29 @@ impl StagedLink for TcpLink {
     }
 }
 
+/// Authenticated connections of one rank's ring link, with each handshake's session.
+pub(super) type RingStream = (TcpStream, Session);
+
 /// Join the group described by `config` and build this rank's ring links.
 pub(super) fn connect(config: &TcpConfig) -> Result<TcpLink> {
+    let (to_next, from_prev) = ring_streams(config)?;
+    let sealed = |streams: Vec<RingStream>| -> Result<Vec<Authed>> {
+        streams
+            .into_iter()
+            .map(|(stream, session)| {
+                arm(&stream, config.collective_timeout)?;
+                Ok((stream, session.frames(config)))
+            })
+            .collect()
+    };
+    let to_next = sealed(to_next)?;
+    let from_prev = sealed(from_prev)?;
+    TcpLink::new(config.rank, config.world_size, to_next, from_prev)
+}
+
+/// Join the group described by `config` and open the authenticated connections of this
+/// rank's two ring links: to the next rank, then from the previous one.
+pub(super) fn ring_streams(config: &TcpConfig) -> Result<(Vec<RingStream>, Vec<RingStream>)> {
     config.validate()?;
     let world = config.world_size;
     let rank = config.rank;
@@ -427,18 +448,14 @@ pub(super) fn connect(config: &TcpConfig) -> Result<TcpLink> {
     } else {
         table[next]
     };
-    let (to_next, from_prev) = thread::scope(|scope| -> Result<(Vec<Authed>, Vec<Authed>)> {
+    thread::scope(|scope| {
         let incoming = scope.spawn(|| accept_ring(&listener, config, prev, deadline));
         let outgoing = connect_ring(next_addr, config, next, deadline);
         let incoming = incoming
             .join()
             .map_err(|_| CollectiveError::WorkerPanicked)?;
         Ok((outgoing?, incoming?))
-    })?;
-    for (stream, _) in to_next.iter().chain(&from_prev) {
-        arm(stream, config.collective_timeout)?;
-    }
-    TcpLink::new(rank, world, to_next, from_prev)
+    })
 }
 
 fn rendezvous_master(
@@ -488,15 +505,15 @@ fn rendezvous_master(
     Ok(addrs)
 }
 
-/// Open `config.streams` connections to the next rank, all under one fresh link id.
+/// Open one connection per lane to the next rank, all under one fresh link id.
 fn connect_ring(
     addr: SocketAddr,
     config: &TcpConfig,
     next: usize,
     deadline: Instant,
-) -> Result<Vec<Authed>> {
+) -> Result<Vec<RingStream>> {
     let link = link_id()?;
-    (0..config.streams)
+    (0..config.lanes())
         .map(|index| {
             let intro = Intro {
                 purpose: Purpose::Ring,
@@ -516,8 +533,9 @@ fn accept_ring(
     config: &TcpConfig,
     prev: usize,
     deadline: Instant,
-) -> Result<Vec<Authed>> {
-    let mut slots: Vec<Option<Authed>> = (0..config.streams).map(|_| None).collect();
+) -> Result<Vec<RingStream>> {
+    let lanes = config.lanes();
+    let mut slots: Vec<Option<RingStream>> = (0..lanes).map(|_| None).collect();
     let mut link = None;
     let mut filled = 0;
     serve_handshakes(listener, config, deadline, &|| prev, &mut |peer, _| {
@@ -532,9 +550,9 @@ fn accept_ring(
             warn!("rank {} sent a stream outside its link", peer.rank);
             return false;
         }
-        *slot = Some((peer.stream, peer.cipher));
+        *slot = Some((peer.stream, peer.session));
         filled += 1;
-        filled == config.streams
+        filled == lanes
     })?;
     slots
         .into_iter()

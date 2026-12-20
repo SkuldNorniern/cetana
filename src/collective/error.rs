@@ -103,6 +103,16 @@ pub enum CollectiveError {
         streams: usize,
         max: usize,
     },
+    BadUdpPayload {
+        payload: usize,
+        min: usize,
+        max: usize,
+    },
+    BadUdpWindow {
+        window: usize,
+        min: usize,
+        max: usize,
+    },
     StreamCountMismatch {
         ours: usize,
         theirs: usize,
@@ -195,10 +205,22 @@ impl Display for CollectiveError {
             }
             Self::BadWorldSize { world_size } => write!(f, "invalid world size {world_size}"),
             Self::BadStreamCount { streams, max } => {
-                write!(f, "{streams} tcp streams requested, 1 to {max} allowed")
+                write!(
+                    f,
+                    "{streams} streams per link requested, 1 to {max} allowed"
+                )
+            }
+            Self::BadUdpPayload { payload, min, max } => {
+                write!(f, "udp payload of {payload} bytes, {min} to {max} allowed")
+            }
+            Self::BadUdpWindow { window, min, max } => {
+                write!(
+                    f,
+                    "udp window of {window} datagrams, {min} to {max} allowed"
+                )
             }
             Self::StreamCountMismatch { ours, theirs } => {
-                write!(f, "{ours} tcp streams per link here, {theirs} on the peer")
+                write!(f, "{ours} streams per link here, {theirs} on the peer")
             }
             Self::BadPeerTable { peers, world_size } => {
                 write!(
