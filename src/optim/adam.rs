@@ -4,7 +4,7 @@ use numina::DType;
 
 use super::Optimizer;
 use super::error::{OptimResult, require};
-use super::group::{ParamGroup, flatten};
+use super::group::{Hyper, ParamGroup, flatten};
 use crate::autodiff::Var;
 use crate::tensor::{AdamTensors, AdamUpdate, Tensor, adam_update_many};
 
@@ -43,7 +43,7 @@ struct Moments {
 #[derive(Debug)]
 struct AdamCore {
     params: Vec<Var>,
-    decay: Vec<f64>,
+    hyper: Vec<Hyper>,
     config: AdamConfig,
     decoupled: bool,
     state: Vec<Option<Moments>>,
@@ -51,8 +51,8 @@ struct AdamCore {
 
 impl AdamCore {
     fn new(params: Vec<Var>, config: AdamConfig, decoupled: bool) -> OptimResult<AdamCore> {
-        let decay = vec![config.weight_decay; params.len()];
-        AdamCore::build(params, decay, config, decoupled)
+        let hyper = Hyper::uniform(config.weight_decay, params.len());
+        AdamCore::build(params, hyper, config, decoupled)
     }
 
     fn grouped(
@@ -60,13 +60,13 @@ impl AdamCore {
         config: AdamConfig,
         decoupled: bool,
     ) -> OptimResult<AdamCore> {
-        let (params, decay) = flatten(groups)?;
-        AdamCore::build(params, decay, config, decoupled)
+        let (params, hyper) = flatten(groups)?;
+        AdamCore::build(params, hyper, config, decoupled)
     }
 
     fn build(
         params: Vec<Var>,
-        decay: Vec<f64>,
+        hyper: Vec<Hyper>,
         config: AdamConfig,
         decoupled: bool,
     ) -> OptimResult<AdamCore> {
@@ -82,7 +82,7 @@ impl AdamCore {
         let state = params.iter().map(|_| None).collect();
         Ok(AdamCore {
             params,
-            decay,
+            hyper,
             config,
             decoupled,
             state,
@@ -91,12 +91,13 @@ impl AdamCore {
 
     fn update(&mut self, index: usize, w: &Tensor, grad: &Tensor) -> OptimResult<Tensor> {
         let c = self.config;
-        let decay = self.decay[index];
+        let Hyper { decay, lr_scale } = self.hyper[index];
+        let lr = c.lr * lr_scale;
         let mut g = grad.clone();
         let mut w = w.clone();
         if decay != 0.0 {
             if self.decoupled {
-                w = w.mul_scalar(1.0 - c.lr * decay)?;
+                w = w.mul_scalar(1.0 - lr * decay)?;
             } else {
                 g = g.add(&w.mul_scalar(decay)?)?;
             }
@@ -118,7 +119,7 @@ impl AdamCore {
         let bias1 = 1.0 - c.beta1.powi(steps);
         let bias2 = 1.0 - c.beta2.powi(steps);
         let denom = v.div_scalar(bias2)?.sqrt()?.add_scalar(c.eps)?;
-        let step = m.div_scalar(bias1)?.div(&denom)?.mul_scalar(c.lr)?;
+        let step = m.div_scalar(bias1)?.div(&denom)?.mul_scalar(lr)?;
         self.state[index] = Some(Moments { m, v, steps });
         Ok(w.sub(&step)?)
     }
@@ -170,27 +171,27 @@ impl AdamCore {
         if fused.is_empty() {
             return Ok(());
         }
-        let mut decays: Vec<f64> = Vec::new();
+        let mut launches: Vec<Hyper> = Vec::new();
         for &index in &fused_at {
-            if !decays.contains(&self.decay[index]) {
-                decays.push(self.decay[index]);
+            if !launches.contains(&self.hyper[index]) {
+                launches.push(self.hyper[index]);
             }
         }
-        let mut failed: Vec<f64> = Vec::new();
+        let mut failed: Vec<Hyper> = Vec::new();
         let mut result = Ok(());
-        for decay in decays {
+        for hyper in launches {
             let update = AdamUpdate {
-                lr: c.lr,
+                lr: c.lr * hyper.lr_scale,
                 beta1: c.beta1,
                 beta2: c.beta2,
                 eps: c.eps,
-                weight_decay: decay,
+                weight_decay: hyper.decay,
                 decoupled: self.decoupled,
             };
             let items: Vec<AdamTensors<'_>> = fused
                 .iter()
                 .zip(&fused_at)
-                .filter(|(_, index)| self.decay[**index] == decay)
+                .filter(|(_, index)| self.hyper[**index] == hyper)
                 .map(|((w, grad, s), _)| AdamTensors {
                     weight: w,
                     grad,
@@ -200,12 +201,12 @@ impl AdamCore {
                 })
                 .collect();
             if let Err(error) = adam_update_many(&items, &update) {
-                failed.push(decay);
+                failed.push(hyper);
                 result = Err(error);
             }
         }
         for (index, (_, _, mut moments)) in fused_at.into_iter().zip(fused) {
-            if failed.contains(&self.decay[index]) {
+            if failed.contains(&self.hyper[index]) {
                 moments.steps -= 1;
             }
             self.state[index] = Some(moments);
@@ -231,7 +232,8 @@ impl Adam {
         Ok(Adam(AdamCore::new(params, config, false)?))
     }
 
-    /// Like `new` with the weight decay of each group in place of `config.weight_decay`.
+    /// Like `new` with the weight decay of each group in place of `config.weight_decay`
+    /// and the learning rate scaled by each group's `lr_scale`.
     pub fn with_groups(groups: Vec<ParamGroup>, config: AdamConfig) -> OptimResult<Adam> {
         Ok(Adam(AdamCore::grouped(groups, config, false)?))
     }
@@ -277,7 +279,8 @@ impl AdamW {
         Ok(AdamW(AdamCore::new(params, config, true)?))
     }
 
-    /// Like `new` with the weight decay of each group in place of `config.weight_decay`.
+    /// Like `new` with the weight decay of each group in place of `config.weight_decay`
+    /// and the learning rate scaled by each group's `lr_scale`.
     pub fn with_groups(groups: Vec<ParamGroup>, config: AdamConfig) -> OptimResult<AdamW> {
         Ok(AdamW(AdamCore::grouped(groups, config, true)?))
     }
@@ -415,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn groups_decay_their_own_parameters() {
+    fn groups_decay_and_step_at_their_own_rates() {
         let mut devices = vec![Device::cpu()];
         devices.extend(gpu_device());
         let config = AdamConfig {
@@ -424,6 +427,7 @@ mod tests {
         };
         let starts = [[1.0f32, 2.0], [-1.0, 0.5], [3.0, -2.0]];
         let decays = [0.1, 0.0, 0.1];
+        let scales = [1.0, 0.5, 2.0];
         let grads = [[0.5f32, -1.0], [0.2, 0.3], [-0.4, 2.0]];
         for device in &devices {
             for decoupled in [false, true] {
@@ -432,8 +436,9 @@ mod tests {
                     .map(|v| Var::parameter(Tensor::from_slice(v, &[2], device).unwrap()))
                     .collect();
                 let groups = vec![
-                    ParamGroup::new(vec![vars[0].clone(), vars[2].clone()], 0.1),
-                    ParamGroup::new(vec![vars[1].clone()], 0.0),
+                    ParamGroup::new(vec![vars[0].clone()], 0.1),
+                    ParamGroup::new(vec![vars[1].clone()], 0.0).with_lr_scale(0.5),
+                    ParamGroup::new(vec![vars[2].clone()], 0.1).with_lr_scale(2.0),
                 ];
                 let mut optimizer: Box<dyn Optimizer> = if decoupled {
                     Box::new(AdamW::with_groups(groups, config).unwrap())
@@ -454,6 +459,7 @@ mod tests {
                         .to_vec::<f32>()
                         .unwrap();
                     let own = AdamConfig {
+                        lr: config.lr * scales[index],
                         weight_decay: decays[index],
                         ..config
                     };
@@ -470,6 +476,8 @@ mod tests {
             }
         }
         let bad = vec![ParamGroup::new(Vec::new(), -1.0)];
+        assert!(Adam::with_groups(bad, config).is_err());
+        let bad = vec![ParamGroup::new(Vec::new(), 0.0).with_lr_scale(f64::NAN)];
         assert!(Adam::with_groups(bad, config).is_err());
     }
 

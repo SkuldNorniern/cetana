@@ -29,10 +29,10 @@ pub trait Optimizer {
     /// Drop the gradient of every parameter.
     fn zero_grad(&self);
 
-    /// Current learning rate.
+    /// Current base learning rate; a group steps at this times its `lr_scale`.
     fn lr(&self) -> f64;
 
-    /// Replace the learning rate.
+    /// Replace the base learning rate, which every group's `lr_scale` still multiplies.
     fn set_lr(&mut self, lr: f64);
 
     /// Per-parameter state keyed by kind and name, `names` pairing with the parameters the

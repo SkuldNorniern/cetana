@@ -4,7 +4,7 @@ use numina::DType;
 
 use super::Optimizer;
 use super::error::{OptimResult, require};
-use super::group::{ParamGroup, flatten};
+use super::group::{Hyper, ParamGroup, flatten};
 use crate::autodiff::Var;
 use crate::tensor::{SgdUpdate, Tensor};
 
@@ -35,7 +35,7 @@ mod state;
 #[derive(Debug)]
 pub struct Sgd {
     params: Vec<Var>,
-    decay: Vec<f64>,
+    hyper: Vec<Hyper>,
     config: SgdConfig,
     buffers: Vec<Option<Tensor>>,
 }
@@ -43,17 +43,18 @@ pub struct Sgd {
 impl Sgd {
     /// Validates the configuration.
     pub fn new(params: Vec<Var>, config: SgdConfig) -> OptimResult<Sgd> {
-        let decay = vec![config.weight_decay; params.len()];
-        Sgd::build(params, decay, config)
+        let hyper = Hyper::uniform(config.weight_decay, params.len());
+        Sgd::build(params, hyper, config)
     }
 
-    /// Like `new` with the weight decay of each group in place of `config.weight_decay`.
+    /// Like `new` with the weight decay of each group in place of `config.weight_decay`
+    /// and the learning rate scaled by each group's `lr_scale`.
     pub fn with_groups(groups: Vec<ParamGroup>, config: SgdConfig) -> OptimResult<Sgd> {
-        let (params, decay) = flatten(groups)?;
-        Sgd::build(params, decay, config)
+        let (params, hyper) = flatten(groups)?;
+        Sgd::build(params, hyper, config)
     }
 
-    fn build(params: Vec<Var>, decay: Vec<f64>, config: SgdConfig) -> OptimResult<Sgd> {
+    fn build(params: Vec<Var>, hyper: Vec<Hyper>, config: SgdConfig) -> OptimResult<Sgd> {
         require(config.lr >= 0.0 && config.lr.is_finite(), "lr", config.lr)?;
         require(config.momentum >= 0.0, "momentum", config.momentum)?;
         require(
@@ -69,7 +70,7 @@ impl Sgd {
         let buffers = vec![None; params.len()];
         Ok(Sgd {
             params,
-            decay,
+            hyper,
             config,
             buffers,
         })
@@ -78,7 +79,7 @@ impl Sgd {
     fn update(&mut self, index: usize, w: &Tensor, grad: &Tensor) -> OptimResult<Tensor> {
         let config = self.config;
         let mut g = grad.clone();
-        let decay = self.decay[index];
+        let decay = self.hyper[index].decay;
         if decay != 0.0 {
             g = g.add(&w.mul_scalar(decay)?)?;
         }
@@ -94,7 +95,7 @@ impl Sgd {
                 buffer
             };
         }
-        Ok(w.sub(&g.mul_scalar(config.lr)?)?)
+        Ok(w.sub(&g.mul_scalar(config.lr * self.hyper[index].lr_scale)?)?)
     }
 }
 
@@ -107,10 +108,10 @@ impl Sgd {
             None => Tensor::zeros(w.dims(), DType::F32, &w.device())?,
         };
         let update = SgdUpdate {
-            lr: config.lr,
+            lr: config.lr * self.hyper[index].lr_scale,
             momentum: config.momentum,
             nesterov: config.nesterov,
-            weight_decay: self.decay[index],
+            weight_decay: self.hyper[index].decay,
             first,
         };
         let result = w.sgd_update_(grad, &buffer, &update);
@@ -220,6 +221,7 @@ mod tests {
     fn groups_decay_separately_and_state_travels_through_the_trait() {
         let decayed = param(&[1.0, 2.0], &[0.5, -1.0], DType::F32);
         let plain = param(&[1.0, 2.0], &[0.5, -1.0], DType::F32);
+        let slow = param(&[1.0, 2.0], &[0.5, -1.0], DType::F32);
         let config = SgdConfig {
             lr: 0.1,
             momentum: 0.9,
@@ -228,15 +230,17 @@ mod tests {
         let groups = vec![
             ParamGroup::new(vec![decayed.clone()], 0.1),
             ParamGroup::new(vec![plain.clone()], 0.0),
+            ParamGroup::new(vec![slow.clone()], 0.0).with_lr_scale(0.5),
         ];
         let mut sgd = Sgd::with_groups(groups, config).unwrap();
         sgd.step().unwrap();
         close(&read(&decayed), &[0.94, 2.08], 1e-6);
         close(&read(&plain), &[0.95, 2.1], 1e-6);
-        let names = ["a".to_string(), "b".to_string()];
+        close(&read(&slow), &[0.975, 2.05], 1e-6);
+        let names = ["a", "b", "c"].map(str::to_string);
         let optimizer: &mut dyn Optimizer = &mut sgd;
         let state = optimizer.state_dict(&names).unwrap();
-        assert_eq!(state.len(), 2);
+        assert_eq!(state.len(), 3);
         optimizer.load_state_dict(&names, &state).unwrap();
     }
 
