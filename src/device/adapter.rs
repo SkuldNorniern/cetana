@@ -67,6 +67,7 @@ impl Gpu {
 fn api_of(backend: BackendPreference) -> Result<DeviceApi> {
     match backend {
         BackendPreference::Hip => Ok(DeviceApi::Hip),
+        BackendPreference::Cuda => Ok(DeviceApi::Cuda),
         BackendPreference::Vulkan => Ok(DeviceApi::Vulkan),
         backend => Err(DeviceError::UnsupportedBackend { backend }),
     }
@@ -91,20 +92,31 @@ pub(super) fn infos() -> Vec<DeviceInfo> {
         .collect()
 }
 
+/// First backend with a device: HIP, then CUDA (with the `cuda` feature), then Vulkan.
+/// `CETANA_BACKEND=hip|cuda|vulkan` tries only that one.
 fn build_instance() -> zengpu::Result<(Instance, BackendPreference)> {
-    let b = Instance::builder();
+    let wanted = env::var("CETANA_BACKEND").ok();
+    let allowed = |name: &str| wanted.as_deref().is_none_or(|w| w == name);
 
-    if env::var("CETANA_BACKEND").as_deref() != Ok("vulkan")
-        && let Ok(b) = b.try_hip()
+    if allowed("hip")
+        && let Ok(b) = Instance::builder().try_hip()
     {
         return Ok((b.build(), BackendPreference::Hip));
     }
 
-    let b = Instance::builder();
-    if let Ok(b) = b.try_vulkan() {
+    #[cfg(feature = "cuda")]
+    if allowed("cuda") {
+        let instance = Instance::builder().cuda().build();
+        if !instance.enumerate_adapters().is_empty() {
+            return Ok((instance, BackendPreference::Cuda));
+        }
+    }
+
+    if allowed("vulkan")
+        && let Ok(b) = Instance::builder().try_vulkan()
+    {
         return Ok((b.build(), BackendPreference::Vulkan));
     }
 
-    let b = Instance::builder();
-    Ok((b.build(), BackendPreference::Auto))
+    Ok((Instance::builder().build(), BackendPreference::Auto))
 }

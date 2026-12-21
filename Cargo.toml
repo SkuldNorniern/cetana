@@ -20,6 +20,7 @@ expect_used = "warn"
 default = ["cpu"]
 cpu = []
 gpu = ["dep:zengpu", "zengpu/compute", "zengpu/hip", "zengpu/vulkan", "zengpu/zsl-runtime"]
+cuda = ["gpu", "zengpu/cuda"]
 
 [dependencies]
 aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
