@@ -718,10 +718,11 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
         }
         for stat in profiler::kernel_stats().iter().take(10) {
             println!(
-                "{:<32} {:>8} launches {:>10.3} ms host",
+                "{:<32} {:>8} launches {:>10.3} ms host {:>10.3} ms device",
                 stat.name,
                 stat.launches,
-                stat.host_ns as f64 / 1e6
+                stat.host_ns as f64 / 1e6,
+                stat.gpu_ns as f64 / 1e6
             );
         }
     }

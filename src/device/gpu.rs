@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
+use std::mem::take;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use numina::DeviceApi;
-use zengpu::{BackendPreference, Instance};
+use zengpu::{BackendPreference, GpuDevice, Instance};
 
 use super::error::{DeviceError, Result};
+use super::gpu_time::GpuTimes;
 use super::inline::FastBuild;
 use super::pipeline::{CachedPipeline, Kernel, Queued};
 use super::pool::PoolStats;
@@ -41,6 +43,8 @@ pub struct Gpu {
     pub(super) writes: Mutex<Vec<zengpu::Submission>>,
     /// Launches recorded but not yet handed to the device, submitted together.
     pub(super) queue: Mutex<Vec<Queued>>,
+    /// Batches the profiler timed on the device, not yet read back.
+    pub(super) times: Mutex<GpuTimes>,
     /// Host slots peer copies stage through, kept so repeated copies allocate nothing.
     pub(super) host_slots: Mutex<Vec<Vec<u8>>>,
     /// Idle pinned host allocations keyed by exact byte size, reused by async transfers.
@@ -85,6 +89,10 @@ impl Drop for Gpu {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        let times = take(&mut *self.times.lock().unwrap_or_else(PoisonError::into_inner));
+        for pool in times.into_pools() {
+            self.device.destroy_timestamp_pool(pool);
+        }
         let mut destroyed = HashSet::new();
         for (_, buf) in self
             .metas

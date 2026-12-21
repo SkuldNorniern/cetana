@@ -7,6 +7,8 @@ mod error;
 #[cfg(feature = "gpu")]
 mod gpu;
 #[cfg(feature = "gpu")]
+mod gpu_time;
+#[cfg(feature = "gpu")]
 mod inline;
 #[cfg(feature = "gpu")]
 mod peer;
@@ -28,6 +30,8 @@ pub use buffer::DeviceBuffer;
 pub use error::{DeviceError, Result};
 #[cfg(feature = "gpu")]
 pub use gpu::Gpu;
+#[cfg(feature = "gpu")]
+pub(crate) use gpu_time::collect_gpu_times;
 pub use placement::{Device, DeviceInfo, devices};
 #[cfg(feature = "gpu")]
 pub use pool::MemoryStats;

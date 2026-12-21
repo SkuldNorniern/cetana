@@ -9,6 +9,7 @@ use zengpu::{BackendPreference, Instance};
 use super::DeviceInfo;
 use super::Gpu;
 use super::error::{DeviceError, Result};
+use super::gpu_time::GpuTimes;
 use super::pool::PoolStats;
 
 impl Gpu {
@@ -46,6 +47,7 @@ impl Gpu {
             pending: Mutex::new(Vec::new()),
             writes: Mutex::new(Vec::new()),
             queue: Mutex::new(Vec::new()),
+            times: Mutex::new(GpuTimes::default()),
             host_slots: Mutex::new(Vec::new()),
             host_pinned: Mutex::new(HashMap::new()),
             holds: Mutex::new(HashMap::default()),

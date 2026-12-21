@@ -13,7 +13,7 @@ use super::Gpu;
 use super::error::{DeviceError, Result};
 use super::inline::{Inline, MAX_BINDINGS};
 use super::profile::{DISPATCH_NS, N_DISPATCH, count_launches, prof, record_kernel};
-use crate::profiler::{launch_start, record_launch};
+use crate::profiler::{launch_start, record_launch, tag_launch};
 
 /// A compiled kernel kept alive for the device's lifetime.
 pub(super) struct CachedPipeline {
@@ -124,7 +124,7 @@ impl Gpu {
             .any(|shape| shape.a == zengpu::DType::Bf16 && shape.b == zengpu::DType::Bf16)
     }
 
-    fn pipeline_name(&self, pipeline: PipelineHandle) -> String {
+    pub(super) fn pipeline_name(&self, pipeline: PipelineHandle) -> String {
         self.pipeline_keys
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -139,14 +139,16 @@ impl Gpu {
         grid: [u32; 3],
     ) -> Result<()> {
         count_launches(1);
+        let traced = launch_start();
+        let trace = traced.map_or(0, |_| tag_launch(&self.pipeline_name(pipeline)));
         let op = Queued {
+            trace,
             pipeline,
             buffers: Inline::from_slice(0, bindings.buffers)?,
             scalars: Inline::from_slice(Scalar::U32(0), bindings.scalars)?,
             grid,
         };
         self.note_launch(&op);
-        let traced = launch_start();
         if !prof() {
             let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             queue.push(op);
@@ -197,7 +199,11 @@ impl Gpu {
                 grid: q.grid,
             })
             .collect();
-        let submission = self.device.submit_batch(0, &ops)?;
+        let submission = if self.times_launches() {
+            self.submit_timed(queued, &ops)?
+        } else {
+            self.device.submit_batch(0, &ops)?
+        };
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         pending.push(submission);
         if pending.len() >= MAX_PENDING {
@@ -253,6 +259,8 @@ impl Gpu {
 /// A launch waiting in the queue or kept by a recording.
 #[derive(Clone, Copy)]
 pub(super) struct Queued {
+    /// Profiler tag of the launch, 0 when it was not profiled.
+    pub(super) trace: u32,
     pub(super) pipeline: PipelineHandle,
     pub(super) buffers: Inline<u32, MAX_BINDINGS>,
     pub(super) scalars: Inline<Scalar, MAX_BINDINGS>,
