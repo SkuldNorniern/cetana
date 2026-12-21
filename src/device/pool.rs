@@ -91,7 +91,10 @@ impl Gpu {
         let start = prof().then(Instant::now);
         let result = self.device.create_buffer(BufferDesc {
             size: byte_size as u64,
-            usage: BufferUsage::STORAGE | BufferUsage::READBACK,
+            usage: BufferUsage::STORAGE
+                | BufferUsage::READBACK
+                | BufferUsage::TRANSFER_SRC
+                | BufferUsage::TRANSFER_DST,
             memory: MemoryUsage::GpuOnly,
         });
         if let Some(start) = start {

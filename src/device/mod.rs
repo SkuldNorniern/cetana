@@ -49,6 +49,8 @@ pub(crate) use error::{expect_dtype, expect_len};
 #[cfg(feature = "gpu")]
 pub(crate) use inline::{Inline, MAX_BINDINGS};
 #[cfg(feature = "gpu")]
+pub(crate) use peer::copy_lane_enabled;
+#[cfg(feature = "gpu")]
 pub(crate) use pipeline::Kernel;
 #[cfg(feature = "gpu")]
 pub(crate) use recording::Recording;

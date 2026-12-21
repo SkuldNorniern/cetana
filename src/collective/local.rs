@@ -10,6 +10,8 @@ use super::reduce::{ReduceOp, check_reduce, chunk_bounds, wire_dtype};
 use super::ring::{RingLink, StagedLink};
 use super::wire::{Kind, PIECE};
 use crate::device::Device;
+#[cfg(feature = "gpu")]
+use crate::device::copy_lane_enabled;
 use crate::tensor::Tensor;
 
 /// One rank's ring links inside a single process. Tensors travel by handle; moving
@@ -83,6 +85,22 @@ fn transfer(t: &Tensor, device: &Device) -> Result<Tensor> {
     }
 }
 
+fn join_by_copies(chunks: &[Tensor], device: &Device) -> Result<Option<Tensor>> {
+    #[cfg(feature = "gpu")]
+    {
+        if copy_lane_enabled() {
+            return Ok(Tensor::cat0_by_copies(chunks, device)?);
+        }
+        let _ = (chunks, device);
+        Ok(None)
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = (chunks, device);
+        Ok(None)
+    }
+}
+
 impl LocalLink {
     fn prev(&self) -> usize {
         (self.rank + self.world_size - 1) % self.world_size
@@ -97,8 +115,12 @@ impl LocalLink {
     }
 
     fn recv(&self, device: &Device) -> Result<Tensor> {
+        transfer(&self.recv_handle()?, device)
+    }
+
+    fn recv_handle(&self) -> Result<Tensor> {
         match self.from_prev.recv_timeout(self.timeout) {
-            Ok(t) => transfer(&t, device),
+            Ok(t) => Ok(t),
             Err(RecvTimeoutError::Timeout) => Err(CollectiveError::Timeout { peer: self.prev() }),
             Err(RecvTimeoutError::Disconnected) => {
                 Err(CollectiveError::PeerClosed { peer: self.prev() })
@@ -184,13 +206,14 @@ impl LocalLink {
         Ok(())
     }
 
-    fn all_gather_phase(&self, chunks: &mut [Tensor], device: &Device) -> Result<()> {
+    /// Pass every rank's tensor around the ring by handle, leaving the data where it is.
+    fn all_gather_handles(&self, chunks: &mut [Tensor]) -> Result<()> {
         let world = self.world_size;
         for step in 0..world - 1 {
             let send = (self.rank + world - step) % world;
             let recv = (self.rank + 2 * world - 1 - step) % world;
             self.send(chunks[send].clone())?;
-            let incoming = self.recv(device)?;
+            let incoming = self.recv_handle()?;
             if incoming.dims() != chunks[recv].dims() {
                 return Err(CollectiveError::ShapeMismatch {
                     expected: chunks[recv].dims().to_vec(),
@@ -237,8 +260,16 @@ impl LocalLink {
         let flat = t.contiguous()?.reshape(&[per])?;
         let mut chunks: Vec<Tensor> = (0..self.world_size).map(|_| flat.clone()).collect();
         chunks[self.rank] = flat;
-        self.all_gather_phase(&mut chunks, &device)?;
-        let joined = join(&chunks, &device)?;
+        self.all_gather_handles(&mut chunks)?;
+        let joined = match join_by_copies(&chunks, &device)? {
+            Some(joined) => joined,
+            None => {
+                for chunk in &mut chunks {
+                    *chunk = transfer(chunk, &device)?;
+                }
+                join(&chunks, &device)?
+            }
+        };
         let mut dims = t.dims().to_vec();
         match dims.first_mut() {
             Some(first) => *first *= self.world_size,
