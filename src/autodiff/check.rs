@@ -110,9 +110,31 @@ pub(crate) fn grads(
 
 /// Central differences in `f64` on the host against the recorded backward pass.
 pub(crate) fn check_numeric(op: Op<'_>, inputs: &[Input], tol: f64) {
-    let cpu = Device::cpu();
+    check_numeric_on(op, inputs, tol, &Device::cpu());
+}
+
+/// [`check_numeric`] with the forward and backward passes run on the device in `f64`, and
+/// the device gradients held to the host `f64` gradients.
+pub(crate) fn check_numeric_device(op: Op<'_>, inputs: &[Input], tol: f64) {
+    let Some(device) = gpu() else { return };
+    check_numeric_on(op, inputs, tol, &device);
     let wanted = vec![true; inputs.len()];
-    let analytic = grads(op, inputs, DType::F64, &cpu, &wanted);
+    let host = grads(op, inputs, DType::F64, &Device::cpu(), &wanted);
+    let dev = grads(op, inputs, DType::F64, &device, &wanted);
+    for (k, (h, d)) in host.iter().zip(&dev).enumerate() {
+        let (h, d) = (h.as_ref().unwrap(), d.as_ref().unwrap());
+        for (e, (x, y)) in h.iter().zip(d).enumerate() {
+            assert!(
+                (x - y).abs() <= 1e-11 * (1.0 + x.abs()),
+                "input {k} element {e}: host {x} device {y}"
+            );
+        }
+    }
+}
+
+fn check_numeric_on(op: Op<'_>, inputs: &[Input], tol: f64, cpu: &Device) {
+    let wanted = vec![true; inputs.len()];
+    let analytic = grads(op, inputs, DType::F64, cpu, &wanted);
     let eps = 1e-6;
     for (k, grad) in analytic.iter().enumerate() {
         let grad = grad.as_ref().expect("gradient missing");
@@ -125,9 +147,9 @@ pub(crate) fn check_numeric(op: Op<'_>, inputs: &[Input], tol: f64) {
                 })
                 .collect();
             shifted[k].values[e] += eps;
-            let up = loss_at(op, &shifted, DType::F64, &cpu);
+            let up = loss_at(op, &shifted, DType::F64, cpu);
             shifted[k].values[e] -= 2.0 * eps;
-            let down = loss_at(op, &shifted, DType::F64, &cpu);
+            let down = loss_at(op, &shifted, DType::F64, cpu);
             let numeric = (up - down) / (2.0 * eps);
             assert!(
                 (numeric - grad[e]).abs() <= tol * (1.0 + numeric.abs()),
