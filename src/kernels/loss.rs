@@ -91,7 +91,49 @@ out[i] = select(ig, 0.0, select(ok, wt, {NAN}))
     )
 }
 
+fn shard_source() -> String {
+    "push P { rows: u32, start: u32, n: u32 }
+@workgroup_size(256)
+kernel shard_ids(t: device buffer<i32>, local: device mut buffer<i32>, owned: device mut buffer<f32>, p: P, id: global_id) {
+let i = id.x
+if i < p.rows {
+let rel = t[i] - i32(p.start)
+let ok = rel >= 0 && rel < i32(p.n)
+local[i] = select(ok, rel, rel - rel)
+owned[i] = select(ok, 1.0, 0.0)
+}
+}
+"
+    .to_string()
+}
+
 impl Gpu {
+    /// For each id of `targets` its offset from `start` and whether that offset lies in
+    /// `0..n`; offsets outside it read 0.
+    pub(crate) fn shard_ids_dev(
+        &self,
+        targets: &DeviceBuffer,
+        start: usize,
+        n: usize,
+    ) -> Result<(DeviceBuffer, DeviceBuffer)> {
+        let op = "shard_ids";
+        expect_dtype(op, targets.dtype(), DType::I32)?;
+        let rows = targets.len();
+        let local = self.alloc_dev_dtype(rows, DType::I32)?;
+        let owned = self.alloc_dev_dtype(rows, DType::F32)?;
+        if rows == 0 {
+            return Ok((local, owned));
+        }
+        self.launch_groups(
+            Kernel::new("shard_ids", ""),
+            || Ok(shard_source()),
+            &[targets, &local, &owned],
+            &[count(op, rows)?, count(op, start)?, count(op, n)?],
+            groups_for(op, rows)?,
+        )?;
+        Ok((local, owned))
+    }
+
     /// Per-target `(ids, weights)` for a loss over `n` classes: an ignored target reads
     /// class 0 with weight 0, a target outside `0..n` gets a NaN weight, and the rest
     /// carry their entry of `weight` (`f32`, `n` long) when `use_weight`, else 1.

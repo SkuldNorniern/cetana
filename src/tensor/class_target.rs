@@ -10,6 +10,43 @@ use crate::device::Device;
 use crate::trace::{Op, pair, record_many};
 
 impl Tensor {
+    /// `(local, owned)` for the shard of `rows` classes starting at class `start`: each of
+    /// these `I32` ids minus `start` (0 when outside the shard) and an `F32` tensor of 1 where
+    /// the id lies in the shard, 0 elsewhere. Not recorded for tracing.
+    pub fn shard_ids(&self, start: usize, rows: usize) -> TensorResult<(Tensor, Tensor)> {
+        let op = "shard_ids";
+        if self.dtype() != DType::I32 {
+            return Err(TensorError::IndexDType {
+                op,
+                dtype: self.dtype(),
+            });
+        }
+        let invalid = |_| TensorError::Numina(NuminaError::InvalidOperand { op });
+        let (start, rows) = (
+            i32::try_from(start).map_err(invalid)?,
+            i32::try_from(rows).map_err(invalid)?,
+        );
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            let ids = dense(self)?;
+            let ib = buffer(&ids)?;
+            let (local, owned) = ib.gpu().shard_ids_dev(ib, start as usize, rows as usize)?;
+            return Ok((wrap(local, self.dims())?, wrap(owned, self.dims())?));
+        }
+        let (mut local, mut owned) = (Vec::new(), Vec::new());
+        for id in self.to_vec::<i32>()? {
+            let rel = id.wrapping_sub(start);
+            let inside = (0..rows).contains(&rel);
+            local.push(if inside { rel } else { 0 });
+            owned.push(if inside { 1.0f32 } else { 0.0 });
+        }
+        let cpu = Device::cpu();
+        Ok((
+            Tensor::from_vec(local, self.dims(), &cpu)?,
+            Tensor::from_vec(owned, self.dims(), &cpu)?,
+        ))
+    }
+
     /// `(ids, weights)` for a loss over `classes` of these `I32` targets: an `ignore`d
     /// target reads class 0 with weight zero, the others carry their entry of `weight`
     /// (an `F32` tensor of `[classes]`) or 1.
