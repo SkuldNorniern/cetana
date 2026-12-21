@@ -19,6 +19,7 @@ use super::shm::{self, ShmLink};
 use super::tcp::{self, TcpLink};
 use super::udp::{self, UdpLink};
 use super::work::Work;
+use crate::device::Device;
 use crate::tensor::{PendingRead, PendingTensor, Tensor, TensorResult};
 
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -253,6 +254,29 @@ impl ProcessGroup {
 
     pub fn reduce_scatter(&self, t: &Tensor, op: ReduceOp) -> Result<Tensor> {
         self.reduce_scatter_async(t, op).wait()
+    }
+
+    /// Hand `t` to rank `dst`, which must call [`recv_async`](Self::recv_async) for `self.rank()`.
+    /// Transfers between one pair arrive in the order they were sent. Only in-process groups
+    /// from [`local`](Self::local) support point-to-point transfers.
+    pub fn send_async(&self, t: &Tensor, dst: usize) -> Work<()> {
+        let t = t.clone();
+        self.submit(move |link| link.send(t, dst))
+    }
+
+    pub fn send(&self, t: &Tensor, dst: usize) -> Result<()> {
+        self.send_async(t, dst).wait()
+    }
+
+    /// The next tensor rank `src` sent to this rank, moved to `device`. Blocks the group's
+    /// worker until it arrives, so collectives queued behind it wait too.
+    pub fn recv_async(&self, src: usize, device: &Device) -> Work<Tensor> {
+        let device = device.clone();
+        self.submit(move |link| link.recv(src, &device))
+    }
+
+    pub fn recv(&self, src: usize, device: &Device) -> Result<Tensor> {
+        self.recv_async(src, device).wait()
     }
 
     /// Return once every rank has entered the barrier.
@@ -548,6 +572,20 @@ impl Link {
 
     fn barrier(&mut self) -> Result<()> {
         self.run(|transport| transport.barrier())
+    }
+
+    fn send(&mut self, t: Tensor, dst: usize) -> Result<()> {
+        self.run(|transport| match transport {
+            Transport::Local(link) => link.send_to(dst, t),
+            _ => Err(CollectiveError::PointToPointUnsupported),
+        })
+    }
+
+    fn recv(&mut self, src: usize, device: &Device) -> Result<Tensor> {
+        self.run(|transport| match transport {
+            Transport::Local(link) => link.recv_from(src, device),
+            _ => Err(CollectiveError::PointToPointUnsupported),
+        })
     }
 }
 
@@ -1095,6 +1133,42 @@ mod tests {
             ));
         }
         assert!(started.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
+    fn local_point_to_point_keeps_order_per_pair() {
+        let cpu = Device::cpu();
+        run_local(3, |group| {
+            let rank = group.rank();
+            let make = |k: usize| {
+                let v = vec![(10 * rank + k) as f32; 2 + k];
+                Tensor::from_vec(v, &[2 + k], &Device::cpu()).unwrap()
+            };
+            let next = (rank + 1) % 3;
+            let prev = (rank + 2) % 3;
+            let sends: Vec<_> = (0..3).map(|k| group.send_async(&make(k), next)).collect();
+            for k in 0..3 {
+                let got = group.recv(prev, &cpu).unwrap();
+                assert_eq!(
+                    got.to_vec::<f32>().unwrap(),
+                    vec![(10 * prev + k) as f32; 2 + k]
+                );
+            }
+            for send in sends {
+                send.wait().unwrap();
+            }
+            assert!(matches!(
+                group.send(&make(0), rank),
+                Err(CollectiveError::SelfTransfer { .. })
+            ));
+            assert!(matches!(
+                group.recv(7, &cpu),
+                Err(CollectiveError::RankOutOfRange { .. })
+            ));
+        });
+        let solo = ProcessGroup::solo().unwrap();
+        let t = Tensor::zeros(&[1], DType::F32, &cpu).unwrap();
+        assert!(solo.send(&t, 1).is_err());
     }
 
     #[test]

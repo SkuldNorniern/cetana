@@ -24,6 +24,8 @@ pub(super) struct LocalLink {
     bytes_from_prev: Receiver<Vec<u8>>,
     spent_to_prev: Sender<Vec<u8>>,
     spent_from_next: Receiver<Vec<u8>>,
+    to_peer: Vec<Sender<Tensor>>,
+    from_peer: Vec<Receiver<Tensor>>,
     staging: Staging,
     timeout: Duration,
 }
@@ -35,21 +37,37 @@ pub(super) fn ring(world_size: usize, timeout: Duration) -> Vec<LocalLink> {
     let (spent_senders, spent_receivers): (Vec<_>, Vec<_>) =
         (0..world_size).map(|_| channel()).unzip();
     let mut spent_receivers: Vec<_> = spent_receivers.into_iter().map(Some).collect();
+    let mut peer_senders: Vec<Vec<Sender<Tensor>>> = (0..world_size).map(|_| Vec::new()).collect();
+    let mut peer_receivers: Vec<Vec<Receiver<Tensor>>> =
+        (0..world_size).map(|_| Vec::new()).collect();
+    for senders in peer_senders.iter_mut() {
+        for receivers in peer_receivers.iter_mut() {
+            let (tx, rx) = channel();
+            senders.push(tx);
+            receivers.push(rx);
+        }
+    }
+    let mut peers = peer_senders.into_iter().zip(peer_receivers);
     receivers
         .into_iter()
         .zip(byte_receivers)
         .enumerate()
-        .map(|(rank, (from_prev, bytes_from_prev))| LocalLink {
-            rank,
-            world_size,
-            to_next: senders[(rank + 1) % world_size].clone(),
-            from_prev,
-            bytes_to_next: byte_senders[(rank + 1) % world_size].clone(),
-            bytes_from_prev,
-            spent_to_prev: spent_senders[(rank + world_size - 1) % world_size].clone(),
-            spent_from_next: spent_receivers[rank].take().unwrap_or_else(|| channel().1),
-            staging: Staging::default(),
-            timeout,
+        .map(|(rank, (from_prev, bytes_from_prev))| {
+            let (to_peer, from_peer) = peers.next().unwrap_or_default();
+            LocalLink {
+                rank,
+                world_size,
+                to_next: senders[(rank + 1) % world_size].clone(),
+                from_prev,
+                bytes_to_next: byte_senders[(rank + 1) % world_size].clone(),
+                bytes_from_prev,
+                spent_to_prev: spent_senders[(rank + world_size - 1) % world_size].clone(),
+                spent_from_next: spent_receivers[rank].take().unwrap_or_else(|| channel().1),
+                to_peer,
+                from_peer,
+                staging: Staging::default(),
+                timeout,
+            }
         })
         .collect()
 }
@@ -84,6 +102,44 @@ impl LocalLink {
             Err(RecvTimeoutError::Timeout) => Err(CollectiveError::Timeout { peer: self.prev() }),
             Err(RecvTimeoutError::Disconnected) => {
                 Err(CollectiveError::PeerClosed { peer: self.prev() })
+            }
+        }
+    }
+
+    pub(super) fn send_to(&self, dst: usize, t: Tensor) -> Result<()> {
+        let sender = self.peer_sender(dst)?;
+        sender
+            .send(t)
+            .map_err(|_| CollectiveError::PeerClosed { peer: dst })
+    }
+
+    pub(super) fn recv_from(&self, src: usize, device: &Device) -> Result<Tensor> {
+        let receiver = self
+            .from_peer
+            .get(src)
+            .filter(|_| src != self.rank)
+            .ok_or(self.bad_peer(src))?;
+        match receiver.recv_timeout(self.timeout) {
+            Ok(t) => transfer(&t, device),
+            Err(RecvTimeoutError::Timeout) => Err(CollectiveError::Timeout { peer: src }),
+            Err(RecvTimeoutError::Disconnected) => Err(CollectiveError::PeerClosed { peer: src }),
+        }
+    }
+
+    fn peer_sender(&self, dst: usize) -> Result<&Sender<Tensor>> {
+        self.to_peer
+            .get(dst)
+            .filter(|_| dst != self.rank)
+            .ok_or(self.bad_peer(dst))
+    }
+
+    fn bad_peer(&self, peer: usize) -> CollectiveError {
+        if peer == self.rank {
+            CollectiveError::SelfTransfer { rank: peer }
+        } else {
+            CollectiveError::RankOutOfRange {
+                rank: peer,
+                world_size: self.world_size,
             }
         }
     }

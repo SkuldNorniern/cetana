@@ -112,6 +112,12 @@ pub enum CollectiveError {
     BadWorldSize {
         world_size: usize,
     },
+    /// A point-to-point transfer named the calling rank as its peer.
+    SelfTransfer {
+        rank: usize,
+    },
+    /// The transport only carries ring collectives.
+    PointToPointUnsupported,
     BadStreamCount {
         streams: usize,
         max: usize,
@@ -233,6 +239,10 @@ impl Display for CollectiveError {
                 write!(f, "rank {rank} is outside world of {world_size}")
             }
             Self::BadWorldSize { world_size } => write!(f, "invalid world size {world_size}"),
+            Self::SelfTransfer { rank } => write!(f, "rank {rank} cannot transfer to itself"),
+            Self::PointToPointUnsupported => {
+                write!(f, "this transport has no point-to-point transfers")
+            }
             Self::BadStreamCount { streams, max } => {
                 write!(
                     f,
