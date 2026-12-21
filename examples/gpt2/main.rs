@@ -38,9 +38,18 @@
 //! them, and 3 also keeps parameters as slices, gathering each transformer block only while
 //! it runs. The loss curve matches plain `--ddp`. It does not combine with `--jit` or
 //! `--grad-scaler`.
+//!
+//! `--tp N` splits every layer across N ranks (attention heads, the MLP, the embedding and
+//! the output head by vocabulary), `--pp N` splits the blocks into N pipeline stages that
+//! train `--microbatches M` microbatches per step under `--schedule 1f1b|gpipe`. They compose
+//! with each other and with `--ddp local:D`; ranks are threads, `D * N_pp * N_tp` in all,
+//! rank `r` on `gpu:r`. `--batch` is per data-parallel replica. Gradients are not clipped, and
+//! these modes do not combine with `--zero`, `--jit`, `--grad-scaler`, `--load`, `--save`,
+//! `--generate`, or `--remat` with `--tp`.
 
 mod data;
 mod model;
+mod parallel;
 
 const VALIDATION_BATCHES: usize = 10;
 
@@ -57,8 +66,8 @@ use cetana::DType;
 use cetana::autodiff::{Var, no_grad};
 use cetana::checkpoint::{load_module, save_module};
 use cetana::collective::{
-    DEFAULT_BUCKET_BYTES, Ddp, Fsdp, ProcessGroup, ReduceOp, ShmConfig, TcpConfig, UdpConfig, Zero,
-    ZeroStage,
+    DEFAULT_BUCKET_BYTES, Ddp, Fsdp, Mesh, ProcessGroup, ReduceOp, ShmConfig, TcpConfig, UdpConfig,
+    Zero, ZeroStage,
 };
 use cetana::data::{DataLoader, DistributedSampler, TokenBuffer, TokenDataset, TokenWidth};
 use cetana::device::Device;
@@ -69,6 +78,7 @@ use cetana::optim::{
     AdamConfig, AdamW, Cosine, GradScaler, LrSchedule, OptimResult, Optimizer, ParamGroup,
     ScalerConfig, clip_grad_norm,
 };
+use cetana::parallel::Schedule;
 use cetana::profiler;
 use cetana::tensor::{SampleParams, Tensor};
 use cetana::trace::{TraceError, jit, value_and_grad};
@@ -157,6 +167,10 @@ struct Options {
     generate: usize,
     prompt: String,
     sampling: SampleParams,
+    tp: usize,
+    pp: usize,
+    microbatches: usize,
+    schedule: Schedule,
 }
 
 impl Options {
@@ -211,6 +225,14 @@ impl Options {
                 seed: number("--gen-seed", 1)?,
                 step: 0,
             },
+            tp: number("--tp", 1)?,
+            pp: number("--pp", 1)?,
+            microbatches: number("--microbatches", 4)?,
+            schedule: match flag("--schedule").as_deref() {
+                None | Some("1f1b") => Schedule::OneFOneB,
+                Some("gpipe") => Schedule::GPipe,
+                Some(other) => return Err(Failure(format!("unknown schedule {other}"))),
+            },
         })
     }
 }
@@ -224,6 +246,9 @@ fn main() {
 
 fn run() -> Result<(), Failure> {
     let options = Options::from_flags()?;
+    if options.tp > 1 || options.pp > 1 {
+        return run_parallel(&options);
+    }
     match flag("--ddp").as_deref() {
         None => train(&options, None, &pick_device()?),
         Some("tcp") => {
@@ -254,13 +279,7 @@ fn run() -> Result<(), Failure> {
                 .filter(|&n| n >= 1)
                 .ok_or_else(|| Failure(format!("bad --ddp value {local}")))?;
             let on_gpu = flag("--device").is_none_or(|name| name != "cpu");
-            if on_gpu && world > 1 && env::var_os("AMD_DIRECT_DISPATCH").is_none() {
-                // Launches from several threads of one process contend on a lock in direct
-                // dispatch and starve all but one thread; queued dispatch avoids it. Set before
-                // any thread or device exists.
-                // SAFETY: no other thread is running yet and the runtime is not loaded.
-                unsafe { env::set_var("AMD_DIRECT_DISPATCH", "0") };
-            }
+            queued_dispatch(on_gpu, world);
             let groups = ProcessGroup::local(world)?;
             let outcomes: Vec<Result<(), Failure>> = thread::scope(|scope| {
                 let handles: Vec<_> = groups
@@ -285,6 +304,98 @@ fn run() -> Result<(), Failure> {
             outcomes.into_iter().collect()
         }
     }
+}
+
+#[cfg(feature = "gpu")]
+fn report_peak(rank: usize, device: &Device) {
+    if let Device::Gpu(gpu) = device {
+        let stats = gpu.memory_stats();
+        println!(
+            "rank {rank} peak {} MiB allocated, {} MiB reserved",
+            stats.peak_allocated_bytes >> 20,
+            stats.reserved_bytes >> 20
+        );
+    }
+}
+
+#[cfg(not(feature = "gpu"))]
+fn report_peak(_rank: usize, _device: &Device) {}
+
+fn queued_dispatch(on_gpu: bool, world: usize) {
+    if on_gpu && world > 1 && env::var_os("AMD_DIRECT_DISPATCH").is_none() {
+        // Launches from several threads of one process contend on a lock in direct
+        // dispatch and starve all but one thread; queued dispatch avoids it. Set before
+        // any thread or device exists.
+        // SAFETY: no other thread is running yet and the runtime is not loaded.
+        unsafe { env::set_var("AMD_DIRECT_DISPATCH", "0") };
+    }
+}
+
+fn run_parallel(options: &Options) -> Result<(), Failure> {
+    let (tp, pp) = (options.tp, options.pp);
+    let dp = match flag("--ddp").as_deref() {
+        None => 1,
+        Some(local) => local
+            .strip_prefix("local:")
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| Failure(format!("--tp and --pp take --ddp local:N, not {local}")))?,
+    };
+    let config = options.config;
+    if tp == 0 || pp == 0 || config.heads % tp != 0 || (4 * config.embd) % tp != 0 {
+        return Err(Failure("--tp must divide heads and 4 * embd".into()));
+    }
+    if config.vocab % tp != 0 || config.layers < pp {
+        return Err(Failure(
+            "--tp must divide 256 and --layers must reach --pp".into(),
+        ));
+    }
+    if pp > 1 && (options.microbatches == 0 || options.batch % options.microbatches != 0) {
+        return Err(Failure("--microbatches must divide --batch".into()));
+    }
+    if tp > 1 && config.remat {
+        return Err(Failure("--remat does not combine with --tp".into()));
+    }
+    if options.zero.is_some()
+        || options.jit
+        || options.grad_scaler
+        || options.master_weights
+        || options.load.is_some()
+        || options.save.is_some()
+        || options.generate > 0
+    {
+        return Err(Failure(
+            "--tp and --pp do not combine with --zero, --jit, --grad-scaler, --master-weights, --load, --save or --generate".into(),
+        ));
+    }
+    let on_gpu = flag("--device").is_none_or(|name| name != "cpu");
+    queued_dispatch(on_gpu, dp * pp * tp);
+    let parallelism = parallel::Parallelism {
+        microbatches: options.microbatches,
+        schedule: options.schedule,
+    };
+    let meshes = Mesh::local(dp, pp, tp)?;
+    let outcomes: Vec<Result<(), Failure>> = thread::scope(|scope| {
+        let handles: Vec<_> = meshes
+            .into_iter()
+            .map(|mesh| {
+                let parallelism = &parallelism;
+                scope.spawn(move || {
+                    let device = rank_device(on_gpu, mesh.rank())?;
+                    parallel::train(options, parallelism, &mesh, &device)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(Failure("rank panicked".into())))
+            })
+            .collect()
+    });
+    outcomes.into_iter().collect()
 }
 
 #[cfg(feature = "gpu")]
@@ -618,6 +729,7 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
     if let Engine::Fsdp(fsdp) = &engine {
         fsdp.gather_all()?;
     }
+    report_peak(rank, device);
     let _guard = no_grad();
     let mut total = 0.0;
     for held_out in validation.iter(0) {
