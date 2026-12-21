@@ -6,7 +6,7 @@
 //!
 //! Flags: `--device cpu|gpu|gpu:N`, `--dtype f32|bf16`, `--data FILE` (default: generated
 //! sentences), `--save FILE` (checkpoint written after training), `--steps`, `--batch`, `--block`, `--layers`, `--heads`, `--embd`, `--lr`,
-//! `--log-every`, `--seed`, `--bucket-mb` (gradient bucket size for `--ddp`), `--prefetch` (units `--zero 3` gathers ahead, default 1).
+//! `--log-every`, `--seed`, `--bucket-mb` (gradient bucket size for `--ddp`), `--prefetch` (units `--zero 3` gathers ahead, default 2).
 //!
 //! `--profile FILE` records a scoped profile of the run and writes it as a Chrome trace (open in
 //! `chrome://tracing` or Perfetto), then prints the kernels with the most host time. Times are
@@ -188,7 +188,7 @@ impl Options {
             config,
             data: flag("--data"),
             bucket_bytes: number("--bucket-mb", DEFAULT_BUCKET_BYTES >> 20)? << 20,
-            prefetch: number("--prefetch", 1)?,
+            prefetch: number("--prefetch", 2)?,
             jit: env::args().any(|a| a == "--jit"),
             master_weights: env::args().any(|a| a == "--master-weights"),
             zero: match flag("--zero").as_deref() {

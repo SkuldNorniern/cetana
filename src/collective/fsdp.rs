@@ -266,7 +266,7 @@ impl<O: Optimizer> Fsdp<O> {
         let mut built = Vec::with_capacity(units.len());
         let schedule = Arc::new(Schedule {
             order: OnceLock::new(),
-            depth: AtomicUsize::new(1),
+            depth: AtomicUsize::new(2),
         });
         for (index, spec) in units.into_iter().enumerate() {
             let mut params = Vec::new();
@@ -354,7 +354,7 @@ impl<O: Optimizer> Fsdp<O> {
     /// How many following units each unit gathers while the one before it computes, in
     /// the forward pass, and the preceding ones in the backward pass. Gathered parameters of
     /// that many units wait in memory besides the running one; 0 gathers on demand. The
-    /// default is 1.
+    /// default is 2.
     pub fn set_prefetch(&self, depth: usize) {
         self.schedule.depth.store(depth, Ordering::Relaxed);
     }
