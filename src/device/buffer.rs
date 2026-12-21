@@ -37,7 +37,7 @@ pub(crate) fn elem_bytes(dtype: DType) -> Result<usize> {
     match dtype {
         DType::F32 | DType::I32 => Ok(4),
         DType::BF16 | DType::F16 => Ok(2),
-        DType::I64 => Ok(8),
+        DType::I64 | DType::F64 => Ok(8),
         DType::Bool | DType::U8 => Ok(1),
         _ => Err(DeviceError::UnsupportedDType { dtype }),
     }
@@ -161,8 +161,10 @@ impl Gpu {
 
     pub fn upload_dev_bytes(&self, dtype: DType, bytes: &[u8]) -> Result<DeviceBuffer> {
         let width = elem_bytes(dtype)?;
-        if dtype == DType::F16 {
-            self.require_half()?;
+        match dtype {
+            DType::F16 => self.require_half()?,
+            DType::F64 => self.require_double()?,
+            _ => {}
         }
         if bytes.len() % width != 0 {
             return Err(DeviceError::LengthMismatch {

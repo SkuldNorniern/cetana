@@ -1,6 +1,7 @@
 use numina::DType;
 use zengpu::{Bindings, Scalar};
 
+use super::double::{compute_buffer, kernel_text};
 use super::walk::float_buffer;
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
 
@@ -171,6 +172,24 @@ out[col] = {result}
     )
 }
 
+fn accumulator(dtype: DType) -> DType {
+    if dtype == DType::F64 {
+        DType::F64
+    } else {
+        DType::F32
+    }
+}
+
+/// Element count the `mean` kernels divide by: `f32` for the single-precision kernels, an
+/// exact `u32` for `f64`.
+fn denom(dtype: DType, count: usize) -> Scalar {
+    if dtype == DType::F64 {
+        Scalar::U32(count as u32)
+    } else {
+        Scalar::F32(count as f32)
+    }
+}
+
 impl Gpu {
     /// Reduce over the leading axis of `rows` by `n` elements starting at `base` of `x`,
     /// giving one value per column without moving the data.
@@ -183,7 +202,7 @@ impl Gpu {
         n: usize,
     ) -> Result<DeviceBuffer> {
         let dtype = x.dtype();
-        let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        let ty = compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         let needed = rows.checked_mul(n).and_then(|e| e.checked_add(base));
         if needed.is_none_or(|end| end > x.len() || end > u32::MAX as usize)
             || (rows == 0 && matches!(kind, ReduceKind::Max | ReduceKind::Min) && n != 0)
@@ -198,13 +217,13 @@ impl Gpu {
             Scalar::U32(rows as u32),
             Scalar::U32(n as u32),
             Scalar::U32(base as u32),
-            Scalar::F32(rows as f32),
+            denom(dtype, rows),
         ];
         let groups = u32::try_from(n.div_ceil(32))
             .map_err(|_| DeviceError::SizeOverflow { op: "reduce" })?;
         self.launch_sized(
             Kernel::new("reduce_outer", ty).with(kind as u64),
-            || Ok(outer_source(kind, ty)),
+            || Ok(kernel_text(ty, outer_source(kind, ty))),
             OUTER_BLOCK as u32,
             &[x, &out],
             &scalars,
@@ -246,7 +265,7 @@ impl Gpu {
         n: usize,
     ) -> Result<DeviceBuffer> {
         let dtype = x.dtype();
-        let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        let ty = compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         let too_big = |_| DeviceError::SizeOverflow { op: "reduce" };
         let needed = rows.checked_mul(n).and_then(|e| e.checked_add(base));
         if needed.is_none_or(|end| end > x.len() || end > u32::MAX as usize) {
@@ -272,16 +291,16 @@ impl Gpu {
                 u(base)?,
                 u(splits)?,
                 u(chunk)?,
-                Scalar::F32(n as f32),
+                denom(dtype, n),
             ])
         };
         if n <= SMALL_ROW {
             let key = Kernel::new("reduce_small", ty).with(kind as u64);
             let mut args = scalar(1, n, n, base, rows)?;
-            args[5] = Scalar::F32(n as f32);
+            args[5] = denom(dtype, n);
             self.run_rows(
                 key,
-                || Ok(small_source(kind, ty)),
+                || Ok(kernel_text(ty, small_source(kind, ty))),
                 [x, &out],
                 rows,
                 args,
@@ -297,24 +316,24 @@ impl Gpu {
                 .alt(ty)
                 .with(kind as u64);
             let args = scalar(1, n, n, base, rows)?;
-            let source = || Ok(group_source(kind, ty, ty, true));
+            let source = || Ok(kernel_text(ty, group_source(kind, ty, ty, true)));
             self.run_rows(key, source, [x, &out], rows, args, false)?;
             return Ok(out);
         }
-        let partial = self.alloc_dev_dtype(rows * splits, DType::F32)?;
+        let partial = self.alloc_dev_dtype(rows * splits, accumulator(dtype))?;
         let key = Kernel::new("reduce_rows_part", ty)
             .alt("f32")
             .with(kind as u64);
-        let source = || Ok(group_source(kind, ty, "f32", false));
+        let source = || Ok(kernel_text(ty, group_source(kind, ty, "f32", false)));
         let mut args = scalar(splits, chunk, n, base, rows)?;
-        args[5] = Scalar::F32(n as f32);
+        args[5] = denom(dtype, n);
         self.run_rows(key, source, [x, &partial], rows * splits, args, false)?;
         let key = Kernel::new("reduce_rows_whole", "f32")
             .alt(ty)
             .with(kind as u64);
-        let source = || Ok(group_source(kind, "f32", ty, true));
+        let source = || Ok(kernel_text(ty, group_source(kind, "f32", ty, true)));
         let mut args = scalar(1, splits, splits, 0, rows)?;
-        args[5] = Scalar::F32(n as f32);
+        args[5] = denom(dtype, n);
         self.run_rows(key, source, [&partial, &out], rows, args, false)?;
         Ok(out)
     }

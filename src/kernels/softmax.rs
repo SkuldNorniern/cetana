@@ -1,6 +1,6 @@
 use zengpu::{Bindings, Scalar};
 
-use super::walk::float_buffer;
+use super::double::{compute_buffer, kernel_text};
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
 
 const NAN_BITS: &str = "bitcast_f32(2143289344u32)";
@@ -28,7 +28,7 @@ impl Gpu {
     ) -> Result<DeviceBuffer> {
         let op = "softmax_rows";
         let dtype = x.dtype();
-        let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        let ty = compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         let end = rows.checked_mul(n).and_then(|e| e.checked_add(base));
         if end.is_none_or(|end| end > x.len() || end > u32::MAX as usize) {
             return Err(DeviceError::InvalidShape { op });
@@ -39,7 +39,7 @@ impl Gpu {
         }
         let pipeline = self.pipeline_text(
             Kernel::new("softmax_rows", ty).with(u64::from(log)),
-            || Ok(rows_source(ty, log)),
+            || Ok(kernel_text(ty, rows_source(ty, log))),
             [256, 1, 1],
         )?;
         let bindings = Bindings {

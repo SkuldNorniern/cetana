@@ -1,7 +1,7 @@
 use numina::DType;
 use zengpu::{Bindings, Scalar};
 
-use super::walk::float_buffer;
+use super::double::{compute_buffer, kernel_text};
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype};
 
 /// One operand of a [`Gemm`]: where it starts, how far apart its batch entries are along
@@ -530,7 +530,8 @@ let v = acc[i * {reg}u32 + j]
 }
 
 impl Gpu {
-    /// Batched product with `f32` accumulation over `f32` or `bf16` operands, with `bias`,
+    /// Batched product with `f32` accumulation over `f32`, `f16` or `bf16` operands (`f64` operands
+    /// accumulate in `f64` in the plain tiled kernel), with `bias`,
     /// one value per column, added to each result in the accumulator type before it is
     /// rounded to the output dtype. `bf16` runs on wave matrix instructions where
     /// [`Gpu::bf16_wmma`] holds.
@@ -551,7 +552,7 @@ impl Gpu {
                 return Err(DeviceError::InvalidShape { op });
             }
         }
-        if !matches!(dtype, DType::F32 | DType::BF16 | DType::F16) {
+        if !matches!(dtype, DType::F32 | DType::BF16 | DType::F16 | DType::F64) {
             return Err(DeviceError::UnsupportedDType { dtype });
         }
         let too_big = || DeviceError::SizeOverflow { op };
@@ -585,9 +586,10 @@ impl Gpu {
             return Ok(c);
         }
         let word = |v: usize| u32::try_from(v).map(Scalar::U32).map_err(|_| too_big());
-        let tag = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        let tag = compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         let (ta, tb) = (shape.a.transposed, shape.b.transposed);
-        let big = shape.batch[0] * shape.batch[1] * m.div_ceil(128) * n.div_ceil(128) >= 96;
+        let big = dtype != DType::F64
+            && shape.batch[0] * shape.batch[1] * m.div_ceil(128) * n.div_ceil(128) >= 96;
         let name = Kernel::new("gemm", tag).with(
             u64::from(ta)
                 | u64::from(tb) << 1
@@ -608,7 +610,12 @@ impl Gpu {
             }
             None => self.pipeline_text(
                 name,
-                || Ok(zsl_source(tag, ta, tb, tile, bias.is_some())),
+                || {
+                    Ok(kernel_text(
+                        tag,
+                        zsl_source(tag, ta, tb, tile, bias.is_some()),
+                    ))
+                },
                 [THREADS as u32, 1, 1],
             )?,
         };

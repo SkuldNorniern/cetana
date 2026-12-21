@@ -1,7 +1,7 @@
 use zengpu::Scalar;
 
+use super::double::{compute_buffer, kernel_text};
 use super::launch::{count, groups_for};
-use super::walk::float_buffer;
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
 use numina::DType;
 
@@ -17,6 +17,19 @@ out[i] = p.v
 }}
 "
     )
+}
+
+fn fill_from_source() -> String {
+    "push P { n: u32 }
+@workgroup_size(256)
+kernel fill_from(v: device buffer<f64>, out: device mut buffer<f64>, p: P, id: global_id) {
+let i = id.x
+if i < p.n {
+out[i] = v[0u32]
+}
+}
+"
+    .to_owned()
 }
 
 fn place_source(ty: &str) -> String {
@@ -42,7 +55,7 @@ impl Gpu {
         src: &DeviceBuffer,
     ) -> Result<()> {
         let ty =
-            float_buffer(dst.dtype).ok_or(DeviceError::UnsupportedDType { dtype: dst.dtype })?;
+            compute_buffer(dst.dtype).ok_or(DeviceError::UnsupportedDType { dtype: dst.dtype })?;
         if src.dtype != dst.dtype || at.checked_add(src.len).is_none_or(|end| end > dst.len) {
             return Err(DeviceError::LengthMismatch {
                 op: "place",
@@ -66,36 +79,50 @@ impl Gpu {
     /// A buffer of `len` elements of `dtype` holding `value`, written by a kernel so the
     /// host never touches the device.
     pub(crate) fn fill_dev(&self, len: usize, value: f32, dtype: DType) -> Result<DeviceBuffer> {
-        let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        self.fill_value_dev(len, f64::from(value), dtype)
+    }
+
+    /// Like [`Gpu::fill_dev`] with `value` kept at full width for `f64` buffers.
+    pub(crate) fn fill_value_dev(
+        &self,
+        len: usize,
+        value: f64,
+        dtype: DType,
+    ) -> Result<DeviceBuffer> {
+        compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         let out = self.alloc_dev_dtype(len, dtype)?;
-        if len == 0 {
-            return Ok(out);
-        }
-        let op = "fill";
-        self.launch_groups(
-            Kernel::new("fill", ty),
-            || Ok(fill_source(ty)),
-            &[&out],
-            &[count(op, len)?, Scalar::F32(value)],
-            groups_for(op, len)?,
-        )?;
+        self.fill_into(&out, value)?;
         Ok(out)
     }
 
-    pub(crate) fn zero_dev(&self, out: &DeviceBuffer) -> Result<()> {
-        let ty =
-            float_buffer(out.dtype).ok_or(DeviceError::UnsupportedDType { dtype: out.dtype })?;
+    fn fill_into(&self, out: &DeviceBuffer, value: f64) -> Result<()> {
+        let dtype = out.dtype;
+        let ty = compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         if out.len == 0 {
             return Ok(());
         }
-        let op = "zero";
+        let op = "fill";
+        if dtype == DType::F64 && f64::from(value as f32) != value && value.is_finite() {
+            let scalar = self.upload_dev_bytes(DType::F64, &value.to_le_bytes())?;
+            return self.launch_groups(
+                Kernel::new("fill_from", ty),
+                || Ok(fill_from_source()),
+                &[&scalar, out],
+                &[count(op, out.len)?],
+                groups_for(op, out.len)?,
+            );
+        }
         self.launch_groups(
             Kernel::new("fill", ty),
-            || Ok(fill_source(ty)),
+            || Ok(kernel_text(ty, fill_source(ty))),
             &[out],
-            &[count(op, out.len)?, Scalar::F32(0.0)],
+            &[count(op, out.len)?, Scalar::F32(value as f32)],
             groups_for(op, out.len)?,
         )
+    }
+
+    pub(crate) fn zero_dev(&self, out: &DeviceBuffer) -> Result<()> {
+        self.fill_into(out, 0.0)
     }
 
     pub(crate) fn zeros_dev(&self, len: usize) -> Result<DeviceBuffer> {

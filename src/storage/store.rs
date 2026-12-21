@@ -76,6 +76,7 @@ fn upload(gpu: &Arc<Gpu>, array: &Array) -> Result<Storage> {
         DType::BF16 => gpu.upload_dev_bytes(dtype, as_bytes(&array.to_vec::<BFloat16>()?))?,
         DType::F16 => gpu.upload_dev_bytes(dtype, as_bytes(&array.to_vec::<Float16>()?))?,
         DType::F32 => gpu.upload_dev_bytes(dtype, as_bytes(&array.to_vec::<f32>()?))?,
+        DType::F64 => gpu.upload_dev_bytes(dtype, as_bytes(&array.to_vec::<f64>()?))?,
         DType::I32 => gpu.upload_dev_bytes(dtype, as_bytes(&array.to_vec::<i32>()?))?,
         DType::I64 => gpu.upload_dev_bytes(dtype, as_bytes(&array.to_vec::<i64>()?))?,
         DType::U8 => gpu.upload_dev_bytes(dtype, as_bytes(&array.to_vec::<u8>()?))?,
@@ -218,7 +219,7 @@ mod tests {
     #[test]
     fn unsupported_dtype_is_rejected() {
         let Some(device) = gpu() else { return };
-        let host = Storage::Host(Array::from_slice(shape([2]), &[1.0f64, 2.0]).unwrap());
+        let host = Storage::Host(Array::from_slice(shape([2]), &[1u32, 2]).unwrap());
         assert!(matches!(
             host.to_device(&device),
             Err(StorageError::Device(DeviceError::UnsupportedDType { .. }))

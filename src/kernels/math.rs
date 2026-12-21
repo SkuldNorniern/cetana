@@ -1,6 +1,7 @@
 use numina::DType;
 use std::slice;
 
+use super::double::{compute_buffer, kernel_text};
 use super::walk::{Operand, Walk, float_buffer, walk_source};
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype};
 use crate::tensor::{FloatClass, MathOp};
@@ -40,6 +41,11 @@ fn body(op: MathOp) -> String {
     }
 }
 
+/// The erf family is a single-precision rational fit, so it has no `f64` kernel.
+pub(crate) fn has_double_form(op: MathOp) -> bool {
+    !matches!(op, MathOp::Erf | MathOp::Erfc | MathOp::GeluErf)
+}
+
 fn class_test(class: FloatClass) -> &'static str {
     match class {
         FloatClass::Nan => "isnan(v)",
@@ -58,15 +64,21 @@ impl Gpu {
     ) -> Result<DeviceBuffer> {
         let name = "math";
         let dtype = a.buf.dtype();
-        let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        let ty = compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        if dtype == DType::F64 && !has_double_form(op) {
+            return Err(DeviceError::UnsupportedDType { dtype });
+        }
         let walk = Walk::new(name, shape, slice::from_ref(&a))?;
         let out = self.alloc_dev_dtype(walk.numel, dtype)?;
         if walk.numel != 0 {
             let source = || {
-                Ok(format!(
-                    "push P {{ n: u32, rank: u32 }}\n@workgroup_size(256)\nkernel math(meta: device buffer<i32>, a: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}let v = a[u32(o0)]\n{}out[i] = y\n}}\n}}\n",
-                    walk_source(1),
-                    body(op)
+                Ok(kernel_text(
+                    ty,
+                    format!(
+                        "push P {{ n: u32, rank: u32 }}\n@workgroup_size(256)\nkernel math(meta: device buffer<i32>, a: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}let v = a[u32(o0)]\n{}out[i] = y\n}}\n}}\n",
+                        walk_source(1),
+                        body(op)
+                    ),
                 ))
             };
             let key = Kernel::new("math", ty).with(op as u64);

@@ -1,7 +1,8 @@
 use numina::cpu::UnaryOp;
 use std::slice;
 
-use super::walk::{Operand, Walk, float_buffer, walk_source};
+use super::double::{compute_buffer, kernel_text};
+use super::walk::{Operand, Walk, walk_source};
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
 
 pub(super) fn expression(op: UnaryOp) -> Result<&'static str> {
@@ -32,15 +33,18 @@ impl Gpu {
     ) -> Result<DeviceBuffer> {
         let name = "unary";
         let dtype = a.buf.dtype();
-        let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        let ty = compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         let expr = expression(op)?;
         let walk = Walk::new(name, shape, slice::from_ref(&a))?;
         let out = self.alloc_dev_dtype(walk.numel, dtype)?;
         if walk.numel != 0 {
             let source = || {
-                Ok(format!(
-                    "push P {{ n: u32, rank: u32 }}\n@workgroup_size(256)\nkernel unary(meta: device buffer<i32>, a: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}let x = a[u32(o0)]\nout[i] = {expr}\n}}\n}}\n",
-                    walk_source(1)
+                Ok(kernel_text(
+                    ty,
+                    format!(
+                        "push P {{ n: u32, rank: u32 }}\n@workgroup_size(256)\nkernel unary(meta: device buffer<i32>, a: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}let x = a[u32(o0)]\nout[i] = {expr}\n}}\n}}\n",
+                        walk_source(1)
+                    ),
                 ))
             };
             let key = Kernel::new("unary", ty).with(op as u64);

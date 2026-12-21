@@ -3,7 +3,8 @@ use numina::cpu::BinaryOp;
 use std::slice;
 use zengpu::Scalar;
 
-use super::walk::{Operand, Walk, float_buffer, walk_source};
+use super::double::{compute_buffer, kernel_text};
+use super::walk::{Operand, Walk, walk_source};
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
 
 const NAN_BITS: &str = "bitcast_f32(2143289344u32)";
@@ -33,8 +34,11 @@ fn source(op: BinaryOp, ty: &str, scalar: bool) -> Result<String> {
     };
     let buffers = buffers.replace("{ty}", ty);
     let expr = expression(op)?;
-    Ok(format!(
-        "push P {{ n: u32, rank: u32{extra} }}\n@workgroup_size(256)\nkernel binary(meta: device buffer<i32>, a: device buffer<{ty}>, {buffers}out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{walk}let x = a[u32(o0)]\nlet y = {rhs}\nout[i] = {expr}\n}}\n}}\n"
+    Ok(kernel_text(
+        ty,
+        format!(
+            "push P {{ n: u32, rank: u32{extra} }}\n@workgroup_size(256)\nkernel binary(meta: device buffer<i32>, a: device buffer<{ty}>, {buffers}out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{walk}let x = a[u32(o0)]\nlet y = {rhs}\nout[i] = {expr}\n}}\n}}\n"
+        ),
     ))
 }
 
@@ -48,7 +52,7 @@ impl Gpu {
         b: Operand<'_>,
     ) -> Result<DeviceBuffer> {
         let name = "binary";
-        let ty = float_buffer(a.buf.dtype()).ok_or(DeviceError::UnsupportedDType {
+        let ty = compute_buffer(a.buf.dtype()).ok_or(DeviceError::UnsupportedDType {
             dtype: a.buf.dtype(),
         })?;
         let walk = Walk::new(name, shape, &[a.clone(), b.clone()])?;
@@ -76,7 +80,7 @@ impl Gpu {
     ) -> Result<DeviceBuffer> {
         let name = "binary_scalar";
         let dtype: DType = a.buf.dtype();
-        let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        let ty = compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         let walk = Walk::new(name, shape, slice::from_ref(&a))?;
         let out = self.alloc_dev_dtype(walk.numel, dtype)?;
         if walk.numel != 0 {

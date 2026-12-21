@@ -12,7 +12,7 @@ fn copy_layout(dtype: DType) -> Option<(&'static str, usize)> {
         DType::BF16 => Some(("bf16", 1)),
         DType::F16 => Some(("f16", 1)),
         DType::Bool | DType::U8 => Some(("u8", 1)),
-        DType::I64 => Some(("u32", 2)),
+        DType::I64 | DType::F64 => Some(("u32", 2)),
         _ => None,
     }
 }
