@@ -56,10 +56,15 @@ fn layer_norm(x: &Tensor, gamma: &Tensor, beta: &Tensor, eps: f64) -> TensorResu
     let variance = centered.mul(&centered)?.mean(&last, true)?;
     let rstd = variance.add_scalar(eps)?.pow_scalar(-0.5)?;
     let y = centered.mul(&rstd)?.mul(gamma)?.add(beta)?;
+    let stats = if x.dtype() == DType::F64 {
+        DType::F64
+    } else {
+        DType::F32
+    };
     Ok(vec![
         y,
-        mean.reshape(&[rows])?.to_dtype(DType::F32)?,
-        rstd.reshape(&[rows])?.to_dtype(DType::F32)?,
+        mean.reshape(&[rows])?.to_dtype(stats)?,
+        rstd.reshape(&[rows])?.to_dtype(stats)?,
     ])
 }
 

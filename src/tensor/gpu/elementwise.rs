@@ -1,7 +1,8 @@
 use numina::cpu::{BinaryOp, CompareOp, UnaryOp};
 use numina::{DType, Shape, broadcast_shapes};
 
-use super::{buffer, dense, float_dtype, operand, unsupported, wrap};
+use super::{buffer, dense, float_dtype, operand, unsupported, wide_dtype, wrap};
+use crate::kernels::{Operand, has_double_form};
 use crate::tensor::{FloatClass, MathOp, Tensor, TensorError, TensorResult};
 use crate::trace::Fused;
 
@@ -43,7 +44,7 @@ fn binary_name(op: BinaryOp) -> &'static str {
 
 pub(in crate::tensor) fn binary(op: BinaryOp, a: &Tensor, b: &Tensor) -> TensorResult<Tensor> {
     let name = binary_name(op);
-    float_dtype(name, a.dtype)?;
+    wide_dtype(name, a.dtype)?;
     let shape = broadcast_shapes(a.shape(), b.shape())?;
     let (la, lb) = (
         a.layout.broadcast_to(&shape)?,
@@ -55,7 +56,24 @@ pub(in crate::tensor) fn binary(op: BinaryOp, a: &Tensor, b: &Tensor) -> TensorR
 }
 
 pub(in crate::tensor) fn binary_scalar(op: BinaryOp, a: &Tensor, s: f64) -> TensorResult<Tensor> {
-    float_dtype(binary_name(op), a.dtype)?;
+    wide_dtype(binary_name(op), a.dtype)?;
+    if a.dtype == DType::F64 && f64::from(s as f32) != s && s.is_finite() {
+        let held = buffer(a)?
+            .gpu()
+            .upload_dev_bytes(DType::F64, &s.to_le_bytes())?;
+        let strides = vec![0; a.rank()];
+        let operand_b = Operand {
+            buf: &held,
+            strides: &strides,
+            offset: 0,
+        };
+        let oa = operand(a, &a.layout)?;
+        let out = oa
+            .buf
+            .gpu()
+            .binary_dev(op, a.dims(), oa.clone(), operand_b)?;
+        return wrap(out, a.dims());
+    }
     let oa = operand(a, &a.layout)?;
     let out = oa
         .buf
@@ -65,7 +83,7 @@ pub(in crate::tensor) fn binary_scalar(op: BinaryOp, a: &Tensor, s: f64) -> Tens
 }
 
 pub(in crate::tensor) fn compare(op: CompareOp, a: &Tensor, b: &Tensor) -> TensorResult<Tensor> {
-    float_dtype("compare", a.dtype)?;
+    wide_dtype("compare", a.dtype)?;
     let shape = broadcast_shapes(a.shape(), b.shape())?;
     let (la, lb) = (
         a.layout.broadcast_to(&shape)?,
@@ -83,7 +101,7 @@ pub(in crate::tensor) fn select(
     on_true: &Tensor,
     on_false: &Tensor,
 ) -> TensorResult<Tensor> {
-    float_dtype("where", on_true.dtype)?;
+    wide_dtype("where", on_true.dtype)?;
     if mask.dtype != DType::Bool {
         return Err(TensorError::DTypeMismatch {
             op: "where",
@@ -110,13 +128,16 @@ pub(in crate::tensor) fn select(
 }
 
 pub(in crate::tensor) fn unary(op: UnaryOp, a: &Tensor) -> TensorResult<Tensor> {
-    float_dtype("unary", a.dtype)?;
+    wide_dtype("unary", a.dtype)?;
     let oa = operand(a, &a.layout)?;
     wrap(oa.buf.gpu().unary_dev(op, a.dims(), oa.clone())?, a.dims())
 }
 
 pub(in crate::tensor) fn math(op: MathOp, a: &Tensor) -> TensorResult<Tensor> {
-    float_dtype(op.name(), a.dtype)?;
+    wide_dtype(op.name(), a.dtype)?;
+    if a.dtype == DType::F64 && !has_double_form(op) {
+        return Err(unsupported(op.name(), a.dtype));
+    }
     let oa = operand(a, &a.layout)?;
     wrap(oa.buf.gpu().math_dev(op, a.dims(), oa.clone())?, a.dims())
 }
@@ -145,9 +166,9 @@ pub(in crate::tensor) fn atan2(y: &Tensor, x: &Tensor) -> TensorResult<Tensor> {
 }
 
 pub(in crate::tensor) fn cast(a: &Tensor, to: DType) -> TensorResult<Tensor> {
-    match (a.dtype, to) {
-        (DType::F32 | DType::BF16 | DType::F16, DType::F32 | DType::BF16 | DType::F16) => {}
-        _ => return Err(unsupported("to_dtype", to)),
+    let floats = [DType::F32, DType::BF16, DType::F16, DType::F64];
+    if !floats.contains(&a.dtype) || !floats.contains(&to) {
+        return Err(unsupported("to_dtype", to));
     }
     let a_dense = dense(a)?;
     let buf = buffer(&a_dense)?;

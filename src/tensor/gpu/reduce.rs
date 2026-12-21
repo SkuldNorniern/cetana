@@ -1,6 +1,6 @@
 use numina::NuminaError;
 
-use super::{buffer, float_dtype, wrap};
+use super::{buffer, float_dtype, wide_dtype, wrap};
 use crate::kernels::ReduceKind;
 use crate::tensor::{ScanOp, Tensor, TensorResult};
 
@@ -95,7 +95,7 @@ pub(in crate::tensor) fn reduce(
     keepdim: bool,
 ) -> TensorResult<Tensor> {
     let name = reduce_name(kind);
-    float_dtype(name, t.dtype)?;
+    wide_dtype(name, t.dtype)?;
     if let Some(out) = reduce_outer(kind, t, axes, keepdim)? {
         return Ok(out);
     }
@@ -174,7 +174,7 @@ pub(in crate::tensor) fn sort(moved: &Tensor, descending: bool) -> TensorResult<
 
 pub(in crate::tensor) fn softmax(a: &Tensor, axis: usize, log: bool) -> TensorResult<Tensor> {
     let name = if log { "log_softmax" } else { "softmax" };
-    float_dtype(name, a.dtype)?;
+    wide_dtype(name, a.dtype)?;
     let rank = a.rank();
     if axis >= rank {
         return Err(NuminaError::AxisOutOfRange { axis, rank }.into());

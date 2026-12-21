@@ -17,7 +17,7 @@ pub(in crate::tensor) fn matmul_bias(
 ) -> TensorResult<Tensor> {
     let dtype = a.dtype;
     let (ra, rb) = (a.rank(), b.rank());
-    if !matches!(dtype, DType::F32 | DType::BF16 | DType::F16)
+    if !matches!(dtype, DType::F32 | DType::BF16 | DType::F16 | DType::F64)
         || ra < 2
         || rb < 2
         || a.numel() * b.numel() == 0

@@ -99,6 +99,14 @@ fn float_dtype(op: &'static str, dtype: DType) -> TensorResult<()> {
     }
 }
 
+/// Like [`float_dtype`] for ops that also have an `f64` kernel.
+fn wide_dtype(op: &'static str, dtype: DType) -> TensorResult<()> {
+    match dtype {
+        DType::F64 => Ok(()),
+        other => float_dtype(op, other),
+    }
+}
+
 #[cfg(test)]
 mod support {
     use std::fmt::Debug;
@@ -239,8 +247,8 @@ mod tests {
         ));
         let back = ga.to(&Device::cpu()).unwrap();
         assert_eq!(back.to_vec::<f32>().unwrap(), ca.to_vec::<f32>().unwrap());
-        let doubles = Tensor::from_slice(&[1.0f64, 2.0], &[2], &dev);
-        assert!(doubles.is_err());
+        let wide = Tensor::from_slice(&[1u32, 2], &[2], &dev);
+        assert!(wide.is_err());
     }
 
     #[test]
@@ -285,5 +293,167 @@ mod tests {
         );
         let back = ga.to_dtype(DType::F32).unwrap();
         assert_eq!(back.to_vec::<f32>().unwrap(), ca.to_vec::<f32>().unwrap());
+    }
+
+    fn doubles(values: &[f64], dims: &[usize], dev: &Device) -> (Tensor, Tensor) {
+        let cpu = Tensor::from_vec(values.to_vec(), dims, &Device::cpu()).unwrap();
+        let gpu = cpu.to(dev).unwrap();
+        assert_eq!(gpu.dtype(), DType::F64);
+        (cpu, gpu)
+    }
+
+    fn agree(got: TensorResult<Tensor>, want: TensorResult<Tensor>, tol: f64) {
+        let (got, want) = (got.unwrap(), want.unwrap());
+        assert_eq!(got.dtype(), DType::F64);
+        assert_eq!(got.dims(), want.dims());
+        let (g, w) = (got.to_vec::<f64>().unwrap(), want.to_vec::<f64>().unwrap());
+        for (i, (x, y)) in g.iter().zip(&w).enumerate() {
+            let same = x == y || (x.is_nan() && y.is_nan());
+            assert!(
+                same || (x - y).abs() <= tol * (1.0 + y.abs()),
+                "element {i}: gpu {x} cpu {y}"
+            );
+        }
+    }
+
+    fn spread(n: usize, seed: u64) -> Vec<f64> {
+        data(n, seed)
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| f64::from(v) + 1e-9 * (i as f64 + 1.0) / 7.0)
+            .collect()
+    }
+
+    #[test]
+    fn f64_kernels_match_cpu_at_double_tolerance() {
+        let Some(dev) = gpu() else { return };
+        let tol = 1e-12;
+        let (ca, ga) = doubles(&spread(24, 71), &[4, 6], &dev);
+        let (cb, gb) = doubles(&spread(24, 72), &[4, 6], &dev);
+        let (cp, gp) = doubles(
+            &spread(24, 73)
+                .iter()
+                .map(|v| v.abs() + 0.25)
+                .collect::<Vec<_>>(),
+            &[4, 6],
+            &dev,
+        );
+        agree(ga.add(&gb), ca.add(&cb), tol);
+        agree(ga.sub(&gb), ca.sub(&cb), tol);
+        agree(ga.mul(&gb), ca.mul(&cb), tol);
+        agree(ga.div(&gb), ca.div(&cb), tol);
+        agree(ga.maximum(&gb), ca.maximum(&cb), 0.0);
+        agree(ga.minimum(&gb), ca.minimum(&cb), 0.0);
+        agree(gp.pow(&ga), cp.pow(&ca), tol);
+        agree(ga.mul_scalar(0.1), ca.mul_scalar(0.1), tol);
+        agree(ga.add_scalar(0.5), ca.add_scalar(0.5), tol);
+        agree(ga.neg(), ca.neg(), 0.0);
+        agree(ga.abs(), ca.abs(), 0.0);
+        agree(ga.exp(), ca.exp(), tol);
+        agree(gp.log(), cp.log(), tol);
+        agree(gp.sqrt(), cp.sqrt(), tol);
+        agree(ga.tanh(), ca.tanh(), tol);
+        agree(ga.sigmoid(), ca.sigmoid(), tol);
+        agree(ga.relu(), ca.relu(), 0.0);
+        agree(ga.gelu(), ca.gelu(), tol);
+        agree(ga.silu(), ca.silu(), tol);
+        agree(ga.log1p(), ca.log1p(), tol);
+        agree(ga.expm1(), ca.expm1(), tol);
+        agree(ga.floor(), ca.floor(), 0.0);
+        agree(ga.softmax(1), ca.softmax(1), tol);
+        agree(ga.log_softmax(0), ca.log_softmax(0), tol);
+        let mask = ga.gt(&gb).unwrap();
+        assert_eq!(
+            mask.to_vec::<bool>().unwrap(),
+            ca.gt(&cb).unwrap().to_vec::<bool>().unwrap()
+        );
+        agree(
+            mask.where_(&ga, &gb),
+            ca.gt(&cb).unwrap().where_(&ca, &cb),
+            0.0,
+        );
+        for axes in [&[0usize][..], &[1], &[0, 1]] {
+            agree(ga.sum(axes, false), ca.sum(axes, false), tol);
+            agree(ga.mean(axes, true), ca.mean(axes, true), tol);
+            agree(ga.max(axes, false), ca.max(axes, false), 0.0);
+            agree(ga.min(axes, false), ca.min(axes, false), 0.0);
+        }
+        let (cl, gl) = doubles(&spread(3 * 5000, 74), &[3, 5000], &dev);
+        agree(gl.sum(&[1], false), cl.sum(&[1], false), tol);
+        agree(gl.mean(&[0], false), cl.mean(&[0], false), tol);
+        let (cv, gv) = doubles(&spread(70000, 75), &[70000], &dev);
+        agree(gv.sum(&[0], false), cv.sum(&[0], false), tol);
+        agree(gv.max(&[0], false), cv.max(&[0], false), 0.0);
+        let (cm, gm) = doubles(&spread(6 * 7, 76), &[6, 7], &dev);
+        agree(ga.matmul(&gm), ca.matmul(&cm), tol);
+        let (cw, gw) = doubles(&spread(2 * 4 * 6, 77), &[2, 4, 6], &dev);
+        agree(
+            gw.matmul(&ga.transpose(0, 1).unwrap()),
+            cw.matmul(&ca.transpose(0, 1).unwrap()),
+            tol,
+        );
+        agree(
+            gw.transpose(1, 2).unwrap().contiguous(),
+            cw.transpose(1, 2).unwrap().contiguous(),
+            0.0,
+        );
+        agree(
+            Tensor::cat(&[ga.clone(), gb.clone()], 0),
+            Tensor::cat(&[ca.clone(), cb.clone()], 0),
+            0.0,
+        );
+        agree(
+            Tensor::full(&[3, 5], 0.1, DType::F64, &dev),
+            Tensor::full(&[3, 5], 0.1, DType::F64, &Device::cpu()),
+            0.0,
+        );
+        agree(
+            Tensor::zeros(&[2, 3], DType::F64, &dev),
+            Tensor::zeros(&[2, 3], DType::F64, &Device::cpu()),
+            0.0,
+        );
+    }
+
+    #[test]
+    fn f64_casts_keep_full_width_and_unsupported_ops_are_typed_errors() {
+        let Some(dev) = gpu() else { return };
+        let values = [0.1f64 + 1e-12, -2.5, 1.0 / 3.0, 1e300];
+        let (_, g) = doubles(&values, &[4], &dev);
+        let narrow = g.to_dtype(DType::F32).unwrap();
+        assert_eq!(narrow.dtype(), DType::F32);
+        assert_eq!(
+            narrow.to_vec::<f32>().unwrap(),
+            values.iter().map(|&v| v as f32).collect::<Vec<_>>()
+        );
+        let wide = narrow.to_dtype(DType::F64).unwrap();
+        assert_eq!(
+            wide.to_vec::<f64>().unwrap(),
+            values
+                .iter()
+                .map(|&v| f64::from(v as f32))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(g.to_vec::<f64>().unwrap(), values);
+        assert!(matches!(
+            g.erf(),
+            Err(TensorError::UnsupportedOnDevice {
+                dtype: DType::F64,
+                ..
+            })
+        ));
+        assert!(matches!(
+            g.sort(0, false),
+            Err(TensorError::UnsupportedOnDevice {
+                dtype: DType::F64,
+                ..
+            })
+        ));
+        assert!(matches!(
+            g.cumsum(0),
+            Err(TensorError::UnsupportedOnDevice {
+                dtype: DType::F64,
+                ..
+            })
+        ));
     }
 }

@@ -230,7 +230,8 @@ impl Tensor {
     }
 
     /// Layer norm over the last axis, scaled by `gamma` and shifted by `beta`, with the
-    /// mean and reciprocal standard deviation of each row in `f32` for the backward pass.
+    /// mean and reciprocal standard deviation of each row in `f32` for the backward pass
+    /// (`f64` for `f64` input).
     pub fn layer_norm(
         &self,
         gamma: &Tensor,
@@ -259,17 +260,22 @@ impl Tensor {
         self.same_device(gamma)?;
         self.same_dtype("rms_norm", gamma)?;
         #[cfg(feature = "gpu")]
-        if self.on_gpu() {
+        if self.on_gpu() && self.dtype() != DType::F64 {
             forbid("rms_norm")?;
             let (x, gamma) = (dense(self)?, dense(gamma)?);
             let (xb, gb) = (buffer(&x)?, buffer(&gamma)?);
             let y = xb.gpu().rms_norm_dev(xb, gb, rows, n, eps as f32)?;
             return wrap(y, self.dims());
         }
-        let x = self.to_dtype(DType::F32)?;
+        let compute = if self.dtype() == DType::F64 {
+            DType::F64
+        } else {
+            DType::F32
+        };
+        let x = self.to_dtype(compute)?;
         let last = self.dims().len() - 1;
         let scale = x.mul(&x)?.mean(&[last], true)?.add_scalar(eps)?.rsqrt()?;
-        let y = x.mul(&scale)?.mul(&gamma.to_dtype(DType::F32)?)?;
+        let y = x.mul(&scale)?.mul(&gamma.to_dtype(compute)?)?;
         y.to_dtype(self.dtype())
     }
 
@@ -320,7 +326,7 @@ impl Tensor {
         self.same_dtype("layer_norm", gamma)?;
         self.same_dtype("layer_norm", beta)?;
         #[cfg(feature = "gpu")]
-        if self.on_gpu() {
+        if self.on_gpu() && self.dtype() != DType::F64 {
             let x = dense(self)?;
             let (gamma, beta) = (dense(gamma)?, dense(beta)?);
             let (xb, gb, bb) = (buffer(&x)?, buffer(&gamma)?, buffer(&beta)?);
@@ -337,10 +343,15 @@ impl Tensor {
         let rstd = reciprocal(&variance.add_scalar(eps)?.sqrt()?)?;
         let y = centered.mul(&rstd)?.mul(gamma)?.add(beta)?;
         let mean = self.mean(&last, false)?.reshape(&[rows])?;
+        let stats = if self.dtype() == DType::F64 {
+            DType::F64
+        } else {
+            DType::F32
+        };
         Ok((
             y,
-            mean.to_dtype(DType::F32)?,
-            rstd.reshape(&[rows])?.to_dtype(DType::F32)?,
+            mean.to_dtype(stats)?,
+            rstd.reshape(&[rows])?.to_dtype(stats)?,
         ))
     }
 
@@ -385,7 +396,7 @@ impl Tensor {
         self.same_dtype("layer_norm_backward", dy)?;
         self.same_dtype("layer_norm_backward", gamma)?;
         #[cfg(feature = "gpu")]
-        if self.on_gpu() {
+        if self.on_gpu() && self.dtype() != DType::F64 {
             let (x, dy, gamma) = (dense(self)?, dense(dy)?, dense(gamma)?);
             let (mean, rstd) = (dense(mean)?, dense(rstd)?);
             let (xb, db) = (buffer(&x)?, buffer(&dy)?);
@@ -452,7 +463,7 @@ impl Tensor {
             }));
         }
         #[cfg(feature = "gpu")]
-        if self.on_gpu() {
+        if self.on_gpu() && self.dtype() != DType::F64 {
             let (x, dy) = (dense(self)?, dense(dy)?);
             let xb = buffer(&x)?;
             let out = xb.gpu().gelu_backward_dev(xb, buffer(&dy)?)?;
@@ -480,7 +491,7 @@ impl Tensor {
             }));
         }
         #[cfg(feature = "gpu")]
-        if self.on_gpu() && axis + 1 == self.rank() {
+        if self.on_gpu() && self.dtype() != DType::F64 && axis + 1 == self.rank() {
             let (rows, n) = rows_of("softmax_backward", self)?;
             let (y, dy) = (dense(self)?, dense(dy)?);
             let yb = buffer(&y)?;

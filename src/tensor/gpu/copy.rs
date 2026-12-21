@@ -11,11 +11,11 @@ pub(in crate::tensor) fn full(
     value: f64,
     dtype: DType,
 ) -> TensorResult<Option<Tensor>> {
-    if !matches!(dtype, DType::F32 | DType::BF16 | DType::F16) {
+    if !matches!(dtype, DType::F32 | DType::BF16 | DType::F16 | DType::F64) {
         return Ok(None);
     }
     let len = dims.iter().product();
-    wrap(gpu.fill_dev(len, value as f32, dtype)?, dims).map(Some)
+    wrap(gpu.fill_value_dev(len, value, dtype)?, dims).map(Some)
 }
 
 pub(in crate::tensor) fn contiguous(t: &Tensor) -> TensorResult<Tensor> {
