@@ -4,6 +4,7 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 use numina::DType;
 
 use crate::autodiff::AutodiffError;
+use crate::collective::CollectiveError;
 use crate::tensor::TensorError;
 use crate::trace::TraceError;
 
@@ -13,6 +14,7 @@ pub enum NnError {
     Autodiff(AutodiffError),
     Tensor(TensorError),
     Trace(TraceError),
+    Collective(CollectiveError),
     MissingParameter {
         name: String,
     },
@@ -85,6 +87,13 @@ pub enum NnError {
         module: &'static str,
         field: &'static str,
     },
+    /// A tensor-parallel layer's `size` along `field` does not split into `parts` equal shards.
+    ShardsDoNotDivide {
+        module: &'static str,
+        field: &'static str,
+        size: usize,
+        parts: usize,
+    },
 }
 
 impl Display for NnError {
@@ -93,6 +102,7 @@ impl Display for NnError {
             NnError::Autodiff(error) => write!(f, "autodiff error: {error}"),
             NnError::Tensor(error) => write!(f, "tensor error: {error}"),
             NnError::Trace(error) => write!(f, "trace error: {error}"),
+            NnError::Collective(error) => write!(f, "collective error: {error}"),
             NnError::MissingParameter { name } => write!(f, "state is missing parameter {name}"),
             NnError::UnexpectedParameter { name } => {
                 write!(f, "state has no parameter named {name}")
@@ -149,6 +159,15 @@ impl Display for NnError {
             NnError::InvalidConfig { module, field } => {
                 write!(f, "{module} has an invalid {field}")
             }
+            NnError::ShardsDoNotDivide {
+                module,
+                field,
+                size,
+                parts,
+            } => write!(
+                f,
+                "{module} {field} of {size} does not split into {parts} shards"
+            ),
             NnError::PaddingTooLong { pad, len } => {
                 write!(f, "padding of {pad} positions leaves nothing of {len}")
             }
@@ -162,6 +181,7 @@ impl Error for NnError {
             NnError::Autodiff(error) => Some(error),
             NnError::Tensor(error) => Some(error),
             NnError::Trace(error) => Some(error),
+            NnError::Collective(error) => Some(error),
             _ => None,
         }
     }
@@ -179,6 +199,12 @@ impl From<TraceError> for NnError {
 impl From<AutodiffError> for NnError {
     fn from(error: AutodiffError) -> Self {
         NnError::Autodiff(error)
+    }
+}
+
+impl From<CollectiveError> for NnError {
+    fn from(error: CollectiveError) -> Self {
+        NnError::Collective(error)
     }
 }
 

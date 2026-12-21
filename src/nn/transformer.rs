@@ -16,11 +16,11 @@ const MASKED: f64 = -1e9;
 /// query-key-value projection. [`forward`](Module::forward) lets each position attend to
 /// itself and earlier ones; [`forward_with_mask`](CausalSelfAttention::forward_with_mask)
 /// takes any additive mask.
-#[derive(Debug)]
 pub struct CausalSelfAttention {
-    qkv: Linear,
-    proj: Linear,
+    qkv: Box<dyn Module>,
+    proj: Box<dyn Module>,
     heads: usize,
+    head_dim: usize,
     mask: Var,
     max_seq: usize,
 }
@@ -43,9 +43,35 @@ impl CausalSelfAttention {
         let future = Tensor::triangle_mask(max_seq, max_seq, 1, false, device)?;
         let zeros = Tensor::zeros(&[max_seq, max_seq], dtype, device)?;
         Ok(CausalSelfAttention {
-            qkv: Linear::new(embd, 3 * embd, true, seed, dtype, device)?,
-            proj: Linear::new(embd, embd, true, seed + 2, dtype, device)?,
+            qkv: Box::new(Linear::new(embd, 3 * embd, true, seed, dtype, device)?),
+            proj: Box::new(Linear::new(embd, embd, true, seed + 2, dtype, device)?),
             heads,
+            head_dim: embd / heads,
+            mask: Var::new(future.masked_fill(&zeros, MASKED)?),
+            max_seq,
+        })
+    }
+
+    /// Attention over `heads` heads of width `head_dim` from existing projections: `qkv`
+    /// maps `[batch, time, embd]` to `3 * heads * head_dim` features laid out as query, key
+    /// and value blocks of consecutive heads, and `proj` maps the `heads * head_dim` merged
+    /// features back. A tensor-parallel rank passes its share of the heads.
+    pub fn with_projections(
+        qkv: Box<dyn Module>,
+        proj: Box<dyn Module>,
+        heads: usize,
+        head_dim: usize,
+        max_seq: usize,
+        dtype: DType,
+        device: &Device,
+    ) -> NnResult<CausalSelfAttention> {
+        let future = Tensor::triangle_mask(max_seq, max_seq, 1, false, device)?;
+        let zeros = Tensor::zeros(&[max_seq, max_seq], dtype, device)?;
+        Ok(CausalSelfAttention {
+            qkv,
+            proj,
+            heads,
+            head_dim,
             mask: Var::new(future.masked_fill(&zeros, MASKED)?),
             max_seq,
         })
@@ -65,11 +91,11 @@ impl CausalSelfAttention {
     /// Queries, keys and values of `x`, each `[batch, heads, time, head_dim]`.
     fn split_heads(&self, x: &Var) -> NnResult<(Var, Var, Var)> {
         let dims = x.dims();
-        let (b, t, c) = (dims[0], dims[1], dims[2]);
+        let (b, t) = (dims[0], dims[1]);
         let qkv = self
             .qkv
             .forward(x)?
-            .reshape(&[b, t, 3, self.heads, c / self.heads])?
+            .reshape(&[b, t, 3, self.heads, self.head_dim])?
             .permute(&[2, 0, 3, 1, 4])?;
         let split = |i: usize| -> NnResult<Var> { Ok(qkv.narrow(0, i, 1)?.squeeze(0)?) };
         Ok((split(0)?, split(1)?, split(2)?))
@@ -171,15 +197,15 @@ impl Module for CausalSelfAttention {
 
     fn children(&self) -> Vec<(String, &dyn Module)> {
         vec![
-            ("qkv".to_string(), &self.qkv),
-            ("proj".to_string(), &self.proj),
+            ("qkv".to_string(), self.qkv.as_ref()),
+            ("proj".to_string(), self.proj.as_ref()),
         ]
     }
 
     fn children_mut(&mut self) -> Vec<(String, &mut dyn Module)> {
         vec![
-            ("qkv".to_string(), &mut self.qkv),
-            ("proj".to_string(), &mut self.proj),
+            ("qkv".to_string(), &mut *self.qkv),
+            ("proj".to_string(), &mut *self.proj),
         ]
     }
 
@@ -201,7 +227,8 @@ pub enum BlockNorm {
 }
 
 impl BlockNorm {
-    fn build(self, dim: usize, dtype: DType, device: &Device) -> NnResult<Box<dyn Module>> {
+    /// A norm layer of this kind over `dim` features.
+    pub fn build(self, dim: usize, dtype: DType, device: &Device) -> NnResult<Box<dyn Module>> {
         Ok(match self {
             BlockNorm::Layer(eps) => Box::new(LayerNorm::new(dim, eps, dtype, device)?),
             BlockNorm::Rms(eps) => Box::new(RMSNorm::new(dim, eps, dtype, device)?),
@@ -215,8 +242,8 @@ pub struct TransformerBlock {
     ln1: Box<dyn Module>,
     attn: CausalSelfAttention,
     ln2: Box<dyn Module>,
-    up: Linear,
-    down: Linear,
+    up: Box<dyn Module>,
+    down: Box<dyn Module>,
     remat: bool,
 }
 
@@ -237,10 +264,29 @@ impl TransformerBlock {
             ln1: norm.build(embd, dtype, device)?,
             attn: CausalSelfAttention::new(embd, heads, max_seq, seed, dtype, device)?,
             ln2: norm.build(embd, dtype, device)?,
-            up: Linear::new(embd, 4 * embd, true, seed + 4, dtype, device)?,
-            down: Linear::new(4 * embd, embd, true, seed + 6, dtype, device)?,
+            up: Box::new(Linear::new(embd, 4 * embd, true, seed + 4, dtype, device)?),
+            down: Box::new(Linear::new(4 * embd, embd, true, seed + 6, dtype, device)?),
             remat: false,
         })
+    }
+
+    /// Block from existing layers; `up` and `down` are the two MLP projections around the
+    /// GELU.
+    pub fn from_parts(
+        ln1: Box<dyn Module>,
+        attn: CausalSelfAttention,
+        ln2: Box<dyn Module>,
+        up: Box<dyn Module>,
+        down: Box<dyn Module>,
+    ) -> TransformerBlock {
+        TransformerBlock {
+            ln1,
+            attn,
+            ln2,
+            up,
+            down,
+            remat: false,
+        }
     }
 
     /// The block recomputing its activations during the backward pass instead of keeping
@@ -313,8 +359,8 @@ impl Module for TransformerBlock {
             ("ln1".to_string(), self.ln1.as_ref()),
             ("attn".to_string(), &self.attn),
             ("ln2".to_string(), self.ln2.as_ref()),
-            ("up".to_string(), &self.up),
-            ("down".to_string(), &self.down),
+            ("up".to_string(), self.up.as_ref()),
+            ("down".to_string(), self.down.as_ref()),
         ]
     }
 
@@ -323,8 +369,8 @@ impl Module for TransformerBlock {
             ("ln1".to_string(), &mut *self.ln1),
             ("attn".to_string(), &mut self.attn),
             ("ln2".to_string(), &mut *self.ln2),
-            ("up".to_string(), &mut self.up),
-            ("down".to_string(), &mut self.down),
+            ("up".to_string(), &mut *self.up),
+            ("down".to_string(), &mut *self.down),
         ]
     }
 }
