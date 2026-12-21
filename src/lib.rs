@@ -9,6 +9,7 @@ mod kernels;
 pub mod llama;
 pub mod nn;
 pub mod optim;
+pub mod parallel;
 pub mod prelude;
 pub mod profiler;
 pub mod storage;
