@@ -750,7 +750,6 @@ mod tests {
 
     use super::{Gemm, GemmOperand};
     use crate::device::{DeviceBuffer, Gpu, Result};
-    use crate::profiler;
 
     fn bf16_round(x: f32) -> f32 {
         BFloat16::from_f32(x).to_f32()
@@ -847,64 +846,6 @@ mod tests {
                 }
             }
         }
-        Ok(())
-    }
-
-    /// bf16 GEMM time per launch on gpt2 6x384 shapes, best of 5 runs of 200 launches.
-    /// `cargo test --release --features gpu bench_bf16_gemm -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn bench_bf16_gemm() -> Result<()> {
-        use std::time::Instant;
-        let Ok(gpu) = Gpu::new() else { return Ok(()) };
-        let mut total_us = 0.0;
-        for tokens in [256, 1024] {
-            for (what, batch, m, n, k, ta, tb, bias) in [
-                ("qkv fwd", 1, tokens, 1152, 384, false, true, true),
-                ("proj fwd", 1, tokens, 384, 384, false, true, true),
-                ("fc fwd", 1, tokens, 1536, 384, false, true, true),
-                ("fc2 fwd", 1, tokens, 384, 1536, false, true, true),
-                ("qkv dx", 1, tokens, 384, 1152, false, false, false),
-                ("fc2 dx", 1, tokens, 1536, 384, false, false, false),
-                ("qkv dw", 1, 1152, 384, tokens, true, false, false),
-                ("fc dw", 1, 1536, 384, tokens, true, false, false),
-                ("attn qk", tokens / 64 * 6, 64, 64, 64, false, true, false),
-            ] {
-                let a = gpu.upload_dev_bf16(&values(batch * m * k, 1))?;
-                let b = gpu.upload_dev_bf16(&values(batch * k * n, 2))?;
-                let bias_buf = gpu.upload_dev_bf16(&values(n, 3))?;
-                let shape = Gemm::dense(batch, [m, n, k], ta, tb);
-                let run = || gpu.gemm_bias_dev(&a, &b, shape, bias.then_some(&bias_buf));
-                run()?;
-                gpu.synchronize()?;
-                let mut wall = f64::MAX;
-                let mut device = f64::MAX;
-                for _ in 0..5 {
-                    profiler::clear();
-                    profiler::enable();
-                    let start = Instant::now();
-                    for _ in 0..200 {
-                        run()?;
-                    }
-                    gpu.synchronize()?;
-                    wall = wall.min(start.elapsed().as_secs_f64() * 1e6 / 200.0);
-                    profiler::disable();
-                    // Split k adds a sum launch per product: both count.
-                    let ns: u64 = profiler::kernel_stats()
-                        .iter()
-                        .filter(|s| s.name.starts_with("gemm"))
-                        .map(|s| s.gpu_ns)
-                        .sum();
-                    device = device.min(ns as f64 / 1e3 / 200.0);
-                }
-                total_us += device;
-                let tflops = 2.0 * (batch * m * n * k) as f64 / (device * 1e6);
-                println!(
-                    "{tokens:5} {what:9} {batch:3}x{m:5}x{n:5}x{k:5} ta={ta:<5} tb={tb:<5} {device:8.2} us device {wall:8.2} us wall {tflops:7.2} TFLOP/s"
-                );
-            }
-        }
-        println!("sum {total_us:.1} us device");
         Ok(())
     }
 
