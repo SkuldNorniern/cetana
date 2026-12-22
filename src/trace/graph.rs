@@ -4,6 +4,7 @@ use std::sync::Arc;
 use numina::DType;
 use numina::cpu::{BinaryOp, CompareOp, UnaryOp};
 
+use super::error::TraceResult;
 use super::fuse::Fused;
 use crate::device::Device;
 use crate::tensor::{Conv2dSpec, FloatClass, MathOp, Pool2dSpec, RandomKind, ScanOp, Tensor};
@@ -230,6 +231,27 @@ pub enum Op {
         tangent: Body,
         inputs: usize,
     },
+    /// A step that runs host code, such as a collective, with a gradient rule of its own.
+    /// Neither can be transformed further, so only reverse mode sees through it.
+    Host(Arc<HostRule>),
+}
+
+type HostForward = dyn Fn(&[Tensor]) -> TraceResult<Vec<Tensor>> + Send + Sync;
+type HostBackward = dyn Fn(&[Tensor], &[Tensor], &[Option<Tensor>]) -> TraceResult<Vec<Option<Tensor>>>
+    + Send
+    + Sync;
+
+/// Forward and gradient functions of an [`Op::Host`] node.
+pub struct HostRule {
+    pub(crate) name: &'static str,
+    pub(crate) forward: Box<HostForward>,
+    pub(crate) backward: Box<HostBackward>,
+}
+
+impl Debug for HostRule {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        write!(f, "HostRule({})", self.name)
+    }
 }
 
 impl Op {
@@ -296,6 +318,7 @@ impl Op {
             Op::While { .. } => "while_loop",
             Op::CustomVjp { .. } => "custom_vjp",
             Op::CustomJvp { .. } => "custom_jvp",
+            Op::Host(rule) => rule.name,
         }
     }
 
@@ -309,6 +332,7 @@ impl Op {
                 | Op::While { .. }
                 | Op::CustomVjp { .. }
                 | Op::CustomJvp { .. }
+                | Op::Host(_)
         )
     }
 

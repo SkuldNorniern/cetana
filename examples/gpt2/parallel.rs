@@ -1,20 +1,21 @@
 use std::time::Instant;
 
 use cetana::DType;
-use cetana::autodiff::{Var, functional, with_no_grad};
-use cetana::collective::{Mesh, ProcessGroup, ReduceOp};
+use cetana::collective::{Ddp, Mesh, ProcessGroup, ReduceOp};
 use cetana::data::{DataLoader, DistributedSampler, TokenBuffer, TokenDataset, TokenWidth};
 use cetana::device::Device;
+use cetana::nn::functional::{NllConfig, cross_entropy};
 use cetana::nn::{
-    BlockNorm, Embedding, LayerNorm, Linear, Module, ModuleList, NnError, NnResult,
-    TransformerBlock,
+    BlockNorm, Embedding, LayerNorm, Linear, Module, NnError, NnResult, TransformerBlock,
 };
-use cetana::optim::{Adam, AdamConfig, Cosine, LrSchedule, Optimizer, ParamGroup};
+use cetana::optim::{Adam, AdamConfig, Cosine, Hyper, LrSchedule, Optimizer, lr_tensor};
 use cetana::parallel::{
     ColumnParallelLinear, Pipeline, Schedule, TensorParallel, VocabParallelEmbedding,
     vocab_parallel_cross_entropy,
 };
 use cetana::tensor::Tensor;
+use cetana::trace::value_and_grad;
+use cetana::tree::{Tree, TreeResult, join, leaves};
 
 use crate::model::Config;
 use crate::{Failure, Options, data, report_peak};
@@ -27,17 +28,33 @@ enum Table {
 }
 
 impl Table {
-    fn lookup(&self, ids: &Tensor) -> NnResult<Var> {
+    fn lookup(&self, ids: &Tensor) -> NnResult<Tensor> {
         match self {
             Table::Whole(table) => table.lookup(ids),
             Table::Split(table) => table.lookup(ids),
         }
     }
+}
 
-    fn parameter_vars(&self) -> Vec<Var> {
+impl Tree for Table {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
         match self {
-            Table::Whole(table) => table.parameter_vars(),
-            Table::Split(table) => table.parameter_vars(),
+            Table::Whole(table) => table.leaves(out),
+            Table::Split(table) => table.leaves(out),
+        }
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Self> {
+        Ok(match self {
+            Table::Whole(table) => Table::Whole(table.rebuild(leaves)?),
+            Table::Split(table) => Table::Split(table.rebuild(leaves)?),
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        match self {
+            Table::Whole(table) => table.names(prefix, out),
+            Table::Split(table) => table.names(prefix, out),
         }
     }
 }
@@ -48,11 +65,41 @@ impl Table {
 pub struct StageGpt {
     tokens: Option<Table>,
     positions: Option<Embedding>,
-    blocks: ModuleList<TransformerBlock>,
+    blocks: Vec<TransformerBlock>,
     ln_f: Option<LayerNorm>,
     head: Option<Box<dyn Module>>,
     tp: Option<TensorParallel>,
     device: Device,
+}
+
+impl Tree for StageGpt {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        self.tokens.leaves(out);
+        self.positions.leaves(out);
+        self.blocks.leaves(out);
+        self.ln_f.leaves(out);
+        self.head.leaves(out);
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Self> {
+        Ok(StageGpt {
+            tokens: self.tokens.rebuild(leaves)?,
+            positions: self.positions.rebuild(leaves)?,
+            blocks: self.blocks.rebuild(leaves)?,
+            ln_f: self.ln_f.rebuild(leaves)?,
+            head: self.head.rebuild(leaves)?,
+            tp: self.tp.clone(),
+            device: self.device.clone(),
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        self.tokens.names(&join(prefix, "tokens"), out);
+        self.positions.names(&join(prefix, "positions"), out);
+        self.blocks.names(&join(prefix, "blocks"), out);
+        self.ln_f.names(&join(prefix, "ln_f"), out);
+        self.head.names(&join(prefix, "head"), out);
+    }
 }
 
 impl StageGpt {
@@ -82,26 +129,26 @@ impl StageGpt {
                         device,
                         tp,
                     ),
-                    None => TransformerBlock::new(
-                        c,
-                        config.heads,
-                        config.block,
-                        norm,
-                        seed,
-                        dtype,
-                        device,
-                    )
-                    .map(|block| block.with_remat(config.remat)),
+                    None => {
+                        let mut block = TransformerBlock::new(
+                            c,
+                            config.heads,
+                            config.block,
+                            norm,
+                            seed,
+                            dtype,
+                            device,
+                        )?;
+                        block.remat = config.remat;
+                        Ok(block)
+                    }
                 }
             })
-            .collect::<NnResult<ModuleList<_>>>()?;
+            .collect::<NnResult<Vec<_>>>()?;
         let tokens = if first {
             let full = Embedding::new(config.vocab, c, 1, dtype, device)?;
             Some(match tp {
-                Some(tp) => Table::Split(VocabParallelEmbedding::from_full(
-                    &full.weight().value(),
-                    tp,
-                )?),
+                Some(tp) => Table::Split(VocabParallelEmbedding::from_full(&full.weight, tp)?),
                 None => Table::Whole(full),
             })
         } else {
@@ -131,34 +178,18 @@ impl StageGpt {
         })
     }
 
-    pub fn parameter_vars(&self) -> Vec<Var> {
-        let mut vars = Vec::new();
-        if let Some(tokens) = &self.tokens {
-            vars.extend(tokens.parameter_vars());
-        }
-        if let Some(positions) = &self.positions {
-            vars.extend(positions.parameter_vars());
-        }
-        vars.extend(self.blocks.parameter_vars());
-        if let Some(ln_f) = &self.ln_f {
-            vars.extend(ln_f.parameter_vars());
-        }
-        if let Some(head) = &self.head {
-            vars.extend(head.parameter_vars());
-        }
-        vars
-    }
-
     pub fn param_count(&self) -> usize {
-        self.parameter_vars()
-            .iter()
-            .map(|p| p.dims().iter().product::<usize>())
-            .sum()
+        leaves(self).iter().map(Tensor::numel).sum()
     }
 
     /// This stage on one microbatch: the first stage embeds `ids`, the others take `input`;
     /// the last returns the loss against `targets`, the others the activation.
-    pub fn forward(&self, input: Option<&Var>, ids: &Tensor, targets: &Tensor) -> NnResult<Var> {
+    pub fn forward(
+        &self,
+        input: Option<&Tensor>,
+        ids: &Tensor,
+        targets: &Tensor,
+    ) -> NnResult<Tensor> {
         let mut x = match (input, &self.tokens, &self.positions) {
             (Some(x), _, _) => x.clone(),
             (None, Some(tokens), Some(positions)) => {
@@ -178,16 +209,8 @@ impl StageGpt {
         let logits = head.forward(&ln_f.forward(&x)?)?.to_dtype(DType::F32)?;
         match &self.tp {
             Some(tp) => vocab_parallel_cross_entropy(tp, &logits, targets),
-            None => Ok(functional::cross_entropy(
-                &logits,
-                targets,
-                &functional::NllConfig::default(),
-            )?),
+            None => cross_entropy(&logits, targets, &NllConfig::default()),
         }
-    }
-
-    pub fn tensor_parallel(&self) -> Option<&TensorParallel> {
-        self.tp.as_ref()
     }
 }
 
@@ -196,26 +219,6 @@ fn missing_input() -> NnError {
         module: "StageGpt",
         field: "input",
     }
-}
-
-/// Replace each gradient by its mean over `group`, in one reduction.
-fn average_grads(group: &ProcessGroup, params: &[Var]) -> Result<(), Failure> {
-    let mut flats = Vec::with_capacity(params.len());
-    for param in params {
-        let Some(grad) = param.grad() else {
-            return Err(Failure("parameter without gradient".into()));
-        };
-        flats.push(grad.reshape(&[grad.numel()])?);
-    }
-    let mean = group.all_reduce(&Tensor::cat0(&flats)?, ReduceOp::Mean)?;
-    let mut at = 0;
-    for param in params {
-        let dims = param.dims();
-        let numel: usize = dims.iter().product();
-        param.set_grad(Some(mean.narrow(0, at, numel)?.reshape(&dims)?));
-        at += numel;
-    }
-    Ok(())
 }
 
 fn mean_loss(group: &ProcessGroup, loss: &Tensor) -> Result<f32, Failure> {
@@ -290,23 +293,18 @@ pub fn train(
         );
     }
 
-    let params = stage.parameter_vars();
-    let (matrices, vectors): (Vec<_>, Vec<_>) = params
-        .iter()
-        .cloned()
-        .partition(|var| var.dims().len() >= 2);
-    let mut optimizer = Adam::with_groups(
-        vec![
-            ParamGroup::new(matrices, 0.01),
-            ParamGroup::new(vectors, 0.0),
-        ],
-        AdamConfig {
-            lr,
-            beta2: 0.99,
-            decoupled_weight_decay: true,
-            ..AdamConfig::default()
-        },
-    )?;
+    let ddp = Ddp::new(mesh.dp(), options.bucket_bytes);
+    let mut stage = ddp.broadcast(&stage)?;
+    let optimizer = Adam::new(AdamConfig {
+        beta2: 0.99,
+        decoupled_weight_decay: true,
+        ..AdamConfig::default()
+    })?;
+    let mut opt_state = optimizer.init_with(&stage, |_, leaf| match leaf.rank() >= 2 {
+        true => Hyper::decay(0.01),
+        false => Hyper::default(),
+    })?;
+
     let schedule = Cosine {
         base: lr,
         min: lr / 10.0,
@@ -314,46 +312,52 @@ pub fn train(
         total_steps: steps,
     };
 
-    let run = |ids: &Tensor, targets: &Tensor, training: bool| -> Result<Option<Tensor>, Failure> {
-        let micro = |i: usize, input: Option<&Var>| {
+    let micro =
+        |stage: &StageGpt, ids: &Tensor, targets: &Tensor, i: usize, input: Option<&Tensor>| {
             let ids = ids.narrow(0, i * rows, rows)?;
             let targets = targets.narrow(0, i * rows, rows)?;
             stage.forward(input, &ids, &targets)
         };
+    let train_step = |stage: &StageGpt,
+                      ids: &Tensor,
+                      targets: &Tensor|
+     -> Result<(Option<Tensor>, StageGpt), Failure> {
         match &pipeline {
-            Some(pipeline) if training => Ok(pipeline.step(microbatches, device, micro)?),
-            Some(pipeline) => Ok(pipeline.evaluate(microbatches, device, micro)?),
-            None if training => {
-                let loss = micro(0, None)?;
-                let done = loss.backward();
-                if let (Err(error), Some(tp)) = (&done, stage.tensor_parallel()) {
-                    if let Some(cause) = tp.take_failure() {
-                        return Err(Failure(format!("{error}: {cause}")));
-                    }
-                }
-                done?;
-                Ok(Some(loss.value()))
+            Some(pipeline) => Ok(pipeline.step(stage, microbatches, device, |s, i, input| {
+                micro(s, ids, targets, i, input)
+            })?),
+            None => {
+                let loss = |s: &StageGpt, (ids, targets): &(Tensor, Tensor)| {
+                    micro(s, ids, targets, 0, None)
+                };
+                let (loss, grads) = value_and_grad(loss)(stage, &(ids.clone(), targets.clone()))?;
+                Ok((Some(loss), grads))
             }
-            None => Ok(Some(with_no_grad(|| micro(0, None))?.value())),
         }
     };
+    let evaluate =
+        |stage: &StageGpt, ids: &Tensor, targets: &Tensor| -> Result<Option<Tensor>, Failure> {
+            match &pipeline {
+                Some(pipeline) => Ok(pipeline.evaluate(microbatches, device, |i, input| {
+                    micro(stage, ids, targets, i, input)
+                })?),
+                None => Ok(Some(micro(stage, ids, targets, 0, None)?)),
+            }
+        };
 
     let tokens_per_step = batch * dp * config.block;
     let warm = (steps / 4).min(10);
     let mut window = Instant::now();
     let mut timed = Instant::now();
     for step in 0..steps {
-        schedule.apply(&mut optimizer, step);
+        let rate = schedule.lr(step);
         let [ids, targets] = batches
             .next()
             .ok_or(Failure("training data ran out".into()))??
             .into_array()?;
-        optimizer.zero_grad();
-        let loss = run(&ids, &targets, true)?;
-        if dp > 1 {
-            average_grads(mesh.dp(), &params)?;
-        }
-        optimizer.step()?;
+        let (loss, grads) = train_step(&stage, &ids, &targets)?;
+        let grads = if dp > 1 { ddp.reduce(&grads)? } else { grads };
+        optimizer.update(&mut opt_state, &mut stage, &grads, &lr_tensor(rate)?)?;
 
         let logging = (step + 1) % log_every == 0 || step == 0;
         if logging || step + 1 == warm || step + 1 == steps {
@@ -366,11 +370,10 @@ pub fn train(
             }
             if let (true, Some(value)) = (logging && reporter, value) {
                 let done = if step == 0 { 1 } else { log_every };
-                let rate = (done * tokens_per_step) as f64 / window.elapsed().as_secs_f64();
+                let speed = (done * tokens_per_step) as f64 / window.elapsed().as_secs_f64();
                 println!(
-                    "step {:5}  loss {value:.4}  lr {:.2e}  {rate:.0} tokens/s",
-                    step + 1,
-                    optimizer.lr()
+                    "step {:5}  loss {value:.4}  lr {rate:.2e}  {speed:.0} tokens/s",
+                    step + 1
                 );
             }
             if logging {
@@ -390,7 +393,7 @@ pub fn train(
     let mut total = 0.0;
     for held_out in validation.iter(0) {
         let [ids, targets] = held_out?.into_array()?;
-        if let Some(loss) = run(&ids, &targets, false)? {
+        if let Some(loss) = evaluate(&stage, &ids, &targets)? {
             total += mean_loss(mesh.dp(), &loss)?;
         }
     }

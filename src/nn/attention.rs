@@ -1,11 +1,12 @@
 use numina::DType;
 
 use super::error::{NnError, NnResult};
+use super::functional;
 use super::linear::Linear;
 use super::module::Module;
-use crate::autodiff::{Var, functional};
 use crate::device::Device;
 use crate::tensor::Tensor;
+use crate::tree::{Tree, TreeResult, join};
 
 const MASKED: f64 = -1e9;
 
@@ -31,19 +32,16 @@ fn additive(mask: &Tensor, dtype: DType) -> NnResult<Tensor> {
 
 /// Multi-head scaled dot-product attention over `[batch, time, embd]` with separate
 /// query, key, value and output projections. Keys and values may have their own feature
-/// widths. [`forward`](Module::forward) attends `x` to itself; [`attend`](Self::attend)
-/// takes distinct queries and keys and masks, and [`attend_weights`](Self::attend_weights)
-/// also returns the attention weights.
-#[derive(Debug)]
+/// widths, read from the projection weights. [`forward`](Module::forward) attends `x` to
+/// itself; [`attend`](Self::attend) takes distinct queries and keys and masks, and
+/// [`attend_weights`](Self::attend_weights) also returns the attention weights.
+#[derive(Debug, Clone)]
 pub struct MultiheadAttention {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
-    out_proj: Linear,
-    heads: usize,
-    embd: usize,
-    kdim: usize,
-    vdim: usize,
+    pub q_proj: Linear,
+    pub k_proj: Linear,
+    pub v_proj: Linear,
+    pub out_proj: Linear,
+    pub heads: usize,
 }
 
 impl MultiheadAttention {
@@ -84,13 +82,10 @@ impl MultiheadAttention {
             v_proj: linear(vdim, 4, embd)?,
             out_proj: linear(embd, 6, embd)?,
             heads,
-            embd,
-            kdim,
-            vdim,
         })
     }
 
-    fn split(&self, x: &Var) -> NnResult<Var> {
+    fn split(&self, x: &Tensor) -> NnResult<Tensor> {
         let dims = x.dims();
         let (b, t, c) = (dims[0], dims[1], dims[2]);
         Ok(x.reshape(&[b, t, self.heads, c / self.heads])?
@@ -99,7 +94,13 @@ impl MultiheadAttention {
 
     /// Attention of `q`, shaped `[batch, tq, embd]`, over `k`, shaped `[batch, tk, kdim]`,
     /// and `v`, shaped `[batch, tk, vdim]`.
-    pub fn attend(&self, q: &Var, k: &Var, v: &Var, masks: &AttentionMasks) -> NnResult<Var> {
+    pub fn attend(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        masks: &AttentionMasks,
+    ) -> NnResult<Tensor> {
         Ok(self.run(q, k, v, masks, None)?.0)
     }
 
@@ -107,12 +108,12 @@ impl MultiheadAttention {
     /// or `[batch, tq, tk]` averaged over the heads when `average_heads`.
     pub fn attend_weights(
         &self,
-        q: &Var,
-        k: &Var,
-        v: &Var,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
         masks: &AttentionMasks,
         average_heads: bool,
-    ) -> NnResult<(Var, Var)> {
+    ) -> NnResult<(Tensor, Tensor)> {
         let (out, weights) = self.run(q, k, v, masks, Some(average_heads))?;
         let weights = weights.ok_or(NnError::InvalidConfig {
             module: "MultiheadAttention",
@@ -123,25 +124,37 @@ impl MultiheadAttention {
 
     fn run(
         &self,
-        q: &Var,
-        k: &Var,
-        v: &Var,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
         masks: &AttentionMasks,
         weights: Option<bool>,
-    ) -> NnResult<(Var, Option<Var>)> {
+    ) -> NnResult<(Tensor, Option<Tensor>)> {
+        let width = |layer: &Linear| layer.weight.dims().get(1).copied().unwrap_or(0);
+        let (embd, kdim, vdim) = (
+            width(&self.q_proj),
+            width(&self.k_proj),
+            width(&self.v_proj),
+        );
+        if self.heads == 0 || embd % self.heads != 0 {
+            return Err(NnError::HeadsDoNotDivide {
+                embd,
+                heads: self.heads,
+            });
+        }
         let (qd, kd, vd) = (q.dims(), k.dims(), v.dims());
         if qd.len() != 3
             || kd.len() != 3
             || vd.len() != 3
             || qd[0] != kd[0]
             || vd[..2] != kd[..2]
-            || qd[2] != self.embd
-            || kd[2] != self.kdim
-            || vd[2] != self.vdim
+            || qd[2] != embd
+            || kd[2] != kdim
+            || vd[2] != vdim
         {
             return Err(NnError::InvalidInput {
                 module: "MultiheadAttention",
-                dims: kd,
+                dims: kd.to_vec(),
             });
         }
         let (b, tq, tk) = (qd[0], qd[1], kd[1]);
@@ -153,7 +166,7 @@ impl MultiheadAttention {
         if !attn_shape_ok || !padding_shape_ok {
             return Err(NnError::InvalidInput {
                 module: "MultiheadAttention mask",
-                dims: kd,
+                dims: kd.to_vec(),
             });
         }
         let q = self.split(&self.q_proj.forward(q)?)?;
@@ -174,7 +187,7 @@ impl MultiheadAttention {
         } else {
             let mut scores = q.matmul(&k.transpose(2, 3)?)?.mul_scalar(scale)?;
             if let Some(attn) = attn {
-                scores = scores.add(&Var::new(attn))?;
+                scores = scores.add(&attn)?;
             }
             if masks.causal {
                 let hidden = Tensor::triangle_mask(
@@ -184,11 +197,11 @@ impl MultiheadAttention {
                     false,
                     &scores.device(),
                 )?;
-                scores = scores.add(&Var::new(additive(&hidden, dtype)?))?;
+                scores = scores.add(&additive(&hidden, dtype)?)?;
             }
             if let Some(padding) = &masks.key_padding {
                 let padding = additive(padding, dtype)?.reshape(&[b, 1, 1, tk])?;
-                scores = scores.add(&Var::new(padding))?;
+                scores = scores.add(&padding)?;
             }
             let probs = scores.softmax(3)?;
             let out = probs.matmul(&v)?;
@@ -208,35 +221,43 @@ impl MultiheadAttention {
     }
 }
 
+impl Tree for MultiheadAttention {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        self.q_proj.leaves(out);
+        self.k_proj.leaves(out);
+        self.v_proj.leaves(out);
+        self.out_proj.leaves(out);
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<MultiheadAttention> {
+        Ok(MultiheadAttention {
+            q_proj: self.q_proj.rebuild(leaves)?,
+            k_proj: self.k_proj.rebuild(leaves)?,
+            v_proj: self.v_proj.rebuild(leaves)?,
+            out_proj: self.out_proj.rebuild(leaves)?,
+            heads: self.heads,
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        self.q_proj.names(&join(prefix, "q_proj"), out);
+        self.k_proj.names(&join(prefix, "k_proj"), out);
+        self.v_proj.names(&join(prefix, "v_proj"), out);
+        self.out_proj.names(&join(prefix, "out_proj"), out);
+    }
+}
+
 impl Module for MultiheadAttention {
-    fn forward(&self, x: &Var) -> NnResult<Var> {
+    fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
         self.attend(x, x, x, &AttentionMasks::default())
-    }
-
-    fn children(&self) -> Vec<(String, &dyn Module)> {
-        vec![
-            ("q_proj".to_string(), &self.q_proj as &dyn Module),
-            ("k_proj".to_string(), &self.k_proj),
-            ("v_proj".to_string(), &self.v_proj),
-            ("out_proj".to_string(), &self.out_proj),
-        ]
-    }
-
-    fn children_mut(&mut self) -> Vec<(String, &mut dyn Module)> {
-        vec![
-            ("q_proj".to_string(), &mut self.q_proj as &mut dyn Module),
-            ("k_proj".to_string(), &mut self.k_proj),
-            ("v_proj".to_string(), &mut self.v_proj),
-            ("out_proj".to_string(), &mut self.out_proj),
-        ]
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::autodiff::check::{check_device, check_numeric, input, tensor};
-    use crate::nn::autodiff_result;
+    use crate::nn::check::{check_device, check_numeric, input, tensor};
+    use crate::tree::names;
 
     #[test]
     fn gradients_match_finite_differences_with_masks() {
@@ -245,7 +266,7 @@ mod tests {
             Tensor::from_vec(vec![false, false, true, false, false, false], &[2, 3], &cpu).unwrap();
         let attn = tensor(&input(&[2, 3], 9, -1.0, 1.0), DType::F32, &cpu);
         for use_padding in [true, false] {
-            let op = |v: &[Var]| {
+            let op = |v: &[Tensor]| {
                 let layer =
                     MultiheadAttention::new(4, 2, true, 1, v[0].dtype(), &v[0].device()).unwrap();
                 let device = v[0].device();
@@ -254,7 +275,7 @@ mod tests {
                     key_padding: use_padding.then(|| padding.to(&device).unwrap()),
                     causal: !use_padding,
                 };
-                autodiff_result(layer.attend(&v[0], &v[1], &v[2], &masks))
+                layer.attend(&v[0], &v[1], &v[2], &masks)
             };
             let inputs = [
                 input(&[2, 2, 4], 1, -1.0, 1.0),
@@ -274,7 +295,7 @@ mod tests {
             let mut data: Vec<f32> = (0..12).map(|i| (i as f32 * 0.3).sin()).collect();
             data[11] = last;
             data[10] = last;
-            Var::new(Tensor::from_vec(data, &[1, 3, 4], &cpu).unwrap())
+            Tensor::from_vec(data, &[1, 3, 4], &cpu).unwrap()
         };
         let masks = AttentionMasks {
             attn: None,
@@ -282,14 +303,10 @@ mod tests {
             causal: false,
         };
         let (a, b) = (make(0.0), make(5.0));
-        let out = |x: &Var| {
-            let q = Var::new(Tensor::ones(&[1, 1, 4], DType::F32, &cpu).unwrap());
-            layer
-                .attend(&q, x, x, &masks)
-                .unwrap()
-                .value()
-                .to_vec::<f32>()
-                .unwrap()
+        let out = |x: &Tensor| {
+            let q = Tensor::ones(&[1, 1, 4], DType::F32, &cpu).unwrap();
+            let y = layer.attend(&q, x, x, &masks).unwrap();
+            y.to_vec::<f32>().unwrap()
         };
         assert_eq!(out(&a), out(&b));
         let open = layer
@@ -309,6 +326,10 @@ mod tests {
             MultiheadAttention::new(4, 3, true, 1, DType::F32, &cpu),
             Err(NnError::HeadsDoNotDivide { .. })
         ));
+        let names = names(&layer);
+        assert_eq!(names.len(), 8);
+        assert_eq!(names[..2], ["q_proj.weight", "q_proj.bias"]);
+        assert_eq!(names[7], "out_proj.bias");
     }
 
     #[test]
@@ -318,7 +339,7 @@ mod tests {
             MultiheadAttention::with_kv_dims(4, 3, 5, 2, true, 7, DType::F32, &cpu).unwrap();
         let data = |n: usize, w: usize, seed: f32| {
             let values: Vec<f32> = (0..n * w).map(|i| (i as f32 * seed).sin()).collect();
-            Var::new(Tensor::from_vec(values, &[1, n, w], &cpu).unwrap())
+            Tensor::from_vec(values, &[1, n, w], &cpu).unwrap()
         };
         let (q, k, v) = (data(3, 4, 0.3), data(3, 3, 0.5), data(3, 5, 0.7));
         let masks = AttentionMasks {
@@ -328,7 +349,7 @@ mod tests {
         let (out, weights) = layer.attend_weights(&q, &k, &v, &masks, false).unwrap();
         assert_eq!(out.dims(), [1, 3, 4]);
         assert_eq!(weights.dims(), [1, 2, 3, 3]);
-        let w = weights.value().to_vec::<f32>().unwrap();
+        let w = weights.to_vec::<f32>().unwrap();
         for row in 0..3 {
             let slice = &w[row * 3..row * 3 + 3];
             assert!((slice.iter().sum::<f32>() - 1.0).abs() < 1e-5);

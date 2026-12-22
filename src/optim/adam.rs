@@ -1,17 +1,22 @@
-use std::collections::BTreeMap;
-
 use numina::DType;
 
 use super::Optimizer;
-use super::error::{OptimResult, reject_row_grads, require};
-use super::group::{Hyper, ParamGroup, flatten};
-use crate::autodiff::Var;
+use super::error::{OptimError, OptimResult, require};
+use super::hyper::Hyper;
+use super::state::{
+    Params, check_scalar, eager, fusable, guard, hit, leaves_of, on_host, read, scalar_on,
+    zero_step,
+};
 use crate::tensor::{AdamTensors, AdamUpdate, Tensor, adam_update_many};
+use crate::tree::{Tree, from_leaves};
+
+mod state;
+
+pub use state::AdamState;
 
 /// Hyperparameters for [`Adam`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AdamConfig {
-    pub lr: f64,
     pub beta1: f64,
     pub beta2: f64,
     pub eps: f64,
@@ -19,82 +24,47 @@ pub struct AdamConfig {
     /// weight itself (AdamW).
     pub weight_decay: f64,
     pub decoupled_weight_decay: bool,
+    /// Keep an `f32` master copy of every bf16 and f16 parameter, taken at `init`: the
+    /// update accumulates in it and the parameter takes its rounded value, so small steps
+    /// are not lost to rounding. Costs 4 bytes per element of those parameters.
+    pub master_weights: bool,
 }
 
 impl Default for AdamConfig {
     fn default() -> Self {
         AdamConfig {
-            lr: 1e-3,
             beta1: 0.9,
             beta2: 0.999,
             eps: 1e-8,
             weight_decay: 0.0,
             decoupled_weight_decay: false,
+            master_weights: false,
         }
     }
 }
 
-mod state;
-
-#[derive(Debug)]
-struct Moments {
-    m: Tensor,
-    v: Tensor,
-    master: Option<Tensor>,
-    steps: i32,
-    /// Device count of the `steps` a skip flag turned into no-ops.
-    skipped: Option<Tensor>,
+/// Adam, or AdamW with [`AdamConfig::decoupled_weight_decay`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Adam {
+    config: AdamConfig,
 }
 
-impl Moments {
-    fn applied_steps(&self) -> OptimResult<i32> {
-        match &self.skipped {
-            Some(count) => Ok(self.steps - count.item::<f32>()? as i32),
-            None => Ok(self.steps),
-        }
-    }
+/// The rate, the step count after this update and the skipped count including it, and the
+/// device overflow flag of one update.
+struct Clock<'a> {
+    lr: &'a Tensor,
+    step: &'a Tensor,
+    skipped: &'a Tensor,
+    flag: Option<&'a Tensor>,
 }
 
 fn is_half(dtype: DType) -> bool {
     matches!(dtype, DType::BF16 | DType::F16)
 }
 
-/// Adam, or AdamW with [`AdamConfig::decoupled_weight_decay`].
-#[derive(Debug)]
-pub struct Adam {
-    params: Vec<Var>,
-    hyper: Vec<Hyper>,
-    config: AdamConfig,
-    master_weights: bool,
-    state: Vec<Option<Moments>>,
-}
-
 impl Adam {
     /// Validates the configuration.
-    pub fn new(params: Vec<Var>, config: AdamConfig) -> OptimResult<Adam> {
-        let hyper = Hyper::uniform(config.weight_decay, params.len());
-        Adam::build(params, hyper, config)
-    }
-
-    /// Like `new` with the weight decay of each group in place of `config.weight_decay`
-    /// and the learning rate scaled by each group's `lr_scale`.
-    pub fn with_groups(groups: Vec<ParamGroup>, config: AdamConfig) -> OptimResult<Adam> {
-        let (params, hyper) = flatten(groups)?;
-        Adam::build(params, hyper, config)
-    }
-
-    /// Keep an `f32` master copy of every bf16 and f16 parameter: the update is computed
-    /// and accumulated in `f32` and the parameter takes its rounded value, so small steps
-    /// are not lost to rounding. Costs 4 bytes per element of those parameters and is
-    /// included in the state dict. The copy is made at a parameter's first step, so set
-    /// parameter values before stepping or restore the optimizer state afterwards.
-    pub fn with_master_weights(mut self) -> Adam {
-        self.master_weights = true;
-        self
-    }
-
-    fn build(params: Vec<Var>, hyper: Vec<Hyper>, config: AdamConfig) -> OptimResult<Adam> {
-        require(config.lr >= 0.0 && config.lr.is_finite(), "lr", config.lr)?;
+    pub fn new(config: AdamConfig) -> OptimResult<Adam> {
         require((0.0..1.0).contains(&config.beta1), "beta1", config.beta1)?;
         require((0.0..1.0).contains(&config.beta2), "beta2", config.beta2)?;
         require(config.eps > 0.0, "eps", config.eps)?;
@@ -103,290 +73,265 @@ impl Adam {
             "weight_decay",
             config.weight_decay,
         )?;
-        let state = params.iter().map(|_| None).collect();
-        Ok(Adam {
-            params,
-            hyper,
-            config,
-            master_weights: false,
-            state,
-        })
+        Ok(Adam { config })
     }
 
-    fn update(&mut self, index: usize, w: &Tensor, grad: &Tensor) -> OptimResult<Tensor> {
-        let c = self.config;
-        let Hyper { decay, lr_scale } = self.hyper[index];
-        let lr = c.lr * lr_scale;
-        let mut g = grad.clone();
-        let mut w = w.clone();
-        if decay != 0.0 {
-            if c.decoupled_weight_decay {
-                w = w.mul_scalar(1.0 - lr * decay)?;
-            } else {
-                g = g.add(&w.mul_scalar(decay)?)?;
+    pub fn config(&self) -> &AdamConfig {
+        &self.config
+    }
+
+    fn run<P: Tree>(
+        &self,
+        state: &mut AdamState,
+        params: &mut P,
+        grads: &P,
+        lr: &Tensor,
+        flag: Option<&Tensor>,
+    ) -> OptimResult<()> {
+        check_scalar("lr", lr)?;
+        let (ws, gs) = leaves_of(params, grads, state.hyper.len())?;
+        let eager = eager(lr, &state.step);
+        let mut flag = flag;
+        if let Some(found) = flag {
+            check_scalar("found_inf", found)?;
+            if eager && on_host(found) {
+                if read(found)? != 0.0 {
+                    state.step = state.step.add_scalar(1.0)?;
+                    state.skipped = state.skipped.add_scalar(1.0)?;
+                    return Ok(());
+                }
+                flag = None;
             }
         }
-        let (m_prev, v_prev, master, steps) = match self.state[index].as_ref() {
-            Some(s) => (
-                s.m.clone(),
-                s.v.clone(),
-                s.master.clone(),
-                s.applied_steps()?,
-            ),
-            None => {
-                let zeros = Tensor::zeros(g.dims(), DType::F32, &g.device())?;
-                (zeros.clone(), zeros, None, 0)
-            }
+        let step = state.step.add_scalar(1.0)?;
+        let skipped = match flag {
+            Some(found) => state.skipped.to(&found.device())?.add(&hit(found)?)?,
+            None => state.skipped.clone(),
         };
-        let steps = steps + 1;
+        let clock = Clock {
+            lr,
+            step: &step,
+            skipped: &skipped,
+            flag,
+        };
+        let n = ws.len();
+        let fused: Vec<bool> = (0..n)
+            .map(|i| {
+                eager
+                    && !state.hyper[i].frozen
+                    && fusable(
+                        &ws[i],
+                        &gs[i],
+                        [&state.exp_avg[i], &state.exp_avg_sq[i], &state.master[i]]
+                            .into_iter()
+                            .flatten(),
+                    )
+            })
+            .collect();
+        let mut next_ws = ws.clone();
+        let (mut next_m, mut next_v, mut next_master) = (
+            state.exp_avg.clone(),
+            state.exp_avg_sq.clone(),
+            state.master.clone(),
+        );
+        for i in 0..n {
+            if fused[i] || state.hyper[i].frozen {
+                continue;
+            }
+            let (w, m, v, master) = self.composed(state, i, &ws[i], &gs[i], &clock)?;
+            next_ws[i] = w;
+            next_m[i] = Some(m);
+            next_v[i] = Some(v);
+            if next_master[i].is_some() {
+                next_master[i] = Some(master);
+            }
+        }
+        if fused.iter().any(|&f| f) {
+            self.fused(state, &ws, &gs, &fused, &clock)?;
+        }
+        *params = from_leaves(params, next_ws)?;
+        state.exp_avg = next_m;
+        state.exp_avg_sq = next_v;
+        state.master = next_master;
+        state.step = step;
+        state.skipped = skipped;
+        Ok(())
+    }
+
+    /// New weight, moments and `f32` weight of leaf `i` from tensor ops.
+    fn composed(
+        &self,
+        state: &AdamState,
+        i: usize,
+        w: &Tensor,
+        grad: &Tensor,
+        clock: &Clock<'_>,
+    ) -> OptimResult<(Tensor, Tensor, Tensor, Tensor)> {
+        let flag = clock.flag;
+        let c = self.config;
+        let hyper = state.hyper[i];
+        let device = w.device();
+        let missing = |slot| OptimError::SlotMissing { slot };
+        let m_prev = state.exp_avg[i].as_ref().ok_or(missing("exp_avg"))?;
+        let v_prev = state.exp_avg_sq[i].as_ref().ok_or(missing("exp_avg_sq"))?;
+        let lr = scalar_on(clock.lr, &device)?.mul_scalar(hyper.lr_scale)?;
+        let t = scalar_on(clock.step, &device)?.sub(&scalar_on(clock.skipped, &device)?)?;
+        let start = match &state.master[i] {
+            Some(master) => master.clone(),
+            None => w.to_dtype(DType::F32)?,
+        };
+        let mut g = grad.to_dtype(DType::F32)?;
+        let mut x = start.clone();
+        if hyper.weight_decay != 0.0 {
+            if c.decoupled_weight_decay {
+                let keep = lr.mul_scalar(-hyper.weight_decay)?.add_scalar(1.0)?;
+                x = x.mul(&keep)?;
+            } else {
+                g = g.add(&x.mul_scalar(hyper.weight_decay)?)?;
+            }
+        }
         let m = m_prev
             .mul_scalar(c.beta1)?
             .add(&g.mul_scalar(1.0 - c.beta1)?)?;
         let v = v_prev
             .mul_scalar(c.beta2)?
             .add(&g.mul(&g)?.mul_scalar(1.0 - c.beta2)?)?;
-        let bias1 = 1.0 - c.beta1.powi(steps);
-        let bias2 = 1.0 - c.beta2.powi(steps);
-        let denom = v.div_scalar(bias2)?.sqrt()?.add_scalar(c.eps)?;
-        let step = m.div_scalar(bias1)?.div(&denom)?.mul_scalar(lr)?;
-        let next = w.sub(&step)?;
-        let master = master.map(|_| next.clone());
-        self.state[index] = Some(Moments {
-            m,
-            v,
-            master,
-            steps,
-            skipped: None,
-        });
-        Ok(next)
+        let bias = |beta: f64| -> OptimResult<Tensor> {
+            Ok(t.mul_scalar(beta.ln())?.expm1()?.mul_scalar(-1.0)?)
+        };
+        let denom = v.div(&bias(c.beta2)?)?.sqrt()?.add_scalar(c.eps)?;
+        let delta = m.div(&bias(c.beta1)?)?.div(&denom)?.mul(&lr)?;
+        let next = guard(flag, &start, x.sub(&delta)?)?;
+        let m = guard(flag, m_prev, m)?;
+        let v = guard(flag, v_prev, v)?;
+        Ok((next.to_dtype(w.dtype())?, m, v, next))
     }
 
-    fn collect(
-        &mut self,
-        skip: Option<&Tensor>,
-        fused: &mut Vec<(Tensor, Tensor, Moments)>,
-        fused_at: &mut Vec<usize>,
+    /// Update the `fused` leaves in place, one launch group per distinct [`Hyper`].
+    fn fused(
+        &self,
+        state: &AdamState,
+        ws: &[Tensor],
+        gs: &[Tensor],
+        fused: &[bool],
+        clock: &Clock<'_>,
     ) -> OptimResult<()> {
-        for index in 0..self.params.len() {
-            let param = self.params[index].clone();
-            let Some(grad) = param.grad() else { continue };
-            let w = param.value();
-            let keeps_master = self.master_weights && is_half(w.dtype());
-            if w.updates_in_place() && grad.device() == w.device() && grad.dims() == w.dims() {
-                let (m, v, master, steps, skipped) = match self.state[index].take() {
-                    Some(s) => (s.m, s.v, s.master, s.steps, s.skipped),
-                    None => {
-                        let m = Tensor::zeros(w.dims(), DType::F32, &w.device())?;
-                        let v = Tensor::zeros(w.dims(), DType::F32, &w.device())?;
-                        (m, v, None, 0, None)
-                    }
-                };
-                let master = match master {
-                    Some(master) => Some(master),
-                    None if keeps_master => Some(w.to_dtype(DType::F32)?.copy()?),
-                    None => None,
-                };
-                fused.push((
-                    w,
-                    grad,
-                    Moments {
-                        m,
-                        v,
-                        master,
-                        steps: steps + 1,
-                        skipped,
-                    },
-                ));
-                fused_at.push(index);
-                continue;
-            }
-            if let Some(flag) = skip
-                && flag.item::<f32>()? != 0.0
-            {
-                continue;
-            }
-            let mut start = w.to_dtype(DType::F32)?;
-            if keeps_master {
-                match self.state[index].as_ref().and_then(|s| s.master.clone()) {
-                    Some(master) => start = master,
-                    None => self.seed_master(index, &start)?,
-                }
-            }
-            let next = self.update(index, &start, &grad.to_dtype(DType::F32)?)?;
-            param.set_value(next.to_dtype(w.dtype())?)?;
-        }
-        Ok(())
-    }
-
-    fn run(&mut self, skip: Option<&Tensor>) -> OptimResult<()> {
-        reject_row_grads(&self.params)?;
         let c = self.config;
-        if let Some(flag) = skip
-            && flag.device().is_cpu()
-        {
-            if flag.item::<f32>()? != 0.0 {
-                return Ok(());
-            }
-            return self.run(None);
-        }
-        let mut fused: Vec<(Tensor, Tensor, Moments)> = Vec::new();
-        let mut fused_at: Vec<usize> = Vec::new();
-        if let Err(error) = self.collect(skip, &mut fused, &mut fused_at) {
-            self.restore(fused_at, fused, 1);
-            return Err(error);
-        }
-        if fused.is_empty() {
-            return Ok(());
-        }
-        let previous: Vec<Option<Tensor>> =
-            fused.iter().map(|(_, _, s)| s.skipped.clone()).collect();
-        if skip.is_some() || previous.iter().any(Option::is_some) {
-            if let Err(error) = count_skips(skip, &mut fused) {
-                for ((_, _, moments), count) in fused.iter_mut().zip(&previous) {
-                    moments.skipped = count.clone();
-                }
-                self.restore(fused_at, fused, 1);
-                return Err(error);
-            }
-        }
+        let lr = read(clock.lr)?;
+        let mut count = read(clock.step)?;
+        let counted = if on_host(clock.skipped) {
+            count -= read(clock.skipped)?;
+            None
+        } else {
+            Some(clock.skipped)
+        };
+        let count = count as i32;
         let mut launches: Vec<Hyper> = Vec::new();
-        for &index in &fused_at {
-            if !launches.contains(&self.hyper[index]) {
-                launches.push(self.hyper[index]);
+        for (i, _) in fused.iter().enumerate().filter(|(_, f)| **f) {
+            if !launches.contains(&state.hyper[i]) {
+                launches.push(state.hyper[i]);
             }
         }
-        let mut failed: Vec<Hyper> = Vec::new();
-        let mut result = Ok(());
         for hyper in launches {
             let update = AdamUpdate {
-                lr: c.lr * hyper.lr_scale,
+                lr: lr * hyper.lr_scale,
                 beta1: c.beta1,
                 beta2: c.beta2,
                 eps: c.eps,
-                weight_decay: hyper.decay,
+                weight_decay: hyper.weight_decay,
                 decoupled: c.decoupled_weight_decay,
             };
-            let items: Vec<AdamTensors<'_>> = fused
-                .iter()
-                .zip(&fused_at)
-                .filter(|(_, index)| self.hyper[**index] == hyper)
-                .map(|((w, grad, s), _)| AdamTensors {
-                    weight: w,
-                    grad,
-                    m: &s.m,
-                    v: &s.v,
-                    master: s.master.as_ref(),
-                    step: s.steps,
-                    skipped: s.skipped.as_ref(),
-                })
-                .collect();
-            if let Err(error) = adam_update_many(&items, &update, skip) {
-                failed.push(hyper);
-                result = Err(error);
+            let mut items = Vec::new();
+            for i in (0..ws.len()).filter(|&i| fused[i] && state.hyper[i] == hyper) {
+                let (Some(m), Some(v)) = (&state.exp_avg[i], &state.exp_avg_sq[i]) else {
+                    continue;
+                };
+                items.push(AdamTensors {
+                    weight: &ws[i],
+                    grad: &gs[i],
+                    m,
+                    v,
+                    master: state.master[i].as_ref(),
+                    step: count,
+                    skipped: counted,
+                });
             }
+            adam_update_many(&items, &update, clock.flag)?;
         }
-        for ((index, (_, _, mut moments)), count) in fused_at.into_iter().zip(fused).zip(previous) {
-            if failed.contains(&self.hyper[index]) {
-                moments.steps -= 1;
-                moments.skipped = count;
-            }
-            self.state[index] = Some(moments);
-        }
-        Ok(result?)
-    }
-
-    fn seed_master(&mut self, index: usize, w: &Tensor) -> OptimResult<()> {
-        let zeros = Tensor::zeros(w.dims(), DType::F32, &w.device())?;
-        let state = self.state[index].get_or_insert_with(|| Moments {
-            m: zeros.clone(),
-            v: zeros,
-            master: None,
-            steps: 0,
-            skipped: None,
-        });
-        state.master = Some(w.clone());
         Ok(())
     }
-
-    fn restore(&mut self, at: Vec<usize>, taken: Vec<(Tensor, Tensor, Moments)>, undo: i32) {
-        for (index, (_, _, mut moments)) in at.into_iter().zip(taken) {
-            moments.steps -= undo;
-            self.state[index] = Some(moments);
-        }
-    }
-}
-
-/// Advance each fused parameter's skipped-step count by the device flag. Parameters whose
-/// counts share storage have the same history, so each distinct count costs one add.
-fn count_skips(skip: Option<&Tensor>, fused: &mut [(Tensor, Tensor, Moments)]) -> OptimResult<()> {
-    let Some((first, _, _)) = fused.first() else {
-        return Ok(());
-    };
-    let zero = Tensor::zeros(&[1], DType::F32, &first.device())?;
-    let hit = match skip {
-        Some(flag) => {
-            let one = Tensor::full(&[1], 1.0, DType::F32, &first.device())?;
-            Some(flag.ne(&zero)?.where_(&one, &zero)?)
-        }
-        None => None,
-    };
-    let same = |a: &Option<Tensor>, b: &Option<Tensor>| match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => a.shares_storage(b),
-        _ => false,
-    };
-    let mut counted: Vec<(Option<Tensor>, Tensor)> = Vec::new();
-    for (_, _, moments) in fused.iter_mut() {
-        let old = moments.skipped.take();
-        let next = match counted.iter().find(|(seen, _)| same(seen, &old)) {
-            Some((_, next)) => next.clone(),
-            None => {
-                let next = match (&old, &hit) {
-                    (Some(old), Some(hit)) => old.add(hit)?,
-                    (Some(old), None) => old.clone(),
-                    (None, Some(hit)) => hit.clone(),
-                    (None, None) => zero.clone(),
-                };
-                counted.push((old, next.clone()));
-                next
-            }
-        };
-        moments.skipped = Some(next);
-    }
-    Ok(())
 }
 
 impl Optimizer for Adam {
-    fn step(&mut self) -> OptimResult<()> {
-        self.run(None)
+    type State = AdamState;
+
+    fn init<P: Tree>(&self, params: &P) -> OptimResult<AdamState> {
+        let decay = self.config.weight_decay;
+        self.init_with(params, |_, _| Hyper::decay(decay))
     }
 
-    fn step_unless_inf(&mut self, found_inf: &Tensor) -> OptimResult<()> {
-        self.run(Some(found_inf))
+    fn init_with<P: Tree>(
+        &self,
+        params: &P,
+        hyper: impl Fn(&str, &Tensor) -> Hyper,
+    ) -> OptimResult<AdamState> {
+        let Params {
+            names,
+            leaves,
+            hyper,
+        } = Params::of(params, hyper)?;
+        let n = leaves.len();
+        let (mut exp_avg, mut exp_avg_sq, mut master) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
+        for (w, h) in leaves.iter().zip(&hyper) {
+            if h.frozen {
+                exp_avg.push(None);
+                exp_avg_sq.push(None);
+                master.push(None);
+                continue;
+            }
+            let zeros = || Tensor::zeros(w.dims(), DType::F32, &w.device());
+            exp_avg.push(Some(zeros()?));
+            exp_avg_sq.push(Some(zeros()?));
+            master.push(if self.config.master_weights && is_half(w.dtype()) {
+                Some(w.to_dtype(DType::F32)?.copy()?)
+            } else {
+                None
+            });
+        }
+        Ok(AdamState {
+            exp_avg,
+            exp_avg_sq,
+            master,
+            step: zero_step()?,
+            skipped: zero_step()?,
+            names,
+            hyper,
+        })
     }
 
-    fn zero_grad(&self) {
-        self.params.iter().for_each(Var::zero_grad);
-    }
-
-    fn lr(&self) -> f64 {
-        self.config.lr
-    }
-
-    fn set_lr(&mut self, lr: f64) {
-        self.config.lr = lr;
-    }
-
-    fn state_dict(&self, names: &[String]) -> OptimResult<BTreeMap<String, Tensor>> {
-        Adam::state_dict(self, names)
-    }
-
-    fn load_state_dict(
-        &mut self,
-        names: &[String],
-        state: &BTreeMap<String, Tensor>,
+    fn update<P: Tree>(
+        &self,
+        state: &mut AdamState,
+        params: &mut P,
+        grads: &P,
+        lr: &Tensor,
     ) -> OptimResult<()> {
-        Adam::load_state_dict(self, names, state)
+        self.run(state, params, grads, lr, None)
+    }
+
+    fn update_unless_inf<P: Tree>(
+        &self,
+        state: &mut AdamState,
+        params: &mut P,
+        grads: &P,
+        lr: &Tensor,
+        found_inf: &Tensor,
+    ) -> OptimResult<()> {
+        self.run(state, params, grads, lr, Some(found_inf))
     }
 }
 
@@ -395,6 +340,8 @@ mod tests {
     use super::*;
     use crate::device::Device;
     use crate::nn::gpu_device;
+    use crate::optim::lr_tensor;
+    use crate::tree::{self, named_leaves};
 
     fn adamw(config: AdamConfig) -> AdamConfig {
         AdamConfig {
@@ -403,28 +350,29 @@ mod tests {
         }
     }
 
-    fn param(values: &[f32]) -> Var {
-        let w = Tensor::from_slice(values, &[values.len()], &Device::cpu()).unwrap();
-        Var::parameter(w)
+    fn vector(values: &[f32], device: &Device) -> Tensor {
+        Tensor::from_slice(values, &[values.len()], &Device::cpu())
+            .unwrap()
+            .to(device)
+            .unwrap()
     }
 
-    fn feed(var: &Var, grad: &[f32]) {
-        let g = Tensor::from_slice(grad, &[grad.len()], &Device::cpu()).unwrap();
-        var.set_grad(Some(g));
+    fn host(t: &Tensor) -> Vec<f32> {
+        t.to(&Device::cpu())
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
     }
 
-    fn read(var: &Var) -> Vec<f64> {
-        let values = var.value().to_vec::<f32>().unwrap();
-        values.into_iter().map(f64::from).collect()
-    }
-
-    fn reference(w0: f64, grads: &[f64], c: AdamConfig, decoupled: bool) -> f64 {
+    fn reference(w0: f64, grads: &[f64], c: AdamConfig, lr: f64, decoupled: bool) -> f64 {
         let (mut w, mut m, mut v) = (w0, 0.0, 0.0);
         for (i, &raw) in grads.iter().enumerate() {
             let t = (i + 1) as i32;
             let mut g = raw;
             if decoupled {
-                w *= 1.0 - c.lr * c.weight_decay;
+                w *= 1.0 - lr * c.weight_decay;
             } else {
                 g += c.weight_decay * w;
             }
@@ -432,7 +380,7 @@ mod tests {
             v = c.beta2 * v + (1.0 - c.beta2) * g * g;
             let mhat = m / (1.0 - c.beta1.powi(t));
             let vhat = v / (1.0 - c.beta2.powi(t));
-            w -= c.lr * mhat / (vhat.sqrt() + c.eps);
+            w -= lr * mhat / (vhat.sqrt() + c.eps);
         }
         w
     }
@@ -440,54 +388,55 @@ mod tests {
     #[test]
     fn adam_and_adamw_match_hand_formulas_over_steps() {
         let config = AdamConfig {
-            lr: 0.05,
             weight_decay: 0.1,
             ..AdamConfig::default()
         };
+        let lr = lr_tensor(0.05).unwrap();
         let grads = [[0.5f32, -1.0], [0.2, 0.3], [-0.4, 2.0]];
+        let cpu = Device::cpu();
         for decoupled in [false, true] {
-            let w = param(&[1.0, 2.0]);
             let config = AdamConfig {
                 decoupled_weight_decay: decoupled,
                 ..config
             };
-            let mut optimizer = Adam::new(vec![w.clone()], config).unwrap();
+            let adam = Adam::new(config).unwrap();
+            let mut w = vector(&[1.0, 2.0], &cpu);
+            let mut state = adam.init(&w).unwrap();
             for g in &grads {
-                feed(&w, g);
-                optimizer.step().unwrap();
+                adam.update(&mut state, &mut w, &vector(g, &cpu), &lr)
+                    .unwrap();
             }
-            let got = read(&w);
+            let got = host(&w);
             for (lane, start) in [1.0, 2.0].into_iter().enumerate() {
                 let history: Vec<f64> = grads.iter().map(|g| f64::from(g[lane])).collect();
-                let want = reference(start, &history, config, decoupled);
+                let want = reference(start, &history, config, 0.05, decoupled);
                 assert!(
-                    (got[lane] - want).abs() < 1e-5,
+                    (f64::from(got[lane]) - want).abs() < 1e-5,
                     "{decoupled} {got:?} {want}"
                 );
             }
+            assert_eq!(host(state.step()), [3.0]);
         }
     }
 
     #[test]
     fn first_step_is_signed_lr_and_decay_differs() {
         let config = AdamConfig {
-            lr: 0.01,
             weight_decay: 0.1,
             ..AdamConfig::default()
         };
-        let w = param(&[1.0, 2.0]);
-        feed(&w, &[0.5, -1.0]);
-        Adam::new(vec![w.clone()], adamw(config))
-            .unwrap()
-            .step()
-            .unwrap();
-        let got = read(&w);
-        assert!((got[0] - 0.989).abs() < 1e-6 && (got[1] - 2.008).abs() < 1e-6);
-        let w = param(&[1.0, 2.0]);
-        feed(&w, &[0.5, -1.0]);
-        Adam::new(vec![w.clone()], config).unwrap().step().unwrap();
-        let got = read(&w);
-        assert!((got[0] - 0.99).abs() < 1e-6 && (got[1] - 2.01).abs() < 1e-6);
+        let cpu = Device::cpu();
+        let lr = lr_tensor(0.01).unwrap();
+        for (config, want) in [(adamw(config), [0.989, 2.008]), (config, [0.99, 2.01])] {
+            let adam = Adam::new(config).unwrap();
+            let mut w = vector(&[1.0, 2.0], &cpu);
+            let mut state = adam.init(&w).unwrap();
+            adam.update(&mut state, &mut w, &vector(&[0.5, -1.0], &cpu), &lr)
+                .unwrap();
+            let got = host(&w);
+            assert!((f64::from(got[0]) - want[0]).abs() < 1e-6);
+            assert!((f64::from(got[1]) - want[1]).abs() < 1e-6);
+        }
     }
 
     #[test]
@@ -497,62 +446,42 @@ mod tests {
         let grads = [[0.5f32, -1.0, 2.0], [-0.3, 0.8, 0.1]];
         let flags = [0.0f32, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0];
         let config = AdamConfig {
-            lr: 0.05,
             weight_decay: 0.01,
             ..AdamConfig::default()
         };
+        let lr = lr_tensor(0.05).unwrap();
         let run = |device: &Device, master: bool| {
-            let vars: Vec<Var> = starts
+            let dtype = if master { DType::BF16 } else { DType::F32 };
+            let mut params: Vec<Tensor> = starts
                 .iter()
-                .map(|v| {
-                    let w = Tensor::from_slice(v, &[3], device).unwrap();
-                    let w = if master {
-                        w.to_dtype(DType::BF16).unwrap()
-                    } else {
-                        w
-                    };
-                    Var::parameter(w)
-                })
+                .map(|v| vector(v, device).to_dtype(dtype).unwrap())
                 .collect();
-            let mut adam = Adam::new(vars.clone(), adamw(config)).unwrap();
-            if master {
-                adam = adam.with_master_weights();
-            }
+            let adam = Adam::new(AdamConfig {
+                master_weights: master,
+                ..adamw(config)
+            })
+            .unwrap();
+            let mut state = adam.init(&params).unwrap();
             for (step, flag) in flags.iter().enumerate() {
-                for (var, g) in vars.iter().zip(&grads) {
-                    let g: Vec<f32> = g.iter().map(|x| x * (step as f32 + 1.0)).collect();
-                    let g = Tensor::from_slice(&g, &[3], device).unwrap();
-                    var.set_grad(Some(g.to_dtype(var.value().dtype()).unwrap()));
-                }
-                let flag = Tensor::from_slice(&[*flag], &[1], device).unwrap();
-                adam.step_unless_inf(&flag).unwrap();
+                let grads: Vec<Tensor> = grads
+                    .iter()
+                    .map(|g| {
+                        let g: Vec<f32> = g.iter().map(|x| x * (step as f32 + 1.0)).collect();
+                        vector(&g, device).to_dtype(dtype).unwrap()
+                    })
+                    .collect();
+                let flag = vector(&[*flag], device);
+                adam.update_unless_inf(&mut state, &mut params, &grads, &lr, &flag)
+                    .unwrap();
             }
-            let names = vec!["a".to_string(), "b".to_string()];
-            let state = adam.state_dict(&names).unwrap();
-            let steps = state["step.a"]
-                .to(&Device::cpu())
-                .unwrap()
-                .to_vec::<i32>()
-                .unwrap();
-            let values: Vec<Vec<f32>> = vars
-                .iter()
-                .map(|v| {
-                    v.value()
-                        .to_dtype(DType::F32)
-                        .unwrap()
-                        .to(&Device::cpu())
-                        .unwrap()
-                        .to_vec::<f32>()
-                        .unwrap()
-                })
-                .collect();
-            (values, steps)
+            let counts = (host(state.step())[0], host(state.skipped())[0]);
+            (params.iter().map(host).collect::<Vec<_>>(), counts)
         };
         for master in [false, true] {
-            let (want, want_steps) = run(&Device::cpu(), master);
-            let (got, got_steps) = run(&gpu, master);
-            assert_eq!(want_steps, vec![4]);
-            assert_eq!(got_steps, want_steps);
+            let (want, want_counts) = run(&Device::cpu(), master);
+            let (got, got_counts) = run(&gpu, master);
+            assert_eq!(want_counts, (7.0, 3.0));
+            assert_eq!(got_counts, want_counts);
             let tol = if master { 1e-2 } else { 1e-5 };
             for (g, w) in got.iter().flatten().zip(want.iter().flatten()) {
                 assert!((g - w).abs() < tol, "{master} {got:?} {want:?}");
@@ -561,66 +490,74 @@ mod tests {
     }
 
     #[test]
-    fn failed_step_keeps_moments_and_step_count() {
-        let w = param(&[1.0, 2.0]);
-        let mut adam = Adam::new(vec![w.clone()], AdamConfig::default()).unwrap();
-        feed(&w, &[0.5, -0.5]);
-        adam.step().unwrap();
-        feed(&w, &[1.0, 2.0, 3.0]);
-        assert!(adam.step().is_err());
-        assert_eq!(adam.state[0].as_ref().map(|s| s.steps), Some(1));
+    fn failed_step_keeps_state() {
+        let cpu = Device::cpu();
+        let adam = Adam::new(AdamConfig::default()).unwrap();
+        let lr = lr_tensor(1e-3).unwrap();
+        let mut w = vector(&[1.0, 2.0], &cpu);
+        let mut state = adam.init(&w).unwrap();
+        adam.update(&mut state, &mut w, &vector(&[0.5, -0.5], &cpu), &lr)
+            .unwrap();
+        let bad = vector(&[1.0, 2.0, 3.0], &cpu);
+        assert!(adam.update(&mut state, &mut w, &bad, &lr).is_err());
+        assert_eq!(host(state.step()), [1.0]);
+        let wide = Tensor::zeros(&[2], DType::F32, &cpu).unwrap();
+        assert!(matches!(
+            adam.update(&mut state, &mut w, &bad, &wide),
+            Err(OptimError::NotScalar { .. })
+        ));
     }
 
     #[test]
-    fn groups_decay_and_step_at_their_own_rates() {
+    fn hyper_decays_and_steps_each_leaf_at_its_own_rate() {
         let mut devices = vec![Device::cpu()];
         devices.extend(gpu_device());
-        let config = AdamConfig {
-            lr: 0.05,
-            ..AdamConfig::default()
-        };
-        let starts = [[1.0f32, 2.0], [-1.0, 0.5], [3.0, -2.0]];
+        let starts = [[1.0f32, 2.0], [-1.0, 0.5], [3.0, -2.0], [7.0, 8.0]];
         let decays = [0.1, 0.0, 0.1];
         let scales = [1.0, 0.5, 2.0];
         let grads = [[0.5f32, -1.0], [0.2, 0.3], [-0.4, 2.0]];
+        let lr = lr_tensor(0.05).unwrap();
         for device in &devices {
             for decoupled in [false, true] {
-                let vars: Vec<Var> = starts
-                    .iter()
-                    .map(|v| Var::parameter(Tensor::from_slice(v, &[2], device).unwrap()))
-                    .collect();
-                let groups = vec![
-                    ParamGroup::new(vec![vars[0].clone()], 0.1),
-                    ParamGroup::new(vec![vars[1].clone()], 0.0).with_lr_scale(0.5),
-                    ParamGroup::new(vec![vars[2].clone()], 0.1).with_lr_scale(2.0),
-                ];
                 let config = AdamConfig {
                     decoupled_weight_decay: decoupled,
-                    ..config
+                    ..AdamConfig::default()
                 };
-                let mut optimizer = Adam::with_groups(groups, config).unwrap();
+                let adam = Adam::new(config).unwrap();
+                let mut params: Vec<Tensor> = starts.iter().map(|v| vector(v, device)).collect();
+                let mut state = adam
+                    .init_with(&params, |name, _| match name {
+                        "3" => Hyper::frozen(),
+                        _ => {
+                            let i: usize = name.parse().unwrap();
+                            Hyper {
+                                lr_scale: scales[i],
+                                ..Hyper::decay(decays[i])
+                            }
+                        }
+                    })
+                    .unwrap();
+                assert!(!named_leaves(&state).contains_key("exp_avg.3"));
                 for g in &grads {
-                    for var in &vars {
-                        var.set_grad(Some(Tensor::from_slice(g, &[2], device).unwrap()));
-                    }
-                    optimizer.step().unwrap();
+                    let grads: Vec<Tensor> = params.iter().map(|_| vector(g, device)).collect();
+                    adam.update(&mut state, &mut params, &grads, &lr).unwrap();
                 }
-                for (index, var) in vars.iter().enumerate() {
-                    let got = var
-                        .value()
-                        .to(&Device::cpu())
-                        .unwrap()
-                        .to_vec::<f32>()
-                        .unwrap();
+                assert_eq!(host(&params[3]), starts[3]);
+                for index in 0..3 {
+                    let got = host(&params[index]);
                     let own = AdamConfig {
-                        lr: config.lr * scales[index],
                         weight_decay: decays[index],
                         ..config
                     };
                     for lane in 0..2 {
                         let history: Vec<f64> = grads.iter().map(|g| f64::from(g[lane])).collect();
-                        let want =
-                            reference(f64::from(starts[index][lane]), &history, own, decoupled);
+                        let want = reference(
+                            f64::from(starts[index][lane]),
+                            &history,
+                            own,
+                            0.05 * scales[index],
+                            decoupled,
+                        );
                         assert!(
                             (f64::from(got[lane]) - want).abs() < 1e-4,
                             "{device:?} {decoupled} {index} {got:?} {want}"
@@ -629,10 +566,14 @@ mod tests {
                 }
             }
         }
-        let bad = vec![ParamGroup::new(Vec::new(), -1.0)];
-        assert!(Adam::with_groups(bad, config).is_err());
-        let bad = vec![ParamGroup::new(Vec::new(), 0.0).with_lr_scale(f64::NAN)];
-        assert!(Adam::with_groups(bad, config).is_err());
+        let adam = Adam::new(AdamConfig::default()).unwrap();
+        let w = vector(&[1.0], &Device::cpu());
+        assert!(adam.init_with(&w, |_, _| Hyper::decay(-1.0)).is_err());
+        let nan = Hyper {
+            lr_scale: f64::NAN,
+            ..Hyper::default()
+        };
+        assert!(adam.init_with(&w, |_, _| nan).is_err());
     }
 
     #[test]
@@ -641,76 +582,78 @@ mod tests {
             beta2: 1.0,
             ..AdamConfig::default()
         };
-        assert!(Adam::new(Vec::new(), config).is_err());
+        assert!(Adam::new(config).is_err());
     }
 
+    /// Fused kernels on the device, the composed update on the device (rate and step moved
+    /// there) and the composed update on the host take the same trajectory.
     #[test]
-    fn fused_update_matches_cpu_reference() {
-        let Some(gpu) = gpu_device() else {
-            return;
-        };
+    fn fused_composed_and_host_updates_agree() {
+        let Some(gpu) = gpu_device() else { return };
         let sizes = [37usize, 1, 300, 5, 4096, 12, 77, 3, 260, 9, 40, 2];
-        for (dtype, tol) in [(DType::F32, 1e-5), (DType::BF16, 2e-2)] {
+        let cases = [
+            (DType::F32, false, 1e-5),
+            (DType::BF16, false, 2e-2),
+            (DType::BF16, true, 2e-2),
+        ];
+        for (dtype, master, tol) in cases {
             for decoupled in [false, true] {
                 let config = AdamConfig {
-                    lr: 0.05,
                     weight_decay: 0.1,
+                    decoupled_weight_decay: decoupled,
+                    master_weights: master,
                     ..AdamConfig::default()
                 };
-                let make = |device: &Device| {
-                    let vars: Vec<Var> = sizes
+                let adam = Adam::new(config).unwrap();
+                let make = |device: &Device| -> Vec<Tensor> {
+                    sizes
                         .iter()
                         .map(|&n| {
                             let values: Vec<f32> =
                                 (0..n).map(|i| (i as f32 * 0.37).sin()).collect();
-                            let w = Tensor::from_slice(&values, &[n], &Device::cpu())
-                                .unwrap()
-                                .to_dtype(dtype)
-                                .unwrap()
-                                .to(device)
-                                .unwrap();
-                            Var::parameter(w)
+                            vector(&values, device).to_dtype(dtype).unwrap()
                         })
-                        .collect();
-                    let core = Adam::new(
-                        vars.clone(),
-                        AdamConfig {
-                            decoupled_weight_decay: decoupled,
-                            ..config
-                        },
-                    )
-                    .unwrap();
-                    (vars, core)
+                        .collect()
                 };
-                let (on_cpu, mut cpu_core) = make(&Device::cpu());
-                let (on_gpu, mut gpu_core) = make(&gpu);
-                for step in 0..6 {
-                    for (vars, device) in [(&on_cpu, Device::cpu()), (&on_gpu, gpu.clone())] {
-                        for (var, &n) in vars.iter().zip(&sizes) {
-                            let g: Vec<f32> = (0..n)
-                                .map(|i| ((i + step) as f32 * 0.91).cos() * 0.5)
-                                .collect();
-                            let grad = Tensor::from_slice(&g, &[n], &Device::cpu())
-                                .unwrap()
-                                .to_dtype(dtype)
-                                .unwrap()
-                                .to(&device)
-                                .unwrap();
-                            var.set_grad(Some(grad));
-                        }
+                let mut runs = Vec::new();
+                for (device, on_device) in [
+                    (gpu.clone(), false),
+                    (gpu.clone(), true),
+                    (Device::cpu(), false),
+                ] {
+                    let mut params = make(&device);
+                    let mut state = adam.init(&params).unwrap();
+                    let mut lr = lr_tensor(0.05).unwrap();
+                    if on_device {
+                        lr = lr.to(&device).unwrap();
+                        state.step = state.step.to(&device).unwrap();
                     }
-                    cpu_core.run(None).unwrap();
-                    gpu_core.run(None).unwrap();
+                    let mut stored = Vec::new();
+                    for step in 0..6 {
+                        let grads: Vec<Tensor> = sizes
+                            .iter()
+                            .map(|&n| {
+                                let g: Vec<f32> = (0..n)
+                                    .map(|i| ((i + step) as f32 * 0.91).cos() * 0.5)
+                                    .collect();
+                                vector(&g, &device).to_dtype(dtype).unwrap()
+                            })
+                            .collect();
+                        let before = params[0].clone();
+                        adam.update(&mut state, &mut params, &grads, &lr).unwrap();
+                        stored.push(params[0].shares_storage(&before));
+                    }
+                    let fused = !on_device && !device.is_cpu();
+                    assert!(stored.iter().all(|&same| same == fused));
+                    runs.push(params.iter().map(host).collect::<Vec<_>>());
                 }
-                let widen =
-                    |var: &Var| read(&Var::parameter(var.value().to_dtype(DType::F32).unwrap()));
-                for (cpu_var, gpu_var) in on_cpu.iter().zip(&on_gpu) {
-                    let want = widen(cpu_var);
-                    let got = widen(gpu_var);
-                    assert!(
-                        got.iter().zip(&want).all(|(a, b)| (a - b).abs() <= tol),
-                        "{dtype:?} decoupled={decoupled}: {got:?} vs {want:?}"
-                    );
+                for run in &runs[1..] {
+                    for (got, want) in run.iter().flatten().zip(runs[0].iter().flatten()) {
+                        assert!(
+                            (got - want).abs() <= tol,
+                            "{dtype:?} master={master} decoupled={decoupled}: {got} vs {want}"
+                        );
+                    }
                 }
             }
         }
@@ -721,64 +664,41 @@ mod tests {
         let mut devices = vec![Device::cpu()];
         devices.extend(gpu_device());
         let config = AdamConfig {
-            lr: 1e-4,
             weight_decay: 0.01,
-            ..AdamConfig::default()
+            ..adamw(AdamConfig::default())
         };
+        let lr = lr_tensor(1e-4).unwrap();
         let n = 40;
         let start: Vec<f32> = (0..n)
             .map(|i| 1.0 + (i as f32 * 0.37).sin() * 0.25)
             .collect();
         let grads: Vec<f32> = (0..n).map(|i| (i as f32 * 0.91).cos() + 0.1).collect();
         for device in &devices {
-            let bf16 = |values: &[f32]| {
-                let t = Tensor::from_slice(values, &[n], &Device::cpu()).unwrap();
-                t.to_dtype(DType::BF16).unwrap().to(device).unwrap()
-            };
-            let rounded = bf16(&start)
-                .to_dtype(DType::F32)
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap();
+            let bf16 = |values: &[f32]| vector(values, device).to_dtype(DType::BF16).unwrap();
+            let rounded = host(&bf16(&start));
             let run = |master: bool| {
-                let w = Var::parameter(bf16(&start));
-                let mut opt = Adam::new(vec![w.clone()], adamw(config)).unwrap();
-                if master {
-                    opt = opt.with_master_weights();
-                }
+                let adam = Adam::new(AdamConfig {
+                    master_weights: master,
+                    ..config
+                })
+                .unwrap();
+                let mut w = bf16(&start);
+                let mut state = adam.init(&w).unwrap();
                 for _ in 0..100 {
-                    w.set_grad(Some(bf16(&grads)));
-                    opt.step().unwrap();
+                    adam.update(&mut state, &mut w, &bf16(&grads), &lr).unwrap();
                 }
-                let names = ["w".to_string()];
-                (w, opt.state_dict(&names).unwrap())
-            };
-            let host = |t: &Tensor| {
-                t.to(&Device::cpu())
-                    .unwrap()
-                    .to_dtype(DType::F32)
-                    .unwrap()
-                    .to_vec::<f32>()
-                    .unwrap()
+                (w, named_leaves(&state))
             };
             let (with, state) = run(true);
             let (without, plain) = run(false);
-            assert!(!plain.contains_key("master.w"));
-            let master = host(&state["master.w"]);
+            assert!(!plain.contains_key("master"));
+            let master = host(&state["master"]);
             let (mut worst_with, mut worst_without) = (0.0f64, 0.0f64);
-            let (with, without) = (host(&with.value()), host(&without.value()));
+            let (with, without) = (host(&with), host(&without));
+            let g = host(&bf16(&grads));
             for lane in 0..n {
-                let history = vec![
-                    f64::from(
-                        bf16(&grads)
-                            .to_dtype(DType::F32)
-                            .unwrap()
-                            .to_vec::<f32>()
-                            .unwrap()[lane]
-                    );
-                    100
-                ];
-                let want = reference(f64::from(rounded[lane]), &history, config, true);
+                let history = vec![f64::from(g[lane]); 100];
+                let want = reference(f64::from(rounded[lane]), &history, config, 1e-4, true);
                 assert!(
                     (f64::from(master[lane]) - want).abs() < 1e-5,
                     "{device:?} {lane}"
@@ -790,16 +710,66 @@ mod tests {
                 worst_with <= 0.004 && worst_without > 0.005,
                 "{device:?} {worst_with} {worst_without}"
             );
-            let mut again = Adam::new(Vec::new(), adamw(config))
-                .unwrap()
-                .with_master_weights();
-            assert!(again.load_state_dict(&[], &BTreeMap::new()).is_ok());
-            let mut fresh = Adam::new(vec![Var::parameter(bf16(&start))], adamw(config))
-                .unwrap()
-                .with_master_weights();
-            fresh.load_state_dict(&["w".to_string()], &state).unwrap();
-            let kept = fresh.state_dict(&["w".to_string()]).unwrap();
-            assert_eq!(host(&kept["master.w"]), master);
+        }
+    }
+
+    #[test]
+    fn restored_state_continues_identically() {
+        let mut devices = vec![Device::cpu()];
+        devices.extend(gpu_device());
+        let lr = lr_tensor(0.05).unwrap();
+        for device in &devices {
+            let config = AdamConfig {
+                weight_decay: 0.1,
+                ..AdamConfig::default()
+            };
+            let adam = Adam::new(config).unwrap();
+            let params = |values: &[f32]| -> (Tensor, Vec<Tensor>) {
+                (vector(values, device), vec![vector(&values[..2], device)])
+            };
+            let feed = |round: usize| {
+                let g: Vec<f32> = (0..3).map(|k| ((k + round) as f32 * 0.37).sin()).collect();
+                params(&g)
+            };
+            let mut a = params(&[1.0, -2.0, 0.5]);
+            let mut a_state = adam.init(&a).unwrap();
+            for round in 0..3 {
+                adam.update(&mut a_state, &mut a, &feed(round), &lr)
+                    .unwrap();
+            }
+            let saved = named_leaves(&a_state);
+            assert_eq!(
+                saved.keys().collect::<Vec<_>>(),
+                [
+                    "exp_avg.0",
+                    "exp_avg.1.0",
+                    "exp_avg_sq.0",
+                    "exp_avg_sq.1.0",
+                    "skipped",
+                    "step"
+                ]
+            );
+            let mut b = tree::map(&a, |t| -> OptimResult<Tensor> { Ok(t.copy()?) }).unwrap();
+            let fresh = adam.init(&b).unwrap();
+            let copies = tree::names(&fresh)
+                .iter()
+                .map(|name| Ok(saved[name].copy()?))
+                .collect::<OptimResult<Vec<_>>>()
+                .unwrap();
+            let mut b_state = from_leaves(&fresh, copies).unwrap();
+            for round in 3..6 {
+                adam.update(&mut a_state, &mut a, &feed(round), &lr)
+                    .unwrap();
+                adam.update(&mut b_state, &mut b, &feed(round), &lr)
+                    .unwrap();
+                assert_eq!(host(&a.0), host(&b.0));
+            }
+            let mut c = tree::map(&a, |t| -> OptimResult<Tensor> { Ok(t.copy()?) }).unwrap();
+            let mut c_state = adam.init(&c).unwrap();
+            adam.update(&mut a_state, &mut a, &feed(6), &lr).unwrap();
+            adam.update(&mut c_state, &mut c, &feed(6), &lr).unwrap();
+            assert_ne!(host(&a.0), host(&c.0));
+            assert!(from_leaves(&fresh, Vec::new()).is_err());
         }
     }
 }

@@ -1,61 +1,40 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use super::error::NnResult;
-use super::module::Module;
-use crate::autodiff::{AutodiffError, Var, functional};
-use crate::device::Device;
+use super::error::{NnError, NnResult};
+use super::functional;
 use crate::tensor::Tensor;
+use crate::tree::{Tree, TreeResult};
 
-/// Zeroes elements with probability `p` while training; each call draws a fresh mask
-/// from `seed` plus a call counter.
-#[derive(Debug)]
+/// Zeroes elements with probability `p` and scales the rest by `1 / (1 - p)`. The mask
+/// comes from a key, so the caller decides when it changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Dropout {
-    p: f64,
-    seed: u64,
-    calls: AtomicU64,
-    training: bool,
+    pub p: f64,
 }
 
 impl Dropout {
     /// `p` must lie in `[0, 1)`.
-    pub fn new(p: f64, seed: u64) -> NnResult<Dropout> {
+    pub fn new(p: f64) -> NnResult<Dropout> {
         if !(0.0..1.0).contains(&p) {
-            return Err(AutodiffError::InvalidProbability { p }.into());
+            return Err(NnError::InvalidProbability { p });
         }
-        Ok(Dropout {
-            p,
-            seed,
-            calls: AtomicU64::new(0),
-            training: true,
-        })
+        Ok(Dropout { p })
+    }
+
+    /// `x` with a mask drawn from `key`, an `I32` tensor from [`Tensor::random_key`] on the
+    /// device of `x`; without a key, as in evaluation, `x` itself.
+    pub fn forward(&self, x: &Tensor, key: Option<&Tensor>) -> NnResult<Tensor> {
+        match key {
+            Some(key) => functional::dropout(x, self.p, key),
+            None => Ok(x.clone()),
+        }
     }
 }
 
-impl Module for Dropout {
-    fn forward(&self, x: &Var) -> NnResult<Var> {
-        let seed = self
-            .seed
-            .wrapping_add(self.calls.fetch_add(1, Ordering::Relaxed));
-        if !self.training || self.p == 0.0 {
-            return Ok(x.clone());
-        }
-        let key = Tensor::random_key(seed, 0, &x.device())?;
-        Ok(functional::dropout(x, self.p, &key, true)?)
+impl Tree for Dropout {
+    fn leaves(&self, _: &mut Vec<Tensor>) {}
+
+    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Dropout> {
+        Ok(*self)
     }
 
-    fn parameters(&self) -> Vec<(String, Var)> {
-        Vec::new()
-    }
-
-    fn train(&mut self, training: bool) {
-        self.training = training;
-    }
-
-    fn is_training(&self) -> bool {
-        self.training
-    }
-
-    fn to(&mut self, _device: &Device) -> NnResult<()> {
-        Ok(())
-    }
+    fn names(&self, _: &str, _: &mut Vec<String>) {}
 }

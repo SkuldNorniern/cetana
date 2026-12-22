@@ -1,11 +1,12 @@
 use numina::DType;
 
 use super::error::{NnError, NnResult};
+use super::functional;
 use super::init::Init;
-use super::module::{Module, moved};
-use crate::autodiff::{Var, functional};
+use super::module::Module;
 use crate::device::Device;
 use crate::tensor::{Conv2dSpec, PadMode, Tensor};
+use crate::tree::{Tree, TreeResult, join};
 
 /// Shape and options of a [`ConvTranspose2d`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,18 +45,18 @@ impl ConvTranspose2dConfig {
     }
 }
 
-fn dilate_axis(x: &Var, axis: usize, stride: usize) -> NnResult<Var> {
+fn dilate_axis(x: &Tensor, axis: usize, stride: usize) -> NnResult<Tensor> {
     if stride == 1 {
         return Ok(x.clone());
     }
-    let dims = x.dims();
+    let dims = x.dims().to_vec();
     let len = dims[axis];
     let mut zero_dims = dims.clone();
     zero_dims.insert(axis + 1, stride - 1);
     let mut one_dims = dims.clone();
     one_dims.insert(axis + 1, 1);
-    let zeros = Var::new(Tensor::zeros(&zero_dims, x.dtype(), &x.device())?);
-    let spread = Var::cat(&[x.reshape(&one_dims)?, zeros], axis + 1)?;
+    let zeros = Tensor::zeros(&zero_dims, x.dtype(), &x.device())?;
+    let spread = Tensor::cat(&[x.reshape(&one_dims)?, zeros], axis + 1)?;
     let mut merged = dims;
     merged[axis] = len * stride;
     Ok(spread
@@ -64,16 +65,30 @@ fn dilate_axis(x: &Var, axis: usize, stride: usize) -> NnResult<Var> {
 }
 
 fn conv_transpose2d(
-    x: &Var,
-    weight: &Var,
-    bias: Option<&Var>,
+    x: &Tensor,
+    weight: &Tensor,
+    bias: Option<&Tensor>,
     config: &ConvTranspose2dConfig,
-) -> NnResult<Var> {
+) -> NnResult<Tensor> {
+    config.validate()?;
+    let expected = [
+        config.in_channels,
+        config.out_channels / config.groups,
+        config.kernel[0],
+        config.kernel[1],
+    ];
+    if weight.dims() != expected {
+        return Err(NnError::ShapeMismatch {
+            name: "weight".to_string(),
+            expected: expected.to_vec(),
+            got: weight.dims().to_vec(),
+        });
+    }
     let dims = x.dims();
     if dims.len() != 4 || dims[1] != config.in_channels {
         return Err(NnError::InvalidInput {
             module: "ConvTranspose2d",
-            dims,
+            dims: dims.to_vec(),
         });
     }
     let mut spread = x.clone();
@@ -117,16 +132,16 @@ fn conv_transpose2d(
         dilation: config.dilation,
         groups,
     };
-    Ok(functional::conv2d(&spread, &kernel, bias, &spec)?)
+    functional::conv2d(&spread, &kernel, bias, &spec)
 }
 
 /// Transposed 2-D convolution over `[n, c, h, w]` with a `[in, out / groups, kh, kw]`
 /// weight: the gradient of [`Conv2d`](super::Conv2d) with respect to its input.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ConvTranspose2d {
-    weight: Var,
-    bias: Option<Var>,
-    config: ConvTranspose2dConfig,
+    pub weight: Tensor,
+    pub bias: Option<Tensor>,
+    pub config: ConvTranspose2dConfig,
 }
 
 impl ConvTranspose2d {
@@ -151,10 +166,9 @@ impl ConvTranspose2d {
             config.kernel[0],
             config.kernel[1],
         ];
-        let weight = Var::parameter(init.tensor(&shape, dtype, seed, device)?);
+        let weight = init.tensor(&shape, dtype, seed, device)?;
         let bias = if config.bias {
-            let value = init.tensor(&[config.out_channels], dtype, seed.wrapping_add(1), device)?;
-            Some(Var::parameter(value))
+            Some(init.tensor(&[config.out_channels], dtype, seed.wrapping_add(1), device)?)
         } else {
             None
         };
@@ -164,59 +178,31 @@ impl ConvTranspose2d {
             config: *config,
         })
     }
+}
 
-    /// Build from existing parameters; the weight must be shaped as in the config.
-    pub fn from_parts(
-        weight: Var,
-        bias: Option<Var>,
-        config: &ConvTranspose2dConfig,
-    ) -> NnResult<ConvTranspose2d> {
-        config.validate()?;
-        let expected = [
-            config.in_channels,
-            config.out_channels / config.groups,
-            config.kernel[0],
-            config.kernel[1],
-        ];
-        if weight.dims() != expected {
-            return Err(NnError::ShapeMismatch {
-                name: "weight".to_string(),
-                expected: expected.to_vec(),
-                got: weight.dims(),
-            });
-        }
+impl Tree for ConvTranspose2d {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        out.push(self.weight.clone());
+        self.bias.leaves(out);
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<ConvTranspose2d> {
         Ok(ConvTranspose2d {
-            weight,
-            bias,
-            config: *config,
+            weight: self.weight.rebuild(leaves)?,
+            bias: self.bias.rebuild(leaves)?,
+            config: self.config,
         })
     }
 
-    /// The `[in, out / groups, kh, kw]` weight.
-    pub fn weight(&self) -> &Var {
-        &self.weight
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        out.push(join(prefix, "weight"));
+        self.bias.names(&join(prefix, "bias"), out);
     }
 }
 
 impl Module for ConvTranspose2d {
-    fn forward(&self, x: &Var) -> NnResult<Var> {
+    fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
         conv_transpose2d(x, &self.weight, self.bias.as_ref(), &self.config)
-    }
-
-    fn parameters(&self) -> Vec<(String, Var)> {
-        let mut parameters = vec![("weight".to_string(), self.weight.clone())];
-        if let Some(bias) = &self.bias {
-            parameters.push(("bias".to_string(), bias.clone()));
-        }
-        parameters
-    }
-
-    fn to(&mut self, device: &Device) -> NnResult<()> {
-        self.weight = moved(&self.weight, device)?;
-        if let Some(bias) = &self.bias {
-            self.bias = Some(moved(bias, device)?);
-        }
-        Ok(())
     }
 }
 
@@ -251,11 +237,11 @@ impl ConvTranspose1dConfig {
 }
 
 /// Transposed 1-D convolution over `[n, c, l]` with a `[in, out / groups, k]` weight.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ConvTranspose1d {
-    weight: Var,
-    bias: Option<Var>,
-    lifted: ConvTranspose2dConfig,
+    pub weight: Tensor,
+    pub bias: Option<Tensor>,
+    pub config: ConvTranspose1dConfig,
 }
 
 impl ConvTranspose1d {
@@ -266,57 +252,58 @@ impl ConvTranspose1d {
         dtype: DType,
         device: &Device,
     ) -> NnResult<ConvTranspose1d> {
-        let lifted = config.lifted();
-        let inner = ConvTranspose2d::new(&lifted, seed, dtype, device)?;
-        let weight = Var::parameter(inner.weight.value().squeeze(2)?);
+        let inner = ConvTranspose2d::new(&config.lifted(), seed, dtype, device)?;
         Ok(ConvTranspose1d {
-            weight,
+            weight: inner.weight.squeeze(2)?,
             bias: inner.bias,
-            lifted,
+            config: *config,
         })
     }
 }
 
+impl Tree for ConvTranspose1d {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        out.push(self.weight.clone());
+        self.bias.leaves(out);
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<ConvTranspose1d> {
+        Ok(ConvTranspose1d {
+            weight: self.weight.rebuild(leaves)?,
+            bias: self.bias.rebuild(leaves)?,
+            config: self.config,
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        out.push(join(prefix, "weight"));
+        self.bias.names(&join(prefix, "bias"), out);
+    }
+}
+
 impl Module for ConvTranspose1d {
-    fn forward(&self, x: &Var) -> NnResult<Var> {
-        let dims = x.dims();
-        if dims.len() != 3 {
+    fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
+        if x.rank() != 3 {
             return Err(NnError::InvalidInput {
                 module: "ConvTranspose1d",
-                dims,
+                dims: x.dims().to_vec(),
             });
         }
         let y = conv_transpose2d(
             &x.unsqueeze(2)?,
             &self.weight.unsqueeze(2)?,
             self.bias.as_ref(),
-            &self.lifted,
+            &self.config.lifted(),
         )?;
         Ok(y.squeeze(2)?)
-    }
-
-    fn parameters(&self) -> Vec<(String, Var)> {
-        let mut parameters = vec![("weight".to_string(), self.weight.clone())];
-        if let Some(bias) = &self.bias {
-            parameters.push(("bias".to_string(), bias.clone()));
-        }
-        parameters
-    }
-
-    fn to(&mut self, device: &Device) -> NnResult<()> {
-        self.weight = moved(&self.weight, device)?;
-        if let Some(bias) = &self.bias {
-            self.bias = Some(moved(bias, device)?);
-        }
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::autodiff::check::{check_device, check_numeric, input, tensor};
-    use crate::nn::autodiff_result;
+    use crate::nn::check::{check_device, check_numeric, input, tensor};
+    use crate::tree::names;
 
     fn config(
         stride: usize,
@@ -337,9 +324,8 @@ mod tests {
         }
     }
 
-    fn dot(a: &Var, b: &Var) -> f64 {
-        let product = a.mul(b).unwrap().sum_all().unwrap().value();
-        product.item::<f64>().unwrap()
+    fn dot(a: &Tensor, b: &Tensor) -> f64 {
+        a.mul(b).unwrap().sum_all().unwrap().item::<f64>().unwrap()
     }
 
     #[test]
@@ -352,28 +338,23 @@ mod tests {
             (6, 1, 3, 0, 1),
         ] {
             let cfg = config(stride, padding, output_padding, dilation);
-            let w = Var::new(tensor(
-                &input(&[4, 3, 3, 3], 5, -1.0, 1.0),
-                DType::F64,
-                &cpu,
-            ));
-            let x = Var::new(tensor(
-                &input(&[2, 3, size, size], 6, -1.0, 1.0),
-                DType::F64,
-                &cpu,
-            ));
+            let w = tensor(&input(&[4, 3, 3, 3], 5, -1.0, 1.0), DType::F64, &cpu);
+            let x = tensor(&input(&[2, 3, size, size], 6, -1.0, 1.0), DType::F64, &cpu);
             let spec = Conv2dSpec {
                 stride: cfg.stride,
                 padding: cfg.padding,
                 dilation: cfg.dilation,
                 groups: 1,
             };
-            let y_dims = functional::conv2d(&x, &w, None, &spec).unwrap().dims();
-            let y = Var::new(tensor(&input(&y_dims, 7, -1.0, 1.0), DType::F64, &cpu));
-            let layer = ConvTranspose2d::from_parts(w.clone(), None, &cfg).unwrap();
+            let forward = functional::conv2d(&x, &w, None, &spec).unwrap();
+            let y = tensor(&input(forward.dims(), 7, -1.0, 1.0), DType::F64, &cpu);
+            let layer = ConvTranspose2d {
+                weight: w.clone(),
+                bias: None,
+                config: cfg,
+            };
             let up = layer.forward(&y).unwrap();
             assert_eq!(up.dims(), x.dims());
-            let forward = functional::conv2d(&x, &w, None, &spec).unwrap();
             let (lhs, rhs) = (dot(&forward, &y), dot(&x, &up));
             assert!((lhs - rhs).abs() < 1e-9 * (1.0 + lhs.abs()), "{lhs} {rhs}");
         }
@@ -385,6 +366,17 @@ mod tests {
         bad = config(1, 0, 0, 1);
         bad.groups = 3;
         assert!(ConvTranspose2d::new(&bad, 1, DType::F32, &cpu).is_err());
+        let layer = ConvTranspose2d::new(&config(1, 0, 0, 1), 1, DType::F32, &cpu).unwrap();
+        assert_eq!(names(&layer), ["weight"]);
+        let wrong = ConvTranspose2d {
+            weight: Tensor::zeros(&[4, 3, 2, 2], DType::F32, &cpu).unwrap(),
+            ..layer
+        };
+        let x = Tensor::zeros(&[1, 4, 3, 3], DType::F32, &cpu).unwrap();
+        assert!(matches!(
+            wrong.forward(&x),
+            Err(NnError::ShapeMismatch { .. })
+        ));
     }
 
     #[test]
@@ -395,10 +387,13 @@ mod tests {
             bias: true,
             ..config(2, 1, 1, 1)
         };
-        let op = |v: &[Var]| {
-            let layer =
-                ConvTranspose2d::from_parts(v[1].clone(), Some(v[2].clone()), &cfg).unwrap();
-            autodiff_result(layer.forward(&v[0]))
+        let op = |v: &[Tensor]| {
+            let layer = ConvTranspose2d {
+                weight: v[1].clone(),
+                bias: Some(v[2].clone()),
+                config: cfg,
+            };
+            layer.forward(&v[0])
         };
         let inputs = [
             input(&[1, 4, 3, 3], 1, -1.0, 1.0),

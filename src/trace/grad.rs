@@ -350,7 +350,7 @@ mod tests {
 
     use super::*;
     use crate::autodiff::check::{Input, Op, gpu, grads, input, tensor, weighted};
-    use crate::autodiff::{AutodiffError, AutodiffResult, Var, functional};
+    use crate::autodiff::{AutodiffError, AutodiffResult, Var};
     use crate::device::Device;
     use crate::tensor::{Conv2dSpec, Pool2dSpec};
     use crate::tensor::{TensorError, TensorResult};
@@ -378,8 +378,6 @@ mod tests {
     fn cases() -> Vec<Case> {
         let cpu = Device::cpu();
         let ids = Tensor::from_slice(&[2i32, 0, 0, 1, 1, 1], &[2, 3], &cpu).unwrap();
-        let tokens = Tensor::from_slice(&[5i32, 0, 5, 2], &[2, 2], &cpu).unwrap();
-        let targets = Tensor::from_slice(&[1i32, 0, 3, 3, 2, 1], &[2, 3], &cpu).unwrap();
         let mask = tensor(&input(&[2, 3], 6, 0.0, 1.0), DType::F64, &cpu)
             .gt(&tensor(&input(&[1], 7, 0.5, 0.5), DType::F64, &cpu))
             .unwrap();
@@ -525,37 +523,6 @@ mod tests {
                     Box::new(move |v| v[0].gather(1, &i)?.exp())
                 },
                 vec![input(&[2, 4], 33, -1.0, 1.0)],
-            ),
-            (
-                "composite",
-                {
-                    let (t, y) = (tokens.clone(), targets.clone());
-                    Box::new(move |v| {
-                        let x = functional::embedding(&v[0], &t)?.reshape(&[2, 2, 3])?;
-                        let h = functional::layer_norm(&x, &v[1], &v[2], 1e-5)?;
-                        let logits = functional::linear(&h, &v[3], Some(&v[4]))?;
-                        let rows = logits.add(&Var::new(Tensor::zeros(
-                            &[2, 2, 4],
-                            DType::F64,
-                            &Device::cpu(),
-                        )?))?;
-                        functional::cross_entropy(
-                            &rows
-                                .narrow(1, 0, 2)?
-                                .broadcast_to(&[2, 2, 4])?
-                                .reshape(&[2, 2, 4])?,
-                            &y.narrow(1, 0, 2)?.contiguous()?,
-                            &functional::NllConfig::default(),
-                        )
-                    })
-                },
-                vec![
-                    input(&[6, 3], 67, -1.0, 1.0),
-                    input(&[3], 62, 0.5, 1.5),
-                    input(&[3], 63, -0.5, 0.5),
-                    input(&[4, 3], 64, -1.0, 1.0),
-                    input(&[4], 65, -1.0, 1.0),
-                ],
             ),
             (
                 "conv",

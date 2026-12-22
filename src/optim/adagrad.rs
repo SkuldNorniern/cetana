@@ -1,11 +1,13 @@
+use numina::DType;
+
 use super::error::{OptimResult, require};
-use super::rule::{RuleOptimizer, StepHyper, UpdateRule, slot_or};
+use super::rule::{HostStep, RuleOptimizer, StepHyper, UpdateRule, slot};
+use crate::device::Device;
 use crate::tensor::{RuleUpdate, Tensor};
 
 /// Hyperparameters for [`Adagrad`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AdagradConfig {
-    pub lr: f64,
     /// The rate becomes `lr / (1 + (step - 1) * lr_decay)`.
     pub lr_decay: f64,
     pub eps: f64,
@@ -15,7 +17,6 @@ pub struct AdagradConfig {
 impl Default for AdagradConfig {
     fn default() -> Self {
         AdagradConfig {
-            lr: 1e-2,
             lr_decay: 0.0,
             eps: 1e-10,
             initial_accumulator: 0.0,
@@ -23,14 +24,13 @@ impl Default for AdagradConfig {
     }
 }
 
-/// Adagrad with L2 weight decay from the parameter groups.
+/// Adagrad with L2 weight decay from [`Hyper`](super::Hyper).
 pub type Adagrad = RuleOptimizer<AdagradConfig>;
 
 const SLOTS: [&str; 1] = ["sum"];
 
 impl UpdateRule for AdagradConfig {
     fn validate(&self) -> OptimResult<()> {
-        require(self.lr >= 0.0 && self.lr.is_finite(), "lr", self.lr)?;
         require(self.lr_decay >= 0.0, "lr_decay", self.lr_decay)?;
         require(self.eps > 0.0, "eps", self.eps)?;
         require(
@@ -40,20 +40,21 @@ impl UpdateRule for AdagradConfig {
         )
     }
 
-    fn lr(&self) -> f64 {
-        self.lr
-    }
-
-    fn set_lr(&mut self, lr: f64) {
-        self.lr = lr;
-    }
-
     fn slots(&self) -> &'static [&'static str] {
         &SLOTS
     }
 
     fn slot_dims(&self, _slot: usize, param: &[usize]) -> Option<Vec<usize>> {
         Some(param.to_vec())
+    }
+
+    fn slot_init(&self, _slot: usize, dims: &[usize], device: &Device) -> OptimResult<Tensor> {
+        Ok(Tensor::full(
+            dims,
+            self.initial_accumulator,
+            DType::F32,
+            device,
+        )?)
     }
 
     fn update(
@@ -67,40 +68,26 @@ impl UpdateRule for AdagradConfig {
         if hyper.weight_decay != 0.0 {
             g = g.add(&w.mul_scalar(hyper.weight_decay)?)?;
         }
-        let sum = match state[0].take() {
-            Some(sum) => sum,
-            None => Tensor::full(
-                w.dims(),
-                self.initial_accumulator,
-                numina::DType::F32,
-                &w.device(),
-            )?,
-        };
-        let sum = sum.add(&g.mul(&g)?)?;
-        let rate = hyper.lr / (1.0 + f64::from(hyper.step - 1) * self.lr_decay);
-        let step = g
-            .div(&sum.sqrt()?.add_scalar(self.eps)?)?
-            .mul_scalar(rate)?;
-        let next = w.sub(&step)?;
+        let sum = slot(state, 0, SLOTS[0])?.add(&g.mul(&g)?)?;
+        let slowdown = hyper
+            .step
+            .add_scalar(-1.0)?
+            .mul_scalar(self.lr_decay)?
+            .add_scalar(1.0)?;
+        let rate = hyper.lr.div(&slowdown)?;
+        let step = g.div(&sum.sqrt()?.add_scalar(self.eps)?)?.mul(&rate)?;
         state[0] = Some(sum);
-        Ok(next)
+        Ok(w.sub(&step)?)
     }
 
     fn update_in_place(
         &self,
         w: &Tensor,
         grad: &Tensor,
-        state: &mut [Option<Tensor>],
-        hyper: &StepHyper,
+        state: &[Option<Tensor>],
+        hyper: &HostStep,
     ) -> OptimResult<bool> {
-        let sum = slot_or(state, 0, || {
-            Ok(Tensor::full(
-                w.dims(),
-                self.initial_accumulator,
-                numina::DType::F32,
-                &w.device(),
-            )?)
-        })?;
+        let sum = slot(state, 0, SLOTS[0])?;
         let update = RuleUpdate::Adagrad {
             rate: hyper.lr / (1.0 + f64::from(hyper.step - 1) * self.lr_decay),
             eps: self.eps,

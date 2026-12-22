@@ -25,15 +25,17 @@ use std::str::FromStr;
 use std::time::Instant;
 
 use cetana::DType;
-use cetana::autodiff::{functional, no_grad};
 use cetana::device::Device;
-use cetana::optim::{Adam, AdamConfig, Optimizer, clip_grad_norm};
+use cetana::nn::functional::{NllConfig, cross_entropy};
+use cetana::optim::{Adam, AdamConfig, Optimizer, clip_grad_norm, lr_tensor};
 use cetana::profiler;
 use cetana::tensor::{SampleConfig, Tensor};
 use cetana::tokenizer::Tokenizer;
+use cetana::trace::value_and_grad;
+use cetana::tree;
 
 use generate::generate_batch;
-use model::{Llama, LlamaOptions};
+use model::{Adapters, Llama, LlamaOptions};
 
 mod config;
 mod error;
@@ -91,10 +93,9 @@ fn ids_i32(ids: &[u32]) -> Vec<i32> {
 }
 
 fn write_logits(model: &Llama, prompt: &[i32], path: &str) -> Result<(), Failure> {
-    let _guard = no_grad();
     let device = model.device();
     let ids = Tensor::from_slice(prompt, &[1, prompt.len()], &device)?;
-    let logits = model.logits(&ids)?.value().to(&Device::cpu())?;
+    let logits = model.logits(&ids)?.to(&Device::cpu())?;
     let logits = logits.to_dtype(DType::F32)?;
     let vocab = logits.dims()[2];
     let flat = logits.to_vec::<f32>()?;
@@ -108,7 +109,7 @@ fn write_logits(model: &Llama, prompt: &[i32], path: &str) -> Result<(), Failure
     Ok(())
 }
 
-fn finetune(model: &mut Llama, tokenizer: &Tokenizer, path: &str) -> Result<(), Failure> {
+fn finetune(model: &Llama, tokenizer: &Tokenizer, path: &str) -> Result<Llama, Failure> {
     let text = fs::read_to_string(path).map_err(|e| Failure(format!("{path}: {e}")))?;
     let tokens = ids_i32(&tokenizer.encode(&text, false)?);
     let seq: usize = number("--seq", 128)?;
@@ -120,40 +121,42 @@ fn finetune(model: &mut Llama, tokenizer: &Tokenizer, path: &str) -> Result<(), 
             tokens.len()
         )));
     }
-    model.add_lora(rank, 2.0 * rank as f64, 7)?;
-    let params = model.lora_parameters();
-    let count: usize = params
-        .iter()
-        .map(|p| p.dims().iter().product::<usize>())
-        .sum();
+    let mut adapted = model.clone();
+    adapted.add_lora(rank, 2.0 * rank as f64, 7)?;
+    let mut adapters = adapted.adapters();
+    let count: usize = tree::leaves(&adapters).iter().map(Tensor::numel).sum();
     println!("lora rank {rank}: {count} trainable weights");
-    let config = AdamConfig {
-        lr: number("--lr", 1e-4)?,
-        weight_decay: 0.0,
+    let adam = Adam::new(AdamConfig {
         decoupled_weight_decay: true,
         ..AdamConfig::default()
-    };
-    let mut optimizer = Adam::new(params.clone(), config)?;
+    })?;
+    let mut state = adam.init(&adapters)?;
+    let lr = lr_tensor(number("--lr", 1e-4)?)?;
+    let step_fn = value_and_grad(
+        |adapters: &Adapters, (ids, targets): &(Tensor, Tensor)| -> Result<Tensor, Failure> {
+            let logits = adapted.with_adapters(adapters)?.logits(ids)?;
+            let logits = logits.to_dtype(DType::F32)?;
+            Ok(cross_entropy(&logits, targets, &NllConfig::default())?)
+        },
+    );
     let device = model.device();
-    let mut state: u64 = number("--seed", 0)?;
+    let mut seed: u64 = number("--seed", 0)?;
     let started = Instant::now();
     for step in 0..steps {
-        state = state
+        seed = seed
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
-        let start = (state >> 33) as usize % (tokens.len() - seq - 1);
+        let start = (seed >> 33) as usize % (tokens.len() - seq - 1);
         let window = &tokens[start..start + seq + 1];
-        let ids = Tensor::from_slice(&window[..seq], &[1, seq], &device)?;
-        let targets = Tensor::from_slice(&window[1..], &[1, seq], &device)?;
-        optimizer.zero_grad();
-        let logits = model.logits(&ids)?.to_dtype(DType::F32)?;
-        let loss = functional::cross_entropy(&logits, &targets, &functional::NllConfig::default())?;
-        loss.backward()?;
-        clip_grad_norm(&params, 1.0)?;
-        optimizer.step()?;
+        let batch = (
+            Tensor::from_slice(&window[..seq], &[1, seq], &device)?,
+            Tensor::from_slice(&window[1..], &[1, seq], &device)?,
+        );
+        let (loss, grads) = step_fn(&adapters, &batch)?;
+        let (grads, _) = clip_grad_norm(&grads, 1.0)?;
+        adam.update(&mut state, &mut adapters, &grads, &lr)?;
         if step % 10 == 0 || step + 1 == steps {
-            let value = loss.value().to(&Device::cpu())?.to_vec::<f32>()?[0];
-            println!("step {step:4}  loss {value:.4}");
+            println!("step {step:4}  loss {:.4}", loss.item::<f32>()?);
         }
     }
     let secs = started.elapsed().as_secs_f64();
@@ -161,7 +164,7 @@ fn finetune(model: &mut Llama, tokenizer: &Tokenizer, path: &str) -> Result<(), 
         "fine-tune: {steps} steps in {secs:.1}s, {:.0} tok/s",
         (steps * seq) as f64 / secs
     );
-    Ok(())
+    Ok(adapted.with_adapters(&adapters)?)
 }
 
 fn run() -> Result<(), Failure> {
@@ -182,7 +185,6 @@ fn run() -> Result<(), Failure> {
     let options = LlamaOptions {
         dtype,
         context: number("--context", 2048)?,
-        trainable: false,
     };
     let mut model = Llama::load(&dir, options, &device)?;
     let c = model.config();
@@ -207,7 +209,7 @@ fn run() -> Result<(), Failure> {
         write_logits(&model, &encoded[0], &path)?;
     }
     if let Some(path) = flag("--finetune") {
-        finetune(&mut model, &tokenizer, &path)?;
+        model = finetune(&model, &tokenizer, &path)?;
         model.merge_lora()?;
     }
     let params = SampleConfig {

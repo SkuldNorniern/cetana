@@ -3,16 +3,17 @@ use numina::DType;
 use super::error::NnResult;
 use super::linear::Linear;
 use super::module::Module;
-use crate::autodiff::Var;
 use crate::device::Device;
+use crate::tensor::Tensor;
+use crate::tree::{Tree, TreeResult, join};
 
 /// Gated feed-forward block of Llama: `down(silu(gate(x)) * up(x))`, all three
 /// projections without bias.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SwiGlu {
-    gate: Linear,
-    up: Linear,
-    down: Linear,
+    pub gate: Linear,
+    pub up: Linear,
+    pub down: Linear,
 }
 
 impl SwiGlu {
@@ -31,32 +32,33 @@ impl SwiGlu {
             down: Linear::new(hidden, dim, false, seed + 4, dtype, device)?,
         })
     }
+}
 
-    /// Block from existing projections.
-    pub fn from_parts(gate: Linear, up: Linear, down: Linear) -> SwiGlu {
-        SwiGlu { gate, up, down }
+impl Tree for SwiGlu {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        self.gate.leaves(out);
+        self.up.leaves(out);
+        self.down.leaves(out);
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<SwiGlu> {
+        Ok(SwiGlu {
+            gate: self.gate.rebuild(leaves)?,
+            up: self.up.rebuild(leaves)?,
+            down: self.down.rebuild(leaves)?,
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        self.gate.names(&join(prefix, "gate_proj"), out);
+        self.up.names(&join(prefix, "up_proj"), out);
+        self.down.names(&join(prefix, "down_proj"), out);
     }
 }
 
 impl Module for SwiGlu {
-    fn forward(&self, x: &Var) -> NnResult<Var> {
+    fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
         let gated = self.gate.forward(x)?.silu()?.mul(&self.up.forward(x)?)?;
         self.down.forward(&gated)
-    }
-
-    fn children(&self) -> Vec<(String, &dyn Module)> {
-        vec![
-            ("gate_proj".to_string(), &self.gate),
-            ("up_proj".to_string(), &self.up),
-            ("down_proj".to_string(), &self.down),
-        ]
-    }
-
-    fn children_mut(&mut self) -> Vec<(String, &mut dyn Module)> {
-        vec![
-            ("gate_proj".to_string(), &mut self.gate),
-            ("up_proj".to_string(), &mut self.up),
-            ("down_proj".to_string(), &mut self.down),
-        ]
     }
 }

@@ -38,7 +38,8 @@ fn primitive(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
         | Op::Cond { .. }
         | Op::While { .. }
         | Op::CustomVjp { .. }
-        | Op::CustomJvp { .. } => Err(TensorError::NotTraceable { op: op.name() }),
+        | Op::CustomJvp { .. }
+        | Op::Host(_) => Err(TensorError::NotTraceable { op: op.name() }),
         Op::Binary(kind) => one(x?.binary(*kind, at(inputs, 1)?)),
         Op::BinaryScalar(kind, s) => one(x?.binary_scalar(*kind, *s)),
         Op::Unary(kind) => one(x?.unary(*kind)),

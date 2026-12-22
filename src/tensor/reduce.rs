@@ -7,6 +7,18 @@ use crate::kernels::ReduceKind;
 use crate::trace::{Op, ReduceOp, record};
 
 impl Tensor {
+    /// Sum of every element as a rank-0 value.
+    pub fn sum_all(&self) -> TensorResult<Tensor> {
+        let axes: Vec<usize> = (0..self.rank()).collect();
+        self.sum(&axes, false)
+    }
+
+    /// Mean of every element as a rank-0 value.
+    pub fn mean_all(&self) -> TensorResult<Tensor> {
+        let axes: Vec<usize> = (0..self.rank()).collect();
+        self.mean(&axes, false)
+    }
+
     /// Sum over `axes`.
     pub fn sum(&self, axes: &[usize], keepdim: bool) -> TensorResult<Tensor> {
         record(

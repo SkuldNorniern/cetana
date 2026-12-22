@@ -1,120 +1,72 @@
-use std::collections::BTreeMap;
-
 use numina::DType;
 
-use super::error::{OptimError, OptimResult, require};
-use super::state::{check_names, reject_unknown, step_tensor, take_buffer, take_step};
-use crate::autodiff::Var;
+use super::error::{OptimResult, require};
+use super::state::{scalar_on, zero_step};
 use crate::tensor::Tensor;
+use crate::tree::{self, Tree, TreeError, join};
 
-const AVERAGE: &str = "ema";
-const UPDATES: &str = "ema_updates";
-
-/// Exponential moving average of parameter values, kept in `f32` on each parameter's
-/// device. [`apply`](Ema::apply) swaps the averages into the parameters for evaluation and
-/// [`restore`](Ema::restore) puts the live values back.
-#[derive(Debug)]
+/// Exponential moving average of parameter values.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ema {
-    params: Vec<Var>,
-    shadow: Vec<Tensor>,
-    decay: f64,
-    updates: i32,
-    backup: Option<Vec<Tensor>>,
+    /// In `[0, 1)`.
+    pub decay: f64,
 }
 
-impl Ema {
-    /// Average starting at the current values. `decay` must lie in `[0, 1)`.
-    pub fn new(params: Vec<Var>, decay: f64) -> OptimResult<Ema> {
-        require((0.0..1.0).contains(&decay), "decay", decay)?;
-        let shadow = params
-            .iter()
-            .map(|param| Ok(param.value().to_dtype(DType::F32)?.copy()?))
-            .collect::<OptimResult<Vec<Tensor>>>()?;
-        Ok(Ema {
-            params,
-            shadow,
-            decay,
-            updates: 0,
-            backup: None,
+/// The averages, a tree shaped like the parameters with `f32` leaves on each parameter's
+/// device, named `ema.<param>`, and the count of updates as one `f32` named `ema_updates`.
+#[derive(Debug, Clone)]
+pub struct EmaState<P> {
+    pub average: P,
+    pub updates: Tensor,
+}
+
+impl<P: Tree> Tree for EmaState<P> {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        self.average.leaves(out);
+        out.push(self.updates.clone());
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> Result<EmaState<P>, TreeError> {
+        Ok(EmaState {
+            average: self.average.rebuild(leaves)?,
+            updates: leaves.next().ok_or(TreeError::TooFewLeaves)?,
         })
     }
 
-    /// Number of [`update`](Ema::update) calls so far.
-    pub fn updates(&self) -> i32 {
-        self.updates
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        self.average.names(&join(prefix, "ema"), out);
+        out.push(join(prefix, "ema_updates"));
+    }
+}
+
+impl Ema {
+    /// An average starting at the current values of `params`.
+    pub fn init<P: Tree>(&self, params: &P) -> OptimResult<EmaState<P>> {
+        require((0.0..1.0).contains(&self.decay), "decay", self.decay)?;
+        let average = tree::map(params, |w| -> OptimResult<Tensor> {
+            Ok(w.to_dtype(DType::F32)?.copy()?)
+        })?;
+        Ok(EmaState {
+            average,
+            updates: zero_step()?,
+        })
     }
 
-    /// Fold the current parameter values in. The decay is capped at `(1 + n) / (10 + n)`
-    /// after `n` updates so the average follows quickly at first.
-    pub fn update(&mut self) -> OptimResult<()> {
-        let n = f64::from(self.updates);
-        let decay = self.decay.min((1.0 + n) / (10.0 + n));
-        let mut next = Vec::with_capacity(self.shadow.len());
-        for (param, shadow) in self.params.iter().zip(&self.shadow) {
-            let live = param.value().to_dtype(DType::F32)?;
-            next.push(
-                shadow
-                    .mul_scalar(decay)?
-                    .add(&live.mul_scalar(1.0 - decay)?)?,
-            );
-        }
-        self.shadow = next;
-        self.updates += 1;
-        Ok(())
-    }
-
-    /// Put the averages into the parameters, remembering the live values.
-    pub fn apply(&mut self) -> OptimResult<()> {
-        if self.backup.is_some() {
-            return Err(OptimError::EmaApplied);
-        }
-        let live: Vec<Tensor> = self.params.iter().map(Var::value).collect();
-        for ((param, shadow), value) in self.params.iter().zip(&self.shadow).zip(&live) {
-            param.set_value(shadow.to_dtype(value.dtype())?)?;
-        }
-        self.backup = Some(live);
-        Ok(())
-    }
-
-    /// Put back the values [`apply`](Ema::apply) replaced.
-    pub fn restore(&mut self) -> OptimResult<()> {
-        let live = self.backup.take().ok_or(OptimError::EmaNotApplied)?;
-        for (param, value) in self.params.iter().zip(live) {
-            param.set_value(value)?;
-        }
-        Ok(())
-    }
-
-    /// Averages as `ema.<name>` and the update count as `ema_updates`; `names` pair with
-    /// the parameters the average was built from.
-    pub fn state_dict(&self, names: &[String]) -> OptimResult<BTreeMap<String, Tensor>> {
-        check_names(&self.params, names)?;
-        let mut out = BTreeMap::new();
-        for (name, shadow) in names.iter().zip(&self.shadow) {
-            out.insert(format!("{AVERAGE}.{name}"), shadow.copy()?);
-        }
-        out.insert(UPDATES.to_owned(), step_tensor(self.updates)?);
-        Ok(out)
-    }
-
-    /// Replace the averages from a [`state_dict`](Ema::state_dict); untouched on error.
-    pub fn load_state_dict(
-        &mut self,
-        names: &[String],
-        state: &BTreeMap<String, Tensor>,
-    ) -> OptimResult<()> {
-        check_names(&self.params, names)?;
-        let mut known = vec![UPDATES.to_owned()];
-        let mut next = Vec::with_capacity(names.len());
-        for (name, param) in names.iter().zip(&self.params) {
-            let key = format!("{AVERAGE}.{name}");
-            next.push(take_buffer(state, &key, param)?);
-            known.push(key);
-        }
-        let updates = take_step(state, UPDATES)?;
-        reject_unknown(state, &known)?;
-        self.shadow = next;
-        self.updates = updates;
+    /// Fold the current values of `params` in. The decay is capped at `(1 + n) / (10 + n)`
+    /// after `n` updates so the average follows quickly at first. Composed of tensor ops.
+    pub fn update<P: Tree>(&self, state: &mut EmaState<P>, params: &P) -> OptimResult<()> {
+        let n = &state.updates;
+        let decay = n
+            .add_scalar(1.0)?
+            .div(&n.add_scalar(10.0)?)?
+            .minimum_scalar(self.decay)?;
+        let average = tree::zip_map(&state.average, params, |avg, w| -> OptimResult<Tensor> {
+            let d = scalar_on(&decay, &avg.device())?;
+            let keep = d.mul_scalar(-1.0)?.add_scalar(1.0)?;
+            Ok(avg.mul(&d)?.add(&w.to_dtype(DType::F32)?.mul(&keep)?)?)
+        })?;
+        state.average = average;
+        state.updates = state.updates.add_scalar(1.0)?;
         Ok(())
     }
 }
@@ -124,49 +76,26 @@ mod tests {
     use super::*;
     use crate::device::Device;
 
-    fn param(values: &[f32]) -> Var {
-        let w = Tensor::from_slice(values, &[values.len()], &Device::cpu()).unwrap();
-        Var::parameter(w)
-    }
-
-    fn read(var: &Var) -> Vec<f32> {
-        var.value().to_vec().unwrap()
+    fn vector(values: &[f32]) -> Tensor {
+        Tensor::from_slice(values, &[values.len()], &Device::cpu()).unwrap()
     }
 
     #[test]
-    fn average_follows_the_recurrence_and_swaps_in_and_out() {
-        let w = param(&[1.0, 2.0]);
-        let mut ema = Ema::new(vec![w.clone()], 0.9).unwrap();
-        w.set_value(Tensor::from_slice(&[3.0f32, 0.0], &[2], &Device::cpu()).unwrap())
-            .unwrap();
-        ema.update().unwrap();
-        let d = 0.1;
-        let want = [1.0 * d + 3.0 * (1.0 - d), 2.0 * d];
-        ema.apply().unwrap();
-        for (a, b) in read(&w).iter().zip(want) {
-            assert!((f64::from(*a) - b).abs() < 1e-6);
+    fn average_follows_the_recurrence() {
+        let ema = Ema { decay: 0.9 };
+        let mut state = ema.init(&vector(&[1.0, 2.0])).unwrap();
+        ema.update(&mut state, &vector(&[3.0, 0.0])).unwrap();
+        ema.update(&mut state, &vector(&[5.0, 1.0])).unwrap();
+        let (d1, d2) = (0.1, 2.0 / 11.0);
+        let first = [1.0 * d1 + 3.0 * (1.0 - d1), 2.0 * d1];
+        let want = [first[0] * d2 + 5.0 * (1.0 - d2), first[1] * d2 + (1.0 - d2)];
+        let got = state.average.to_vec::<f32>().unwrap();
+        for (a, b) in got.iter().zip(want) {
+            assert!((f64::from(*a) - b).abs() < 1e-6, "{got:?} {want:?}");
         }
-        assert!(matches!(ema.apply(), Err(OptimError::EmaApplied)));
-        ema.restore().unwrap();
-        assert_eq!(read(&w), [3.0, 0.0]);
-        assert!(matches!(ema.restore(), Err(OptimError::EmaNotApplied)));
-
-        let names = vec!["w".to_owned()];
-        let state = ema.state_dict(&names).unwrap();
-        let other = param(&[0.0, 0.0]);
-        let mut resumed = Ema::new(vec![other.clone()], 0.9).unwrap();
-        resumed.load_state_dict(&names, &state).unwrap();
-        assert_eq!(resumed.updates(), 1);
-        resumed.apply().unwrap();
-        for (a, b) in read(&other).iter().zip(want) {
-            assert!((f64::from(*a) - b).abs() < 1e-6);
-        }
-        let mut stray = state;
-        stray.insert(
-            "ema.x".to_owned(),
-            Tensor::zeros(&[2], DType::F32, &Device::cpu()).unwrap(),
-        );
-        assert!(resumed.load_state_dict(&names, &stray).is_err());
-        assert!(Ema::new(Vec::new(), 1.0).is_err());
+        let saved = tree::named_leaves(&state);
+        assert_eq!(saved.keys().collect::<Vec<_>>(), ["ema", "ema_updates"]);
+        assert_eq!(saved["ema_updates"].to_vec::<f32>().unwrap(), [2.0]);
+        assert!(Ema { decay: 1.0 }.init(&vector(&[0.0])).is_err());
     }
 }

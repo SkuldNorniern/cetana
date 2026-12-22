@@ -48,6 +48,10 @@ pub enum LlamaError {
         expected: Vec<usize>,
         got: Vec<usize>,
     },
+    AdapterCount {
+        expected: usize,
+        got: usize,
+    },
     EmptyPrompt,
 }
 
@@ -77,6 +81,9 @@ impl Display for LlamaError {
                 expected,
                 got,
             } => write!(f, "weight {name} has shape {got:?}, expected {expected:?}"),
+            LlamaError::AdapterCount { expected, got } => {
+                write!(f, "{got} adapters given for a model with {expected}")
+            }
             LlamaError::EmptyPrompt => write!(f, "prompt is empty"),
         }
     }

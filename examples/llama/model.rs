@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 
 use cetana::DType;
-use cetana::autodiff::{Var, functional};
 use cetana::device::Device;
+use cetana::nn::functional::{attention, linear};
 use cetana::nn::{
     Embedding, KvCache, Linear, Lora, Module, NnError, NnResult, RMSNorm, Rope, RopeAngles, SwiGlu,
 };
 use cetana::tensor::Tensor;
+use cetana::tree::{Tree, TreeResult, join};
 
 use super::config::LlamaConfig;
 use super::error::{LlamaError, LlamaResult};
@@ -19,11 +20,12 @@ pub struct LlamaOptions {
     /// Longest sequence, prompt and generated tokens together, that the rotary tables
     /// and key-value caches are sized for.
     pub context: usize,
-    /// Whether the loaded weights take gradients. Adapters added with
-    /// [`Llama::add_lora`] always do.
-    pub trainable: bool,
 }
 
+/// The `(a, b)` weights of every LoRA adapter, in layer order, query before value.
+pub type Adapters = Vec<(Tensor, Tensor)>;
+
+#[derive(Clone)]
 enum Projection {
     Plain(Linear),
     Adapted(Lora),
@@ -32,20 +34,12 @@ enum Projection {
 impl Projection {
     fn adapt(&mut self, rank: usize, alpha: f64, seed: u64) -> NnResult<()> {
         if let Projection::Plain(linear) = self {
-            let base = Linear::from_parts(linear.weight().clone(), linear.bias().cloned());
-            *self = Projection::Adapted(Lora::new(base, rank, alpha, seed)?);
+            *self = Projection::Adapted(Lora::new(linear.clone(), rank, alpha, seed)?);
         }
         Ok(())
     }
 
-    fn adapters(&self) -> Vec<Var> {
-        match self {
-            Projection::Plain(_) => Vec::new(),
-            Projection::Adapted(lora) => lora.adapters(),
-        }
-    }
-
-    fn forward(&self, x: &Var) -> NnResult<Var> {
+    fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
         match self {
             Projection::Plain(linear) => linear.forward(x),
             Projection::Adapted(lora) => lora.forward(x),
@@ -53,8 +47,32 @@ impl Projection {
     }
 }
 
+impl Tree for Projection {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        match self {
+            Projection::Plain(linear) => linear.leaves(out),
+            Projection::Adapted(lora) => lora.leaves(out),
+        }
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Projection> {
+        Ok(match self {
+            Projection::Plain(linear) => Projection::Plain(linear.rebuild(leaves)?),
+            Projection::Adapted(lora) => Projection::Adapted(lora.rebuild(leaves)?),
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        match self {
+            Projection::Plain(linear) => linear.names(prefix, out),
+            Projection::Adapted(lora) => lora.names(prefix, out),
+        }
+    }
+}
+
 /// Grouped-query self-attention with rotary positions; Qwen 3 also normalises each query
 /// and key head.
+#[derive(Clone)]
 struct LlamaAttention {
     q_proj: Projection,
     k_proj: Linear,
@@ -70,11 +88,11 @@ struct LlamaAttention {
 impl LlamaAttention {
     fn split(
         &self,
-        y: Var,
+        y: Tensor,
         heads: usize,
         norm: Option<&RMSNorm>,
         rope: Option<&Pass<'_, '_>>,
-    ) -> NnResult<Var> {
+    ) -> NnResult<Tensor> {
         let dims = y.dims();
         let y = y.reshape(&[dims[0], dims[1], heads, self.head_dim])?;
         let y = match norm {
@@ -88,7 +106,7 @@ impl LlamaAttention {
         Ok(y.permute(&[0, 2, 1, 3])?)
     }
 
-    fn forward(&self, x: &Var, pass: &mut Pass<'_, '_>, layer: usize) -> NnResult<Var> {
+    fn forward(&self, x: &Tensor, pass: &mut Pass<'_, '_>, layer: usize) -> NnResult<Tensor> {
         let dims = x.dims();
         let q = self.q_proj.forward(x)?;
         let q = self.split(q, self.heads, self.q_norm.as_ref(), Some(pass))?;
@@ -97,17 +115,17 @@ impl LlamaAttention {
         let v = self.split(self.v_proj.forward(x)?, self.kv_heads, None, None)?;
         let (k, v, causal) = match &mut pass.cache {
             Slots::Append(cache) => {
-                let (keys, values) = cache.append(layer, &k.value(), &v.value())?;
-                (Var::new(keys), Var::new(values), true)
+                let (keys, values) = cache.append(layer, &k, &v)?;
+                (keys, values, true)
             }
             Slots::At(cache, pos) => {
-                let (keys, values) = cache.write_at(layer, &k.value(), &v.value(), pos)?;
-                (Var::new(keys), Var::new(values), false)
+                let (keys, values) = cache.write_at(layer, &k, &v, pos)?;
+                (keys, values, false)
             }
             Slots::None => (k, v, true),
         };
         let scale = 1.0 / (self.head_dim as f64).sqrt();
-        let attended = functional::attention(&q, &k, &v, pass.mask.as_ref(), causal, scale)?;
+        let attended = attention(&q, &k, &v, pass.mask.as_ref(), causal, scale)?;
         let merged = attended.permute(&[0, 2, 1, 3])?.contiguous()?.reshape(&[
             dims[0],
             dims[1],
@@ -117,7 +135,40 @@ impl LlamaAttention {
     }
 }
 
+impl Tree for LlamaAttention {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        self.q_proj.leaves(out);
+        self.k_proj.leaves(out);
+        self.v_proj.leaves(out);
+        self.o_proj.leaves(out);
+        self.q_norm.leaves(out);
+        self.k_norm.leaves(out);
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<LlamaAttention> {
+        Ok(LlamaAttention {
+            q_proj: self.q_proj.rebuild(leaves)?,
+            k_proj: self.k_proj.rebuild(leaves)?,
+            v_proj: self.v_proj.rebuild(leaves)?,
+            o_proj: self.o_proj.rebuild(leaves)?,
+            q_norm: self.q_norm.rebuild(leaves)?,
+            k_norm: self.k_norm.rebuild(leaves)?,
+            ..*self
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        self.q_proj.names(&join(prefix, "q_proj"), out);
+        self.k_proj.names(&join(prefix, "k_proj"), out);
+        self.v_proj.names(&join(prefix, "v_proj"), out);
+        self.o_proj.names(&join(prefix, "o_proj"), out);
+        self.q_norm.names(&join(prefix, "q_norm"), out);
+        self.k_norm.names(&join(prefix, "k_norm"), out);
+    }
+}
+
 /// One decoder layer: `x + attn(norm(x))`, then `x + mlp(norm(x))`.
+#[derive(Clone)]
 struct LlamaBlock {
     input_layernorm: RMSNorm,
     self_attn: LlamaAttention,
@@ -126,7 +177,7 @@ struct LlamaBlock {
 }
 
 impl LlamaBlock {
-    fn forward(&self, x: &Var, pass: &mut Pass<'_, '_>, layer: usize) -> NnResult<Var> {
+    fn forward(&self, x: &Tensor, pass: &mut Pass<'_, '_>, layer: usize) -> NnResult<Tensor> {
         let attended = self
             .self_attn
             .forward(&self.input_layernorm.forward(x)?, pass, layer)?;
@@ -135,6 +186,34 @@ impl LlamaBlock {
             .mlp
             .forward(&self.post_attention_layernorm.forward(&x)?)?;
         Ok(x.add(&mlp)?)
+    }
+}
+
+impl Tree for LlamaBlock {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        self.input_layernorm.leaves(out);
+        self.self_attn.leaves(out);
+        self.post_attention_layernorm.leaves(out);
+        self.mlp.leaves(out);
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<LlamaBlock> {
+        Ok(LlamaBlock {
+            input_layernorm: self.input_layernorm.rebuild(leaves)?,
+            self_attn: self.self_attn.rebuild(leaves)?,
+            post_attention_layernorm: self.post_attention_layernorm.rebuild(leaves)?,
+            mlp: self.mlp.rebuild(leaves)?,
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        let post = "post_attention_layernorm";
+        self.input_layernorm
+            .names(&join(prefix, "input_layernorm"), out);
+        self.self_attn.names(&join(prefix, "self_attn"), out);
+        self.post_attention_layernorm
+            .names(&join(prefix, post), out);
+        self.mlp.names(&join(prefix, "mlp"), out);
     }
 }
 
@@ -151,7 +230,9 @@ struct Pass<'r, 'c> {
     mask: Option<Tensor>,
 }
 
-/// A Llama-family decoder built from Hugging Face weights.
+/// A Llama-family decoder built from Hugging Face weights. Its leaves are named as in the
+/// Hugging Face checkpoint.
+#[derive(Clone)]
 pub struct Llama {
     embed_tokens: Embedding,
     layers: Vec<LlamaBlock>,
@@ -163,6 +244,36 @@ pub struct Llama {
     device: Device,
 }
 
+impl Tree for Llama {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        self.embed_tokens.leaves(out);
+        self.layers.leaves(out);
+        self.norm.leaves(out);
+        self.lm_head.leaves(out);
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Llama> {
+        Ok(Llama {
+            embed_tokens: self.embed_tokens.rebuild(leaves)?,
+            layers: self.layers.rebuild(leaves)?,
+            norm: self.norm.rebuild(leaves)?,
+            lm_head: self.lm_head.rebuild(leaves)?,
+            rope: self.rope.clone(),
+            config: self.config.clone(),
+            options: self.options,
+            device: self.device.clone(),
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        let model = join(prefix, "model");
+        self.embed_tokens.names(&join(&model, "embed_tokens"), out);
+        self.layers.names(&join(&model, "layers"), out);
+        self.norm.names(&join(&model, "norm"), out);
+        self.lm_head.names(&join(prefix, "lm_head"), out);
+    }
+}
+
 struct Weights {
     map: BTreeMap<String, Tensor>,
     options: LlamaOptions,
@@ -170,7 +281,7 @@ struct Weights {
 }
 
 impl Weights {
-    fn take(&mut self, name: &str, shape: &[usize]) -> LlamaResult<Var> {
+    fn take(&mut self, name: &str, shape: &[usize]) -> LlamaResult<Tensor> {
         let tensor = self.map.remove(name).ok_or(LlamaError::MissingWeight {
             name: name.to_string(),
         })?;
@@ -186,12 +297,11 @@ impl Weights {
         } else {
             tensor.to(&self.device)?
         };
-        let tensor = if tensor.dtype() == self.options.dtype {
-            tensor
+        if tensor.dtype() == self.options.dtype {
+            Ok(tensor)
         } else {
-            tensor.to_dtype(self.options.dtype)?
-        };
-        Ok(Var::leaf(tensor, self.options.trainable))
+            Ok(tensor.to_dtype(self.options.dtype)?)
+        }
     }
 
     fn linear(&mut self, name: &str, out: usize, inp: usize, bias: bool) -> LlamaResult<Linear> {
@@ -201,12 +311,15 @@ impl Weights {
         } else {
             None
         };
-        Ok(Linear::from_parts(weight, bias))
+        Ok(Linear { weight, bias })
     }
 
     fn norm(&mut self, name: &str, dim: usize, eps: f64) -> LlamaResult<RMSNorm> {
-        let weight = self.take(&format!("{name}.weight"), &[dim])?;
-        Ok(RMSNorm::from_weight(weight, eps).with_f32_statistics())
+        Ok(RMSNorm {
+            weight: self.take(&format!("{name}.weight"), &[dim])?,
+            eps,
+            f32_statistics: true,
+        })
     }
 }
 
@@ -252,11 +365,11 @@ impl Llama {
                 head_dim: c.head_dim,
             };
             let m = c.intermediate_size;
-            let mlp = SwiGlu::from_parts(
-                w.linear(&format!("{p}.mlp.gate_proj"), m, h, false)?,
-                w.linear(&format!("{p}.mlp.up_proj"), m, h, false)?,
-                w.linear(&format!("{p}.mlp.down_proj"), h, m, false)?,
-            );
+            let mlp = SwiGlu {
+                gate: w.linear(&format!("{p}.mlp.gate_proj"), m, h, false)?,
+                up: w.linear(&format!("{p}.mlp.up_proj"), m, h, false)?,
+                down: w.linear(&format!("{p}.mlp.down_proj"), h, m, false)?,
+            };
             layers.push(LlamaBlock {
                 input_layernorm: w.norm(&format!("{p}.input_layernorm"), h, eps)?,
                 self_attn,
@@ -287,7 +400,7 @@ impl Llama {
             device,
         )?;
         Ok(Llama {
-            embed_tokens: Embedding::from_weight(embed),
+            embed_tokens: Embedding { weight: embed },
             layers,
             norm,
             lm_head,
@@ -313,16 +426,46 @@ impl Llama {
         Ok(())
     }
 
-    /// Trainable adapter weights added by [`add_lora`](Llama::add_lora).
-    pub fn lora_parameters(&self) -> Vec<Var> {
-        self.layers
+    fn loras(&self) -> impl Iterator<Item = &Lora> {
+        let projections = self
+            .layers
             .iter()
-            .flat_map(|b| {
-                let mut out = b.self_attn.q_proj.adapters();
-                out.extend(b.self_attn.v_proj.adapters());
-                out
-            })
-            .collect()
+            .flat_map(|b| [&b.self_attn.q_proj, &b.self_attn.v_proj]);
+        projections.filter_map(|p| match p {
+            Projection::Adapted(lora) => Some(lora),
+            Projection::Plain(_) => None,
+        })
+    }
+
+    /// The weights of the adapters added by [`add_lora`](Llama::add_lora).
+    pub fn adapters(&self) -> Adapters {
+        self.loras().map(|l| (l.a.clone(), l.b.clone())).collect()
+    }
+
+    /// This model with its adapters' weights replaced by `adapters`, as from
+    /// [`adapters`](Llama::adapters).
+    pub fn with_adapters(&self, adapters: &Adapters) -> LlamaResult<Llama> {
+        let expected = self.loras().count();
+        if adapters.len() != expected {
+            return Err(LlamaError::AdapterCount {
+                expected,
+                got: adapters.len(),
+            });
+        }
+        let mut model = self.clone();
+        let projections = model
+            .layers
+            .iter_mut()
+            .flat_map(|b| [&mut b.self_attn.q_proj, &mut b.self_attn.v_proj]);
+        let loras = projections.filter_map(|p| match p {
+            Projection::Adapted(lora) => Some(lora),
+            Projection::Plain(_) => None,
+        });
+        for (lora, (a, b)) in loras.zip(adapters) {
+            lora.a = a.clone();
+            lora.b = b.clone();
+        }
+        Ok(model)
     }
 
     /// Fold every adapter into its projection's weight.
@@ -347,7 +490,7 @@ impl Llama {
         Ok(())
     }
 
-    fn run(&self, ids: &Tensor, mut pass: Pass<'_, '_>, last_only: bool) -> NnResult<Var> {
+    fn run(&self, ids: &Tensor, mut pass: Pass<'_, '_>, last_only: bool) -> NnResult<Tensor> {
         let t = ids.dims().get(1).copied().unwrap_or(0);
         let mut x = self.embed_tokens.lookup(ids)?;
         for (layer, block) in self.layers.iter().enumerate() {
@@ -361,13 +504,13 @@ impl Llama {
         let x = self.norm.forward(&x)?;
         match &self.lm_head {
             Some(head) => head.forward(&x),
-            None => Ok(functional::linear(&x, self.embed_tokens.weight(), None)?),
+            None => linear(&x, &self.embed_tokens.weight, None),
         }
     }
 
     /// Logits `[batch, time, vocab]` of the `I32` ids `[batch, time]`, each row starting at
-    /// position zero, with no cache. Gradients reach every trainable weight.
-    pub fn logits(&self, ids: &Tensor) -> NnResult<Var> {
+    /// position zero, with no cache.
+    pub fn logits(&self, ids: &Tensor) -> NnResult<Tensor> {
         let &[batch, t] = ids.dims() else {
             return Err(NnError::CacheShape {
                 expected: vec![0, 0],
@@ -406,7 +549,7 @@ impl Llama {
         ids: &Tensor,
         cache: &mut KvCache,
         last_only: bool,
-    ) -> NnResult<Var> {
+    ) -> NnResult<Tensor> {
         let t = ids.dims().get(1).copied().unwrap_or(0);
         self.check_context(cache.len() + t)?;
         let positions = cache.positions(t)?;
@@ -425,7 +568,7 @@ impl Llama {
     /// Logits of one id per sequence at the position held in `pos`, from a cache after
     /// [`KvCache::fix_positions`]. Every call has the same shapes, so it can be recorded
     /// once and replayed. Does not advance the cache.
-    pub fn forward_at(&self, ids: &Tensor, pos: &Tensor, cache: &KvCache) -> NnResult<Var> {
+    pub fn forward_at(&self, ids: &Tensor, pos: &Tensor, cache: &KvCache) -> NnResult<Tensor> {
         let pass = Pass {
             rope: &self.rope,
             angles: self.rope.angles_at(&cache.positions_at(pos)?)?,
@@ -442,10 +585,10 @@ impl Llama {
 
 #[cfg(test)]
 mod tests {
-    use cetana::autodiff::no_grad;
     use cetana::json::Json;
     use cetana::nn::Init;
     use cetana::tensor::SampleConfig;
+    use cetana::tree::names;
 
     use super::*;
     use crate::generate::generate_batch;
@@ -540,15 +683,11 @@ mod tests {
     }
 
     fn options(dtype: DType) -> LlamaOptions {
-        LlamaOptions {
-            dtype,
-            context: 32,
-            trainable: false,
-        }
+        LlamaOptions { dtype, context: 32 }
     }
 
-    fn host(var: &Var) -> Vec<f32> {
-        let value = var.value().to(&Device::cpu()).unwrap();
+    fn host(t: &Tensor) -> Vec<f32> {
+        let value = t.to(&Device::cpu()).unwrap();
         value.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap()
     }
 
@@ -559,10 +698,17 @@ mod tests {
 
     #[test]
     fn cached_and_padded_decoding_match_the_full_pass() {
-        let _guard = no_grad();
         let cpu = Device::cpu();
         for kind in ["qwen3", "qwen2", "llama"] {
             let model = model(kind, DType::F32, 7, &cpu);
+            let mut want: Vec<String> = weight_shapes(&tiny(kind))
+                .into_iter()
+                .map(|w| w.0)
+                .collect();
+            want.sort();
+            let mut named = names(&model);
+            named.sort();
+            assert_eq!(named, want, "{kind}");
             let seq = [3, 9, 27, 1, 14, 5, 33, 8];
             let full = host(&model.logits(&ids(&[&seq], &cpu)).unwrap());
             let mut cache = model.new_cache(1).unwrap();
@@ -628,7 +774,6 @@ mod tests {
         let Some(gpu) = gpu_device() else {
             return;
         };
-        let _guard = no_grad();
         let cpu = Device::cpu();
         let reference = model("qwen3", DType::F32, 3, &cpu);
         let model = model("qwen3", DType::BF16, 3, &gpu);

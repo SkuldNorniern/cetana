@@ -1,14 +1,14 @@
 use numina::DType;
 
-use super::error::{OptimResult, require};
-use super::rule::{RuleOptimizer, StepHyper, UpdateRule};
+use super::error::{OptimError, OptimResult, require};
+use super::rule::{HostStep, RuleOptimizer, StepHyper, UpdateRule, slot};
 use crate::autodiff::RowGrad;
+use crate::device::Device;
 use crate::tensor::{RowAdagradStep, Tensor};
 
 /// Hyperparameters for [`RowAdagrad`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RowAdagradConfig {
-    pub lr: f64,
     pub eps: f64,
     pub initial_accumulator: f64,
     /// Round `bf16` weights stochastically instead of to nearest, so updates smaller than half
@@ -22,7 +22,6 @@ pub struct RowAdagradConfig {
 impl Default for RowAdagradConfig {
     fn default() -> Self {
         RowAdagradConfig {
-            lr: 1e-2,
             eps: 1e-10,
             initial_accumulator: 0.0,
             stochastic_rounding: false,
@@ -34,11 +33,10 @@ impl Default for RowAdagradConfig {
 /// Adagrad keeping one `f32` sum per row (the first axis) instead of one per weight:
 /// `sum[r] += mean(g[r]^2)`, then `w[r] -= lr * g[r] / (sqrt(sum[r]) + eps)`. Meant for
 /// embedding tables, where per-weight state would double the memory. L2 weight decay comes
-/// from the parameter groups.
+/// from [`Hyper`](super::Hyper).
 ///
-/// A parameter with a row-list gradient, as from
-/// [`embedding_sparse`](crate::autodiff::functional::embedding_sparse), steps only the rows
-/// it names, in place and on the table's device, host memory included: repeated rows are
+/// [`update_rows`](RuleOptimizer::update_rows) steps only the rows a row-list gradient
+/// names, in place and on the table's device, host memory included: repeated rows are
 /// summed first, so touched rows end as a dense step on the summed gradient would leave
 /// them. Rows it does not name stay as they are, weight decay included, where a dense step
 /// would still decay them.
@@ -47,13 +45,12 @@ pub type RowAdagrad = RuleOptimizer<RowAdagradConfig>;
 const SLOTS: [&str; 1] = ["row_sum"];
 
 /// Philox offset of a parameter's rounding noise at a step.
-fn noise_offset(hyper: &StepHyper) -> u64 {
-    (hyper.param as u64) << 32 | u64::from(hyper.step.unsigned_abs())
+fn noise_offset(param: usize, step: i32) -> u64 {
+    (param as u64) << 32 | u64::from(step.unsigned_abs())
 }
 
 impl UpdateRule for RowAdagradConfig {
     fn validate(&self) -> OptimResult<()> {
-        require(self.lr >= 0.0 && self.lr.is_finite(), "lr", self.lr)?;
         require(self.eps > 0.0, "eps", self.eps)?;
         require(
             self.initial_accumulator >= 0.0,
@@ -62,20 +59,21 @@ impl UpdateRule for RowAdagradConfig {
         )
     }
 
-    fn lr(&self) -> f64 {
-        self.lr
-    }
-
-    fn set_lr(&mut self, lr: f64) {
-        self.lr = lr;
-    }
-
     fn slots(&self) -> &'static [&'static str] {
         &SLOTS
     }
 
     fn slot_dims(&self, _slot: usize, param: &[usize]) -> Option<Vec<usize>> {
         Some(vec![param.first().copied().unwrap_or(1)])
+    }
+
+    fn slot_init(&self, _slot: usize, dims: &[usize], device: &Device) -> OptimResult<Tensor> {
+        Ok(Tensor::full(
+            dims,
+            self.initial_accumulator,
+            DType::F32,
+            device,
+        )?)
     }
 
     fn update(
@@ -91,20 +89,20 @@ impl UpdateRule for RowAdagradConfig {
         if hyper.weight_decay != 0.0 {
             g = g.add(&w2.mul_scalar(hyper.weight_decay)?)?;
         }
-        let sum = match state[0].take() {
-            Some(sum) => sum,
-            None => Tensor::full(&[rows], self.initial_accumulator, DType::F32, &w.device())?,
-        };
-        let sum = sum.add(&g.mul(&g)?.mean(&[1], false)?)?;
+        let sum = slot(state, 0, SLOTS[0])?.add(&g.mul(&g)?.mean(&[1], false)?)?;
         let scale = sum.sqrt()?.add_scalar(self.eps)?.reshape(&[rows, 1])?;
-        let next = w2.sub(&g.div(&scale)?.mul_scalar(hyper.lr)?)?;
+        let next = w2.sub(&g.div(&scale)?.mul(&hyper.lr)?)?;
         state[0] = Some(sum);
         Ok(next.reshape(w.dims())?)
     }
 
     fn store(&self, next: &Tensor, dtype: DType, hyper: &StepHyper) -> OptimResult<Tensor> {
         if self.stochastic_rounding && dtype == DType::BF16 {
-            return Ok(next.stochastic_round_bf16(self.seed, noise_offset(hyper))?);
+            let step = hyper.host_step.ok_or(OptimError::StepNotOnHost {
+                optimizer: "RowAdagrad",
+            })?;
+            let offset = noise_offset(hyper.param, step);
+            return Ok(next.stochastic_round_bf16(self.seed, offset)?);
         }
         Ok(next.to_dtype(dtype)?)
     }
@@ -114,27 +112,18 @@ impl UpdateRule for RowAdagradConfig {
         w: &mut Tensor,
         grad: &RowGrad,
         state: &mut [Option<Tensor>],
-        hyper: &StepHyper,
+        hyper: &HostStep,
     ) -> OptimResult<bool> {
         let device = w.device();
-        let acc = match &mut state[0] {
-            Some(acc) => acc,
-            empty => {
-                let rows = w.dims().first().copied().unwrap_or(1);
-                empty.insert(Tensor::full(
-                    &[rows],
-                    self.initial_accumulator,
-                    DType::F32,
-                    &device,
-                )?)
-            }
+        let Some(acc) = &mut state[0] else {
+            return Err(OptimError::SlotMissing { slot: SLOTS[0] });
         };
         let step = RowAdagradStep {
             lr: hyper.lr,
             eps: self.eps,
             weight_decay: hyper.weight_decay,
             rounding: (self.stochastic_rounding && w.dtype() == DType::BF16)
-                .then(|| (self.seed, noise_offset(hyper))),
+                .then(|| (self.seed, noise_offset(hyper.param, hyper.step))),
         };
         let rows = grad.rows().to(&device)?;
         let values = grad.values().to(&device)?;
@@ -146,12 +135,8 @@ impl UpdateRule for RowAdagradConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::autodiff::{AutodiffError, Var};
-    use crate::device::Device;
     use crate::nn::gpu_device;
-    use crate::optim::{
-        Adagrad, AdagradConfig, Adam, AdamConfig, OptimError, Optimizer, ParamGroup, Sgd, SgdConfig,
-    };
+    use crate::optim::{Adagrad, AdagradConfig, Hyper, Optimizer, lr_tensor};
 
     const ROWS: usize = 600;
     const DIM: usize = 6;
@@ -168,9 +153,8 @@ mod tests {
             .collect()
     }
 
-    fn read(var: &Var) -> Vec<f32> {
-        var.value()
-            .to_dtype(DType::F32)
+    fn read(t: &Tensor) -> Vec<f32> {
+        t.to_dtype(DType::F32)
             .unwrap()
             .to(&Device::cpu())
             .unwrap()
@@ -179,29 +163,30 @@ mod tests {
     }
 
     #[test]
-    fn sparse_steps_match_dense_steps_on_touched_rows() {
+    fn row_steps_match_dense_steps_on_touched_rows() {
         let cpu = Device::cpu();
         let start: Vec<f32> = (0..ROWS * DIM).map(|i| (i as f32 * 0.23).cos()).collect();
+        let lr = lr_tensor(0.05).unwrap();
         let mut devices = vec![cpu.clone()];
         devices.extend(gpu_device());
         for device in devices {
             for (dtype, tol) in [(DType::F32, 1e-5), (DType::BF16, 1e-2)] {
                 let make = || {
                     let w = Tensor::from_slice(&start, &[ROWS, DIM], &cpu).unwrap();
-                    Var::parameter(w.to_dtype(dtype).unwrap().to(&device).unwrap())
+                    w.to_dtype(dtype).unwrap().to(&device).unwrap()
                 };
-                let (dense, sparse) = (make(), make());
+                let (mut dense, mut sparse) = (make(), make());
                 let initial = read(&sparse);
                 let rule = RowAdagradConfig {
-                    lr: 0.05,
                     initial_accumulator: 0.1,
                     stochastic_rounding: true,
                     seed: 4,
                     ..RowAdagradConfig::default()
                 };
-                let mut dense_opt = RowAdagrad::new(vec![dense.clone()], rule).unwrap();
-                let mut sparse_opt = RowAdagrad::new(vec![sparse.clone()], rule).unwrap();
-                let key = sparse.value().storage_key();
+                let optimizer = RowAdagrad::new(rule).unwrap();
+                let mut dense_state = optimizer.init(&dense).unwrap();
+                let mut sparse_state = optimizer.init(&sparse).unwrap();
+                let key = sparse.storage_key();
                 let mut touched = [false; ROWS];
                 for step in 0..2 {
                     let rows = ids(step);
@@ -219,7 +204,6 @@ mod tests {
                             .to(&device)
                             .unwrap()
                     };
-                    dense.set_grad(Some(tensor(&summed, &[ROWS, DIM])));
                     let grad = RowGrad::new(
                         Tensor::from_slice(&rows, &[rows.len()], &cpu)
                             .unwrap()
@@ -228,14 +212,16 @@ mod tests {
                         tensor(&vals, &[rows.len(), DIM]),
                     )
                     .unwrap();
-                    sparse.set_row_grad(Some(grad));
-                    dense_opt.step().unwrap();
-                    sparse_opt.step().unwrap();
-                    dense_opt.zero_grad();
-                    sparse_opt.zero_grad();
+                    let summed = tensor(&summed, &[ROWS, DIM]);
+                    optimizer
+                        .update(&mut dense_state, &mut dense, &summed, &lr)
+                        .unwrap();
+                    optimizer
+                        .update_rows(&mut sparse_state, &mut sparse, &grad, &lr)
+                        .unwrap();
                 }
                 if device == cpu {
-                    assert_eq!(sparse.value().storage_key(), key);
+                    assert_eq!(sparse.storage_key(), key);
                 }
                 let (want, got) = (read(&dense), read(&sparse));
                 for (i, (a, b)) in got.iter().zip(&want).enumerate() {
@@ -245,54 +231,39 @@ mod tests {
                     }
                 }
                 assert!(touched.iter().filter(|&&t| t).count() > 256 && !touched[550]);
+                assert_eq!(read(sparse_state.step()), [2.0]);
             }
         }
     }
 
     #[test]
-    fn row_grads_need_a_row_rule_and_no_dense_neighbour() {
+    fn row_grads_need_a_row_rule() {
         let cpu = Device::cpu();
-        let w = || Var::parameter(Tensor::ones(&[3, 2], DType::F32, &cpu).unwrap());
+        let lr = lr_tensor(1e-2).unwrap();
+        let table = || Tensor::ones(&[3, 2], DType::F32, &cpu).unwrap();
         let grad = RowGrad::new(
             Tensor::from_slice(&[1i32, 1], &[2], &cpu).unwrap(),
             Tensor::ones(&[2, 2], DType::F32, &cpu).unwrap(),
         )
         .unwrap();
-        let plain = w();
-        plain.set_row_grad(Some(grad.clone()));
-        let mut adagrad = Adagrad::new(vec![plain], AdagradConfig::default()).unwrap();
+        let adagrad = Adagrad::new(AdagradConfig::default()).unwrap();
+        let mut plain = table();
+        let mut state = adagrad.init(&plain).unwrap();
         assert!(matches!(
-            adagrad.step(),
+            adagrad.update_rows(&mut state, &mut plain, &grad, &lr),
             Err(OptimError::RowGradUnsupported { param: 0 })
         ));
-        let pair = || {
-            let held = w();
-            held.set_row_grad(Some(grad.clone()));
-            vec![w(), held]
-        };
-        let mut dense: [Box<dyn Optimizer>; 2] = [
-            Box::new(Sgd::new(pair(), SgdConfig::default()).unwrap()),
-            Box::new(Adam::new(pair(), AdamConfig::default()).unwrap()),
-        ];
-        for optimizer in &mut dense {
-            assert!(matches!(
-                optimizer.step(),
-                Err(OptimError::RowGradUnsupported { param: 1 })
-            ));
-        }
-        let both = w();
-        both.set_row_grad(Some(grad.clone()));
-        both.set_grad(Some(Tensor::ones(&[3, 2], DType::F32, &cpu).unwrap()));
-        let mut rows = RowAdagrad::new(vec![both], RowAdagradConfig::default()).unwrap();
-        assert!(matches!(
-            rows.step(),
-            Err(OptimError::Autodiff(AutodiffError::MixedGrad))
-        ));
-        let decayed = w();
-        decayed.set_row_grad(Some(grad));
-        let group = ParamGroup::new(vec![decayed.clone()], 0.5);
-        let mut rows = RowAdagrad::with_groups(vec![group], RowAdagradConfig::default()).unwrap();
-        rows.step().unwrap();
+        let rows = RowAdagrad::new(RowAdagradConfig::default()).unwrap();
+        let mut pair = vec![table(), table()];
+        let mut state = rows.init(&pair).unwrap();
+        assert!(
+            rows.update_rows(&mut state, &mut pair[0], &grad, &lr)
+                .is_err()
+        );
+        let mut decayed = table();
+        let mut state = rows.init_with(&decayed, |_, _| Hyper::decay(0.5)).unwrap();
+        rows.update_rows(&mut state, &mut decayed, &grad, &lr)
+            .unwrap();
         let after = read(&decayed);
         assert_eq!([after[0], after[1], after[4], after[5]], [1.0; 4]);
         assert!(after[2] < 1.0 && after[3] < 1.0);

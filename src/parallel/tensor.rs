@@ -1,33 +1,60 @@
-use std::sync::{Arc, Mutex, PoisonError};
+use std::slice::from_ref;
 
 use numina::DType;
 
-use crate::autodiff::{AutodiffError, BackwardFn, Var, functional};
-use crate::collective::{CollectiveError, ProcessGroup, ReduceOp};
+use crate::collective::{ProcessGroup, ReduceOp};
 use crate::device::Device;
+use crate::nn::functional::{embedding, linear};
 use crate::nn::{
     BlockNorm, CausalSelfAttention, Linear, Module, NnError, NnResult, TransformerBlock,
 };
 use crate::tensor::Tensor;
+use crate::trace::{TraceResult, host_op};
+use crate::tree::{Tree, TreeResult, join};
 
-/// A tensor-parallel group together with the autodiff-aware collectives the layers of this
-/// module are built from.
-///
-/// Every rank of the group must run the same layers on the same activations in the same
-/// order. A collective that fails during a backward pass surfaces there as
-/// [`AutodiffError::CustomBackward`]; its cause is kept for [`take_failure`](Self::take_failure).
+/// A tensor-parallel group together with the differentiable collectives the layers of this
+/// module are built from. Every rank of the group must run the same layers on the same
+/// activations in the same order.
 #[derive(Clone)]
 pub struct TensorParallel {
     group: ProcessGroup,
-    failure: Arc<Mutex<Option<CollectiveError>>>,
+}
+
+fn all_sum(group: &ProcessGroup, x: &Tensor) -> TraceResult<Tensor> {
+    Ok(group.all_reduce(x, ReduceOp::Sum)?)
+}
+
+fn copy_in_op(group: ProcessGroup, x: &Tensor) -> TraceResult<Tensor> {
+    let back = group.clone();
+    let outs = host_op(
+        "copy_in",
+        from_ref(x),
+        |v| Ok(vec![v[0].clone()]),
+        move |_, _, gs| match &gs[0] {
+            Some(g) => Ok(vec![Some(reduce_out_op(back.clone(), g)?)]),
+            None => Ok(vec![None]),
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap_or_else(|| x.clone()))
+}
+
+fn reduce_out_op(group: ProcessGroup, x: &Tensor) -> TraceResult<Tensor> {
+    let (forward, back) = (group.clone(), group);
+    let outs = host_op(
+        "reduce_out",
+        from_ref(x),
+        move |v| Ok(vec![all_sum(&forward, &v[0])?]),
+        move |_, _, gs| match &gs[0] {
+            Some(g) => Ok(vec![Some(copy_in_op(back.clone(), g)?)]),
+            None => Ok(vec![None]),
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap_or_else(|| x.clone()))
 }
 
 impl TensorParallel {
     pub fn new(group: ProcessGroup) -> TensorParallel {
-        TensorParallel {
-            group,
-            failure: Arc::new(Mutex::new(None)),
-        }
+        TensorParallel { group }
     }
 
     pub fn group(&self) -> &ProcessGroup {
@@ -42,40 +69,22 @@ impl TensorParallel {
         self.group.world_size()
     }
 
-    /// The collective error behind the last failed backward pass, if any.
-    pub fn take_failure(&self) -> Option<CollectiveError> {
-        self.failure
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-    }
-
     /// Identity going forward, sum across the group going backward: enters a tensor-parallel
     /// region with an activation every rank holds.
-    pub fn copy_in(&self, x: &Var) -> Var {
+    pub fn copy_in(&self, x: &Tensor) -> NnResult<Tensor> {
         if self.size() == 1 {
-            return x.clone();
+            return Ok(x.clone());
         }
-        let (group, failure) = (self.group.clone(), Arc::clone(&self.failure));
-        let backward: BackwardFn = Arc::new(move |grad| {
-            let summed = group.all_reduce(grad, ReduceOp::Sum).map_err(|error| {
-                *failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
-                AutodiffError::CustomBackward
-            })?;
-            Ok(vec![Some(summed)])
-        });
-        Var::custom(&[x], x.value(), backward)
+        Ok(copy_in_op(self.group.clone(), x)?)
     }
 
     /// Sum across the group going forward, identity going backward: leaves a tensor-parallel
     /// region by adding the ranks' partial results.
-    pub fn reduce_out(&self, x: &Var) -> NnResult<Var> {
+    pub fn reduce_out(&self, x: &Tensor) -> NnResult<Tensor> {
         if self.size() == 1 {
             return Ok(x.clone());
         }
-        let summed = self.group.all_reduce(&x.value(), ReduceOp::Sum)?;
-        let backward: BackwardFn = Arc::new(|grad| Ok(vec![Some(grad.clone())]));
-        Ok(Var::custom(&[x], summed, backward))
+        Ok(reduce_out_op(self.group.clone(), x)?)
     }
 
     fn parts(&self, module: &'static str, field: &'static str, size: usize) -> NnResult<usize> {
@@ -110,17 +119,46 @@ impl TensorParallel {
         Ok(Tensor::cat(&pieces, axis)?.copy()?)
     }
 
+    /// Elementwise maximum across the group, with no gradient.
     fn all_max(&self, t: &Tensor) -> NnResult<Tensor> {
-        Ok(self.group.all_reduce(t, ReduceOp::Max)?)
+        let group = self.group.clone();
+        let outs = host_op(
+            "all_max",
+            from_ref(t),
+            move |v| Ok(vec![group.all_reduce(&v[0], ReduceOp::Max)?]),
+            |_, _, _| Ok(vec![None]),
+        )?;
+        Ok(outs.into_iter().next().unwrap_or_else(|| t.clone()))
     }
 }
 
-fn parameter_of(value: Tensor) -> Var {
-    Var::parameter(value)
+/// [`Tensor::shard_ids`] as a node a trace replays on each call.
+fn shard_ids(ids: &Tensor, start: usize, rows: usize) -> NnResult<(Tensor, Tensor)> {
+    let outs = host_op(
+        "shard_ids",
+        from_ref(ids),
+        move |v| {
+            let (local, owned) = v[0].shard_ids(start, rows)?;
+            Ok(vec![local, owned])
+        },
+        |_, _, _| Ok(vec![None]),
+    )?;
+    match <[Tensor; 2]>::try_from(outs) {
+        Ok([local, owned]) => Ok((local, owned)),
+        Err(_) => Ok(ids.shard_ids(start, rows)?),
+    }
 }
 
-fn moved(var: &Var, device: &Device) -> NnResult<Var> {
-    Ok(Var::leaf(var.value().to(device)?, var.requires_grad()))
+fn weight_and_bias(weight: &Tensor, bias: Option<&Tensor>, out: &mut Vec<Tensor>) {
+    out.push(weight.clone());
+    out.extend(bias.cloned());
+}
+
+fn weight_and_bias_names(prefix: &str, bias: bool, out: &mut Vec<String>) {
+    out.push(join(prefix, "weight"));
+    if bias {
+        out.push(join(prefix, "bias"));
+    }
 }
 
 /// A [`Linear`] whose output features are split across the group: each rank holds
@@ -128,9 +166,10 @@ fn moved(var: &Var, device: &Device) -> NnResult<Var> {
 /// matching slice of the full output. Feed it activations every rank holds; the backward
 /// pass sums the input gradient across ranks.
 pub struct ColumnParallelLinear {
-    weight: Var,
-    bias: Option<Var>,
-    tp: TensorParallel,
+    /// The `[out / size, in]` weight shard.
+    pub weight: Tensor,
+    pub bias: Option<Tensor>,
+    pub tp: TensorParallel,
 }
 
 impl ColumnParallelLinear {
@@ -141,58 +180,43 @@ impl ColumnParallelLinear {
         sections: usize,
         tp: &TensorParallel,
     ) -> NnResult<ColumnParallelLinear> {
-        let weight = tp.shard(
-            "ColumnParallelLinear",
-            "out_features",
-            &full.weight().value(),
-            0,
-            sections,
-        )?;
+        let name = "ColumnParallelLinear";
+        let weight = tp.shard(name, "out_features", &full.weight, 0, sections)?;
         let bias = full
-            .bias()
-            .map(|bias| {
-                tp.shard(
-                    "ColumnParallelLinear",
-                    "out_features",
-                    &bias.value(),
-                    0,
-                    sections,
-                )
-            })
+            .bias
+            .as_ref()
+            .map(|bias| tp.shard(name, "out_features", bias, 0, sections))
             .transpose()?;
         Ok(ColumnParallelLinear {
-            weight: parameter_of(weight),
-            bias: bias.map(parameter_of),
+            weight,
+            bias,
             tp: tp.clone(),
         })
     }
+}
 
-    /// The `[out / size, in]` weight shard.
-    pub fn weight(&self) -> &Var {
-        &self.weight
+impl Tree for ColumnParallelLinear {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        weight_and_bias(&self.weight, self.bias.as_ref(), out);
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Self> {
+        Ok(ColumnParallelLinear {
+            weight: self.weight.rebuild(leaves)?,
+            bias: self.bias.rebuild(leaves)?,
+            tp: self.tp.clone(),
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        weight_and_bias_names(prefix, self.bias.is_some(), out);
     }
 }
 
 impl Module for ColumnParallelLinear {
-    fn forward(&self, x: &Var) -> NnResult<Var> {
-        let x = self.tp.copy_in(x);
-        Ok(functional::linear(&x, &self.weight, self.bias.as_ref())?)
-    }
-
-    fn parameters(&self) -> Vec<(String, Var)> {
-        let mut parameters = vec![("weight".to_string(), self.weight.clone())];
-        if let Some(bias) = &self.bias {
-            parameters.push(("bias".to_string(), bias.clone()));
-        }
-        parameters
-    }
-
-    fn to(&mut self, device: &Device) -> NnResult<()> {
-        self.weight = moved(&self.weight, device)?;
-        if let Some(bias) = &self.bias {
-            self.bias = Some(moved(bias, device)?);
-        }
-        Ok(())
+    fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
+        let x = self.tp.copy_in(x)?;
+        linear(&x, &self.weight, self.bias.as_ref())
     }
 }
 
@@ -200,58 +224,50 @@ impl Module for ColumnParallelLinear {
 /// `in / size` columns of the weight, takes the matching slice of the input and the partial
 /// outputs are summed across ranks. The bias is replicated and added once after the sum.
 pub struct RowParallelLinear {
-    weight: Var,
-    bias: Option<Var>,
-    tp: TensorParallel,
+    /// The `[out, in / size]` weight shard.
+    pub weight: Tensor,
+    pub bias: Option<Tensor>,
+    pub tp: TensorParallel,
 }
 
 impl RowParallelLinear {
     pub fn from_full(full: &Linear, tp: &TensorParallel) -> NnResult<RowParallelLinear> {
-        let weight = tp.shard(
-            "RowParallelLinear",
-            "in_features",
-            &full.weight().value(),
-            1,
-            1,
-        )?;
-        let bias = full.bias().map(|bias| bias.value().copy()).transpose()?;
+        let weight = tp.shard("RowParallelLinear", "in_features", &full.weight, 1, 1)?;
+        let bias = full.bias.as_ref().map(Tensor::copy).transpose()?;
         Ok(RowParallelLinear {
-            weight: parameter_of(weight),
-            bias: bias.map(parameter_of),
+            weight,
+            bias,
             tp: tp.clone(),
         })
     }
+}
 
-    /// The `[out, in / size]` weight shard.
-    pub fn weight(&self) -> &Var {
-        &self.weight
+impl Tree for RowParallelLinear {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        weight_and_bias(&self.weight, self.bias.as_ref(), out);
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Self> {
+        Ok(RowParallelLinear {
+            weight: self.weight.rebuild(leaves)?,
+            bias: self.bias.rebuild(leaves)?,
+            tp: self.tp.clone(),
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        weight_and_bias_names(prefix, self.bias.is_some(), out);
     }
 }
 
 impl Module for RowParallelLinear {
-    fn forward(&self, x: &Var) -> NnResult<Var> {
-        let partial = functional::linear(x, &self.weight, None)?;
+    fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
+        let partial = linear(x, &self.weight, None)?;
         let summed = self.tp.reduce_out(&partial)?;
         match &self.bias {
             Some(bias) => Ok(summed.add(bias)?),
             None => Ok(summed),
         }
-    }
-
-    fn parameters(&self) -> Vec<(String, Var)> {
-        let mut parameters = vec![("weight".to_string(), self.weight.clone())];
-        if let Some(bias) = &self.bias {
-            parameters.push(("bias".to_string(), bias.clone()));
-        }
-        parameters
-    }
-
-    fn to(&mut self, device: &Device) -> NnResult<()> {
-        self.weight = moved(&self.weight, device)?;
-        if let Some(bias) = &self.bias {
-            self.bias = Some(moved(bias, device)?);
-        }
-        Ok(())
     }
 }
 
@@ -259,8 +275,8 @@ impl Module for RowParallelLinear {
 /// holds rows `r * rows .. (r + 1) * rows`, looks up the ids it owns and the partial results
 /// are summed across ranks.
 pub struct VocabParallelEmbedding {
-    weight: Var,
-    tp: TensorParallel,
+    pub weight: Tensor,
+    pub tp: TensorParallel,
 }
 
 impl VocabParallelEmbedding {
@@ -268,38 +284,42 @@ impl VocabParallelEmbedding {
     pub fn from_full(full: &Tensor, tp: &TensorParallel) -> NnResult<VocabParallelEmbedding> {
         let weight = tp.shard("VocabParallelEmbedding", "vocab", full, 0, 1)?;
         Ok(VocabParallelEmbedding {
-            weight: parameter_of(weight),
+            weight,
             tp: tp.clone(),
         })
     }
 
-    pub fn weight(&self) -> &Var {
-        &self.weight
+    /// Rows selected by an `I32` id tensor on the weight's device, shaped `ids.dims() + [dim]`.
+    pub fn lookup(&self, ids: &Tensor) -> NnResult<Tensor> {
+        let rows = self.weight.dims()[0];
+        let (local, owned) = shard_ids(ids, self.tp.rank() * rows, rows)?;
+        let mask = owned.to_dtype(self.weight.dtype())?.unsqueeze(ids.rank())?;
+        let found = embedding(&self.weight, &local)?.mul(&mask)?;
+        self.tp.reduce_out(&found)
+    }
+}
+
+impl Tree for VocabParallelEmbedding {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        out.push(self.weight.clone());
     }
 
-    /// Rows selected by an `I32` id tensor on the weight's device, shaped `ids.dims() + [dim]`.
-    pub fn lookup(&self, ids: &Tensor) -> NnResult<Var> {
-        let rows = self.weight.dims()[0];
-        let (local, owned) = ids.shard_ids(self.tp.rank() * rows, rows)?;
-        let mask = owned.to_dtype(self.weight.dtype())?.unsqueeze(ids.rank())?;
-        let found = functional::embedding(&self.weight, &local)?.mul(&Var::new(mask))?;
-        self.tp.reduce_out(&found)
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Self> {
+        Ok(VocabParallelEmbedding {
+            weight: self.weight.rebuild(leaves)?,
+            tp: self.tp.clone(),
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        out.push(join(prefix, "weight"));
     }
 }
 
 impl Module for VocabParallelEmbedding {
     /// `x` holds `I32` ids.
-    fn forward(&self, x: &Var) -> NnResult<Var> {
-        self.lookup(&x.value())
-    }
-
-    fn parameters(&self) -> Vec<(String, Var)> {
-        vec![("weight".to_string(), self.weight.clone())]
-    }
-
-    fn to(&mut self, device: &Device) -> NnResult<()> {
-        self.weight = moved(&self.weight, device)?;
-        Ok(())
+    fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
+        self.lookup(x)
     }
 }
 
@@ -308,22 +328,20 @@ impl Module for VocabParallelEmbedding {
 /// `r * vocab / size`), without gathering the logits. The loss is the same on every rank.
 pub fn vocab_parallel_cross_entropy(
     tp: &TensorParallel,
-    logits: &Var,
+    logits: &Tensor,
     targets: &Tensor,
-) -> NnResult<Var> {
+) -> NnResult<Tensor> {
     let rows = targets.numel();
     let share = logits.dims().last().copied().unwrap_or(1);
     let flat = logits.reshape(&[rows, share])?;
-    let peak = tp.all_max(&flat.value().max(&[1], true)?)?;
-    let shifted = flat.sub(&Var::new(peak.clone()))?;
+    let peak = tp.all_max(&flat.max(&[1], true)?)?;
+    let shifted = flat.sub(&peak)?;
     let total = tp.reduce_out(&shifted.exp()?.sum(&[1], true)?)?;
-    let log_norm = total.log()?.add(&Var::new(peak))?;
+    let log_norm = total.log()?.add(&peak)?;
 
-    let (local, owned) = targets
-        .reshape(&[rows, 1])?
-        .shard_ids(tp.rank() * share, share)?;
+    let (local, owned) = shard_ids(&targets.reshape(&[rows, 1])?, tp.rank() * share, share)?;
     let mask = owned.to_dtype(flat.dtype())?;
-    let picked = flat.gather(1, &local)?.mul(&Var::new(mask))?;
+    let picked = flat.gather(1, &local)?.mul(&mask)?;
     let target_logit = tp.reduce_out(&picked)?;
     Ok(log_norm.sub(&target_logit)?.mean_all()?)
 }
@@ -355,20 +373,21 @@ impl TransformerBlock {
             let full = Linear::new(inputs, outputs, true, seed, dtype, device)?;
             RowParallelLinear::from_full(&full, tp)
         };
-        let attn = CausalSelfAttention::with_projections(
-            Box::new(column(embd, 3 * embd, seed, 3)?),
-            Box::new(row(embd, embd, seed + 2)?),
-            local_heads,
-            embd / heads,
+        let attn = CausalSelfAttention {
+            qkv: Box::new(column(embd, 3 * embd, seed, 3)?),
+            proj: Box::new(row(embd, embd, seed + 2)?),
+            heads: local_heads,
+            head_dim: embd / heads,
             max_seq,
-        );
-        Ok(TransformerBlock::from_parts(
-            norm.build(embd, dtype, device)?,
+        };
+        Ok(TransformerBlock {
+            ln1: norm.build(embd, dtype, device)?,
             attn,
-            norm.build(embd, dtype, device)?,
-            Box::new(column(embd, 4 * embd, seed + 4, 1)?),
-            Box::new(row(4 * embd, embd, seed + 6)?),
-        ))
+            ln2: norm.build(embd, dtype, device)?,
+            up: Box::new(column(embd, 4 * embd, seed + 4, 1)?),
+            down: Box::new(row(4 * embd, embd, seed + 6)?),
+            remat: false,
+        })
     }
 }
 
@@ -380,6 +399,9 @@ mod tests {
     #[cfg(feature = "gpu")]
     use crate::device::devices;
     use crate::nn::Embedding;
+    use crate::nn::functional::{NllConfig, cross_entropy};
+    use crate::trace::value_and_grad;
+    use crate::tree::{leaves, names};
 
     const VOCAB: usize = 32;
     const EMBD: usize = 8;
@@ -394,41 +416,44 @@ mod tests {
         (ints(ids, device), ints(targets, device))
     }
 
-    struct Tiny {
-        embed: Embedding,
-        block: TransformerBlock,
-        head: Linear,
+    struct Tiny<E, B, H> {
+        embed: E,
+        block: B,
+        head: H,
     }
 
-    impl Tiny {
-        fn full(device: &Device, dtype: DType) -> Tiny {
-            Tiny {
-                embed: Embedding::new(VOCAB, EMBD, 1, dtype, device).unwrap(),
-                block: TransformerBlock::new(EMBD, 4, 6, BlockNorm::Layer(1e-5), 3, dtype, device)
-                    .unwrap(),
-                head: Linear::new(EMBD, VOCAB, false, 9, dtype, device).unwrap(),
-            }
+    impl<E: Tree, B: Tree, H: Tree> Tree for Tiny<E, B, H> {
+        fn leaves(&self, out: &mut Vec<Tensor>) {
+            self.embed.leaves(out);
+            self.block.leaves(out);
+            self.head.leaves(out);
         }
 
-        fn run(&self, ids: &Tensor, targets: &Tensor) -> (Tensor, Vec<(String, Var)>) {
-            let x = self.embed.lookup(ids).unwrap();
-            let logits = self.head.forward(&self.block.forward(&x).unwrap()).unwrap();
-            let loss =
-                functional::cross_entropy(&logits, targets, &functional::NllConfig::default())
-                    .unwrap();
-            loss.backward().unwrap();
-            (loss.value(), named(&self.embed, &self.block, &self.head))
+        fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Self> {
+            Ok(Tiny {
+                embed: self.embed.rebuild(leaves)?,
+                block: self.block.rebuild(leaves)?,
+                head: self.head.rebuild(leaves)?,
+            })
+        }
+
+        fn names(&self, prefix: &str, out: &mut Vec<String>) {
+            self.embed.names(&join(prefix, "embed"), out);
+            self.block.names(&join(prefix, "block"), out);
+            self.head.names(&join(prefix, "head"), out);
         }
     }
 
-    fn named(embed: &dyn Module, block: &dyn Module, head: &dyn Module) -> Vec<(String, Var)> {
-        let mut all = Vec::new();
-        for (prefix, module) in [("embed", embed), ("block", block), ("head", head)] {
-            for (name, var) in module.parameters() {
-                all.push((format!("{prefix}.{name}"), var));
-            }
+    type Full = Tiny<Embedding, TransformerBlock, Linear>;
+    type Split = Tiny<VocabParallelEmbedding, TransformerBlock, ColumnParallelLinear>;
+
+    fn full(device: &Device, dtype: DType) -> Full {
+        Tiny {
+            embed: Embedding::new(VOCAB, EMBD, 1, dtype, device).unwrap(),
+            block: TransformerBlock::new(EMBD, 4, 6, BlockNorm::Layer(1e-5), 3, dtype, device)
+                .unwrap(),
+            head: Linear::new(EMBD, VOCAB, false, 9, dtype, device).unwrap(),
         }
-        all
     }
 
     fn axis_of(name: &str) -> Option<(usize, usize)> {
@@ -459,45 +484,52 @@ mod tests {
 
     fn check_rank(device: &Device, dtype: DType, tp: &TensorParallel, tol: f64) {
         let (ids, targets) = data(device);
-        let full = Tiny::full(device, dtype);
-        let (want_loss, want) = full.run(&ids, &targets);
+        let full = full(device, dtype);
+        let loss = |m: &Full, (ids, targets): &(Tensor, Tensor)| {
+            let x = m.embed.lookup(ids)?;
+            let logits = m.head.forward(&m.block.forward(&x)?)?;
+            cross_entropy(&logits, targets, &NllConfig::default())
+        };
+        let batch = (ids.clone(), targets.clone());
+        let (want_loss, want) = value_and_grad(loss)(&full, &batch).unwrap();
 
-        let embed = VocabParallelEmbedding::from_full(&full.embed.weight().value(), tp).unwrap();
-        let block = TransformerBlock::tensor_parallel(
-            EMBD,
-            4,
-            6,
-            BlockNorm::Layer(1e-5),
-            3,
-            dtype,
-            device,
-            tp,
-        )
-        .unwrap();
-        let head = ColumnParallelLinear::from_full(
-            &Linear::new(EMBD, VOCAB, false, 9, dtype, device).unwrap(),
-            1,
-            tp,
-        )
-        .unwrap();
-        let x = embed.lookup(&ids).unwrap();
-        let logits = head.forward(&block.forward(&x).unwrap()).unwrap();
-        let loss = vocab_parallel_cross_entropy(tp, &logits, &targets).unwrap();
-        loss.backward().unwrap();
-        check_close("loss", &host(&loss.value()), &host(&want_loss), tol);
+        let split = Tiny {
+            embed: VocabParallelEmbedding::from_full(&full.embed.weight, tp).unwrap(),
+            block: TransformerBlock::tensor_parallel(
+                EMBD,
+                4,
+                6,
+                BlockNorm::Layer(1e-5),
+                3,
+                dtype,
+                device,
+                tp,
+            )
+            .unwrap(),
+            head: ColumnParallelLinear::from_full(
+                &Linear::new(EMBD, VOCAB, false, 9, dtype, device).unwrap(),
+                1,
+                tp,
+            )
+            .unwrap(),
+        };
+        let split_loss = |m: &Split, (ids, targets): &(Tensor, Tensor)| {
+            let x = m.embed.lookup(ids)?;
+            let logits = m.head.forward(&m.block.forward(&x)?)?;
+            vocab_parallel_cross_entropy(tp, &logits, targets)
+        };
+        let (got_loss, got) = value_and_grad(split_loss)(&split, &batch).unwrap();
+        check_close("loss", &host(&got_loss), &host(&want_loss), tol);
 
-        let got = named(&embed, &block, &head);
-        assert_eq!(got.len(), want.len());
-        for ((name, got), (want_name, want)) in got.iter().zip(&want) {
-            assert_eq!(name, want_name);
-            let want = want.grad().unwrap();
+        let (got_names, want_names) = (names(&got), names(&want));
+        assert_eq!(got_names, want_names);
+        for ((name, got), want) in got_names.iter().zip(leaves(&got)).zip(leaves(&want)) {
             let want = match axis_of(name) {
                 Some((axis, sections)) => tp.shard("test", "grad", &want, axis, sections).unwrap(),
                 None => want,
             };
-            check_close(name, &host(&got.grad().unwrap()), &host(&want), tol);
+            check_close(name, &host(&got), &host(&want), tol);
         }
-        assert!(tp.take_failure().is_none());
     }
 
     fn run_pair(devices: [Device; 2], dtype: DType, tol: f64) {

@@ -19,9 +19,9 @@ mod wire;
 mod work;
 mod zero;
 
-pub use ddp::{DEFAULT_BUCKET_BYTES, Ddp, DdpError, NoSync};
+pub use ddp::{DEFAULT_BUCKET_BYTES, Ddp, DdpError};
 pub use error::{CollectiveError, CollectiveResult, IoContext, LinkFault, ShmField};
-pub use fsdp::{Fsdp, FsdpUnit, UnitFn};
+pub use fsdp::{Sharded, clip_grad_norm_across};
 pub use group::ProcessGroup;
 pub use handshake::TcpConfig;
 pub use mesh::Mesh;
@@ -29,4 +29,4 @@ pub use reduce::ReduceOp;
 pub use shm::ShmConfig;
 pub use udp::UdpConfig;
 pub use work::Work;
-pub use zero::{Zero, ZeroError, ZeroStage};
+pub use zero::{Zero, ZeroError, ZeroState};

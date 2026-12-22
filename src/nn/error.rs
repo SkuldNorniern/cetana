@@ -7,6 +7,7 @@ use crate::autodiff::AutodiffError;
 use crate::collective::CollectiveError;
 use crate::tensor::TensorError;
 use crate::trace::TraceError;
+use crate::tree::TreeError;
 
 /// Errors from building or running a [`Module`](super::Module).
 #[derive(Debug)]
@@ -88,6 +89,21 @@ pub enum NnError {
         size: usize,
         parts: usize,
     },
+    InvalidProbability {
+        p: f64,
+    },
+    InvalidBeta {
+        beta: f64,
+    },
+    InvalidLabelSmoothing {
+        epsilon: f64,
+    },
+    TargetOutOfRange {
+        at: usize,
+        target: i32,
+        classes: usize,
+    },
+    Tree(TreeError),
 }
 
 impl Display for NnError {
@@ -145,6 +161,21 @@ impl Display for NnError {
             NnError::InvalidInput { module, dims } => {
                 write!(f, "{module} cannot take an input of shape {dims:?}")
             }
+            NnError::InvalidProbability { p } => {
+                write!(f, "probability {p} is outside [0, 1)")
+            }
+            NnError::InvalidBeta { beta } => {
+                write!(f, "smooth l1 beta {beta} is negative or not a number")
+            }
+            NnError::InvalidLabelSmoothing { epsilon } => {
+                write!(f, "label smoothing {epsilon} is outside [0, 1]")
+            }
+            NnError::TargetOutOfRange {
+                at,
+                target,
+                classes,
+            } => write!(f, "target {target} at {at} is outside {classes} classes"),
+            NnError::Tree(error) => write!(f, "tree error: {error}"),
             NnError::InvalidConfig { module, field } => {
                 write!(f, "{module} has an invalid {field}")
             }
@@ -171,6 +202,7 @@ impl Error for NnError {
             NnError::Tensor(error) => Some(error),
             NnError::Trace(error) => Some(error),
             NnError::Collective(error) => Some(error),
+            NnError::Tree(error) => Some(error),
             _ => None,
         }
     }
@@ -182,6 +214,12 @@ impl From<TraceError> for NnError {
             TraceError::Tensor(error) => NnError::Tensor(error),
             error => NnError::Trace(error),
         }
+    }
+}
+
+impl From<TreeError> for NnError {
+    fn from(error: TreeError) -> Self {
+        NnError::Tree(error)
     }
 }
 

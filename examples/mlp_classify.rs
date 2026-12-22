@@ -7,12 +7,9 @@ use std::error::Error;
 use std::f32::consts::TAU;
 use std::process;
 
-use cetana::DType;
-use cetana::autodiff::{Var, functional};
-use cetana::device::Device;
-use cetana::nn::{Activation, Linear, Module, Sequential};
-use cetana::optim::{Adam, AdamConfig, Optimizer};
-use cetana::tensor::Tensor;
+use cetana::nn::NnResult;
+use cetana::nn::functional::{NllConfig, cross_entropy};
+use cetana::prelude::*;
 
 struct Failure(String);
 
@@ -77,6 +74,10 @@ fn accuracy(logits: &Tensor, labels: &[i32]) -> Result<f32, Failure> {
     Ok(hits as f32 / labels.len() as f32)
 }
 
+fn loss(net: &Sequential, (x, y): &(Tensor, Tensor)) -> NnResult<Tensor> {
+    cross_entropy(&net.forward(x)?, y, &NllConfig::default())
+}
+
 fn main() {
     if let Err(Failure(message)) = run() {
         eprintln!("error: {message}");
@@ -87,51 +88,45 @@ fn main() {
 fn run() -> Result<(), Failure> {
     let device = pick_device()?;
     let steps: usize = flag("--steps").and_then(|s| s.parse().ok()).unwrap_or(600);
-    let cpu = Device::cpu();
 
     let (train_x, train_y) = spirals(200, 1);
     let (test_x, test_y) = spirals(100, 2);
-    let train_rows = train_y.len();
-    let x = Var::new(Tensor::from_vec(train_x, &[train_rows, 2], &device)?);
-    let y = Tensor::from_vec(train_y.clone(), &[train_rows], &device)?;
-    let test_rows = test_y.len();
-    let test = Var::new(Tensor::from_vec(test_x, &[test_rows, 2], &device)?);
+    let rows = train_y.len();
+    let batch = (
+        Tensor::from_vec(train_x, &[rows, 2], &device)?,
+        Tensor::from_vec(train_y.clone(), &[rows], &device)?,
+    );
+    let test = Tensor::from_vec(test_x, &[test_y.len(), 2], &device)?;
 
     let mut net = Sequential::new()
-        .push(Linear::new(2, 32, true, 1, DType::F32, &cpu)?)
+        .push(Linear::new(2, 32, true, 1, DType::F32, &device)?)
         .push(Activation::Tanh)
-        .push(Linear::new(32, 32, true, 2, DType::F32, &cpu)?)
+        .push(Linear::new(32, 32, true, 2, DType::F32, &device)?)
         .push(Activation::Tanh)
-        .push(Linear::new(32, 2, true, 3, DType::F32, &cpu)?);
-    net.to(&device)?;
+        .push(Linear::new(32, 2, true, 3, DType::F32, &device)?);
 
-    let mut optimizer = Adam::new(
-        net.parameter_vars(),
-        AdamConfig {
-            lr: 0.02,
-            decoupled_weight_decay: true,
-            ..AdamConfig::default()
-        },
-    )?;
+    let adam = Adam::new(AdamConfig {
+        decoupled_weight_decay: true,
+        ..AdamConfig::default()
+    })?;
+    let mut state = adam.init(&net)?;
+    let lr = lr_tensor(0.02)?;
+    let step_fn = value_and_grad(loss);
 
     for step in 0..=steps {
-        optimizer.zero_grad();
-        let logits = net.forward(&x)?;
-        let loss = functional::cross_entropy(&logits, &y, &functional::NllConfig::default())?;
+        let (loss, grads) = step_fn(&net, &batch)?;
         if step % (steps / 10).max(1) == 0 {
             println!(
                 "step {step:4}  loss {:.4}  train acc {:.3}",
-                loss.value().item::<f32>()?,
-                accuracy(&logits.value(), &train_y)?
+                loss.item::<f32>()?,
+                accuracy(&net.forward(&batch.0)?, &train_y)?
             );
         }
         if step < steps {
-            loss.backward()?;
-            optimizer.step()?;
+            adam.update(&mut state, &mut net, &grads, &lr)?;
         }
     }
 
-    let test_logits = net.forward(&test)?.value();
-    println!("test acc {:.3}", accuracy(&test_logits, &test_y)?);
+    println!("test acc {:.3}", accuracy(&net.forward(&test)?, &test_y)?);
     Ok(())
 }

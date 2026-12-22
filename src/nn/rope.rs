@@ -3,10 +3,11 @@ use std::f64::consts::PI;
 use numina::DType;
 
 use super::error::{NnError, NnResult};
-use crate::autodiff::{Var, functional};
+use super::functional;
 use crate::device::Device;
 use crate::tensor::Tensor;
 use crate::trace::recording;
+use crate::tree::{Tree, TreeResult, join};
 
 /// How rotary frequencies are stretched for contexts longer than the model was trained on.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,22 +55,23 @@ impl RopeScaling {
 
 /// Rotary position embedding in the half-split layout of Llama: feature `i` of the first
 /// half of each head pairs with feature `i` of the second half and the pair turns by
-/// `position * theta^(-2i / head_dim)`.
-#[derive(Debug)]
+/// `position * theta^(-2i / head_dim)`. The tables are constants, not leaves of the tree.
+#[derive(Debug, Clone)]
 pub struct Rope {
-    cos: Var,
-    sin: Var,
-    freqs: Tensor,
-    dtype: DType,
-    head_dim: usize,
+    /// Cosines `[max_seq, head_dim]` in the model dtype.
+    pub cos: Tensor,
+    /// Sines `[max_seq, head_dim]` in the model dtype.
+    pub sin: Tensor,
+    /// Frequencies `[1, 1, head_dim]` in `f32`.
+    pub freqs: Tensor,
 }
 
 /// Cosines and sines of one batch of positions, `[batch, time, head_dim]`, shared by every
 /// layer of one forward pass.
 #[derive(Debug, Clone)]
 pub struct RopeAngles {
-    cos: Var,
-    sin: Var,
+    pub cos: Tensor,
+    pub sin: Tensor,
 }
 
 impl Rope {
@@ -100,17 +102,15 @@ impl Rope {
                 }
             }
         }
-        let table = |data: Vec<f32>| -> NnResult<Var> {
+        let table = |data: Vec<f32>| -> NnResult<Tensor> {
             let host = Tensor::from_vec(data, &[max_seq, head_dim], &Device::cpu())?;
-            Ok(Var::new(host.to_dtype(dtype)?.to(device)?))
+            Ok(host.to_dtype(dtype)?.to(device)?)
         };
         let both: Vec<f32> = freqs.iter().chain(&freqs).map(|&f| f as f32).collect();
         Ok(Rope {
             cos: table(cos)?,
             sin: table(sin)?,
             freqs: Tensor::from_vec(both, &[1, 1, head_dim], &Device::cpu())?.to(device)?,
-            dtype,
-            head_dim,
         })
     }
 
@@ -126,33 +126,61 @@ impl Rope {
     /// read from the tables, so the positions may live on the device.
     pub fn angles_at(&self, positions: &Tensor) -> NnResult<RopeAngles> {
         let angle = positions.unsqueeze(2)?.mul(&self.freqs)?;
-        let wrap = |t: Tensor| -> NnResult<Var> { Ok(Var::new(t.to_dtype(self.dtype)?)) };
+        let dtype = self.cos.dtype();
         Ok(RopeAngles {
-            cos: wrap(angle.cos()?)?,
-            sin: wrap(angle.sin()?)?,
+            cos: angle.cos()?.to_dtype(dtype)?,
+            sin: angle.sin()?.to_dtype(dtype)?,
         })
     }
 
-    /// Rotate `x`, `[batch, time, heads, head_dim]`, by `angles`. Where nothing needs
-    /// gradients on a device this is one fused kernel.
-    pub fn rotate(&self, x: &Var, angles: &RopeAngles) -> NnResult<Var> {
-        if x.device() != Device::cpu() && !x.requires_grad() && !recording() {
-            let (cos, sin) = (angles.cos.value(), angles.sin.value());
-            return Ok(Var::new(x.value().rope(&cos, &sin)?));
+    /// Rotate `x`, `[batch, time, heads, head_dim]`, by `angles`. Outside a trace on a
+    /// device this is one fused kernel.
+    pub fn rotate(&self, x: &Tensor, angles: &RopeAngles) -> NnResult<Tensor> {
+        if x.device() != Device::cpu() && !recording() {
+            return Ok(x.rope(&angles.cos, &angles.sin)?);
         }
-        let half = self.head_dim / 2;
+        let dims = x.dims();
+        let head_dim = self.cos.dims().get(1).copied().unwrap_or(0);
+        if dims.len() != 4 || dims[3] != head_dim {
+            return Err(NnError::InvalidInput {
+                module: "Rope",
+                dims: dims.to_vec(),
+            });
+        }
+        let half = head_dim / 2;
         let (lo, hi) = (x.narrow(3, 0, half)?, x.narrow(3, half, half)?);
-        let turned = Var::cat(&[hi.neg()?, lo], 3)?;
+        let turned = Tensor::cat(&[hi.neg()?, lo], 3)?;
         let (cos, sin) = (angles.cos.unsqueeze(2)?, angles.sin.unsqueeze(2)?);
         Ok(x.mul(&cos)?.add(&turned.mul(&sin)?)?)
     }
+}
 
-    /// Move the tables to `device`.
-    pub fn to(&mut self, device: &Device) -> NnResult<()> {
-        self.cos = Var::new(self.cos.value().to(device)?);
-        self.sin = Var::new(self.sin.value().to(device)?);
-        self.freqs = self.freqs.to(device)?;
-        Ok(())
+impl Tree for Rope {
+    fn leaves(&self, _: &mut Vec<Tensor>) {}
+
+    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Rope> {
+        Ok(self.clone())
+    }
+
+    fn names(&self, _: &str, _: &mut Vec<String>) {}
+}
+
+impl Tree for RopeAngles {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        out.push(self.cos.clone());
+        out.push(self.sin.clone());
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<RopeAngles> {
+        Ok(RopeAngles {
+            cos: self.cos.rebuild(leaves)?,
+            sin: self.sin.rebuild(leaves)?,
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        out.push(join(prefix, "cos"));
+        out.push(join(prefix, "sin"));
     }
 }
 
@@ -172,14 +200,10 @@ mod tests {
         let pos: Vec<i32> = (0..10).map(|i| (i * 7) % 23).collect();
         let run = |device: &Device| {
             let rope = Rope::new(16, 24, 100.0, RopeScaling::None, DType::F32, device).unwrap();
-            let x = Var::new(Tensor::from_vec(data.clone(), &dims, device).unwrap());
+            let x = Tensor::from_vec(data.clone(), &dims, device).unwrap();
             let positions = Tensor::from_slice(&pos, &[2, 5], device).unwrap();
             let y = rope.rotate(&x, &rope.angles(&positions).unwrap()).unwrap();
-            y.value()
-                .to(&Device::cpu())
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap()
+            y.to(&Device::cpu()).unwrap().to_vec::<f32>().unwrap()
         };
         let (want, got) = (run(&cpu), run(&gpu));
         assert!(want.iter().zip(&got).all(|(w, g)| (w - g).abs() < 1e-5));
@@ -191,10 +215,10 @@ mod tests {
         let (dim, theta) = (8, 10_000.0);
         let rope = Rope::new(dim, 16, theta, RopeScaling::None, DType::F32, &cpu).unwrap();
         let data: Vec<f32> = (0..2 * dim).map(|i| (i as f32 * 0.37).sin()).collect();
-        let x = Var::new(Tensor::from_vec(data.clone(), &[1, 2, 1, dim], &cpu).unwrap());
+        let x = Tensor::from_vec(data.clone(), &[1, 2, 1, dim], &cpu).unwrap();
         let positions = Tensor::from_slice(&[3i32, 11], &[1, 2], &cpu).unwrap();
         let got = rope.rotate(&x, &rope.angles(&positions).unwrap()).unwrap();
-        let got = got.value().to_vec::<f32>().unwrap();
+        let got = got.to_vec::<f32>().unwrap();
         for (t, pos) in [3.0f64, 11.0].iter().enumerate() {
             for i in 0..dim / 2 {
                 let angle = pos * theta.powf(-((2 * i) as f64) / dim as f64);

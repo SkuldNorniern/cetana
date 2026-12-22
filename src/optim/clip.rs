@@ -1,58 +1,11 @@
 use numina::DType;
 
 use super::error::OptimResult;
-use crate::autodiff::{RowGrad, Var};
+use crate::autodiff::RowGrad;
 use crate::device::Device;
 use crate::tensor::{Tensor, clip_factor, scale_many_by, sum_of_squares_tensor};
-
-/// Where one gradient tensor of [`Grads`] came from.
-enum Owner {
-    Dense(usize),
-    Rows(usize, RowGrad),
-}
-
-/// The gradient tensors of some parameters: dense gradients first, then the values of
-/// row-list gradients.
-pub(super) struct Grads {
-    pub(super) tensors: Vec<Tensor>,
-    owners: Vec<Owner>,
-}
-
-impl Grads {
-    /// Gradients of `params`; with `coalesce`, row-list gradients are merged per row first,
-    /// so their values hold what the dense gradient they stand for would.
-    pub(super) fn of(params: &[Var], coalesce: bool) -> OptimResult<Grads> {
-        let mut tensors = Vec::new();
-        let mut owners = Vec::new();
-        for (index, param) in params.iter().enumerate() {
-            if let Some(grad) = param.grad() {
-                tensors.push(grad);
-                owners.push(Owner::Dense(index));
-            }
-        }
-        for (index, param) in params.iter().enumerate() {
-            if let Some(rows) = param.row_grad() {
-                let rows = if coalesce { rows.coalesce()? } else { rows };
-                tensors.push(rows.values().clone());
-                owners.push(Owner::Rows(index, rows));
-            }
-        }
-        Ok(Grads { tensors, owners })
-    }
-
-    /// Hand `tensors`, one per gradient in order, back to the parameters.
-    pub(super) fn store(self, params: &[Var], tensors: Vec<Tensor>) -> OptimResult<()> {
-        for (owner, tensor) in self.owners.into_iter().zip(tensors) {
-            match owner {
-                Owner::Dense(index) => params[index].set_grad(Some(tensor)),
-                Owner::Rows(index, rows) => {
-                    params[index].set_row_grad(Some(rows.with_values(tensor)?));
-                }
-            }
-        }
-        Ok(())
-    }
-}
+use crate::trace::recording;
+use crate::tree::{self, Tree};
 
 /// Indices of `tensors` per device, in order of first appearance.
 fn by_device(tensors: &[Tensor]) -> Vec<(Device, Vec<usize>)> {
@@ -68,8 +21,18 @@ fn by_device(tensors: &[Tensor]) -> Vec<(Device, Vec<usize>)> {
 }
 
 /// Sum of squares of every element of `tensors`, as one `f32` on `device`. Each device
-/// reduces its own tensors; only the per-device totals move.
+/// reduces its own tensors; only the per-device totals move. Inside a trace it is composed
+/// of tensor ops.
 pub(super) fn joint_sum_of_squares(tensors: &[Tensor], device: &Device) -> OptimResult<Tensor> {
+    if recording() {
+        let mut total = Tensor::zeros(&[1], DType::F32, device)?;
+        for t in tensors {
+            let t = t.to_dtype(DType::F32)?;
+            let part = t.mul(&t)?.sum_all()?.reshape(&[1])?.to(device)?;
+            total = total.add(&part)?;
+        }
+        return Ok(total);
+    }
     let mut total: Option<Tensor> = None;
     for (_, members) in by_device(tensors) {
         let part: Vec<Tensor> = members.iter().map(|&i| tensors[i].clone()).collect();
@@ -88,6 +51,12 @@ pub(super) fn joint_sum_of_squares(tensors: &[Tensor], device: &Device) -> Optim
 /// Every tensor times the one-element `scale`, which is copied to each device that needs
 /// it.
 pub(super) fn scale_all(tensors: &[Tensor], scale: &Tensor) -> OptimResult<Vec<Tensor>> {
+    if recording() {
+        return tensors
+            .iter()
+            .map(|t| Ok(t.mul(&scale.to(&t.device())?.to_dtype(t.dtype())?)?))
+            .collect();
+    }
     let mut out: Vec<Option<Tensor>> = vec![None; tensors.len()];
     for (device, members) in by_device(tensors) {
         let part: Vec<Tensor> = members.iter().map(|&i| tensors[i].clone()).collect();
@@ -99,80 +68,132 @@ pub(super) fn scale_all(tensors: &[Tensor], scale: &Tensor) -> OptimResult<Vec<T
     Ok(out.into_iter().flatten().collect())
 }
 
-/// Scale all gradients so their joint L2 norm is at most `max_norm`. Returns the norm
-/// before scaling as a one-element `f32` tensor on the device of the first gradient.
-///
-/// On a device the norm, the scale factor `min(1, max_norm / (norm + 1e-6))` and the
-/// scaling all run as kernels and nothing is copied to the host, so it is safe inside a
-/// training step; call `.item::<f32>()` on the result only when the number is wanted.
-/// Gradients are left alone when the norm is not finite. Without gradients the norm is a
-/// zero tensor on the host.
-///
-/// Row-list gradients are coalesced first, so they count, and are scaled, as the dense
-/// gradients they stand for. A row-list gradient on another device than the first
-/// gradient, as from a host-resident table, receives the factor by a copy, which reads it
-/// back from the device.
-pub fn clip_grad_norm(params: &[Var], max_norm: f64) -> OptimResult<Tensor> {
-    let grads = Grads::of(params, true)?;
-    let Some(first) = grads.tensors.first() else {
-        return Ok(Tensor::zeros(&[1], DType::F32, &Device::cpu())?);
-    };
-    let total = joint_sum_of_squares(&grads.tensors, &first.device())?;
-    let (norm, scale) = clip_factor(&total, max_norm, 1e-6)?;
-    let scaled = scale_all(&grads.tensors, &scale)?;
-    grads.store(params, scaled)?;
-    Ok(norm)
+/// The norm `sqrt(total)` and the factor `min(1, max_norm / (norm + eps))`, 1 when the norm
+/// is not finite, as one-element `f32` tensors on the device of `total`.
+fn clip_scale(total: &Tensor, max_norm: f64, eps: f64) -> OptimResult<(Tensor, Tensor)> {
+    if !recording() {
+        return Ok(clip_factor(total, max_norm, eps)?);
+    }
+    let device = total.device();
+    let one = Tensor::ones(&[1], DType::F32, &device)?;
+    let norm = total.sqrt()?;
+    let ratio = Tensor::full(&[1], max_norm, DType::F32, &device)?.div(&norm.add_scalar(eps)?)?;
+    let below = ratio.lt(&one)?.where_(&ratio, &one)?;
+    let scale = norm.isfinite()?.where_(&below, &one)?;
+    Ok((norm, scale))
 }
 
-/// Clamp every gradient element to `[-limit, limit]`. Row-list gradients are coalesced
-/// first, so the clamp acts on each row's summed gradient as it would on a dense one.
-pub fn clip_grad_value(params: &[Var], limit: f64) -> OptimResult<()> {
-    let grads = Grads::of(params, true)?;
-    let clamped = grads
-        .tensors
-        .iter()
-        .map(|grad| Ok(grad.minimum_scalar(limit)?.maximum_scalar(-limit)?))
-        .collect::<OptimResult<Vec<_>>>()?;
-    grads.store(params, clamped)
+/// `grads` scaled so their joint L2 norm is at most `max_norm`, and the norm before scaling
+/// as a one-element `f32` on the device of the first leaf (a host zero without leaves).
+///
+/// On a device the norm, the factor `min(1, max_norm / (norm + 1e-6))` and the scaling run
+/// as kernels with nothing copied to the host, and inside a trace as tensor ops. Gradients
+/// are left alone when the norm is not finite.
+pub fn clip_grad_norm<P: Tree>(grads: &P, max_norm: f64) -> OptimResult<(P, Tensor)> {
+    clip_grad_norm_with_rows(grads, &mut [], max_norm)
+}
+
+/// Like [`clip_grad_norm`] with the row-list gradients `rows` counted in the joint norm and
+/// scaled in place. Rows are coalesced first, so they count as the dense gradients they
+/// stand for; that runs eagerly. A row list on another device than the first gradient
+/// receives the factor by a copy.
+pub fn clip_grad_norm_with_rows<P: Tree>(
+    grads: &P,
+    rows: &mut [RowGrad],
+    max_norm: f64,
+) -> OptimResult<(P, Tensor)> {
+    let mut tensors = tree::leaves(grads);
+    let dense = tensors.len();
+    for row in rows.iter_mut() {
+        *row = row.coalesce()?;
+        tensors.push(row.values().clone());
+    }
+    let Some(first) = tensors.first() else {
+        let zero = Tensor::zeros(&[1], DType::F32, &Device::cpu())?;
+        return Ok((tree::from_leaves(grads, Vec::new())?, zero));
+    };
+    let total = joint_sum_of_squares(&tensors, &first.device())?;
+    let (norm, scale) = clip_scale(&total, max_norm, 1e-6)?;
+    let mut scaled = scale_all(&tensors, &scale)?;
+    for (row, values) in rows.iter_mut().zip(scaled.split_off(dense)) {
+        *row = row.with_values(values)?;
+    }
+    Ok((tree::from_leaves(grads, scaled)?, norm))
+}
+
+/// `grads` with every element clamped to `[-limit, limit]`.
+pub fn clip_grad_value<P: Tree>(grads: &P, limit: f64) -> OptimResult<P> {
+    tree::map(grads, |g| -> OptimResult<Tensor> {
+        Ok(g.minimum_scalar(limit)?.maximum_scalar(-limit)?)
+    })
+}
+
+/// Clamp row-list gradients like [`clip_grad_value`], coalesced first so the clamp acts
+/// on each row's summed gradient as it would on a dense one.
+pub fn clip_row_grad_value(rows: &mut [RowGrad], limit: f64) -> OptimResult<()> {
+    for row in rows.iter_mut() {
+        let summed = row.coalesce()?;
+        let clamped = summed
+            .values()
+            .minimum_scalar(limit)?
+            .maximum_scalar(-limit)?;
+        *row = summed.with_values(clamped)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::slice::from_ref;
-
-    use numina::DType;
-
     use super::*;
     use crate::nn::gpu_device;
     #[cfg(feature = "gpu")]
     use crate::profiler::downloads;
+    use crate::trace::jit;
 
-    fn param(grad: &[f32]) -> Var {
-        let cpu = Device::cpu();
-        let var = Var::parameter(Tensor::zeros(&[grad.len()], DType::F32, &cpu).unwrap());
-        var.set_grad(Some(Tensor::from_slice(grad, &[grad.len()], &cpu).unwrap()));
-        var
+    fn vector(values: &[f32], device: &Device) -> Tensor {
+        Tensor::from_slice(values, &[values.len()], &Device::cpu())
+            .unwrap()
+            .to(device)
+            .unwrap()
     }
 
-    fn grad(var: &Var) -> Vec<f32> {
-        var.grad().unwrap().to_vec::<f32>().unwrap()
+    fn host(t: &Tensor) -> Vec<f32> {
+        t.to(&Device::cpu()).unwrap().to_vec::<f32>().unwrap()
     }
 
     #[test]
     fn norm_clip_scales_jointly_and_leaves_small_norms() {
-        let a = param(&[3.0]);
-        let b = param(&[4.0]);
-        let norm = clip_grad_norm(&[a.clone(), b.clone()], 1.0).unwrap();
+        let cpu = Device::cpu();
+        let grads = vec![vector(&[3.0], &cpu), vector(&[4.0], &cpu)];
+        let (clipped, norm) = clip_grad_norm(&grads, 1.0).unwrap();
         assert!((norm.item::<f32>().unwrap() - 5.0).abs() < 1e-6);
-        assert!((grad(&a)[0] - 0.6).abs() < 1e-5 && (grad(&b)[0] - 0.8).abs() < 1e-5);
-        let small = param(&[0.3, 0.4]);
-        clip_grad_norm(from_ref(&small), 1.0).unwrap();
-        assert_eq!(grad(&small), vec![0.3, 0.4]);
-        let none = Var::parameter(Tensor::zeros(&[2], DType::F32, &Device::cpu()).unwrap());
-        assert_eq!(
-            clip_grad_norm(&[none], 1.0).unwrap().item::<f32>().unwrap(),
-            0.0
-        );
+        assert!((host(&clipped[0])[0] - 0.6).abs() < 1e-5);
+        assert!((host(&clipped[1])[0] - 0.8).abs() < 1e-5);
+        let small = vector(&[0.3, 0.4], &cpu);
+        let (kept, _) = clip_grad_norm(&small, 1.0).unwrap();
+        assert_eq!(host(&kept), vec![0.3, 0.4]);
+        let (_, none) = clip_grad_norm(&Vec::<Tensor>::new(), 1.0).unwrap();
+        assert_eq!(none.item::<f32>().unwrap(), 0.0);
+    }
+
+    #[test]
+    fn traced_clip_matches_eager() {
+        let mut devices = vec![Device::cpu()];
+        devices.extend(gpu_device());
+        for device in devices {
+            for max_norm in [1.0, 1e9] {
+                let grads = vec![vector(&[3.0, -1.0], &device), vector(&[4.0], &device)];
+                let (want, want_norm) = clip_grad_norm(&grads, max_norm).unwrap();
+                let compiled = jit(move |g: &Vec<Tensor>| clip_grad_norm(g, max_norm));
+                let (got, got_norm) = compiled.call(&grads).unwrap();
+                assert!((host(&got_norm)[0] - host(&want_norm)[0]).abs() < 1e-5);
+                for (g, w) in got.iter().zip(&want) {
+                    for (a, b) in host(g).iter().zip(host(w)) {
+                        assert!((a - b).abs() < 1e-6, "{device:?} {a} vs {b}");
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(feature = "gpu")]
@@ -189,36 +210,24 @@ mod tests {
                     .collect()
             })
             .collect();
-        let make = |device: &Device| -> Vec<Var> {
-            data.iter()
-                .map(|g| {
-                    let var =
-                        Var::parameter(Tensor::zeros(&[g.len()], DType::F32, device).unwrap());
-                    var.set_grad(Some(Tensor::from_slice(g, &[g.len()], device).unwrap()));
-                    var
-                })
-                .collect()
-        };
+        let make =
+            |device: &Device| -> Vec<Tensor> { data.iter().map(|g| vector(g, device)).collect() };
         for max_norm in [1.0, 1e9] {
-            let cpu = make(&Device::cpu());
-            let dev = make(&gpu);
-            let want = clip_grad_norm(&cpu, max_norm)
-                .unwrap()
-                .item::<f32>()
-                .unwrap();
+            let (cpu, want) = clip_grad_norm(&make(&Device::cpu()), max_norm).unwrap();
+            let want = want.item::<f32>().unwrap();
+            let grads = make(&gpu);
             let before = downloads();
-            let norm = clip_grad_norm(&dev, max_norm).unwrap();
+            let (dev, norm) = clip_grad_norm(&grads, max_norm).unwrap();
             assert_eq!(downloads(), before);
             let got = norm.item::<f32>().unwrap();
             assert!((got - want).abs() <= 1e-4 * want, "{got} vs {want}");
             for (c, d) in cpu.iter().zip(&dev) {
-                let (c, d) = (grad(c), grad(d));
-                for (c, d) in c.iter().zip(&d) {
+                for (c, d) in host(c).iter().zip(host(d)) {
                     assert!((c - d).abs() <= 1e-5 * c.abs().max(1.0));
                 }
             }
             if max_norm > 1e8 {
-                assert_eq!(grad(&dev[1]), data[1]);
+                assert_eq!(host(&dev[1]), data[1]);
             }
         }
     }
@@ -236,10 +245,7 @@ mod tests {
             }
         }
         let scatter = |grad: &RowGrad| {
-            let (rows, values) = (
-                grad.rows().to_vec::<i32>().unwrap(),
-                grad.values().to(&cpu).unwrap().to_vec::<f32>().unwrap(),
-            );
+            let (rows, values) = (grad.rows().to_vec::<i32>().unwrap(), host(grad.values()));
             let mut out = vec![0.0f32; 8];
             for (i, &r) in rows.iter().enumerate() {
                 if r >= 0 {
@@ -249,46 +255,40 @@ mod tests {
             }
             out
         };
+        let row_grad = || {
+            RowGrad::new(
+                Tensor::from_slice(&rows, &[5], &cpu).unwrap(),
+                Tensor::from_slice(&values, &[5, 2], &cpu).unwrap(),
+            )
+            .unwrap()
+        };
         let mut devices = vec![cpu.clone()];
         devices.extend(gpu_device());
         for device in devices {
-            let make = |as_rows: bool| {
-                let a = Var::parameter(Tensor::zeros(&[2], DType::F32, &device).unwrap());
-                let g = Tensor::from_slice(&[1.5f32, -2.5], &[2], &cpu).unwrap();
-                a.set_grad(Some(g.to(&device).unwrap()));
-                let b = Var::parameter(Tensor::zeros(&[4, 2], DType::F32, &cpu).unwrap());
-                if as_rows {
-                    let grad = RowGrad::new(
-                        Tensor::from_slice(&rows, &[5], &cpu).unwrap(),
-                        Tensor::from_slice(&values, &[5, 2], &cpu).unwrap(),
-                    )
-                    .unwrap();
-                    b.set_row_grad(Some(grad));
-                } else {
-                    b.set_grad(Some(Tensor::from_slice(&dense, &[4, 2], &cpu).unwrap()));
-                }
-                vec![a, b]
-            };
-            let (sparse, plain) = (make(true), make(false));
-            let got = clip_grad_norm(&sparse, 1.0).unwrap().item::<f32>().unwrap();
-            let want = clip_grad_norm(&plain, 1.0).unwrap().item::<f32>().unwrap();
+            let a = vector(&[1.5, -2.5], &device);
+            let table = Tensor::from_slice(&dense, &[4, 2], &cpu).unwrap();
+            let mut sparse = [row_grad()];
+            let (_, got) = clip_grad_norm_with_rows(&a, &mut sparse, 1.0).unwrap();
+            let (plain, want) = clip_grad_norm(&(a.clone(), table.clone()), 1.0).unwrap();
+            let (got, want) = (host(&got)[0], host(&want)[0]);
             assert!((got - want).abs() <= 1e-5 * want, "{got} vs {want}");
-            assert!(sparse[1].grad().is_none());
-            let (s, p) = (scatter(&sparse[1].row_grad().unwrap()), grad(&plain[1]));
+            let (s, p) = (scatter(&sparse[0]), host(&plain.1));
             for (a, b) in s.iter().zip(&p) {
                 assert!((a - b).abs() <= 1e-6, "{s:?} vs {p:?}");
             }
-            let (sparse, plain) = (make(true), make(false));
-            clip_grad_value(&sparse, 1.0).unwrap();
-            clip_grad_value(&plain, 1.0).unwrap();
-            assert_eq!(scatter(&sparse[1].row_grad().unwrap()), grad(&plain[1]));
+            let mut sparse = [row_grad()];
+            clip_row_grad_value(&mut sparse, 1.0).unwrap();
+            let plain = clip_grad_value(&table, 1.0).unwrap();
+            assert_eq!(scatter(&sparse[0]), host(&plain));
         }
     }
 
     #[test]
     fn value_clip_clamps_both_sides() {
-        let p = param(&[-3.0, 0.5, 2.0]);
-        clip_grad_value(from_ref(&p), 1.0).unwrap();
-        assert_eq!(grad(&p), vec![-1.0, 0.5, 1.0]);
+        let g = vector(&[-3.0, 0.5, 2.0], &Device::cpu());
+        assert_eq!(
+            host(&clip_grad_value(&g, 1.0).unwrap()),
+            vec![-1.0, 0.5, 1.0]
+        );
     }
 }

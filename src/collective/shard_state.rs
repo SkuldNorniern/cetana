@@ -2,20 +2,16 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use super::zero::{Result, ZeroError};
-use crate::autodiff::Var;
-use crate::checkpoint::{CheckpointError, load, save};
+use super::zero::Result;
+use crate::checkpoint::{CheckpointError, load_tree, save_tree};
 use crate::device::Device;
-use crate::optim::Optimizer;
-use crate::tensor::Tensor;
+use crate::tree::Tree;
 
 const VERSION_KEY: &str = "cetana.shard.version";
-const VERSION: &str = "1";
+const VERSION: &str = "2";
 const WORLD_KEY: &str = "cetana.shard.world";
 const RANK_KEY: &str = "cetana.shard.rank";
-const COUNT_KEY: &str = "cetana.shard.count";
-const VALUES: &str = "shard/";
-const OPTIMIZER: &str = "optimizer/";
+const LAYOUT_KEY: &str = "cetana.shard.layout";
 
 /// The file rank `rank` of `world` keeps its slices in.
 pub(super) fn shard_path(path: &Path, rank: usize, world: usize) -> PathBuf {
@@ -24,35 +20,23 @@ pub(super) fn shard_path(path: &Path, rank: usize, world: usize) -> PathBuf {
     name.into()
 }
 
-fn names(count: usize) -> Vec<String> {
-    (0..count).map(|index| format!("shard.{index}")).collect()
-}
-
-/// Write this rank's slices and the optimizer state over them to its own file.
-pub(super) fn save_shards(
+/// Write `tree`, this rank's part of a partitioned state, to its own file.
+pub(super) fn save_rank<T: Tree>(
     path: &Path,
     rank: usize,
     world: usize,
-    shards: &[Var],
-    optimizer: &dyn Optimizer,
+    layout: &str,
+    tree: &T,
 ) -> Result<()> {
-    let names = names(shards.len());
-    let mut tensors = BTreeMap::new();
-    for (name, shard) in names.iter().zip(shards) {
-        tensors.insert(format!("{VALUES}{name}"), shard.value());
-    }
-    for (key, state) in optimizer.state_dict(&names)? {
-        tensors.insert(format!("{OPTIMIZER}{key}"), state);
-    }
     let metadata = BTreeMap::from([
         (VERSION_KEY.to_owned(), VERSION.to_owned()),
         (WORLD_KEY.to_owned(), world.to_string()),
         (RANK_KEY.to_owned(), rank.to_string()),
-        (COUNT_KEY.to_owned(), shards.len().to_string()),
+        (LAYOUT_KEY.to_owned(), layout.to_owned()),
     ]);
-    Ok(save(
+    Ok(save_tree(
         shard_path(path, rank, world),
-        &tensors,
+        tree,
         Some(&metadata),
     )?)
 }
@@ -68,120 +52,89 @@ fn number(metadata: &BTreeMap<String, String>, key: &'static str) -> Result<usiz
     }
 }
 
-/// Restore what [`save_shards`] wrote. The file must come from the same rank of a group of
-/// the same size with slices of the same shapes and dtypes; nothing is changed on error.
-pub(super) fn load_shards(
+/// `like` read from what [`save_rank`] wrote. The file must come from the same rank of a
+/// group of the same size and the same `layout`, with leaves of the same names, shapes
+/// and dtypes.
+pub(super) fn load_rank<T: Tree>(
     path: &Path,
     rank: usize,
     world: usize,
-    shards: &[Var],
-    optimizer: &mut dyn Optimizer,
+    layout: &str,
+    like: &T,
     device: &Device,
-) -> Result<()> {
-    let (mut tensors, metadata) = load(shard_path(path, rank, world), device)?;
+) -> Result<T> {
+    let (tree, metadata) = load_tree(shard_path(path, rank, world), like, device)?;
     if metadata.get(VERSION_KEY).map(String::as_str) != Some(VERSION) {
         return Err(CheckpointError::BadMetadata { key: VERSION_KEY }.into());
     }
-    for (key, want) in [
-        (WORLD_KEY, world),
-        (RANK_KEY, rank),
-        (COUNT_KEY, shards.len()),
-    ] {
+    for (key, want) in [(WORLD_KEY, world), (RANK_KEY, rank)] {
         if number(&metadata, key)? != want {
             return Err(CheckpointError::BadMetadata { key }.into());
         }
     }
-    let names = names(shards.len());
-    let mut values: Vec<Tensor> = Vec::with_capacity(shards.len());
-    for (name, shard) in names.iter().zip(shards) {
-        let key = format!("{VALUES}{name}");
-        let tensor = tensors
-            .remove(&key)
-            .ok_or_else(|| CheckpointError::MissingTensor { name: key.clone() })?;
-        let current = shard.value();
-        if tensor.dims() != current.dims() {
-            return Err(CheckpointError::ShapeMismatch {
-                name: key,
-                expected: current.dims().to_vec(),
-                got: tensor.dims().to_vec(),
-            }
-            .into());
-        }
-        if tensor.dtype() != current.dtype() {
-            return Err(CheckpointError::DTypeMismatch {
-                name: key,
-                expected: current.dtype(),
-                got: tensor.dtype(),
-            }
-            .into());
-        }
-        values.push(tensor.to(&shard.device())?);
+    if metadata.get(LAYOUT_KEY).map(String::as_str) != Some(layout) {
+        return Err(CheckpointError::BadMetadata { key: LAYOUT_KEY }.into());
     }
-    let mut state = BTreeMap::new();
-    for (key, tensor) in tensors {
-        match key.strip_prefix(OPTIMIZER) {
-            Some(rest) => state.insert(rest.to_owned(), tensor),
-            None => return Err(CheckpointError::UnexpectedTensor { name: key }.into()),
-        };
-    }
-    optimizer.load_state_dict(&names, &state)?;
-    for (shard, value) in shards.iter().zip(values) {
-        shard.set_value(value)?;
-    }
-    Ok(())
-}
-
-impl From<CheckpointError> for ZeroError {
-    fn from(error: CheckpointError) -> Self {
-        Self::Checkpoint(error)
-    }
+    Ok(tree)
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::slice::from_ref;
 
+    use super::super::zero::ZeroError;
     use super::*;
     use crate::checkpoint::temp_path;
-    use crate::optim::{Adam, AdamConfig};
+    use crate::tensor::Tensor;
 
-    fn parameter(values: Vec<f32>) -> Var {
-        let n = values.len();
-        Var::parameter(Tensor::from_vec(values, &[n], &Device::cpu()).unwrap())
+    fn values(n: usize) -> Vec<Tensor> {
+        vec![Tensor::from_vec(vec![1.0f32; n], &[n], &Device::cpu()).unwrap()]
+    }
+
+    fn rejected(result: Result<Vec<Tensor>>) -> CheckpointError {
+        match result {
+            Err(ZeroError::Checkpoint(error)) => error,
+            other => panic!("expected a checkpoint error, got {:?}", other.map(|_| ())),
+        }
     }
 
     #[test]
-    fn files_of_another_rank_or_shape_are_rejected() {
-        let var = parameter(vec![1.0, 2.0]);
-        let mut adam = Adam::new(vec![var.clone()], AdamConfig::default()).unwrap();
+    fn files_of_another_rank_layout_or_shape_or_corrupt_are_rejected() {
         let path = temp_path("shard");
         let cpu = Device::cpu();
-        save_shards(&path, 0, 2, from_ref(&var), &adam).unwrap();
-        let written = shard_path(&path, 0, 2);
+        let state = values(2);
+        save_rank(&path, 0, 2, "a", &state).unwrap();
+        let back = load_rank(&path, 0, 2, "a", &state, &cpu).unwrap();
+        assert_eq!(back[0].to_vec::<f32>().unwrap(), [1.0, 1.0]);
 
-        let wider = parameter(vec![0.0; 3]);
-        let mut other = Adam::new(vec![wider.clone()], AdamConfig::default()).unwrap();
-        let result = load_shards(&path, 0, 2, &[wider], &mut other, &cpu);
+        let error = rejected(load_rank(&path, 0, 2, "a", &values(3), &cpu));
+        assert!(matches!(error, CheckpointError::ShapeMismatch { .. }));
+        let error = rejected(load_rank(&path, 0, 2, "b", &state, &cpu));
         assert!(matches!(
-            result,
-            Err(ZeroError::Checkpoint(CheckpointError::ShapeMismatch { .. }))
+            error,
+            CheckpointError::BadMetadata { key: LAYOUT_KEY }
         ));
 
+        let written = shard_path(&path, 0, 2);
         let moved = shard_path(&path, 1, 2);
         fs::rename(&written, &moved).unwrap();
-        let result = load_shards(&path, 1, 2, from_ref(&var), &mut adam, &cpu);
+        let error = rejected(load_rank(&path, 1, 2, "a", &state, &cpu));
         assert!(matches!(
-            result,
-            Err(ZeroError::Checkpoint(CheckpointError::BadMetadata {
-                key: RANK_KEY
-            }))
+            error,
+            CheckpointError::BadMetadata { key: RANK_KEY }
         ));
-        let result = load_shards(&path, 0, 2, from_ref(&var), &mut adam, &cpu);
-        assert!(matches!(
-            result,
-            Err(ZeroError::Checkpoint(CheckpointError::Io { .. }))
-        ));
+        let error = rejected(load_rank(&path, 0, 2, "a", &state, &cpu));
+        assert!(matches!(error, CheckpointError::Io { .. }));
+
+        let mut bytes = fs::read(&moved).unwrap();
+        bytes[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        fs::write(&moved, &bytes).unwrap();
+        let error = rejected(load_rank(&path, 1, 2, "a", &state, &cpu));
+        assert!(matches!(error, CheckpointError::HeaderTooLarge { .. }));
+        bytes.truncate(bytes.len() - 1);
+        bytes[..8].copy_from_slice(&8u64.to_le_bytes());
+        fs::write(&moved, &bytes).unwrap();
+        assert!(load_rank(&path, 1, 2, "a", &state, &cpu).is_err());
         fs::remove_file(moved).unwrap();
     }
 }

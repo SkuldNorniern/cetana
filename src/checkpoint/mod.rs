@@ -8,9 +8,9 @@ mod train;
 mod write;
 
 pub use error::{CheckpointError, CheckpointResult, Field};
-pub use module::{load_module, save_module};
+pub use module::{load_tree, save_tree};
 pub use read::{Loaded, load};
-pub use train::{TrainParts, TrainProgress, load_train_state, save_train_state};
+pub use train::{TrainProgress, load_train_state, save_train_state};
 pub use write::save;
 
 #[cfg(test)]

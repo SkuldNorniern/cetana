@@ -1,227 +1,91 @@
-use std::collections::BTreeMap;
-
-use super::{Adam, Moments};
-use crate::optim::error::OptimResult;
-use crate::optim::state::{check_names, reject_unknown, step_tensor, take_buffer, take_step};
+use crate::optim::hyper::Hyper;
+use crate::optim::state::{key, next_leaf, rebuild_slot};
 use crate::tensor::Tensor;
+use crate::tree::{Tree, TreeError};
 
-const EXP_AVG: &str = "exp_avg";
-const EXP_AVG_SQ: &str = "exp_avg_sq";
-const STEP: &str = "step";
-const MASTER: &str = "master";
+/// [`Adam`](super::Adam) state for one parameter tree, a tree whose leaves are named
+/// `exp_avg.<param>`, `exp_avg_sq.<param>` and `master.<param>` for every trained
+/// parameter (`master` only where master weights are kept), then `step` and `skipped`.
+#[derive(Debug, Clone)]
+pub struct AdamState {
+    pub(super) exp_avg: Vec<Option<Tensor>>,
+    pub(super) exp_avg_sq: Vec<Option<Tensor>>,
+    pub(super) master: Vec<Option<Tensor>>,
+    pub(super) step: Tensor,
+    pub(super) skipped: Tensor,
+    pub(super) names: Vec<String>,
+    pub(super) hyper: Vec<Hyper>,
+}
 
-impl Adam {
-    /// Moments as `exp_avg.<name>` and `exp_avg_sq.<name>` plus an i32 scalar
-    /// `step.<name>` for every parameter that has been stepped, and the `f32` master copy
-    /// as `master.<name>` where the optimizer keeps one. `names` pairs with the
-    /// parameters the optimizer was built from, for example from `Module::parameters`.
-    /// Hyperparameters and the learning rate are not stored.
-    pub fn state_dict(&self, names: &[String]) -> OptimResult<BTreeMap<String, Tensor>> {
-        check_names(&self.params, names)?;
-        let mut out = BTreeMap::new();
-        for (name, moments) in names.iter().zip(&self.state) {
-            let Some(moments) = moments else { continue };
-            out.insert(format!("{EXP_AVG}.{name}"), moments.m.copy()?);
-            out.insert(format!("{EXP_AVG_SQ}.{name}"), moments.v.copy()?);
-            out.insert(
-                format!("{STEP}.{name}"),
-                step_tensor(moments.applied_steps()?)?,
-            );
-            if let Some(master) = &moments.master {
-                out.insert(format!("{MASTER}.{name}"), master.copy()?);
-            }
-        }
-        Ok(out)
+impl AdamState {
+    /// Updates run so far, skipped ones included, as one `f32`.
+    pub fn step(&self) -> &Tensor {
+        &self.step
     }
 
-    /// Replace the moments from a [`state_dict`](Self::state_dict). A parameter has all of
-    /// its three entries or none; shapes must match and no other keys may be present. The
-    /// optimizer is untouched on error.
-    pub fn load_state_dict(
-        &mut self,
-        names: &[String],
-        state: &BTreeMap<String, Tensor>,
-    ) -> OptimResult<()> {
-        check_names(&self.params, names)?;
-        let mut known = Vec::new();
-        let mut next = Vec::with_capacity(names.len());
-        for (name, param) in names.iter().zip(&self.params) {
-            let keys = [EXP_AVG, EXP_AVG_SQ, STEP].map(|kind| format!("{kind}.{name}"));
-            let present = keys.iter().filter(|key| state.contains_key(*key)).count();
-            known.extend(keys.iter().cloned());
-            let master_key = format!("{MASTER}.{name}");
-            if self.master_weights {
-                known.push(master_key.clone());
-            }
-            next.push(if present == 0 {
-                None
-            } else {
-                Some(Moments {
-                    m: take_buffer(state, &keys[0], param)?,
-                    v: take_buffer(state, &keys[1], param)?,
-                    master: if self.master_weights && state.contains_key(&master_key) {
-                        Some(take_buffer(state, &master_key, param)?)
-                    } else {
-                        None
-                    },
-                    steps: take_step(state, &keys[2])?,
-                    skipped: None,
-                })
-            });
-        }
-        reject_unknown(state, &known)?;
-        self.state = next;
-        Ok(())
+    /// Updates among [`step`](Self::step) that an overflow flag turned into no-ops, as one
+    /// `f32`; bias correction counts the others.
+    pub fn skipped(&self) -> &Tensor {
+        &self.skipped
+    }
+
+    /// How each parameter trains.
+    pub fn hyper(&self) -> &[Hyper] {
+        &self.hyper
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use super::*;
-    use crate::autodiff::Var;
-    use crate::checkpoint::{self, temp_path};
-    use crate::device::Device;
-    use crate::nn::gpu_device;
-    use crate::optim::{AdamConfig, OptimError, Optimizer};
-    use numina::DType;
-
-    fn params(device: &Device) -> Vec<Var> {
-        let t = |v: &[f32], dims: &[usize]| Tensor::from_slice(v, dims, device).unwrap();
-        vec![
-            Var::parameter(t(&[1.0, -2.0, 0.5], &[3])),
-            Var::parameter(t(&[0.1, 0.2, 0.3, 0.4], &[2, 2])),
-        ]
-    }
-
-    fn feed(params: &[Var], round: usize) {
-        for (i, p) in params.iter().enumerate() {
-            let n = p.value().numel();
-            let g: Vec<f32> = (0..n)
-                .map(|k| ((k + i + round) as f32 * 0.37).sin())
-                .collect();
-            let g = Tensor::from_slice(&g, &p.dims(), &Device::cpu()).unwrap();
-            p.set_grad(Some(g.to(&p.device()).unwrap()));
-        }
-    }
-
-    fn values(params: &[Var]) -> Vec<Vec<f32>> {
-        params
-            .iter()
-            .map(|p| p.value().to_vec::<f32>().unwrap())
-            .collect()
-    }
-
-    fn copies(params: &[Var]) -> Vec<Var> {
-        params
-            .iter()
-            .map(|p| Var::parameter(p.value().copy().unwrap()))
-            .collect()
-    }
-
-    fn names() -> Vec<String> {
-        vec!["w".to_owned(), "layer.b".to_owned()]
-    }
-
-    fn resume_matches(device: &Device, decoupled: bool, label: &str) {
-        let config = AdamConfig {
-            lr: 0.05,
-            weight_decay: 0.1,
-            decoupled_weight_decay: decoupled,
-            ..AdamConfig::default()
-        };
-        let a_params = params(device);
-        let mut a = Adam::new(a_params.clone(), config).unwrap();
-        for round in 0..3 {
-            feed(&a_params, round);
-            a.run(None).unwrap();
-        }
-        let path = temp_path(label);
-        let saved = a.state_dict(&names()).unwrap();
-        checkpoint::save(&path, &saved, None).unwrap();
-        let before: Vec<Vec<f32>> = saved
-            .values()
-            .filter(|t| t.dtype() == DType::F32)
-            .map(|t| t.to_vec().unwrap())
-            .collect();
-
-        let b_params = copies(&a_params);
-        let mut b = Adam::new(b_params.clone(), config).unwrap();
-        let (state, _) = checkpoint::load(&path, device).unwrap();
-        let _ = fs::remove_file(&path);
-        b.load_state_dict(&names(), &state).unwrap();
-        for round in 3..6 {
-            feed(&a_params, round);
-            feed(&b_params, round);
-            a.run(None).unwrap();
-            b.run(None).unwrap();
-            assert_eq!(values(&a_params), values(&b_params));
-        }
-        let fresh_params = copies(&a_params);
-        let mut fresh = Adam::new(fresh_params.clone(), config).unwrap();
-        feed(&a_params, 6);
-        feed(&fresh_params, 6);
-        a.run(None).unwrap();
-        fresh.run(None).unwrap();
-        assert_ne!(values(&a_params), values(&fresh_params));
-        let after: Vec<Vec<f32>> = saved
-            .values()
-            .filter(|t| t.dtype() == DType::F32)
-            .map(|t| t.to_vec().unwrap())
-            .collect();
-        assert_eq!(before, after);
-    }
-
-    #[test]
-    fn resumed_adam_continues_identically() {
-        for decoupled in [false, true] {
-            resume_matches(&Device::cpu(), decoupled, &format!("adam-cpu-{decoupled}"));
-            if let Some(gpu) = gpu_device() {
-                resume_matches(&gpu, decoupled, &format!("adam-gpu-{decoupled}"));
+impl Tree for AdamState {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        for i in 0..self.names.len() {
+            for slot in [&self.exp_avg[i], &self.exp_avg_sq[i], &self.master[i]] {
+                out.extend(slot.iter().cloned());
             }
         }
+        out.push(self.step.clone());
+        out.push(self.skipped.clone());
     }
 
-    #[test]
-    fn load_rejects_inconsistent_state() {
-        let cpu = Device::cpu();
-        let p = params(&cpu);
-        let mut adam = Adam::new(p.clone(), AdamConfig::default()).unwrap();
-        feed(&p, 0);
-        adam.step().unwrap();
-        let state = adam.state_dict(&names()).unwrap();
-        assert_eq!(state.len(), 6);
-        assert!(matches!(
-            adam.load_state_dict(&names()[..1], &state),
-            Err(OptimError::StateNameCount { .. })
-        ));
-        let mut partial = state.clone();
-        partial.remove("step.w");
-        assert!(matches!(
-            adam.load_state_dict(&names(), &partial),
-            Err(OptimError::StateMissing { .. })
-        ));
-        let mut stray = state.clone();
-        stray.insert("exp_avg.other".to_owned(), state["exp_avg.w"].clone());
-        assert!(matches!(
-            adam.load_state_dict(&names(), &stray),
-            Err(OptimError::StateUnexpected { .. })
-        ));
-        let mut shaped = state.clone();
-        shaped.insert("exp_avg.w".to_owned(), state["exp_avg.layer.b"].clone());
-        assert!(matches!(
-            adam.load_state_dict(&names(), &shaped),
-            Err(OptimError::StateShape { .. })
-        ));
-        let mut negative = state.clone();
-        negative.insert("step.w".to_owned(), step_tensor(-1).unwrap());
-        assert!(matches!(
-            adam.load_state_dict(&names(), &negative),
-            Err(OptimError::StateStep { .. })
-        ));
-        assert_eq!(adam.state_dict(&names()).unwrap().len(), 6);
-        adam.load_state_dict(&names(), &BTreeMap::new()).unwrap();
-        assert!(adam.state_dict(&names()).unwrap().is_empty());
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> Result<AdamState, TreeError> {
+        let n = self.names.len();
+        let (mut exp_avg, mut exp_avg_sq, mut master) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
+        for i in 0..n {
+            let m = rebuild_slot(&self.exp_avg[i], leaves)?;
+            let v = rebuild_slot(&self.exp_avg_sq[i], leaves)?;
+            let w = rebuild_slot(&self.master[i], leaves)?;
+            exp_avg.push(m);
+            exp_avg_sq.push(v);
+            master.push(w);
+        }
+        Ok(AdamState {
+            exp_avg,
+            exp_avg_sq,
+            master,
+            step: next_leaf(leaves)?,
+            skipped: next_leaf(leaves)?,
+            names: self.names.clone(),
+            hyper: self.hyper.clone(),
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        for (i, name) in self.names.iter().enumerate() {
+            let slots = [
+                ("exp_avg", &self.exp_avg[i]),
+                ("exp_avg_sq", &self.exp_avg_sq[i]),
+                ("master", &self.master[i]),
+            ];
+            for (kind, slot) in slots {
+                if slot.is_some() {
+                    out.push(key(prefix, kind, name));
+                }
+            }
+        }
+        out.push(key(prefix, "step", ""));
+        out.push(key(prefix, "skipped", ""));
     }
 }

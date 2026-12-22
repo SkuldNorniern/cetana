@@ -112,6 +112,7 @@ pub(crate) fn vjp_rule(
             return custom_vjp_rule(op, ins, outs, gs, need);
         }
         Op::While { .. } => return Err(TensorError::NotDifferentiable { op: op.name() }.into()),
+        Op::Host(rule) => return (rule.backward)(ins, outs, gs),
         _ => {}
     }
     let secondary = gs.iter().skip(1).any(Option::is_some);
@@ -307,7 +308,8 @@ fn primary_vjp(
         | Op::Cond { .. }
         | Op::While { .. }
         | Op::CustomVjp { .. }
-        | Op::CustomJvp { .. } => return Ok(None),
+        | Op::CustomJvp { .. }
+        | Op::Host(_) => return Ok(None),
     }
     .map(Some)?)
 }

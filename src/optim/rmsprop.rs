@@ -1,11 +1,10 @@
 use super::error::{OptimResult, require};
-use super::rule::{RuleOptimizer, StepHyper, UpdateRule, slot_or};
+use super::rule::{HostStep, RuleOptimizer, StepHyper, UpdateRule, slot};
 use crate::tensor::{RuleUpdate, Tensor};
 
 /// Hyperparameters for [`RmsProp`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RmsPropConfig {
-    pub lr: f64,
     /// Decay of the running average of squared gradients.
     pub alpha: f64,
     pub eps: f64,
@@ -17,7 +16,6 @@ pub struct RmsPropConfig {
 impl Default for RmsPropConfig {
     fn default() -> Self {
         RmsPropConfig {
-            lr: 1e-2,
             alpha: 0.99,
             eps: 1e-8,
             momentum: 0.0,
@@ -26,26 +24,18 @@ impl Default for RmsPropConfig {
     }
 }
 
-/// RMSprop with optional momentum and centering, and L2 weight decay from the parameter
-/// groups.
+/// RMSprop with optional momentum and centering, and L2 weight decay from [`Hyper`].
+///
+/// [`Hyper`]: super::Hyper
 pub type RmsProp = RuleOptimizer<RmsPropConfig>;
 
 const SLOTS: [&str; 3] = ["square_avg", "grad_avg", "momentum_buffer"];
 
 impl UpdateRule for RmsPropConfig {
     fn validate(&self) -> OptimResult<()> {
-        require(self.lr >= 0.0 && self.lr.is_finite(), "lr", self.lr)?;
         require((0.0..1.0).contains(&self.alpha), "alpha", self.alpha)?;
         require(self.eps > 0.0, "eps", self.eps)?;
         require(self.momentum >= 0.0, "momentum", self.momentum)
-    }
-
-    fn lr(&self) -> f64 {
-        self.lr
-    }
-
-    fn set_lr(&mut self, lr: f64) {
-        self.lr = lr;
     }
 
     fn slots(&self) -> &'static [&'static str] {
@@ -73,59 +63,36 @@ impl UpdateRule for RmsPropConfig {
             g = g.add(&w.mul_scalar(hyper.weight_decay)?)?;
         }
         let keep = 1.0 - self.alpha;
-        let zeros = || Tensor::zeros(w.dims(), numina::DType::F32, &w.device());
-        let previous = match state[0].take() {
-            Some(previous) => previous,
-            None => zeros()?,
-        };
-        let square_avg = previous
+        let square_avg = slot(state, 0, SLOTS[0])?
             .mul_scalar(self.alpha)?
             .add(&g.mul(&g)?.mul_scalar(keep)?)?;
         let mut denominator = square_avg.clone();
-        let mut grad_avg = None;
         if self.centered {
-            let previous = match state[1].take() {
-                Some(previous) => previous,
-                None => zeros()?,
-            };
-            let mean = previous.mul_scalar(self.alpha)?.add(&g.mul_scalar(keep)?)?;
+            let mean = slot(state, 1, SLOTS[1])?
+                .mul_scalar(self.alpha)?
+                .add(&g.mul_scalar(keep)?)?;
             denominator = denominator.sub(&mean.mul(&mean)?)?;
-            grad_avg = Some(mean);
+            state[1] = Some(mean);
         }
-        let scaled = g.div(&denominator.sqrt()?.add_scalar(self.eps)?)?;
-        let (direction, buffer) = if self.momentum > 0.0 {
-            let previous = match state[2].take() {
-                Some(previous) => previous,
-                None => zeros()?,
-            };
-            let buffer = previous.mul_scalar(self.momentum)?.add(&scaled)?;
-            (buffer.clone(), Some(buffer))
-        } else {
-            (scaled, None)
-        };
-        let next = w.sub(&direction.mul_scalar(hyper.lr)?)?;
+        let mut direction = g.div(&denominator.sqrt()?.add_scalar(self.eps)?)?;
+        if self.momentum > 0.0 {
+            direction = slot(state, 2, SLOTS[2])?
+                .mul_scalar(self.momentum)?
+                .add(&direction)?;
+            state[2] = Some(direction.clone());
+        }
         state[0] = Some(square_avg);
-        state[1] = grad_avg;
-        state[2] = buffer;
-        Ok(next)
+        Ok(w.sub(&direction.mul(&hyper.lr)?)?)
     }
 
     fn update_in_place(
         &self,
         w: &Tensor,
         grad: &Tensor,
-        state: &mut [Option<Tensor>],
-        hyper: &StepHyper,
+        state: &[Option<Tensor>],
+        hyper: &HostStep,
     ) -> OptimResult<bool> {
-        let zeros = || Ok(Tensor::zeros(w.dims(), numina::DType::F32, &w.device())?);
-        let mut slots = vec![slot_or(state, 0, zeros)?];
-        if self.centered {
-            slots.push(slot_or(state, 1, zeros)?);
-        }
-        if self.momentum > 0.0 {
-            slots.push(slot_or(state, 2, zeros)?);
-        }
-        let refs: Vec<&Tensor> = slots.iter().collect();
+        let refs: Vec<&Tensor> = state.iter().flatten().collect();
         let update = RuleUpdate::RmsProp {
             lr: hyper.lr,
             alpha: self.alpha,

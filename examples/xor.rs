@@ -1,4 +1,4 @@
-//! Train a 2-16-1 network on XOR.
+//! Train a 2-8-1 network on XOR.
 //!
 //! `cargo run --release --example xor -- [--device cpu|gpu] [--steps N] [--load PATH] [--save PATH]`
 
@@ -6,13 +6,10 @@ use std::env;
 use std::error::Error;
 use std::process;
 
-use cetana::DType;
-use cetana::autodiff::{Var, functional};
-use cetana::checkpoint::{load_module, save_module};
-use cetana::device::Device;
-use cetana::nn::{Activation, Linear, Module, Sequential};
-use cetana::optim::{Adam, AdamConfig, Optimizer};
-use cetana::tensor::Tensor;
+use cetana::checkpoint::{load_tree, save_tree};
+use cetana::nn::NnResult;
+use cetana::nn::functional::{Reduction, mse};
+use cetana::prelude::*;
 
 struct Failure(String);
 
@@ -37,6 +34,10 @@ fn pick_device() -> Result<Device, Failure> {
     }
 }
 
+fn loss(net: &Sequential, (x, y): &(Tensor, Tensor)) -> NnResult<Tensor> {
+    mse(&net.forward(x)?, y, Reduction::Mean)
+}
+
 fn main() {
     if let Err(Failure(message)) = run() {
         eprintln!("error: {message}");
@@ -47,16 +48,14 @@ fn main() {
 fn run() -> Result<(), Failure> {
     let device = pick_device()?;
     let steps: usize = flag("--steps").and_then(|s| s.parse().ok()).unwrap_or(500);
-    let cpu = Device::cpu();
 
     let mut net = Sequential::new()
-        .push(Linear::new(2, 8, true, 1, DType::F32, &cpu)?)
+        .push(Linear::new(2, 8, true, 1, DType::F32, &device)?)
         .push(Activation::Tanh)
-        .push(Linear::new(8, 1, true, 2, DType::F32, &cpu)?)
+        .push(Linear::new(8, 1, true, 2, DType::F32, &device)?)
         .push(Activation::Sigmoid);
-    net.to(&device)?;
     if let Some(path) = flag("--load") {
-        load_module(&path, &net, &cpu)?;
+        net = load_tree(&path, &net, &Device::cpu())?.0;
     }
 
     let x = Tensor::from_vec(
@@ -65,34 +64,31 @@ fn run() -> Result<(), Failure> {
         &device,
     )?;
     let y = Tensor::from_vec(vec![0.0f32, 1.0, 1.0, 0.0], &[4, 1], &device)?;
-    let (x, y) = (Var::new(x), Var::new(y));
+    let batch = (x, y);
 
-    let mut optimizer = Adam::new(
-        net.parameter_vars(),
-        AdamConfig {
-            lr: 0.05,
-            decoupled_weight_decay: true,
-            ..AdamConfig::default()
-        },
-    )?;
+    let adam = Adam::new(AdamConfig {
+        decoupled_weight_decay: true,
+        ..AdamConfig::default()
+    })?;
+    let mut state = adam.init(&net)?;
+    let lr = lr_tensor(0.05)?;
+    let step_fn = value_and_grad(loss);
 
     for step in 0..=steps {
-        optimizer.zero_grad();
-        let loss = functional::mse(&net.forward(&x)?, &y, functional::Reduction::Mean)?;
+        let (loss, grads) = step_fn(&net, &batch)?;
         if step % (steps / 10).max(1) == 0 {
-            println!("step {step:4}  loss {:.5}", loss.value().item::<f32>()?);
+            println!("step {step:4}  loss {:.5}", loss.item::<f32>()?);
         }
         if step < steps {
-            loss.backward()?;
-            optimizer.step()?;
+            adam.update(&mut state, &mut net, &grads, &lr)?;
         }
     }
 
     if let Some(path) = flag("--save") {
-        save_module(&path, &net, None)?;
+        save_tree(&path, &net, None)?;
     }
 
-    let out = net.forward(&x)?.value().to_vec::<f32>()?;
+    let out = net.forward(&batch.0)?.to_vec::<f32>()?;
     println!("\n a  b  prediction");
     for (i, p) in out.iter().enumerate() {
         println!(" {}  {}  {p:.4}", i / 2, i % 2);

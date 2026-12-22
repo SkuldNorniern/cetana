@@ -1,105 +1,106 @@
-use std::sync::{Mutex, MutexGuard, PoisonError};
-
 use numina::DType;
 
-use super::error::{NnError, NnResult};
+use super::error::NnResult;
+use super::functional;
 use super::init::Init;
-use super::module::{Module, moved};
-use crate::autodiff::{Var, functional, with_no_grad};
+use super::module::Module;
 use crate::device::Device;
 use crate::tensor::Tensor;
 use crate::trace::recording;
+use crate::tree::{Tree, TreeResult, join};
 
 /// Normalisation over the last axis with learned scale and shift.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LayerNorm {
-    gamma: Var,
-    beta: Var,
-    eps: f64,
+    pub weight: Tensor,
+    pub bias: Tensor,
+    pub eps: f64,
 }
 
 impl LayerNorm {
     /// Scale one, shift zero.
     pub fn new(dim: usize, eps: f64, dtype: DType, device: &Device) -> NnResult<LayerNorm> {
-        let gamma = Init::Ones.tensor(&[dim], dtype, 0, device)?;
-        let beta = Init::Zeros.tensor(&[dim], dtype, 0, device)?;
         Ok(LayerNorm {
-            gamma: Var::parameter(gamma),
-            beta: Var::parameter(beta),
+            weight: Init::Ones.tensor(&[dim], dtype, 0, device)?,
+            bias: Init::Zeros.tensor(&[dim], dtype, 0, device)?,
             eps,
         })
     }
 }
 
+impl Tree for LayerNorm {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        out.push(self.weight.clone());
+        out.push(self.bias.clone());
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<LayerNorm> {
+        Ok(LayerNorm {
+            weight: self.weight.rebuild(leaves)?,
+            bias: self.bias.rebuild(leaves)?,
+            eps: self.eps,
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        out.push(join(prefix, "weight"));
+        out.push(join(prefix, "bias"));
+    }
+}
+
 impl Module for LayerNorm {
-    fn forward(&self, x: &Var) -> NnResult<Var> {
-        Ok(functional::layer_norm(
-            x,
-            &self.gamma,
-            &self.beta,
-            self.eps,
-        )?)
-    }
-
-    fn parameters(&self) -> Vec<(String, Var)> {
-        vec![
-            ("weight".to_string(), self.gamma.clone()),
-            ("bias".to_string(), self.beta.clone()),
-        ]
-    }
-
-    fn to(&mut self, device: &Device) -> NnResult<()> {
-        self.gamma = moved(&self.gamma, device)?;
-        self.beta = moved(&self.beta, device)?;
-        Ok(())
+    fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
+        functional::layer_norm(x, &self.weight, &self.bias, self.eps)
     }
 }
 
 /// Root-mean-square normalisation over the last axis with a learned scale, computed in the
 /// dtype of the input.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RMSNorm {
-    gamma: Var,
-    eps: f64,
-    f32_statistics: bool,
+    pub weight: Tensor,
+    pub eps: f64,
+    /// Mixed precision: normalise in `f32` and cast back to the input dtype before the
+    /// scale, as Hugging Face Llama models do. Outside a gradient on a device one fused
+    /// kernel applies the scale in `f32` too and rounds once.
+    pub f32_statistics: bool,
 }
 
 impl RMSNorm {
     /// Scale one.
     pub fn new(dim: usize, eps: f64, dtype: DType, device: &Device) -> NnResult<RMSNorm> {
-        let gamma = Init::Ones.tensor(&[dim], dtype, 0, device)?;
-        Ok(RMSNorm::from_weight(Var::parameter(gamma), eps))
-    }
-
-    /// Norm with an existing scale.
-    pub fn from_weight(gamma: Var, eps: f64) -> RMSNorm {
-        RMSNorm {
-            gamma,
+        Ok(RMSNorm {
+            weight: Init::Ones.tensor(&[dim], dtype, 0, device)?,
             eps,
             f32_statistics: false,
-        }
+        })
+    }
+}
+
+impl Tree for RMSNorm {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        out.push(self.weight.clone());
     }
 
-    /// Mixed precision: normalise in `f32` and cast back to the input dtype before the
-    /// scale, as Hugging Face Llama models do. Where nothing needs gradients on a device,
-    /// one fused kernel applies the scale in `f32` too and rounds once.
-    pub fn with_f32_statistics(mut self) -> RMSNorm {
-        self.f32_statistics = true;
-        self
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<RMSNorm> {
+        Ok(RMSNorm {
+            weight: self.weight.rebuild(leaves)?,
+            eps: self.eps,
+            f32_statistics: self.f32_statistics,
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        out.push(join(prefix, "weight"));
     }
 }
 
 impl Module for RMSNorm {
-    fn forward(&self, x: &Var) -> NnResult<Var> {
-        let fused = self.f32_statistics
-            && x.device() != Device::cpu()
-            && !x.requires_grad()
-            && !self.gamma.requires_grad()
-            && !recording();
-        if fused {
-            return Ok(Var::new(x.value().rms_norm(&self.gamma.value(), self.eps)?));
+    fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
+        if self.f32_statistics && x.device() != Device::cpu() && !recording() {
+            return Ok(x.rms_norm(&self.weight, self.eps)?);
         }
-        let last = x.dims().len().saturating_sub(1);
+        let last = x.rank().saturating_sub(1);
         let dtype = x.dtype();
         let wide = self.f32_statistics && dtype != DType::F32;
         let x = if wide { &x.to_dtype(DType::F32)? } else { x };
@@ -111,40 +112,26 @@ impl Module for RMSNorm {
         } else {
             normalised
         };
-        Ok(normalised.mul(&self.gamma)?)
+        Ok(normalised.mul(&self.weight)?)
     }
-
-    fn parameters(&self) -> Vec<(String, Var)> {
-        vec![("weight".to_string(), self.gamma.clone())]
-    }
-
-    fn to(&mut self, device: &Device) -> NnResult<()> {
-        self.gamma = moved(&self.gamma, device)?;
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-struct RunningStats {
-    mean: Tensor,
-    var: Tensor,
 }
 
 /// Per-channel normalisation of `[n, c, ..]` over the batch and spatial axes, with
-/// running statistics that evaluation mode uses instead of the batch's own.
-#[derive(Debug)]
+/// running statistics that evaluation uses instead of the batch's own. The running
+/// statistics are leaves like the scale and shift; keep them out of the optimizer.
+#[derive(Debug, Clone)]
 pub struct BatchNorm2d {
-    gamma: Var,
-    beta: Var,
-    eps: f64,
-    momentum: f64,
-    running: Mutex<RunningStats>,
-    training: bool,
+    pub weight: Tensor,
+    pub bias: Tensor,
+    pub running_mean: Tensor,
+    pub running_var: Tensor,
+    pub eps: f64,
+    /// How far the running statistics move towards each training batch.
+    pub momentum: f64,
 }
 
 impl BatchNorm2d {
-    /// Scale one, shift zero, running mean zero and running variance one. Running
-    /// statistics move by `momentum` towards each training batch.
+    /// Scale one, shift zero, running mean zero and running variance one.
     pub fn new(
         channels: usize,
         eps: f64,
@@ -154,112 +141,69 @@ impl BatchNorm2d {
     ) -> NnResult<BatchNorm2d> {
         let make = |init: Init| init.tensor(&[channels], dtype, 0, device);
         Ok(BatchNorm2d {
-            gamma: Var::parameter(make(Init::Ones)?),
-            beta: Var::parameter(make(Init::Zeros)?),
+            weight: make(Init::Ones)?,
+            bias: make(Init::Zeros)?,
+            running_mean: make(Init::Zeros)?,
+            running_var: make(Init::Ones)?,
             eps,
             momentum,
-            running: Mutex::new(RunningStats {
-                mean: make(Init::Zeros)?,
-                var: make(Init::Ones)?,
-            }),
-            training: true,
         })
     }
 
-    /// Running mean per channel.
-    pub fn running_mean(&self) -> Tensor {
-        self.stats().mean.clone()
-    }
-
-    /// Running variance per channel.
-    pub fn running_var(&self) -> Tensor {
-        self.stats().var.clone()
-    }
-
-    fn stats(&self) -> MutexGuard<'_, RunningStats> {
-        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Normalise `x`. In training the batch's own statistics normalise it and the layer
+    /// comes back with its running statistics moved towards them; in evaluation the
+    /// running statistics normalise it and the layer comes back unchanged.
+    pub fn forward(&self, x: &Tensor, train: bool) -> NnResult<(Tensor, BatchNorm2d)> {
+        if !train {
+            let y = functional::batch_norm_eval(
+                x,
+                &self.weight,
+                &self.bias,
+                &self.running_mean,
+                &self.running_var,
+                self.eps,
+            )?;
+            return Ok((y, self.clone()));
+        }
+        let batch = functional::batch_norm_train(x, &self.weight, &self.bias, self.eps)?;
+        let keep = 1.0 - self.momentum;
+        let moved = |running: &Tensor, seen: &Tensor| -> NnResult<Tensor> {
+            Ok(running
+                .mul_scalar(keep)?
+                .add(&seen.mul_scalar(self.momentum)?)?)
+        };
+        let next = BatchNorm2d {
+            running_mean: moved(&self.running_mean, &batch.mean)?,
+            running_var: moved(&self.running_var, &batch.var)?,
+            ..self.clone()
+        };
+        Ok((batch.output, next))
     }
 }
 
-impl Module for BatchNorm2d {
-    fn forward(&self, x: &Var) -> NnResult<Var> {
-        if !self.training {
-            let stats = self.stats();
-            return Ok(functional::batch_norm_eval(
-                x,
-                &self.gamma,
-                &self.beta,
-                &stats.mean,
-                &stats.var,
-                self.eps,
-            )?);
+impl Tree for BatchNorm2d {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        out.push(self.weight.clone());
+        out.push(self.bias.clone());
+        out.push(self.running_mean.clone());
+        out.push(self.running_var.clone());
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<BatchNorm2d> {
+        Ok(BatchNorm2d {
+            weight: self.weight.rebuild(leaves)?,
+            bias: self.bias.rebuild(leaves)?,
+            running_mean: self.running_mean.rebuild(leaves)?,
+            running_var: self.running_var.rebuild(leaves)?,
+            eps: self.eps,
+            momentum: self.momentum,
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        for name in ["weight", "bias", "running_mean", "running_var"] {
+            out.push(join(prefix, name));
         }
-        let batch = functional::batch_norm_train(x, &self.gamma, &self.beta, self.eps)?;
-        let keep = 1.0 - self.momentum;
-        let mut stats = self.stats();
-        let (mean, var) = with_no_grad(|| -> NnResult<(Tensor, Tensor)> {
-            let mean = stats
-                .mean
-                .mul_scalar(keep)?
-                .add(&batch.mean.mul_scalar(self.momentum)?)?;
-            let var = stats
-                .var
-                .mul_scalar(keep)?
-                .add(&batch.var.mul_scalar(self.momentum)?)?;
-            Ok((mean, var))
-        })?;
-        *stats = RunningStats { mean, var };
-        Ok(batch.output)
-    }
-
-    fn parameters(&self) -> Vec<(String, Var)> {
-        vec![
-            ("weight".to_string(), self.gamma.clone()),
-            ("bias".to_string(), self.beta.clone()),
-        ]
-    }
-
-    fn buffers(&self) -> Vec<(String, Tensor)> {
-        let stats = self.stats();
-        vec![
-            ("running_mean".to_string(), stats.mean.clone()),
-            ("running_var".to_string(), stats.var.clone()),
-        ]
-    }
-
-    fn set_buffer(&self, name: &str, value: Tensor) -> NnResult<()> {
-        let mut stats = self.stats();
-        match name {
-            "running_mean" => stats.mean = value,
-            "running_var" => stats.var = value,
-            _ => {
-                return Err(NnError::UnexpectedParameter {
-                    name: name.to_string(),
-                });
-            }
-        }
-        Ok(())
-    }
-
-    fn train(&mut self, training: bool) {
-        self.training = training;
-    }
-
-    fn is_training(&self) -> bool {
-        self.training
-    }
-
-    fn to(&mut self, device: &Device) -> NnResult<()> {
-        self.gamma = moved(&self.gamma, device)?;
-        self.beta = moved(&self.beta, device)?;
-        let stats = self.stats();
-        let moved = RunningStats {
-            mean: stats.mean.to(device)?,
-            var: stats.var.to(device)?,
-        };
-        drop(stats);
-        *self.stats() = moved;
-        Ok(())
     }
 }
 
@@ -281,12 +225,13 @@ mod tests {
                 t.to_dtype(dtype).unwrap().to(device).unwrap()
             };
             let run = |device: &Device| {
-                let norm = RMSNorm::from_weight(Var::new(make(&scale, &[n], device)), 1e-6)
-                    .with_f32_statistics();
-                let y = norm
-                    .forward(&Var::new(make(&data, &[3, n], device)))
-                    .unwrap();
-                let y = y.value().to(&cpu).unwrap().to_dtype(DType::F32).unwrap();
+                let norm = RMSNorm {
+                    weight: make(&scale, &[n], device),
+                    eps: 1e-6,
+                    f32_statistics: true,
+                };
+                let y = norm.forward(&make(&data, &[3, n], device)).unwrap();
+                let y = y.to(&cpu).unwrap().to_dtype(DType::F32).unwrap();
                 y.to_vec::<f32>().unwrap()
             };
             let (want, got) = (run(&cpu), run(&gpu));
@@ -300,24 +245,22 @@ mod tests {
         }
     }
 
-    fn batch(device: &Device) -> Var {
+    fn batch(device: &Device) -> Tensor {
         let data: Vec<f32> = (0..2 * 2 * 3 * 3)
             .map(|i| ((i * 5) % 11) as f32 - 4.0 + (i % 2) as f32 * 3.0)
             .collect();
-        Var::new(Tensor::from_vec(data, &[2, 2, 3, 3], device).unwrap())
+        Tensor::from_vec(data, &[2, 2, 3, 3], device).unwrap()
+    }
+
+    fn host(t: &Tensor) -> Vec<f32> {
+        t.to(&Device::cpu()).unwrap().to_vec::<f32>().unwrap()
     }
 
     fn run(device: &Device) {
-        let mut layer = BatchNorm2d::new(2, 1e-5, 0.1, DType::F32, &Device::cpu()).unwrap();
-        layer.to(device).unwrap();
+        let layer = BatchNorm2d::new(2, 1e-5, 0.1, DType::F32, device).unwrap();
         let x = batch(device);
-        let y = layer
-            .forward(&x)
-            .unwrap()
-            .value()
-            .to(&Device::cpu())
-            .unwrap();
-        let values = y.to_vec::<f32>().unwrap();
+        let (y, layer) = layer.forward(&x, true).unwrap();
+        let values = host(&y);
         for c in 0..2 {
             let channel: Vec<f32> = (0..2)
                 .flat_map(|n| values[(n * 2 + c) * 9..(n * 2 + c + 1) * 9].to_vec())
@@ -326,124 +269,21 @@ mod tests {
             let var = channel.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / 18.0;
             assert!(mean.abs() < 1e-5 && (var - 1.0).abs() < 1e-3);
         }
-        let batch_mean = x
-            .value()
-            .mean(&[0, 2, 3], false)
-            .unwrap()
-            .to(&Device::cpu())
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap();
-        let running = layer
-            .running_mean()
-            .to(&Device::cpu())
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap();
+        let batch_mean = host(&x.mean(&[0, 2, 3], false).unwrap());
+        let running = host(&layer.running_mean);
         for (r, b) in running.iter().zip(&batch_mean) {
             assert!((r - 0.1 * b).abs() < 1e-5);
         }
-        let var_before = layer
-            .running_var()
-            .to(&Device::cpu())
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap();
+        let var_before = host(&layer.running_var);
         assert!(var_before.iter().all(|&v| v != 1.0));
-        layer.train(false);
-        assert!(!layer.is_training());
-        let eval = layer
-            .forward(&x)
-            .unwrap()
-            .value()
-            .to(&Device::cpu())
-            .unwrap();
-        let var_after = layer
-            .running_var()
-            .to(&Device::cpu())
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap();
-        assert_eq!(var_before, var_after);
-        let (rm, rv) = (running, var_after);
-        let input = x
-            .value()
-            .to(&Device::cpu())
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap();
-        for (i, got) in eval.to_vec::<f32>().unwrap().iter().enumerate() {
+        let (eval, after) = layer.forward(&x, false).unwrap();
+        assert_eq!(var_before, host(&after.running_var));
+        let (rm, rv) = (running, var_before);
+        let input = host(&x);
+        for (i, got) in host(&eval).iter().enumerate() {
             let c = (i / 9) % 2;
             let want = (input[i] - rm[c]) / (rv[c] + 1e-5).sqrt();
             assert!((got - want).abs() < 1e-4, "{got} vs {want}");
-        }
-    }
-
-    fn trained(seed: f32, device: &Device) -> BatchNorm2d {
-        let mut layer = BatchNorm2d::new(2, 1e-5, 0.1, DType::F32, &Device::cpu()).unwrap();
-        layer.to(device).unwrap();
-        for step in 0..3 {
-            let data: Vec<f32> = (0..36)
-                .map(|i| ((i * 7) % 13) as f32 * seed + step as f32)
-                .collect();
-            let x = Var::new(Tensor::from_vec(data, &[2, 2, 3, 3], device).unwrap());
-            layer.forward(&x).unwrap();
-        }
-        layer.train(false);
-        layer
-    }
-
-    fn eval_output(layer: &BatchNorm2d, device: &Device) -> Vec<f32> {
-        layer
-            .forward(&batch(device))
-            .unwrap()
-            .value()
-            .to(&Device::cpu())
-            .unwrap()
-            .to_vec()
-            .unwrap()
-    }
-
-    fn check_state_round_trip(device: &Device) {
-        let source = trained(0.5, device);
-        let mut target = trained(2.0, device);
-        target.train(false);
-        assert_ne!(eval_output(&source, device), eval_output(&target, device));
-        let state = source.state_dict();
-        assert!(state.contains_key("running_mean") && state.contains_key("running_var"));
-        assert!(
-            source
-                .parameters()
-                .iter()
-                .all(|(name, _)| !name.starts_with("running"))
-        );
-        target.load_state_dict(&state).unwrap();
-        assert_eq!(eval_output(&source, device), eval_output(&target, device));
-
-        let before = eval_output(&target, device);
-        let mut missing = state.clone();
-        missing.remove("running_var");
-        assert!(matches!(
-            target.load_state_dict(&missing),
-            Err(NnError::MissingParameter { .. })
-        ));
-        let mut bad = state;
-        bad.insert(
-            "running_mean".to_string(),
-            Tensor::zeros(&[3], DType::F32, device).unwrap(),
-        );
-        assert!(matches!(
-            target.load_state_dict(&bad),
-            Err(NnError::ShapeMismatch { .. })
-        ));
-        assert_eq!(eval_output(&target, device), before);
-    }
-
-    #[test]
-    fn buffers_travel_with_state_dict() {
-        check_state_round_trip(&Device::cpu());
-        if let Some(gpu) = gpu_device() {
-            check_state_round_trip(&gpu);
         }
     }
 

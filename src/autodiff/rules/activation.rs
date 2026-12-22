@@ -154,7 +154,6 @@ mod tests {
 
     use crate::autodiff::Var;
     use crate::autodiff::check::{check_device, check_numeric, check_numeric_device, input};
-    use crate::autodiff::functional::layer_norm;
 
     #[test]
     fn unary_rules_match_finite_differences() {
@@ -210,12 +209,6 @@ mod tests {
                 .add(&v[0].matmul(&v[1])?.silu()?.exp()?)
         };
         check_numeric_device(&net, &x, 1e-6);
-        let norm = [
-            input(&[3, 4], 34, -1.5, 1.5),
-            input(&[4], 35, 0.5, 1.5),
-            input(&[4], 36, -0.5, 0.5),
-        ];
-        check_numeric_device(&|v| layer_norm(&v[0], &v[1], &v[2], 1e-5), &norm, 1e-6);
     }
 
     #[test]

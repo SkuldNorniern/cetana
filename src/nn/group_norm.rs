@@ -2,18 +2,19 @@ use numina::DType;
 
 use super::error::{NnError, NnResult};
 use super::init::Init;
-use super::module::{Module, moved};
-use crate::autodiff::Var;
+use super::module::Module;
 use crate::device::Device;
+use crate::tensor::Tensor;
+use crate::tree::{Tree, TreeResult, join};
 
 /// Normalisation of `[n, c, ..]` over each of `groups` channel groups and the spatial
 /// axes, with a learned per-channel scale and shift.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GroupNorm {
-    gamma: Var,
-    beta: Var,
-    groups: usize,
-    eps: f64,
+    pub weight: Tensor,
+    pub bias: Tensor,
+    pub groups: usize,
+    pub eps: f64,
 }
 
 impl GroupNorm {
@@ -28,32 +29,42 @@ impl GroupNorm {
         if groups == 0 || channels % groups != 0 {
             return Err(NnError::GroupsDoNotDivide { channels, groups });
         }
-        let gamma = Init::Ones.tensor(&[channels], dtype, 0, device)?;
-        let beta = Init::Zeros.tensor(&[channels], dtype, 0, device)?;
-        Ok(GroupNorm::from_parts(
-            Var::parameter(gamma),
-            Var::parameter(beta),
+        Ok(GroupNorm {
+            weight: Init::Ones.tensor(&[channels], dtype, 0, device)?,
+            bias: Init::Zeros.tensor(&[channels], dtype, 0, device)?,
             groups,
             eps,
-        ))
+        })
+    }
+}
+
+impl Tree for GroupNorm {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        out.push(self.weight.clone());
+        out.push(self.bias.clone());
     }
 
-    /// Build from existing `[channels]` scale and shift.
-    pub fn from_parts(gamma: Var, beta: Var, groups: usize, eps: f64) -> GroupNorm {
-        GroupNorm {
-            gamma,
-            beta,
-            groups,
-            eps,
-        }
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<GroupNorm> {
+        Ok(GroupNorm {
+            weight: self.weight.rebuild(leaves)?,
+            bias: self.bias.rebuild(leaves)?,
+            groups: self.groups,
+            eps: self.eps,
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        out.push(join(prefix, "weight"));
+        out.push(join(prefix, "bias"));
     }
 }
 
 impl Module for GroupNorm {
-    fn forward(&self, x: &Var) -> NnResult<Var> {
-        let dims = x.dims();
-        let channels = self.gamma.dims()[0];
-        if dims.len() < 2 || dims[1] != channels || channels % self.groups != 0 {
+    fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
+        let dims = x.dims().to_vec();
+        let channels = self.weight.numel();
+        if dims.len() < 2 || dims[1] != channels || self.groups == 0 || channels % self.groups != 0
+        {
             return Err(NnError::InvalidInput {
                 module: "GroupNorm",
                 dims,
@@ -69,35 +80,27 @@ impl Module for GroupNorm {
         view[1] = channels;
         let scaled = normalised
             .reshape(&dims)?
-            .mul(&self.gamma.reshape(&view)?)?;
-        Ok(scaled.add(&self.beta.reshape(&view)?)?)
-    }
-
-    fn parameters(&self) -> Vec<(String, Var)> {
-        vec![
-            ("weight".to_string(), self.gamma.clone()),
-            ("bias".to_string(), self.beta.clone()),
-        ]
-    }
-
-    fn to(&mut self, device: &Device) -> NnResult<()> {
-        self.gamma = moved(&self.gamma, device)?;
-        self.beta = moved(&self.beta, device)?;
-        Ok(())
+            .mul(&self.weight.reshape(&view)?)?;
+        Ok(scaled.add(&self.bias.reshape(&view)?)?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::autodiff::check::{check_device, check_numeric, input};
-    use crate::nn::autodiff_result;
+    use crate::nn::check::{check_device, check_numeric, input};
+    use crate::tree::names;
 
     #[test]
     fn gradients_match_finite_differences_and_groups_are_validated() {
-        let op = |v: &[Var]| {
-            let layer = GroupNorm::from_parts(v[1].clone(), v[2].clone(), 2, 1e-5);
-            autodiff_result(layer.forward(&v[0]))
+        let op = |v: &[Tensor]| {
+            let layer = GroupNorm {
+                weight: v[1].clone(),
+                bias: v[2].clone(),
+                groups: 2,
+                eps: 1e-5,
+            };
+            layer.forward(&v[0])
         };
         let inputs = [
             input(&[2, 4, 3, 2], 1, -1.0, 1.0),
@@ -110,5 +113,7 @@ mod tests {
             GroupNorm::new(3, 4, 1e-5, DType::F32, &Device::cpu()),
             Err(NnError::GroupsDoNotDivide { .. })
         ));
+        let layer = GroupNorm::new(2, 4, 1e-5, DType::F32, &Device::cpu()).unwrap();
+        assert_eq!(names(&layer), ["weight", "bias"]);
     }
 }

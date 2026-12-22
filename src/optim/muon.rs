@@ -1,7 +1,7 @@
 use numina::DType;
 
 use super::error::{OptimError, OptimResult, require};
-use super::rule::{RuleOptimizer, StepHyper, UpdateRule};
+use super::rule::{RuleOptimizer, StepHyper, UpdateRule, decay_keep, slot};
 use crate::tensor::Tensor;
 
 /// How [`Muon`] scales the learning rate for an `[a, b]` matrix.
@@ -17,7 +17,6 @@ pub enum MuonLr {
 /// Hyperparameters for [`Muon`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MuonConfig {
-    pub lr: f64,
     pub momentum: f64,
     pub nesterov: bool,
     /// `(a, b, c)` of the quintic Newton–Schulz step `a X + (b G + c G^2) X` with `G = X X^T`.
@@ -33,7 +32,6 @@ pub struct MuonConfig {
 impl Default for MuonConfig {
     fn default() -> Self {
         MuonConfig {
-            lr: 1e-3,
             momentum: 0.95,
             nesterov: true,
             ns_coefficients: (3.4445, -4.775, 2.0315),
@@ -47,18 +45,18 @@ impl Default for MuonConfig {
 
 /// Muon: momentum SGD whose update is orthogonalized by Newton–Schulz iterations, for 2-d
 /// weight matrices only. Other parameters (embeddings, norms, biases) belong in another
-/// optimizer such as AdamW. Weight decay from the parameter groups is decoupled:
+/// optimizer such as AdamW. Weight decay from [`Hyper`](super::Hyper) is decoupled:
 /// `w *= 1 - lr * weight_decay`, with the unadjusted `lr`.
 pub type Muon = RuleOptimizer<MuonConfig>;
 
 const SLOTS: [&str; 1] = ["momentum"];
 
 impl MuonConfig {
-    fn adjusted_lr(&self, lr: f64, a: usize, b: usize) -> f64 {
+    fn lr_factor(&self, a: usize, b: usize) -> f64 {
         let (a, b) = (a as f64, b as f64);
         match self.adjust_lr {
-            MuonLr::Original => lr * (a / b).max(1.0).sqrt(),
-            MuonLr::MatchRmsAdamW => lr * 0.2 * a.max(b).sqrt(),
+            MuonLr::Original => (a / b).max(1.0).sqrt(),
+            MuonLr::MatchRmsAdamW => 0.2 * a.max(b).sqrt(),
         }
     }
 
@@ -92,7 +90,6 @@ impl MuonConfig {
 
 impl UpdateRule for MuonConfig {
     fn validate(&self) -> OptimResult<()> {
-        require(self.lr >= 0.0 && self.lr.is_finite(), "lr", self.lr)?;
         require(
             (0.0..1.0).contains(&self.momentum),
             "momentum",
@@ -106,14 +103,6 @@ impl UpdateRule for MuonConfig {
         require(c.is_finite(), "ns_coefficients.2", c)?;
         let float = matches!(self.ns_dtype, DType::F32 | DType::BF16 | DType::F16);
         require(float, "ns_dtype", f64::NAN)
-    }
-
-    fn lr(&self) -> f64 {
-        self.lr
-    }
-
-    fn set_lr(&mut self, lr: f64) {
-        self.lr = lr;
     }
 
     fn slots(&self) -> &'static [&'static str] {
@@ -138,12 +127,9 @@ impl UpdateRule for MuonConfig {
                 dims: w.dims().to_vec(),
             });
         };
-        let buf = match state[0].take() {
-            Some(buf) => buf
-                .mul_scalar(self.momentum)?
-                .add(&grad.mul_scalar(1.0 - self.momentum)?)?,
-            None => grad.mul_scalar(1.0 - self.momentum)?,
-        };
+        let buf = slot(state, 0, SLOTS[0])?
+            .mul_scalar(self.momentum)?
+            .add(&grad.mul_scalar(1.0 - self.momentum)?)?;
         let update = if self.nesterov {
             grad.mul_scalar(1.0 - self.momentum)?
                 .add(&buf.mul_scalar(self.momentum)?)?
@@ -152,8 +138,8 @@ impl UpdateRule for MuonConfig {
         };
         state[0] = Some(buf);
         let update = self.orthogonalize(&update)?;
-        let decayed = w.mul_scalar(1.0 - hyper.lr * hyper.weight_decay)?;
-        let rate = self.adjusted_lr(hyper.lr, a, b);
-        Ok(decayed.sub(&update.mul_scalar(rate)?)?)
+        let decayed = w.mul(&decay_keep(hyper)?)?;
+        let rate = hyper.lr.mul_scalar(self.lr_factor(a, b))?;
+        Ok(decayed.sub(&update.mul(&rate)?)?)
     }
 }

@@ -8,16 +8,13 @@ use std::error::Error;
 use std::process;
 use std::time::Instant;
 
-use cetana::DType;
-use cetana::autodiff::{Var, functional};
-use cetana::data::{DataLoader, ShuffledSampler, TensorDataset};
-use cetana::device::Device;
-use cetana::nn::{
-    Activation, AdaptiveAvgPool2d, BatchNorm2d, Conv2d, Conv2dConfig, Flatten, Linear, MaxPool2d,
-    Module, Sequential,
-};
-use cetana::optim::{Adam, AdamConfig, Optimizer};
-use cetana::tensor::{Pool2dSpec, Tensor};
+use cetana::nn::functional::{NllConfig, cross_entropy};
+use cetana::nn::{AdaptiveAvgPool2d, Conv2dConfig, NnResult};
+use cetana::optim::Hyper;
+use cetana::prelude::*;
+use cetana::tensor::Pool2dSpec;
+use cetana::trace::value_and_grad_aux;
+use cetana::tree::{TreeResult, join};
 
 struct Failure(String);
 
@@ -116,18 +113,83 @@ fn loader(count: usize, batch: usize, seed: u64, device: &Device) -> Result<Data
         .workers(1))
 }
 
-fn conv(inputs: usize, outputs: usize, seed: u64, cpu: &Device) -> Result<Conv2d, Failure> {
-    let config = Conv2dConfig {
-        in_channels: inputs,
-        out_channels: outputs,
-        kernel: [3, 3],
-        stride: [1, 1],
-        padding: [1, 1],
-        dilation: [1, 1],
-        groups: 1,
-        bias: false,
-    };
-    Ok(Conv2d::new(&config, seed, DType::F32, cpu)?)
+#[derive(Clone)]
+struct Cnn {
+    stages: Vec<(Conv2d, BatchNorm2d)>,
+    head: Linear,
+}
+
+impl Cnn {
+    fn new(device: &Device) -> Result<Cnn, Failure> {
+        let mut stages = Vec::new();
+        for (seed, (inputs, outputs)) in [(1, 8), (8, 16)].into_iter().enumerate() {
+            let config = Conv2dConfig {
+                in_channels: inputs,
+                out_channels: outputs,
+                kernel: [3, 3],
+                stride: [1, 1],
+                padding: [1, 1],
+                dilation: [1, 1],
+                groups: 1,
+                bias: false,
+            };
+            stages.push((
+                Conv2d::new(&config, seed as u64 + 1, DType::F32, device)?,
+                BatchNorm2d::new(outputs, 1e-5, 0.1, DType::F32, device)?,
+            ));
+        }
+        let head = Linear::new(16 * 4, CLASSES, true, 3, DType::F32, device)?;
+        Ok(Cnn { stages, head })
+    }
+
+    /// Logits, and the model with its batch-norm statistics moved when `train`.
+    fn forward(&self, x: &Tensor, train: bool) -> NnResult<(Tensor, Cnn)> {
+        let pool = MaxPool2d::new(Pool2dSpec::new(2));
+        let mut x = x.clone();
+        let mut stages = Vec::new();
+        for (conv, bn) in &self.stages {
+            let (y, bn) = bn.forward(&conv.forward(&x)?, train)?;
+            x = pool.forward(&Activation::Relu.forward(&y)?)?;
+            stages.push((conv.clone(), bn));
+        }
+        let x = Flatten.forward(&AdaptiveAvgPool2d::new([2, 2]).forward(&x)?)?;
+        let head = self.head.clone();
+        Ok((head.forward(&x)?, Cnn { stages, head }))
+    }
+
+    fn keep_statistics(&mut self, from: Cnn) {
+        for ((_, bn), (_, moved)) in self.stages.iter_mut().zip(from.stages) {
+            bn.running_mean = moved.running_mean;
+            bn.running_var = moved.running_var;
+        }
+    }
+}
+
+impl Tree for Cnn {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        self.stages.leaves(out);
+        self.head.leaves(out);
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Cnn> {
+        Ok(Cnn {
+            stages: self.stages.rebuild(leaves)?,
+            head: self.head.rebuild(leaves)?,
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        self.stages.names(&join(prefix, "stages"), out);
+        self.head.names(&join(prefix, "head"), out);
+    }
+}
+
+fn train_loss(net: &Cnn, (x, y): &(Tensor, Tensor)) -> NnResult<(Tensor, (Tensor, Cnn))> {
+    let (logits, moved) = net.forward(x, true)?;
+    Ok((
+        cross_entropy(&logits, y, &NllConfig::default())?,
+        (logits, moved),
+    ))
 }
 
 fn hits(logits: &Tensor, labels: &Tensor) -> Result<usize, Failure> {
@@ -149,7 +211,6 @@ fn main() {
 
 fn run() -> Result<(), Failure> {
     let device = pick_device()?;
-    let cpu = Device::cpu();
     let epochs = number("--epochs", 12);
     let batch = number("--batch", 64);
     let train_count = number("--train", 2048);
@@ -158,27 +219,20 @@ fn run() -> Result<(), Failure> {
     let test = loader(512, batch, 2, &device)?;
     let seen = train.len() * batch;
 
-    let mut net = Sequential::new()
-        .push(conv(1, 8, 1, &cpu)?)
-        .push(BatchNorm2d::new(8, 1e-5, 0.1, DType::F32, &cpu)?)
-        .push(Activation::Relu)
-        .push(MaxPool2d::new(Pool2dSpec::new(2)))
-        .push(conv(8, 16, 2, &cpu)?)
-        .push(BatchNorm2d::new(16, 1e-5, 0.1, DType::F32, &cpu)?)
-        .push(Activation::Relu)
-        .push(MaxPool2d::new(Pool2dSpec::new(2)))
-        .push(AdaptiveAvgPool2d::new([2, 2]))
-        .push(Flatten)
-        .push(Linear::new(16 * 4, CLASSES, true, 3, DType::F32, &cpu)?);
-    net.to(&device)?;
-    let mut optimizer = Adam::new(
-        net.parameter_vars(),
-        AdamConfig {
-            lr: 5e-3,
-            decoupled_weight_decay: true,
-            ..AdamConfig::default()
-        },
-    )?;
+    let mut net = Cnn::new(&device)?;
+    let adam = Adam::new(AdamConfig {
+        decoupled_weight_decay: true,
+        ..AdamConfig::default()
+    })?;
+    let mut state = adam.init_with(&net, |name, _| {
+        if name.ends_with("running_mean") || name.ends_with("running_var") {
+            Hyper::frozen()
+        } else {
+            Hyper::default()
+        }
+    })?;
+    let lr = lr_tensor(5e-3)?;
+    let step = value_and_grad_aux(train_loss);
 
     println!(
         "classes {NAMES:?}  train {seen} images  test {} images  batch {batch}",
@@ -190,12 +244,11 @@ fn run() -> Result<(), Failure> {
         let mut results = Vec::new();
         for b in train.iter(epoch as u64) {
             let [x, y] = b?.into_array()?;
-            optimizer.zero_grad();
-            let logits = net.forward(&Var::new(x))?;
-            let loss = functional::cross_entropy(&logits, &y, &functional::NllConfig::default())?;
-            loss.backward()?;
-            optimizer.step()?;
-            results.push((loss.value(), logits.value(), y));
+            let batch = (x, y);
+            let ((loss, (logits, moved)), grads) = step(&net, &batch)?;
+            adam.update(&mut state, &mut net, &grads, &lr)?;
+            net.keep_statistics(moved);
+            results.push((loss, logits, batch.1));
         }
         let mut loss_sum = 0.0;
         let mut correct = 0;
@@ -215,11 +268,10 @@ fn run() -> Result<(), Failure> {
         );
     }
 
-    net.train(false);
     let mut correct = 0;
     for b in test.iter(0) {
         let [x, y] = b?.into_array()?;
-        correct += hits(&net.forward(&Var::new(x))?.value(), &y)?;
+        correct += hits(&net.forward(&x, false)?.0, &y)?;
     }
     println!(
         "test acc {:.3}  mean {:.0} imgs/s after warmup",

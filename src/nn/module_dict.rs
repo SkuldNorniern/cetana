@@ -1,6 +1,7 @@
 use super::error::{NnError, NnResult};
 use super::module::Module;
-use crate::autodiff::Var;
+use crate::tensor::Tensor;
+use crate::tree::{Tree, TreeResult, join};
 
 /// Modules of one type held by name, such as the heads of a multi-task model. Parameters
 /// are prefixed with the module's name. The forward pass applies the modules in insertion
@@ -66,27 +67,37 @@ impl<M> ModuleDict<M> {
     }
 }
 
-impl<M: Module> Module for ModuleDict<M> {
-    fn forward(&self, x: &Var) -> NnResult<Var> {
+impl<M: Tree> Tree for ModuleDict<M> {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        for (_, item) in &self.items {
+            item.leaves(out);
+        }
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<ModuleDict<M>> {
+        let items = self
+            .items
+            .iter()
+            .map(|(name, item)| Ok((name.clone(), item.rebuild(leaves)?)))
+            .collect::<TreeResult<_>>()?;
+        Ok(ModuleDict { items })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        for (name, item) in &self.items {
+            item.names(&join(prefix, name), out);
+        }
+    }
+}
+
+impl<M: Module + 'static> Module for ModuleDict<M> {
+    /// The items applied one after another in insertion order.
+    fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
         let mut current = x.clone();
         for (_, item) in &self.items {
             current = item.forward(&current)?;
         }
         Ok(current)
-    }
-
-    fn children(&self) -> Vec<(String, &dyn Module)> {
-        self.items
-            .iter()
-            .map(|(name, item)| (name.clone(), item as &dyn Module))
-            .collect()
-    }
-
-    fn children_mut(&mut self) -> Vec<(String, &mut dyn Module)> {
-        self.items
-            .iter_mut()
-            .map(|(name, item)| (name.clone(), item as &mut dyn Module))
-            .collect()
     }
 }
 
@@ -97,9 +108,10 @@ mod tests {
     use super::*;
     use crate::device::Device;
     use crate::nn::Linear;
+    use crate::tree::names;
 
     #[test]
-    fn parameters_carry_names_and_dotted_names_are_rejected() {
+    fn leaves_carry_names_and_dotted_names_are_rejected() {
         let cpu = Device::cpu();
         let mut dict = ModuleDict::new();
         dict.insert(
@@ -112,8 +124,10 @@ mod tests {
             Linear::new(3, 1, false, 2, DType::F32, &cpu).unwrap(),
         )
         .unwrap();
-        let names: Vec<String> = dict.parameters().into_iter().map(|(n, _)| n).collect();
-        assert_eq!(names, ["encoder.weight", "encoder.bias", "head.weight"]);
+        assert_eq!(
+            names(&dict),
+            ["encoder.weight", "encoder.bias", "head.weight"]
+        );
         assert!(
             dict.insert(
                 "a.b",
@@ -122,7 +136,5 @@ mod tests {
             .is_err()
         );
         assert!(dict.get("head").is_some() && dict.get("other").is_none());
-        let state = dict.state_dict();
-        dict.load_state_dict(&state).unwrap();
     }
 }

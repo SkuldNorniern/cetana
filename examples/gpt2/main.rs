@@ -6,7 +6,7 @@
 //!
 //! Flags: `--device cpu|gpu|gpu:N`, `--dtype f32|bf16`, `--data FILE` (default: generated
 //! sentences), `--save FILE` (checkpoint written after training), `--steps`, `--batch`, `--block`, `--layers`, `--heads`, `--embd`, `--lr`,
-//! `--log-every`, `--seed`, `--bucket-mb` (gradient bucket size for `--ddp`), `--prefetch` (units `--zero 3` gathers ahead, default 2).
+//! `--log-every`, `--seed`, `--bucket-mb` (gradient bucket size for `--ddp`).
 //!
 //! `--profile FILE` records a scoped profile of the run and writes it as a Chrome trace (open in
 //! `chrome://tracing` or Perfetto), then prints the kernels with the most host time. Times are
@@ -17,10 +17,12 @@
 //! drawn with `--temperature` (0 is greedy), `--top-k`, `--top-p` and `--gen-seed`, and reports
 //! prefill and decode speed.
 //!
-//! `--jit` traces forward and backward once into an optimised graph (elementwise chains fused
-//! into single kernels on a device); on a device its kernel launches are recorded on the first
-//! step and replayed after that. The optimizer step stays eager.
-//! It does not combine with `--ddp`. The run ends with the mean kernel launches per step.
+//! A training step is one function, `step(params, optimizer state, batch) -> (params,
+//! optimizer state, loss)`, run eagerly by default. `--jit` traces the whole step (forward,
+//! backward, gradient reduction, clipping and the optimizer update) once into an optimised
+//! graph (elementwise chains fused into single kernels on a device); on a device its kernel
+//! launches are recorded on the first step and replayed after that. The run ends with the
+//! mean kernel launches per step.
 //! `--remat` recomputes each transformer block's activations during the backward pass
 //! instead of keeping them, eager or with `--jit`.
 //!
@@ -33,11 +35,10 @@
 //! `CETANA_UDP_PAYLOAD`, `CETANA_UDP_WINDOW`), and `--ddp shm` through shared memory between
 //! processes on one machine (`CETANA_SHM_SLOTS`, `CETANA_SHM_SLOT_BYTES`).
 //!
-//! `--zero 1|2|3` shards memory across the ranks of a `--ddp` group: 1 keeps only a slice of
-//! the Adam state per rank, 2 also reduce-scatters gradients so a rank holds a slice of
-//! them, and 3 also keeps parameters as slices, gathering each transformer block only while
-//! it runs. The loss curve matches plain `--ddp`. It does not combine with `--jit` or
-//! `--grad-scaler`.
+//! `--zero 2|3` shards memory across the ranks of a `--ddp` group: 2 keeps a slice of the
+//! Adam state per rank and reduce-scatters gradients into slices, 3 also keeps parameters as
+//! slices, gathering each transformer block only while it runs. The loss curve matches plain
+//! `--ddp`. It does not combine with `--grad-scaler`.
 //!
 //! `--tp N` splits every layer across N ranks (attention heads, the MLP, the embedding and
 //! the output head by vocabulary), `--pp N` splits the blocks into N pipeline stages that
@@ -63,25 +64,24 @@ use std::thread;
 use std::time::Instant;
 
 use cetana::DType;
-use cetana::autodiff::{Var, no_grad};
-use cetana::checkpoint::{load_module, save_module};
+use cetana::checkpoint::{load_tree, save_tree};
 use cetana::collective::{
-    DEFAULT_BUCKET_BYTES, Ddp, Fsdp, Mesh, ProcessGroup, ReduceOp, ShmConfig, TcpConfig, UdpConfig,
-    Zero, ZeroStage,
+    DEFAULT_BUCKET_BYTES, Ddp, Mesh, ProcessGroup, ReduceOp, ShmConfig, TcpConfig, UdpConfig, Zero,
+    clip_grad_norm_across,
 };
 use cetana::data::{DataLoader, DistributedSampler, TokenBuffer, TokenDataset, TokenWidth};
 use cetana::device::Device;
-use cetana::nn::Module;
 use cetana::optim::{
-    Adam, AdamConfig, Cosine, GradScaler, LrSchedule, OptimResult, Optimizer, ParamGroup,
-    ScalerConfig, clip_grad_norm,
+    Adam, AdamConfig, Cosine, GradScaler, Hyper, LrSchedule, Optimizer, ScalerConfig, ScalerState,
+    clip_grad_norm,
 };
 use cetana::parallel::Schedule;
 use cetana::profiler;
 use cetana::tensor::{SampleConfig, Tensor};
-use cetana::trace::{TraceError, jit, value_and_grad};
+use cetana::trace::{jit, value_and_grad, value_and_grad_aux};
+use cetana::tree::{Tree, from_leaves, leaves, map};
 
-use model::{Config, Gpt};
+use model::{Config, Gpt, ShardedGpt};
 
 pub struct Failure(pub String);
 
@@ -130,7 +130,6 @@ struct Options {
     config: Config,
     data: Option<String>,
     bucket_bytes: usize,
-    prefetch: usize,
     jit: bool,
     master_weights: bool,
     zero: Option<u8>,
@@ -176,12 +175,10 @@ impl Options {
             config,
             data: flag("--data"),
             bucket_bytes: number("--bucket-mb", DEFAULT_BUCKET_BYTES >> 20)? << 20,
-            prefetch: number("--prefetch", 2)?,
             jit: env::args().any(|a| a == "--jit"),
             master_weights: env::args().any(|a| a == "--master-weights"),
             zero: match flag("--zero").as_deref() {
                 None => None,
-                Some("1") => Some(1),
                 Some("2") => Some(2),
                 Some("3") => Some(3),
                 Some(other) => return Err(Failure(format!("bad --zero value {other}"))),
@@ -386,30 +383,6 @@ fn rank_device(_on_gpu: bool, _rank: usize) -> Result<Device, Failure> {
     Ok(Device::cpu())
 }
 
-enum Engine {
-    Plain(Adam),
-    Zero(Zero<Adam>),
-    Fsdp(Fsdp<Adam>),
-}
-
-impl Engine {
-    fn optimizer_mut(&mut self) -> &mut Adam {
-        match self {
-            Engine::Plain(optimizer) => optimizer,
-            Engine::Zero(zero) => zero.optimizer_mut(),
-            Engine::Fsdp(fsdp) => fsdp.optimizer_mut(),
-        }
-    }
-
-    fn zero_grad(&self) {
-        match self {
-            Engine::Plain(optimizer) => optimizer.zero_grad(),
-            Engine::Zero(zero) => zero.zero_grad(),
-            Engine::Fsdp(fsdp) => fsdp.zero_grad(),
-        }
-    }
-}
-
 fn mean_across_ranks(group: Option<&ProcessGroup>, value: &Tensor) -> Result<f32, Failure> {
     match group {
         Some(group) => Ok(group.all_reduce(value, ReduceOp::Mean)?.item::<f32>()?),
@@ -417,15 +390,200 @@ fn mean_across_ranks(group: Option<&ProcessGroup>, value: &Tensor) -> Result<f32
     }
 }
 
+/// A model the training step can run: the full [`Gpt`] or its sharded form.
+pub trait Model: Tree + Send + 'static {
+    fn loss(&self, ids: &Tensor, targets: &Tensor) -> Result<Tensor, Failure>;
+}
+
+impl Model for Gpt {
+    fn loss(&self, ids: &Tensor, targets: &Tensor) -> Result<Tensor, Failure> {
+        Ok(Gpt::loss(self, ids, targets)?)
+    }
+}
+
+impl Model for ShardedGpt {
+    fn loss(&self, ids: &Tensor, targets: &Tensor) -> Result<Tensor, Failure> {
+        ShardedGpt::loss(self, ids, targets)
+    }
+}
+
+/// What happens to the gradients between the backward pass and the update.
+enum GradSync {
+    /// One rank: clip.
+    Local,
+    /// Average across ranks, then clip.
+    Ddp(Ddp),
+    /// The optimizer reduces and clips them itself.
+    Zero,
+    /// Already averaged slices: clip by the norm across ranks.
+    Sharded(ProcessGroup),
+}
+
+impl GradSync {
+    fn finish<P: Tree>(&self, grads: &P) -> Result<P, Failure> {
+        Ok(match self {
+            GradSync::Local => clip_grad_norm(grads, 1.0)?.0,
+            GradSync::Ddp(ddp) => clip_grad_norm(&ddp.reduce(grads)?, 1.0)?.0,
+            GradSync::Zero => from_leaves(grads, leaves(grads))?,
+            GradSync::Sharded(group) => clip_grad_norm_across(group, grads, 1.0)?.0,
+        })
+    }
+}
+
+/// Everything one training step changes.
+type Carry<M, S> = (M, S, Option<ScalerState>);
+/// One step's data: token ids, targets and the learning rate.
+type Batch = (Tensor, Tensor, Tensor);
+
+struct Trainer<O> {
+    optimizer: O,
+    sync: GradSync,
+    scaler: Option<GradScaler>,
+}
+
+impl<O: Optimizer> Trainer<O> {
+    /// One training step: forward, backward, gradient sync and clipping, and the update.
+    fn step<M: Model>(
+        &self,
+        (model, state, scaled): &Carry<M, O::State>,
+        (ids, targets, lr): &Batch,
+    ) -> Result<(Carry<M, O::State>, Tensor), Failure> {
+        let batch = (ids.clone(), targets.clone());
+        let (mut model, mut state) = (
+            from_leaves(model, leaves(model))?,
+            from_leaves(state, leaves(state))?,
+        );
+        match (&self.scaler, scaled) {
+            (Some(scaler), Some(scaled)) => {
+                let loss = |m: &M,
+                            (ids, targets): &(Tensor, Tensor)|
+                 -> Result<(Tensor, Tensor), Failure> {
+                    let loss = m.loss(ids, targets)?;
+                    Ok((scaler.scale(scaled, &loss)?, loss))
+                };
+                let ((_, loss), grads) = value_and_grad_aux(loss)(&model, &batch)?;
+                let (grads, found_inf) = scaler.unscale(scaled, &self.sync.finish(&grads)?)?;
+                let mut scaled = scaled.clone();
+                self.optimizer
+                    .update_unless_inf(&mut state, &mut model, &grads, lr, &found_inf)?;
+                scaler.update(&mut scaled, &found_inf)?;
+                Ok(((model, state, Some(scaled)), loss))
+            }
+            _ => {
+                let loss = |m: &M, (ids, targets): &(Tensor, Tensor)| m.loss(ids, targets);
+                let (loss, grads) = value_and_grad(loss)(&model, &batch)?;
+                let grads = self.sync.finish(&grads)?;
+                self.optimizer.update(&mut state, &mut model, &grads, lr)?;
+                Ok(((model, state, None), loss))
+            }
+        }
+    }
+}
+
+fn adam(options: &Options) -> Result<Adam, Failure> {
+    Ok(Adam::new(AdamConfig {
+        beta2: 0.99,
+        decoupled_weight_decay: true,
+        master_weights: options.master_weights,
+        ..AdamConfig::default()
+    })?)
+}
+
+/// Weight decay on matrices only.
+fn decay(_name: &str, leaf: &Tensor) -> Hyper {
+    match leaf.rank() >= 2 {
+        true => Hyper::decay(0.01),
+        false => Hyper::default(),
+    }
+}
+
 fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Result<(), Failure> {
+    let world = group.as_ref().map_or(1, ProcessGroup::world_size);
+    if options.zero.is_some() && world == 1 {
+        return Err(Failure("--zero needs --ddp with more than one rank".into()));
+    }
+    if options.zero.is_some() && options.grad_scaler {
+        return Err(Failure("--grad-scaler does not combine with --zero".into()));
+    }
+    let mut model = Gpt::new(options.config, options.dtype, device)?;
+    if let Some(path) = &options.load {
+        model = load_tree(path, &model, device)?.0;
+    }
+    let scaler = options
+        .grad_scaler
+        .then(|| GradScaler::new(ScalerConfig::default()))
+        .transpose()?;
+    match (options.zero, &group) {
+        (Some(3), Some(group)) => {
+            let sharded = ShardedGpt::new(group, &model)?;
+            let trainer = Trainer {
+                optimizer: adam(options)?,
+                sync: GradSync::Sharded(group.clone()),
+                scaler,
+            };
+            let finish = |m: &ShardedGpt| Ok(m.full()?);
+            run_steps(
+                options,
+                Some(group.clone()),
+                device,
+                trainer,
+                sharded,
+                finish,
+            )
+        }
+        (Some(_), Some(group)) => {
+            let ddp = Ddp::new(group, options.bucket_bytes);
+            let model = ddp.broadcast(&model)?;
+            let trainer = Trainer {
+                optimizer: Zero::new(group, adam(options)?, options.bucket_bytes)
+                    .max_grad_norm(1.0),
+                sync: GradSync::Zero,
+                scaler,
+            };
+            let finish = |m: &Gpt| Ok(from_leaves(m, leaves(m))?);
+            run_steps(options, Some(group.clone()), device, trainer, model, finish)
+        }
+        _ => {
+            let (sync, model) = match &group {
+                Some(group) if world > 1 => {
+                    let ddp = Ddp::new(group, options.bucket_bytes);
+                    let model = ddp.broadcast(&model)?;
+                    (GradSync::Ddp(ddp), model)
+                }
+                _ => (GradSync::Local, model),
+            };
+            let trainer = Trainer {
+                optimizer: adam(options)?,
+                sync,
+                scaler,
+            };
+            let finish = |m: &Gpt| Ok(from_leaves(m, leaves(m))?);
+            run_steps(options, group, device, trainer, model, finish)
+        }
+    }
+}
+
+fn run_steps<M, O>(
+    options: &Options,
+    group: Option<ProcessGroup>,
+    device: &Device,
+    trainer: Trainer<O>,
+    model: M,
+    finish: impl Fn(&M) -> Result<Gpt, Failure>,
+) -> Result<(), Failure>
+where
+    M: Model,
+    O: Optimizer + Send + Sync + 'static,
+    O::State: Send + 'static,
+{
     let Options {
-        dtype,
         steps,
         batch,
         log_every,
         lr,
         seed,
         config,
+        dtype,
         ..
     } = *options;
     let (rank, world) = group
@@ -448,114 +606,37 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
     let train = loader(train, steps * batch * world, seed)?;
     let validation = loader(validation, VALIDATION_BATCHES * batch * world, seed + 1)?;
     let mut batches = train.iter(0);
-    let model = Arc::new(Gpt::new(config, dtype, device)?);
-    if let Some(path) = &options.load {
-        load_module(path, &*model, device)?;
-    }
     if lead {
         println!(
             "{} bytes, {} parameters, {dtype:?} on {device:?}, {world} rank(s), global batch {}",
             tokens.len(),
-            model.param_count(),
+            leaves(&model).iter().map(Tensor::numel).sum::<usize>()
+                * if options.zero == Some(3) { world } else { 1 },
             batch * world
         );
     }
 
-    let params = model.parameter_vars();
-    let sharding = match (options.zero, &group) {
-        (Some(_), Some(group)) => Some(group),
-        (Some(_), None) => return Err(Failure("--zero needs --ddp".into())),
-        (None, _) => None,
-    };
-    let ddp = match &group {
-        Some(group) if world > 1 && sharding.is_none() => {
-            Some(Ddp::new(group, &*model, options.bucket_bytes)?)
-        }
-        _ => None,
-    };
-    let config_adam = AdamConfig {
-        lr,
-        beta2: 0.99,
-        decoupled_weight_decay: true,
-        ..AdamConfig::default()
-    };
-    let master = options.master_weights;
-    let make = move |groups: Vec<ParamGroup>| -> OptimResult<Adam> {
-        let optimizer = Adam::with_groups(groups, config_adam)?;
-        Ok(if master {
-            optimizer.with_master_weights()
-        } else {
-            optimizer
-        })
-    };
-    let split = |vars: Vec<Var>| -> Vec<ParamGroup> {
-        let (matrices, vectors): (Vec<_>, Vec<_>) =
-            vars.into_iter().partition(|var| var.dims().len() >= 2);
-        vec![
-            ParamGroup::new(matrices, 0.01),
-            ParamGroup::new(vectors, 0.0),
-        ]
-    };
-    let mut engine = match (options.zero, sharding) {
-        (Some(3), Some(group)) => {
-            let fsdp = Fsdp::new(
-                group,
-                model.sharded_units().into_iter().map(&split).collect(),
-                make,
-            )?;
-            fsdp.set_prefetch(options.prefetch);
-            Engine::Fsdp(fsdp)
-        }
-        (Some(stage), Some(group)) => {
-            let stage = if stage == 1 {
-                ZeroStage::Optimizer
-            } else {
-                ZeroStage::Gradients
-            };
-            let vars = model.parameters().into_iter().map(|(_, var)| var).collect();
-            Engine::Zero(Zero::new(
-                group,
-                split(vars),
-                stage,
-                options.bucket_bytes,
-                make,
-            )?)
-        }
-        _ => {
-            let vars = model.parameters().into_iter().map(|(_, var)| var).collect();
-            Engine::Plain(make(split(vars))?)
-        }
-    };
-    let mut scaler = options
-        .grad_scaler
-        .then(|| GradScaler::new(ScalerConfig::default(), device))
-        .transpose()?;
+    let state = trainer.optimizer.init_with(&model, decay)?;
+    let scaled = trainer.scaler.map(|s| s.init(device)).transpose()?;
     let schedule = Cosine {
         base: lr,
         min: lr / 10.0,
         warmup_steps: steps / 20,
         total_steps: steps,
     };
-
-    if options.jit && (ddp.is_some() || sharding.is_some()) {
-        return Err(Failure("--jit does not combine with --ddp".into()));
-    }
-    if sharding.is_some() && scaler.is_some() {
-        return Err(Failure("--grad-scaler does not combine with --zero".into()));
-    }
-    if options.jit && scaler.is_some() {
-        return Err(Failure("--jit does not combine with --grad-scaler".into()));
-    }
-    let compiled = options.jit.then(|| {
-        let model = Arc::clone(&model);
-        jit(
-            move |(params, batch): &(Vec<Tensor>, (Tensor, Tensor))| -> Result<(Tensor, Vec<Tensor>), TraceError> {
-                let loss = |p: &Vec<Tensor>, (ids, targets): &(Tensor, Tensor)| {
-                    model.loss_with(p, ids, targets)
-                };
-                value_and_grad(loss)(params, batch)
-            },
-        )
+    let jitted = options.jit;
+    // A jitted step replays recorded device launches, so its scalars live on the device too.
+    let on_step_device = |t: &Tensor| -> Result<Tensor, Failure> {
+        Ok(match jitted {
+            true => t.to(device)?,
+            false => t.clone(),
+        })
+    };
+    let mut carry: Carry<M, O::State> = (model, map(&state, on_step_device)?, scaled);
+    let trainer = Arc::new(trainer);
+    let compiled = jitted.then(|| {
+        let trainer = Arc::clone(&trainer);
+        jit(move |(carry, batch): &(Carry<M, O::State>, Batch)| trainer.step(carry, batch))
     });
 
     let tokens_per_step = batch * world * config.block;
@@ -569,75 +650,17 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
     }
     for step in 0..steps {
         let _step = profiler::range("step");
-        schedule.apply(engine.optimizer_mut(), step);
+        let rate = schedule.lr(step);
         let [ids, targets] = batches
             .next()
             .ok_or(Failure("training data ran out".into()))??
             .into_array()?;
-        engine.zero_grad();
-        if let Some(ddp) = &ddp {
-            ddp.prepare();
-        }
-        if let Engine::Zero(zero) = &engine {
-            zero.prepare();
-        }
-        let loss = match &compiled {
-            Some(step) => {
-                let values: Vec<Tensor> = params.iter().map(Var::value).collect();
-                let (loss, grads) = step.call(&(values, (ids, targets)))?;
-                for (param, grad) in params.iter().zip(grads) {
-                    param.set_grad(Some(grad));
-                }
-                loss
-            }
-            None => match &engine {
-                Engine::Fsdp(fsdp) => {
-                    let units: Vec<_> = (0..model.layers() + 2)
-                        .map(|i| Arc::clone(fsdp.unit(i)))
-                        .collect();
-                    let loss = model.loss_sharded(&units, &ids, &targets)?;
-                    fsdp.backward(&loss)?;
-                    loss.value()
-                }
-                _ => {
-                    let loss = model.loss(&ids, &targets)?;
-                    match &scaler {
-                        Some(scaler) => scaler.scale(&loss)?.backward()?,
-                        None => loss.backward()?,
-                    }
-                    if let Some(ddp) = &ddp {
-                        ddp.finish()?;
-                    }
-                    if let Engine::Zero(zero) = &engine {
-                        zero.finish()?;
-                    }
-                    loss.value()
-                }
-            },
+        let lr_now = on_step_device(&Tensor::full(&[1], rate, DType::F32, &Device::cpu())?)?;
+        let (next, loss) = match &compiled {
+            Some(compiled) => compiled.call(&(carry, (ids, targets, lr_now)))?,
+            None => trainer.step(&carry, &(ids, targets, lr_now))?,
         };
-        profiler::begin_range("optimizer");
-        match &mut engine {
-            Engine::Plain(optimizer) => match &mut scaler {
-                Some(scaler) => {
-                    scaler.clip_grad_norm(&params, 1.0)?;
-                    scaler.step(optimizer, &params)?;
-                    scaler.update()?;
-                }
-                None => {
-                    clip_grad_norm(&params, 1.0)?;
-                    optimizer.step()?;
-                }
-            },
-            Engine::Zero(zero) => {
-                zero.clip_grad_norm(1.0)?;
-                zero.step()?;
-            }
-            Engine::Fsdp(fsdp) => {
-                fsdp.clip_grad_norm(1.0)?;
-                fsdp.step()?;
-            }
-        }
-        profiler::end_range("optimizer")?;
+        carry = next;
 
         let logging = (step + 1) % log_every == 0 || step == 0;
         if logging || step + 1 == warm || step + 1 == steps {
@@ -648,11 +671,10 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
             }
             if logging && lead {
                 let done = if step == 0 { 1 } else { log_every };
-                let rate = (done * tokens_per_step) as f64 / window.elapsed().as_secs_f64();
+                let speed = (done * tokens_per_step) as f64 / window.elapsed().as_secs_f64();
                 println!(
-                    "step {:5}  loss {value:.4}  lr {:.2e}  {rate:.0} tokens/s",
-                    step + 1,
-                    engine.optimizer_mut().lr()
+                    "step {:5}  loss {value:.4}  lr {rate:.2e}  {speed:.0} tokens/s",
+                    step + 1
                 );
             }
             if logging {
@@ -687,32 +709,29 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
         }
     }
 
-    if let Engine::Fsdp(fsdp) = &engine {
-        fsdp.gather_all()?;
-    }
     report_peak(rank, device);
-    let _guard = no_grad();
+    let model = carry.0;
     let mut total = 0.0;
     for held_out in validation.iter(0) {
         let [ids, targets] = held_out?.into_array()?;
-        let loss = model.loss(&ids, &targets)?.value();
+        let loss = model.loss(&ids, &targets)?;
         total += mean_across_ranks(group.as_ref(), &loss)?;
     }
+    let full = finish(&model)?;
     if lead {
         println!("validation loss {:.4}", total / VALIDATION_BATCHES as f32);
         if let Some(path) = &options.save {
-            save_module(path, &*model, None)?;
+            save_tree(path, &full, None)?;
             println!("saved {path}");
         }
         if options.generate > 0 {
-            sample_text(&model, options)?;
+            sample_text(&full, options)?;
         }
     }
     Ok(())
 }
 
 fn sample_text(model: &Gpt, options: &Options) -> Result<(), Failure> {
-    let _guard = no_grad();
     let prompt: Vec<i32> = options.prompt.bytes().map(i32::from).collect();
     if prompt.is_empty() {
         return Err(Failure("--prompt is empty".into()));
@@ -722,7 +741,7 @@ fn sample_text(model: &Gpt, options: &Options) -> Result<(), Failure> {
     let mut bytes = Vec::with_capacity(options.generate);
     let started = Instant::now();
     for step in 0..options.generate {
-        let logits = model.forward_cached(&ids, &mut cache, true)?.value();
+        let logits = model.forward_cached(&ids, &mut cache, true)?;
         let params = SampleConfig {
             step: step as u64,
             ..options.sampling

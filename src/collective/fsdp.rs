@@ -1,627 +1,512 @@
-use std::mem::take;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::slice::from_ref;
+use std::sync::Arc;
 
+use numina::DType;
+
+use super::ddp::{pack, wait_all};
 use super::group::ProcessGroup;
 use super::reduce::ReduceOp;
-use super::shard_state::{load_shards, save_shards};
-use super::work::Work;
-use super::zero::{Result, ZeroError, clip_sharded, pack};
-use crate::autodiff::{AutodiffError, BackwardFn, Var, is_grad_enabled, with_no_grad};
+use super::zero::{Result, clip_across};
 use crate::device::Device;
-use crate::nn::NnResult;
-use crate::optim::{OptimResult, Optimizer, ParamGroup, reject_row_grads};
-use crate::tensor::Tensor;
+use crate::tensor::{Tensor, TensorResult};
+use crate::trace::{TraceResult, host_op};
+use crate::tree::{self, Tree, TreeResult, join};
 
-/// Forward computation of one [`FsdpUnit`]: the module's own forward, closed over the
-/// module and whatever constant inputs it needs.
-pub type UnitFn = Arc<dyn Fn(&[Var]) -> NnResult<Var> + Send + Sync>;
-
-struct Slice {
-    param: usize,
-    numel: usize,
+struct Leaf {
     dims: Vec<usize>,
+    numel: usize,
+    /// Elements of one rank's slice.
+    len: usize,
+    dtype: DType,
+    device: Device,
 }
 
-struct Bucket {
-    slices: Vec<Slice>,
-    padded: usize,
-    shard: Var,
-    empty: Tensor,
+struct Layout {
+    leaves: Vec<Leaf>,
+    names: Vec<String>,
+    world: usize,
 }
 
-/// Units that gather ahead of the one running: how many follow in the order given to
-/// [`Fsdp::new`], and the depth shared with [`Fsdp::set_prefetch`].
-struct Schedule {
-    order: OnceLock<Vec<Weak<FsdpUnit>>>,
-    depth: AtomicUsize,
-}
-
-/// The parameters of one module that are gathered together, used, and freed together.
-pub struct FsdpUnit {
-    group: ProcessGroup,
-    params: Vec<Var>,
-    buckets: Vec<Bucket>,
-    failure: Mutex<Option<ZeroError>>,
-    index: usize,
-    schedule: Arc<Schedule>,
-    gathering: Mutex<Option<Vec<Work<Tensor>>>>,
-    scattering: Mutex<Vec<Work<Tensor>>>,
-    resident: AtomicBool,
-}
-
-impl FsdpUnit {
-    fn start_gather(&self) -> Vec<Work<Tensor>> {
-        self.buckets
-            .iter()
-            .map(|bucket| self.group.all_gather_async(&bucket.shard.value()))
-            .collect()
-    }
-
-    /// Start gathering the unit's parameters unless that already happened.
-    fn prefetch(&self) {
-        let mut gathering = self
-            .gathering
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if gathering.is_none() {
-            *gathering = Some(self.start_gather());
-        }
-    }
-
-    fn neighbor(&self, ahead: bool, by: usize) -> Option<Arc<FsdpUnit>> {
-        let order = self.schedule.order.get()?;
-        let at = if ahead {
-            self.index.checked_add(by)?
-        } else {
-            self.index.checked_sub(by)?
-        };
-        order.get(at)?.upgrade()
-    }
-
-    fn prefetch_around(&self, ahead: bool) {
-        let depth = self.schedule.depth.load(Ordering::Relaxed);
-        for by in 1..=depth {
-            match self.neighbor(ahead, by) {
-                Some(unit) => unit.prefetch(),
-                None => break,
-            }
-        }
-    }
-
-    fn forget_gather(&self) {
-        *self
-            .gathering
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-    }
-
-    /// Rebuild the full parameters from every rank's slices.
-    fn gather(&self) -> Result<()> {
-        let started = self
-            .gathering
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        let pending = started.unwrap_or_else(|| self.start_gather());
-        for (bucket, work) in self.buckets.iter().zip(pending) {
-            let flat = work.wait()?;
-            let mut at = 0;
-            for slice in &bucket.slices {
-                let value = flat.narrow(0, at, slice.numel)?.reshape(&slice.dims)?;
-                at += slice.numel;
-                self.params[slice.param].replace_value(value)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Drop the full parameters and their gradients, keeping only the slices.
-    fn release(&self) -> Result<()> {
-        for bucket in &self.buckets {
-            for slice in &bucket.slices {
-                let param = &self.params[slice.param];
-                param.replace_value(bucket.empty.clone())?;
-                param.zero_grad();
-            }
-        }
-        Ok(())
-    }
-
-    /// Run `f` on `inputs` with the unit's parameters gathered, free them again, and return
-    /// the output as a node whose backward gathers them once more, recomputes `f` with
-    /// recording on, and reduce-scatters the parameter gradients into the slices' gradients.
-    /// Nothing `f` computed is kept between the two passes, only `inputs`.
-    ///
-    /// Every rank must run the same units in the same order.
-    pub fn run(self: &Arc<Self>, inputs: &[Var], f: UnitFn) -> Result<Var> {
-        self.gather()?;
-        self.prefetch_around(true);
-        let out = with_no_grad(|| f(inputs));
-        let keep = is_grad_enabled() && self.neighbor(true, 1).is_none();
-        if keep {
-            self.resident.store(true, Ordering::Relaxed);
-        } else {
-            self.release()?;
-        }
-        let out = out?;
-        let shards: Vec<Var> = self.buckets.iter().map(|b| b.shard.clone()).collect();
-        let mut nodes: Vec<&Var> = inputs.iter().collect();
-        nodes.extend(&shards);
-        if !is_grad_enabled() {
-            return Ok(Var::new(out.value()));
-        }
-        let unit = Arc::clone(self);
-        let values: Vec<(Tensor, bool)> = inputs
-            .iter()
-            .map(|input| (input.value(), input.requires_grad()))
-            .collect();
-        let backward: BackwardFn = Arc::new(move |grad| {
-            unit.backward(&values, &f, grad).map_err(|error| {
-                *unit.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
-                AutodiffError::CustomBackward
-            })
-        });
-        Ok(Var::custom(&nodes, out.value(), backward))
-    }
-
-    fn backward(
-        &self,
-        values: &[(Tensor, bool)],
-        f: &UnitFn,
-        grad: &Tensor,
-    ) -> Result<Vec<Option<Tensor>>> {
-        if !self.resident.swap(false, Ordering::Relaxed) {
-            self.gather()?;
-        }
-        self.prefetch_around(false);
-        let xs: Vec<Var> = values
-            .iter()
-            .map(|(value, needs)| Var::leaf(value.clone(), *needs))
-            .collect();
-        for param in &self.params {
-            param.zero_grad();
-        }
-        f(&xs)?.backward_with(grad.clone())?;
-        let world = self.group.world_size();
-        let mut pending = Vec::with_capacity(self.buckets.len());
-        for bucket in &self.buckets {
-            let mut parts = Vec::with_capacity(bucket.slices.len());
-            for slice in &bucket.slices {
-                let param = &self.params[slice.param];
-                let part = match param.grad() {
-                    Some(grad) => grad,
-                    None => Tensor::zeros(&slice.dims, param.dtype(), &param.device())?,
-                };
-                parts.push(part.reshape(&[slice.numel])?);
-            }
-            let (flat, _) = pack(&parts, world)?;
-            pending.push(self.group.reduce_scatter_async(&flat, ReduceOp::Mean));
-        }
-        self.release()?;
-        let mut grads: Vec<Option<Tensor>> = xs.iter().map(Var::grad).collect();
-        grads.extend(self.buckets.iter().map(|_| None));
-        *self
-            .scattering
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = pending;
-        Ok(grads)
-    }
-
-    /// Wait for the gradient slices scattered by the last backward and add them to the
-    /// slices' gradients.
-    fn collect_grads(&self) -> Result<()> {
-        let pending = take(
-            &mut *self
-                .scattering
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        for (bucket, work) in self.buckets.iter().zip(pending) {
-            let reduced = work.wait()?;
-            let total = match bucket.shard.grad() {
-                Some(earlier) => earlier.add(&reduced)?,
-                None => reduced,
-            };
-            bucket.shard.set_grad(Some(total));
-        }
-        Ok(())
-    }
-}
-
-/// Fully sharded data parallelism: parameters live only as one slice per rank, and the
-/// forward and backward of each [`FsdpUnit`] gather the unit's full parameters just
-/// before they are needed and free them right after, so a rank holds the full parameters
-/// of one unit at a time instead of the whole model.
+/// A tree whose leaves are split across the ranks of a group (fully sharded data
+/// parallelism, ZeRO stage 3).
 ///
-/// Slices, their gradients and the inner optimizer's state are `1 / world_size` of the
-/// model. The wrapped modules keep their own parameter [`Var`]s, which hold an empty tensor
-/// between uses, so run the model through [`FsdpUnit::run`] for every parameter and call
-/// [`gather_all`](Self::gather_all) before reading the parameters directly, for example to save
-/// a checkpoint.
+/// Every leaf of the full tree is flattened, zero padded to a multiple of the world size,
+/// and cut into one equal slice per rank; a rank keeps only its own. As a [`Tree`] its
+/// leaves are this rank's 1-D slices, named like the full tree's leaves, so an optimizer
+/// trains them like any parameters and `init_with` can choose [`Hyper`](crate::optim::Hyper)
+/// by name (not by shape: every slice is 1-D).
 ///
-/// Per step on every rank: forward through the units, [`backward`](Self::backward) on the
-/// loss, optionally [`clip_grad_norm`](Self::clip_grad_norm), [`step`](Self::step).
-pub struct Fsdp<O> {
+/// [`gather`](Self::gather) rebuilds the full tree inside the loss, and its gradient
+/// arrives as slice gradients already averaged over the ranks:
+///
+/// ```ignore
+/// let units: Vec<Sharded<TransformerBlock>> = ...;
+/// let loss = |units: &Vec<Sharded<TransformerBlock>>, x: &Tensor| -> Result<Tensor, ZeroError> {
+///     let mut h = x.clone();
+///     for unit in units {
+///         h = unit.gather()?.forward(&h)?;
+///     }
+///     Ok(h.mean_all()?)
+/// };
+/// let (_, grads) = value_and_grad(loss)(&units, &local_batch)?;
+/// sgd.update(&mut state, &mut units, &grads, &lr)?;
+/// ```
+///
+/// A gathered unit's weights stay alive until the backward pass has used them; wrap each
+/// unit's forward in [`checkpoint`](crate::trace::checkpoint) to drop them after the
+/// forward and gather again during backward.
+pub struct Sharded<P> {
     group: ProcessGroup,
-    units: Vec<Arc<FsdpUnit>>,
-    schedule: Arc<Schedule>,
-    optimizer: O,
+    skeleton: P,
+    layout: Arc<Layout>,
+    slices: Vec<Tensor>,
 }
 
-impl<O: Optimizer> Fsdp<O> {
-    /// Broadcast the parameters of every unit from rank 0, keep this rank's slice of each
-    /// and free the rest. A unit is a list of [`ParamGroup`]s; its parameters are cut into
-    /// one slice per group, which the inner optimizer built by `make` sees as one
-    /// [`ParamGroup`] with that group's hyperparameters. Parameters that do not require
-    /// grad are left out.
-    pub fn new(
-        group: &ProcessGroup,
-        units: Vec<Vec<ParamGroup>>,
-        make: impl FnOnce(Vec<ParamGroup>) -> OptimResult<O>,
-    ) -> Result<Self> {
+impl<P: Tree> Sharded<P> {
+    /// Rank 0's `full` split across `group`; this rank keeps its slice of every leaf.
+    pub fn new(group: &ProcessGroup, full: &P) -> Result<Sharded<P>> {
+        let mut leaves = tree::leaves(full);
         let world = group.world_size();
-        let mut inner = Vec::new();
-        let mut built = Vec::with_capacity(units.len());
-        let schedule = Arc::new(Schedule {
-            order: OnceLock::new(),
-            depth: AtomicUsize::new(2),
-        });
-        for (index, spec) in units.into_iter().enumerate() {
-            let mut params = Vec::new();
-            let mut buckets = Vec::new();
-            let mut sets = Vec::new();
-            for each in &spec {
-                let vars: Vec<Var> = each
-                    .params
-                    .iter()
-                    .filter(|v| v.requires_grad())
-                    .cloned()
-                    .collect();
-                sets.push(params.len()..params.len() + vars.len());
-                params.extend(vars);
-            }
-            let pending: Vec<_> = params
-                .iter()
-                .map(|var| group.broadcast_async(&var.value(), 0))
-                .collect();
-            for (var, work) in params.iter().zip(pending) {
-                var.set_value(work.wait()?)?;
-            }
-            for (each, range) in spec.iter().zip(sets) {
-                if range.is_empty() {
-                    continue;
-                }
-                let slices: Vec<Slice> = range
-                    .clone()
-                    .map(|param| Slice {
-                        param,
-                        numel: params[param].value().numel(),
-                        dims: params[param].dims(),
-                    })
-                    .collect();
-                let parts = slices
-                    .iter()
-                    .map(|s| Ok(params[s.param].value().reshape(&[s.numel])?))
-                    .collect::<Result<Vec<_>>>()?;
-                let (flat, padded) = pack(&parts, world)?;
-                let len = padded / world;
-                let own = flat.narrow(0, group.rank() * len, len)?.copy()?;
-                let first = &params[range.start];
-                let shard = Var::parameter(own);
-                inner.push(ParamGroup {
-                    params: vec![shard.clone()],
-                    ..each.clone()
-                });
-                buckets.push(Bucket {
-                    slices,
-                    padded,
-                    shard,
-                    empty: Tensor::zeros(&[0], first.dtype(), &first.device())?,
-                });
-            }
-            let unit = FsdpUnit {
-                group: group.clone(),
-                params,
-                buckets,
-                failure: Mutex::new(None),
-                index,
-                schedule: Arc::clone(&schedule),
-                gathering: Mutex::new(None),
-                scattering: Mutex::new(Vec::new()),
-                resident: AtomicBool::new(false),
-            };
-            unit.release()?;
-            built.push(Arc::new(unit));
+        let rank = group.rank();
+        if world > 1 && !leaves.is_empty() {
+            let works = leaves.iter().map(|t| group.broadcast_async(t, 0)).collect();
+            leaves = wait_all(works)?;
         }
-        let _ = schedule
-            .order
-            .set(built.iter().map(Arc::downgrade).collect());
-        Ok(Self {
+        let mut layout = Vec::with_capacity(leaves.len());
+        let mut slices = Vec::with_capacity(leaves.len());
+        let mut placeholders = Vec::with_capacity(leaves.len());
+        for leaf in &leaves {
+            let numel = leaf.numel();
+            let len = numel.div_ceil(world);
+            let flat = pack(from_ref(leaf), len * world)?;
+            slices.push(flat.narrow(0, rank * len, len)?.copy()?);
+            placeholders.push(Tensor::zeros(&[0], leaf.dtype(), &Device::cpu())?);
+            layout.push(Leaf {
+                dims: leaf.dims().to_vec(),
+                numel,
+                len,
+                dtype: leaf.dtype(),
+                device: leaf.device(),
+            });
+        }
+        Ok(Sharded {
             group: group.clone(),
-            units: built,
-            schedule,
-            optimizer: make(inner)?,
+            skeleton: tree::from_leaves(full, placeholders)?,
+            layout: Arc::new(Layout {
+                leaves: layout,
+                names: tree::names(full),
+                world,
+            }),
+            slices,
         })
     }
 
-    /// Unit `index`, in the order given to [`new`](Self::new).
-    pub fn unit(&self, index: usize) -> &Arc<FsdpUnit> {
-        &self.units[index]
+    /// The full tree, gathered from every rank's slices. Inside a gradient it is one node
+    /// whose backward reduce-scatters the full gradients (mean over ranks) into slice
+    /// gradients; [`jit`](crate::trace::jit) replays both collectives. Every rank must
+    /// gather the same units in the same order.
+    pub fn gather(&self) -> Result<P> {
+        let indices: Arc<[usize]> = (0..self.slices.len()).collect();
+        let full = gather_op(&self.group, &self.layout, indices, &self.slices)?;
+        Ok(tree::from_leaves(&self.skeleton, full)?)
     }
 
-    /// How many following units each unit gathers while the one before it computes, in
-    /// the forward pass, and the preceding ones in the backward pass. Gathered parameters of
-    /// that many units wait in memory besides the running one; 0 gathers on demand. The
-    /// default is 2.
-    pub fn set_prefetch(&self, depth: usize) {
-        self.schedule.depth.store(depth, Ordering::Relaxed);
+    /// The full tree gathered eagerly with no gradient, for evaluation or saving.
+    pub fn full(&self) -> Result<P> {
+        let indices: Vec<usize> = (0..self.slices.len()).collect();
+        let full = gather_slices(&self.group, &self.layout, &indices, &self.slices)?;
+        Ok(tree::from_leaves(&self.skeleton, full)?)
     }
 
-    /// Backpropagate from `loss`, which was computed through the units' `run`, and wait for
-    /// the gradient slices to arrive from the other ranks.
-    pub fn backward(&self, loss: &Var) -> Result<()> {
-        let result = loss.backward();
-        for unit in &self.units {
-            if let Some(error) = unit
-                .failure
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take()
-            {
-                return Err(error);
-            }
-        }
-        result?;
-        self.units.iter().try_for_each(|unit| unit.collect_grads())
-    }
-
-    fn shard_vars(&self) -> Vec<Var> {
-        self.units
-            .iter()
-            .flat_map(|u| u.buckets.iter().map(|b| b.shard.clone()))
-            .collect()
-    }
-
-    /// Scale the slices of the gradients so their norm over all ranks is at most
-    /// `max_norm`; returns the norm before scaling.
-    pub fn clip_grad_norm(&self, max_norm: f64) -> Result<Tensor> {
-        clip_sharded(&self.group, &self.shard_vars(), max_norm)
-    }
-
-    /// Update this rank's slices with the inner optimizer.
-    pub fn step(&mut self) -> Result<()> {
-        for unit in &self.units {
-            reject_row_grads(&unit.params)?;
-        }
-        for unit in &self.units {
-            unit.forget_gather();
-        }
-        Ok(self.optimizer.step()?)
-    }
-
-    /// Write this rank's slices and the inner optimizer's state over them to
-    /// `<path>.rank<R>of<N>`; the slices are the model's only copy of the parameters, so
-    /// this is the checkpoint of the weights as well. Every rank calls it with the same
-    /// `path`.
-    pub fn save_state(&self, path: impl AsRef<Path>) -> Result<()> {
-        save_shards(
-            path.as_ref(),
-            self.group.rank(),
-            self.group.world_size(),
-            &self.shard_vars(),
-            &self.optimizer,
-        )
-    }
-
-    /// Restore what [`save_state`](Self::save_state) wrote. The file must come from the
-    /// same rank of a group of the same size and the same partition; nothing is changed if
-    /// it does not match. Tensors are staged on `device` and moved to each slice's device.
-    pub fn load_state(&mut self, path: impl AsRef<Path>, device: &Device) -> Result<()> {
-        load_shards(
-            path.as_ref(),
-            self.group.rank(),
-            self.group.world_size(),
-            &self.shard_vars(),
-            &mut self.optimizer,
-            device,
-        )
-    }
-
-    /// Drop the gradients of every slice.
-    pub fn zero_grad(&self) {
-        for shard in self.shard_vars() {
-            shard.zero_grad();
-        }
-    }
-
-    /// Materialize the full parameters of every unit and keep them, for saving or
-    /// running the model outside the units. [`release_all`](Self::release_all) frees them.
-    pub fn gather_all(&self) -> Result<()> {
-        self.units.iter().try_for_each(|unit| unit.gather())
-    }
-
-    pub fn release_all(&self) -> Result<()> {
-        self.units.iter().try_for_each(|unit| unit.release())
-    }
-
-    pub fn optimizer(&self) -> &O {
-        &self.optimizer
-    }
-
-    pub fn optimizer_mut(&mut self) -> &mut O {
-        &mut self.optimizer
+    pub fn group(&self) -> &ProcessGroup {
+        &self.group
     }
 
     /// Elements of every slice this rank owns, padding included.
-    pub fn shard_numel(&self) -> usize {
-        self.units
-            .iter()
-            .flat_map(|u| &u.buckets)
-            .map(|b| b.padded / self.group.world_size())
-            .sum()
+    pub fn slice_numel(&self) -> usize {
+        self.slices.iter().map(Tensor::numel).sum()
     }
+}
+
+impl<P: Tree> Tree for Sharded<P> {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        out.extend(self.slices.iter().cloned());
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Sharded<P>> {
+        let placeholders = tree::leaves(&self.skeleton);
+        Ok(Sharded {
+            group: self.group.clone(),
+            skeleton: self.skeleton.rebuild(&mut placeholders.into_iter())?,
+            layout: Arc::clone(&self.layout),
+            slices: self.slices.rebuild(leaves)?,
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        for name in &self.layout.names {
+            out.push(if name.is_empty() {
+                prefix.to_string()
+            } else {
+                join(prefix, name)
+            });
+        }
+    }
+}
+
+/// `grads`, slice gradients of [`Sharded`] trees, scaled so the norm of the full gradient
+/// over all ranks is at most `max_norm`, and that norm before scaling. Padding entries are
+/// zero, so they do not count. Every rank must call it with a tree of the same structure.
+pub fn clip_grad_norm_across<P: Tree>(
+    group: &ProcessGroup,
+    grads: &P,
+    max_norm: f64,
+) -> Result<(P, Tensor)> {
+    let (scaled, norm) = clip_across(group, &tree::leaves(grads), max_norm)?;
+    Ok((tree::from_leaves(grads, scaled)?, norm))
+}
+
+/// Groups of positions into `indices` whose leaves share a dtype and device.
+fn by_kind(layout: &Layout, indices: &[usize]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (k, &leaf) in indices.iter().enumerate() {
+        let info = &layout.leaves[leaf];
+        let same = |g: &Vec<usize>| {
+            let head = &layout.leaves[indices[g[0]]];
+            head.dtype == info.dtype && head.device == info.device
+        };
+        match groups.iter_mut().find(|g| same(g)) {
+            Some(group) => group.push(k),
+            None => groups.push(vec![k]),
+        }
+    }
+    groups
+}
+
+/// The full leaves `indices` of `layout` from this rank's `slices` of them: one all-gather
+/// per dtype and device.
+fn gather_slices(
+    group: &ProcessGroup,
+    layout: &Layout,
+    indices: &[usize],
+    slices: &[Tensor],
+) -> TraceResult<Vec<Tensor>> {
+    let kinds = by_kind(layout, indices);
+    let packed = kinds
+        .iter()
+        .map(|kind| {
+            let parts: Vec<Tensor> = kind.iter().map(|&k| slices[k].clone()).collect();
+            let len = parts.iter().map(Tensor::numel).sum();
+            pack(&parts, len)
+        })
+        .collect::<TensorResult<Vec<_>>>()?;
+    let gathered = if layout.world == 1 {
+        packed
+    } else {
+        wait_all(packed.iter().map(|p| group.all_gather_async(p)).collect())?
+    };
+    let mut out: Vec<Option<Tensor>> = vec![None; indices.len()];
+    for (kind, flat) in kinds.iter().zip(&gathered) {
+        let total: usize = kind.iter().map(|&k| layout.leaves[indices[k]].len).sum();
+        let mut offset = 0;
+        for &k in kind {
+            let leaf = &layout.leaves[indices[k]];
+            let pieces = (0..layout.world)
+                .map(|r| flat.narrow(0, r * total + offset, leaf.len))
+                .collect::<TensorResult<Vec<_>>>()?;
+            let whole = match pieces.as_slice() {
+                [only] => only.clone(),
+                _ => Tensor::cat0(&pieces)?,
+            };
+            out[k] = Some(whole.narrow(0, 0, leaf.numel)?.reshape(&leaf.dims)?);
+            offset += leaf.len;
+        }
+    }
+    Ok(out.into_iter().flatten().collect())
+}
+
+/// This rank's slices of the mean over ranks of the full leaves `fulls`, which are the
+/// leaves `indices` of `layout`: one reduce-scatter per dtype and device.
+fn scatter_fulls(
+    group: &ProcessGroup,
+    layout: &Layout,
+    indices: &[usize],
+    fulls: &[Tensor],
+) -> TraceResult<Vec<Tensor>> {
+    let kinds = by_kind(layout, indices);
+    let mut packed = Vec::with_capacity(kinds.len());
+    for kind in &kinds {
+        let padded = kind
+            .iter()
+            .map(|&k| {
+                let leaf = &layout.leaves[indices[k]];
+                pack(from_ref(&fulls[k]), leaf.len * layout.world)
+            })
+            .collect::<TensorResult<Vec<_>>>()?;
+        let mut parts = Vec::with_capacity(kind.len() * layout.world);
+        for r in 0..layout.world {
+            for (&k, flat) in kind.iter().zip(&padded) {
+                let len = layout.leaves[indices[k]].len;
+                parts.push(flat.narrow(0, r * len, len)?);
+            }
+        }
+        let total = parts.iter().map(Tensor::numel).sum();
+        packed.push(pack(&parts, total)?);
+    }
+    let reduced = if layout.world == 1 {
+        packed
+    } else {
+        let works = packed
+            .iter()
+            .map(|p| group.reduce_scatter_async(p, ReduceOp::Mean))
+            .collect();
+        wait_all(works)?
+    };
+    let mut out: Vec<Option<Tensor>> = vec![None; indices.len()];
+    for (kind, flat) in kinds.iter().zip(&reduced) {
+        let mut offset = 0;
+        for &k in kind {
+            let len = layout.leaves[indices[k]].len;
+            out[k] = Some(flat.narrow(0, offset, len)?);
+            offset += len;
+        }
+    }
+    Ok(out.into_iter().flatten().collect())
+}
+
+fn gather_op(
+    group: &ProcessGroup,
+    layout: &Arc<Layout>,
+    indices: Arc<[usize]>,
+    slices: &[Tensor],
+) -> TraceResult<Vec<Tensor>> {
+    let (group_f, layout_f, indices_f) = (group.clone(), Arc::clone(layout), Arc::clone(&indices));
+    let (group_b, layout_b) = (group.clone(), Arc::clone(layout));
+    host_op(
+        "fsdp_gather",
+        slices,
+        move |xs| gather_slices(&group_f, &layout_f, &indices_f, xs),
+        move |ins, outs, gs| {
+            let float: Vec<usize> = (0..ins.len()).filter(|&k| ins[k].is_float()).collect();
+            let mut grads = vec![None; ins.len()];
+            if float.iter().all(|&k| gs.get(k).is_none_or(Option::is_none)) {
+                return Ok(grads);
+            }
+            let fulls = float
+                .iter()
+                .map(|&k| match gs.get(k).cloned().flatten() {
+                    Some(g) => Ok(g),
+                    None => Ok(Tensor::zeros(
+                        outs[k].dims(),
+                        outs[k].dtype(),
+                        &outs[k].device(),
+                    )?),
+                })
+                .collect::<TraceResult<Vec<_>>>()?;
+            let sub: Arc<[usize]> = float.iter().map(|&k| indices[k]).collect();
+            let sliced = scatter_op(&group_b, &layout_b, sub, &fulls)?;
+            for (k, grad) in float.into_iter().zip(sliced) {
+                grads[k] = Some(grad);
+            }
+            Ok(grads)
+        },
+    )
+}
+
+fn scatter_op(
+    group: &ProcessGroup,
+    layout: &Arc<Layout>,
+    indices: Arc<[usize]>,
+    fulls: &[Tensor],
+) -> TraceResult<Vec<Tensor>> {
+    let (group_f, layout_f, indices_f) = (group.clone(), Arc::clone(layout), Arc::clone(&indices));
+    let (group_b, layout_b) = (group.clone(), Arc::clone(layout));
+    host_op(
+        "fsdp_reduce_scatter",
+        fulls,
+        move |xs| scatter_fulls(&group_f, &layout_f, &indices_f, xs),
+        move |ins, outs, gs| {
+            if gs.iter().all(Option::is_none) {
+                return Ok(vec![None; ins.len()]);
+            }
+            let slices = outs
+                .iter()
+                .enumerate()
+                .map(|(k, out)| match gs.get(k).cloned().flatten() {
+                    Some(g) => Ok(g),
+                    None => Ok(Tensor::zeros(out.dims(), out.dtype(), &out.device())?),
+                })
+                .collect::<TraceResult<Vec<_>>>()?;
+            let full = gather_op(&group_b, &layout_b, Arc::clone(&indices), &slices)?;
+            let scale = 1.0 / layout_b.world as f64;
+            full.iter()
+                .map(|g| Ok(Some(g.mul_scalar(scale)?)))
+                .collect()
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use std::thread;
+    use std::ops::Range;
 
-    use numina::DType;
-
-    use super::super::zero::tests::{
-        BATCH, CLIP, STEPS, adam, batch, close, param_groups, single_rank,
-    };
+    use super::super::ddp::tests::{close, on_local_ranks, skew, weights};
     use super::*;
-    use crate::autodiff::RowGrad;
-    use crate::autodiff::functional;
-    use crate::device::Device;
-    use crate::nn::{Linear, Module};
-    use crate::optim::{Adam, OptimError};
+    use crate::nn::functional::{Reduction, mse};
+    use crate::nn::{BlockNorm, Module, NnResult, TransformerBlock};
+    use crate::optim::{Hyper, Optimizer, Sgd, SgdConfig, clip_grad_norm, lr_tensor};
+    use crate::trace::{jit, value_and_grad};
 
-    struct Net {
-        first: Arc<Linear>,
-        second: Arc<Linear>,
+    const BATCH: usize = 6;
+    const TIME: usize = 3;
+    const EMBD: usize = 8;
+    const STEPS: usize = 4;
+    const CLIP: f64 = 0.5;
+
+    type Blocks = Vec<TransformerBlock>;
+    type Units = Vec<Sharded<TransformerBlock>>;
+
+    fn blocks(device: &Device) -> Blocks {
+        (0..2)
+            .map(|i| {
+                let norm = BlockNorm::Layer(1e-5);
+                TransformerBlock::new(EMBD, 2, TIME, norm, 20 + 10 * i, DType::F32, device).unwrap()
+            })
+            .collect()
     }
 
-    impl Net {
-        fn new(device: &Device) -> Net {
-            let cpu = Device::cpu();
-            let mut first = Linear::new(3, 5, true, 11, DType::F32, &cpu).unwrap();
-            let mut second = Linear::new(5, 2, true, 12, DType::F32, &cpu).unwrap();
-            first.to(device).unwrap();
-            second.to(device).unwrap();
-            Net {
-                first: Arc::new(first),
-                second: Arc::new(second),
-            }
+    fn batch(step: usize, rows: Range<usize>, device: &Device) -> (Tensor, Tensor) {
+        let n = rows.len();
+        let make = |salt: usize| {
+            let values: Vec<f32> = rows
+                .clone()
+                .flat_map(|r| (0..TIME * EMBD).map(move |c| (r, c)))
+                .map(|(r, c)| (((step * 131 + r * 17 + c * 7 + salt) % 23) as f32 - 11.0) / 9.0)
+                .collect();
+            Tensor::from_vec(values, &[n, TIME, EMBD], device).unwrap()
+        };
+        (make(1), make(5))
+    }
+
+    fn hyper(name: &str, _: &Tensor) -> Hyper {
+        if name.ends_with("bias") || name.contains("ln") {
+            Hyper::default()
+        } else {
+            Hyper::decay(0.1)
         }
+    }
 
-        fn weights(&self) -> Vec<f32> {
-            [&self.first, &self.second]
-                .iter()
-                .flat_map(|layer| layer.parameters())
-                .flat_map(|(_, var)| var.value().to_vec::<f32>().unwrap())
-                .collect()
+    fn sgd() -> Sgd {
+        Sgd::new(SgdConfig {
+            momentum: 0.9,
+            ..SgdConfig::default()
+        })
+        .unwrap()
+    }
+
+    fn full_loss(blocks: &Blocks, data: &(Tensor, Tensor)) -> NnResult<Tensor> {
+        mse(&blocks.forward(&data.0)?, &data.1, Reduction::Mean)
+    }
+
+    fn sharded_loss(units: &Units, data: &(Tensor, Tensor)) -> Result<Tensor> {
+        let mut h = data.0.clone();
+        for unit in units {
+            h = unit.gather()?.forward(&h)?;
         }
+        Ok(mse(&h, &data.1, Reduction::Mean)?)
     }
 
-    fn groups_of(layer: &Linear) -> Vec<ParamGroup> {
-        let (matrices, vectors): (Vec<_>, Vec<_>) = layer
-            .parameter_vars()
-            .into_iter()
-            .partition(|var| var.dims().len() >= 2);
-        let template = param_groups_template();
-        vec![
-            ParamGroup {
-                params: matrices,
-                ..template[0].clone()
-            },
-            ParamGroup {
-                params: vectors,
-                ..template[1].clone()
-            },
-        ]
-    }
-
-    fn param_groups_template() -> Vec<ParamGroup> {
-        let net = super::super::zero::tests::model(&Device::cpu());
-        param_groups(&net)
-    }
-
-    fn train_rank(
-        group: ProcessGroup,
-        device: &Device,
-        prefetch: usize,
-    ) -> (Vec<f32>, usize, usize) {
-        let net = Net::new(device);
-        if group.rank() != 0 {
-            for layer in [&net.first, &net.second] {
-                for (_, var) in layer.parameters() {
-                    var.set_value(var.value().add_scalar(0.5).unwrap()).unwrap();
-                }
-            }
+    fn single_rank() -> Vec<f32> {
+        let cpu = Device::cpu();
+        let mut net = blocks(&cpu);
+        let sgd = sgd();
+        let mut state = sgd.init_with(&net, hyper).unwrap();
+        let lr = lr_tensor(0.05).unwrap();
+        for step in 0..STEPS {
+            let data = batch(step, 0..BATCH, &cpu);
+            let (_, grads) = value_and_grad(full_loss)(&net, &data).unwrap();
+            let (grads, _) = clip_grad_norm(&grads, CLIP).unwrap();
+            sgd.update(&mut state, &mut net, &grads, &lr).unwrap();
         }
-        let mut fsdp = Fsdp::new(
-            &group,
-            vec![groups_of(&net.first), groups_of(&net.second)],
-            |groups| Adam::with_groups(groups, adam()),
-        )
-        .unwrap();
-        fsdp.set_prefetch(prefetch);
-        let first = Arc::clone(&net.first);
-        let second = Arc::clone(&net.second);
-        let up: UnitFn = Arc::new(move |xs| Ok(first.forward(&xs[0])?.tanh()?));
-        let down: UnitFn = Arc::new(move |xs| second.forward(&xs[0]));
+        weights(&net)
+    }
+
+    fn train_rank(group: ProcessGroup, device: &Device) -> (Vec<f32>, usize) {
+        let net = blocks(device);
+        let net = if group.rank() == 0 { net } else { skew(&net) };
+        let mut units: Units = net
+            .iter()
+            .map(|block| Sharded::new(&group, block))
+            .collect::<Result<_>>()
+            .unwrap();
+        let sgd = sgd();
+        let mut state = sgd.init_with(&units, hyper).unwrap();
+        let lr = lr_tensor(0.05).unwrap();
         let per = BATCH / group.world_size();
         let rows = group.rank() * per..(group.rank() + 1) * per;
         for step in 0..STEPS {
-            let (x, y) = batch(step, rows.clone(), device);
-            fsdp.zero_grad();
-            let hidden = fsdp.unit(0).run(&[x], up.clone()).unwrap();
-            let out = fsdp.unit(1).run(&[hidden], down.clone()).unwrap();
-            let loss = functional::mse(&out, &y, functional::Reduction::Mean).unwrap();
-            fsdp.backward(&loss).unwrap();
-            fsdp.clip_grad_norm(CLIP).unwrap();
-            fsdp.step().unwrap();
+            let data = batch(step, rows.clone(), device);
+            let (_, grads) = value_and_grad(sharded_loss)(&units, &data).unwrap();
+            let (grads, _) = clip_grad_norm_across(&group, &grads, CLIP).unwrap();
+            sgd.update(&mut state, &mut units, &grads, &lr).unwrap();
         }
-        let cpu = Device::cpu();
-        let stray = RowGrad::new(
-            Tensor::from_slice(&[0i32], &[1], &cpu).unwrap(),
-            Tensor::zeros(&[1, 1], DType::F32, &cpu).unwrap(),
-        )
-        .unwrap();
-        let row_param = net.second.parameter_vars()[0].clone();
-        row_param.set_row_grad(Some(stray));
-        assert!(matches!(
-            fsdp.step(),
-            Err(ZeroError::Optim(OptimError::RowGradUnsupported { .. }))
-        ));
-        row_param.zero_grad();
-        let resting = net.first.parameter_vars()[0].value().numel();
-        let shard = fsdp.shard_numel();
-        fsdp.gather_all().unwrap();
-        (net.weights(), resting, shard)
-    }
-
-    fn run_local(
-        world: usize,
-        devices: &[Device],
-        prefetch: usize,
-    ) -> Vec<(Vec<f32>, usize, usize)> {
-        let groups = ProcessGroup::local(world).unwrap();
-        thread::scope(|scope| {
-            let handles: Vec<_> = groups
-                .into_iter()
-                .map(|group| {
-                    let device = &devices[group.rank()];
-                    scope.spawn(move || train_rank(group, device, prefetch))
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        })
+        let full: Blocks = units
+            .iter()
+            .map(Sharded::full)
+            .collect::<Result<_>>()
+            .unwrap();
+        let numel = units.iter().map(Sharded::slice_numel).sum();
+        (weights(&full), numel)
     }
 
     #[test]
-    fn fsdp_training_matches_one_rank_with_the_whole_batch() {
-        let cpu = Device::cpu();
-        let want = single_rank(&cpu);
+    fn sharded_training_matches_one_rank_with_the_whole_batch() {
+        let want = single_rank();
         for world in [2, 3] {
-            let devices = vec![cpu.clone(); world];
-            for prefetch in [0, 1, 2] {
-                for (weights, resting, shard) in run_local(world, &devices, prefetch) {
-                    close(&weights, &want, 1e-4);
-                    assert_eq!(resting, 0, "parameters are freed between uses");
-                    assert!(shard <= want.len().div_ceil(world) + 4 * world);
-                }
+            for (got, numel) in on_local_ranks(world, |g| train_rank(g, &Device::cpu())) {
+                close(&got, &want, 1e-4);
+                assert!(numel < want.len().div_ceil(world) + 64 * world);
             }
         }
+    }
+
+    #[test]
+    fn gradient_through_gather_inside_jit_matches_eager() {
+        on_local_ranks(2, |group| {
+            let cpu = Device::cpu();
+            let units: Units = blocks(&cpu)
+                .iter()
+                .map(|b| Sharded::new(&group, b).unwrap())
+                .collect();
+            let step = jit(|(units, data): &(Units, (Tensor, Tensor))| {
+                value_and_grad(sharded_loss)(units, data)
+            });
+            for k in 0..2 {
+                let data = batch(k, group.rank() * 3..group.rank() * 3 + 3, &cpu);
+                let (want_loss, want) = value_and_grad(sharded_loss)(&units, &data).unwrap();
+                let copy = tree::from_leaves(&units, tree::leaves(&units)).unwrap();
+                let (got_loss, got) = step.call(&(copy, data)).unwrap();
+                close(&weights(&got_loss), &weights(&want_loss), 1e-6);
+                close(&weights(&got), &weights(&want), 1e-6);
+            }
+            assert_eq!(step.compiles(), 1);
+        });
+    }
+
+    #[test]
+    fn slices_are_named_like_the_full_tree() {
+        let group = ProcessGroup::solo().unwrap();
+        let net = blocks(&Device::cpu());
+        let units: Units = net
+            .iter()
+            .map(|b| Sharded::new(&group, b).unwrap())
+            .collect();
+        assert_eq!(tree::names(&units), tree::names(&net));
     }
 
     #[cfg(feature = "gpu")]
     #[test]
-    fn two_gpu_fsdp_training_matches_one_rank_with_the_whole_batch() {
+    fn two_gpu_sharded_training_matches_one_rank_with_the_whole_batch() {
         use crate::device::devices;
 
         let infos = devices();
@@ -632,10 +517,13 @@ mod tests {
         let (Ok(a), Ok(b)) = (Device::gpu(infos[0].ordinal), Device::gpu(infos[1].ordinal)) else {
             return;
         };
-        let want = single_rank(&Device::cpu());
-        for (weights, resting, _) in run_local(2, &[a, b], 1) {
-            close(&weights, &want, 1e-3);
-            assert_eq!(resting, 0);
+        let devices = [a, b];
+        let want = single_rank();
+        for (got, _) in on_local_ranks(2, |g| {
+            let device = devices[g.rank()].clone();
+            train_rank(g, &device)
+        }) {
+            close(&got, &want, 1e-3);
         }
     }
 }

@@ -34,7 +34,7 @@ pub use fuse::{Fused, Step};
 #[cfg(test)]
 pub(crate) use grad::{flat_grad, flat_value_and_grad};
 pub use grad::{grad, value_and_grad, value_and_grad_aux, vjp};
-pub use graph::{Body, Graph, Node, Op, ReduceOp, ValueId, ValueInfo};
+pub use graph::{Body, Graph, HostRule, Node, Op, ReduceOp, ValueId, ValueInfo};
 pub use interpret::trace;
 pub use jacobian::{jacfwd, jacrev};
 #[cfg(test)]
@@ -43,6 +43,7 @@ pub use jit::{Jit, jit};
 pub use remat::checkpoint;
 pub use vmap::vmap;
 
+pub(crate) use custom::host_op;
 pub(crate) use record::forbid;
 pub(crate) use record::{
     Tag, forbid_read, pair, record, record_many, recording, triple, unrecorded,

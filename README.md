@@ -1,6 +1,6 @@
 # Cetana
 
-Rust library for training and running neural networks. PyTorch-like eager API plus JAX-style `grad`, `vmap` and `jit`. CPU, or GPU through ZenGPU (HIP, CUDA, Metal and Vulkan).
+Rust library for training and running neural networks. Models are plain structs of tensors; `grad`, `vmap` and `jit` are functions over them, JAX-style. CPU, or GPU through ZenGPU (HIP, CUDA, Metal and Vulkan).
 
 ## Build
 
@@ -18,29 +18,32 @@ cetana = { git = "https://github.com/SkuldNorniern/Cetana", features = ["gpu"] }
 
 ```rust
 let device = Device::cpu(); // or Device::default_gpu()?
-let net = Sequential::new()
+let mut net = Sequential::new()
     .push(Linear::new(2, 8, true, 1, DType::F32, &device)?)
     .push(Activation::Tanh)
     .push(Linear::new(8, 1, true, 2, DType::F32, &device)?);
-let mut optimizer = Adam::new(net.parameter_vars(), AdamConfig::default())?;
+let adam = Adam::new(AdamConfig::default())?;
+let mut state = adam.init(&net)?;
+let lr = lr_tensor(1e-2)?;
+let loss = |net: &Sequential, (x, y): &(Tensor, Tensor)| mse(&net.forward(x)?, y, Reduction::Mean);
 for _ in 0..300 {
-    optimizer.zero_grad();
-    functional::mse(&net.forward(&x)?, &y, Reduction::Mean)?.backward()?;
-    optimizer.step()?;
+    let (_, grads) = value_and_grad(loss)(&net, &batch)?;
+    adam.update(&mut state, &mut net, &grads, &lr)?;
 }
-
-let dx = trace::grad(f)(&t, &())?;
-let y = trace::jit(g).call(&t)?;
 ```
+
+A model is a plain struct whose tensors form a `Tree`; gradients come back as the same
+struct, and optimizer state is a tree too. `jit(step)` compiles a whole training step,
+update included.
 
 `examples/` has xor, mlp_classify, cnn_classify, gpt2 and llama.
 
 ## What's in it
 
 - `nn`: linear, conv, norms, attention, KDA, LSTM/GRU, LoRA, KV cache, and sparse or host-resident embeddings.
-- `optim`: SGD, Adam(W), RMSprop, Adagrad, row-wise Adagrad with sparse row steps, Lion, Adafactor, Muon, schedules, EMA.
+- `optim`: pure updates over trees: SGD, Adam(W), RMSprop, Adagrad, row-wise Adagrad with sparse row steps, Lion, Adafactor, Muon, schedules, EMA, gradient scaling.
 - `trace`: `grad`, `vmap`, `jit`, `jvp`, remat, `scan`/`cond`/`while_loop`.
-- `checkpoint`: safetensors and full training state.
+- `checkpoint`: safetensors of any tree, and full training state.
 - `collective`: DDP, ZeRO, FSDP, tensor and pipeline parallel over threads, shared memory, TCP (AES-GCM) or UDP.
 
 Llama and Qwen from Hugging Face weights, with LoRA fine-tuning and batched generation, are in `examples/llama`.
@@ -48,7 +51,7 @@ Llama and Qwen from Hugging Face weights, with LoRA fine-tuning and batched gene
 ## Distributed
 
 ```sh
-cargo run --release --example gpt2 --features gpu -- --ddp local:2 --zero 3
+cargo run --release --example gpt2 --features gpu -- --ddp local:2 --zero 3 --jit
 CETANA_MASTER_ADDR=10.0.0.1:29500 CETANA_WORLD_SIZE=2 CETANA_RANK=0 \
 CETANA_JOIN_TOKEN=<hex> cargo run --release --example gpt2 --features gpu -- --ddp tcp
 ```

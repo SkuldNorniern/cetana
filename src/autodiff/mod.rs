@@ -4,7 +4,6 @@ pub(crate) mod check;
 mod error;
 pub mod functional;
 mod graph;
-mod loss;
 mod row_grad;
 pub(crate) mod rules;
 mod var;

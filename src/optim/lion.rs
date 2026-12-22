@@ -1,11 +1,10 @@
 use super::error::{OptimResult, require};
-use super::rule::{RuleOptimizer, StepHyper, UpdateRule, slot_or};
+use super::rule::{HostStep, RuleOptimizer, StepHyper, UpdateRule, decay_keep, slot};
 use crate::tensor::{RuleUpdate, Tensor};
 
 /// Hyperparameters for [`Lion`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LionConfig {
-    pub lr: f64,
     /// Interpolation between momentum and gradient for the update direction.
     pub beta1: f64,
     /// Decay of the momentum.
@@ -15,32 +14,22 @@ pub struct LionConfig {
 impl Default for LionConfig {
     fn default() -> Self {
         LionConfig {
-            lr: 1e-4,
             beta1: 0.9,
             beta2: 0.99,
         }
     }
 }
 
-/// Lion: the sign of an interpolated momentum, with decoupled weight decay from the
-/// parameter groups.
+/// Lion: the sign of an interpolated momentum, with decoupled weight decay from
+/// [`Hyper`](super::Hyper).
 pub type Lion = RuleOptimizer<LionConfig>;
 
 const SLOTS: [&str; 1] = ["exp_avg"];
 
 impl UpdateRule for LionConfig {
     fn validate(&self) -> OptimResult<()> {
-        require(self.lr >= 0.0 && self.lr.is_finite(), "lr", self.lr)?;
         require((0.0..1.0).contains(&self.beta1), "beta1", self.beta1)?;
         require((0.0..1.0).contains(&self.beta2), "beta2", self.beta2)
-    }
-
-    fn lr(&self) -> f64 {
-        self.lr
-    }
-
-    fn set_lr(&mut self, lr: f64) {
-        self.lr = lr;
     }
 
     fn slots(&self) -> &'static [&'static str] {
@@ -58,16 +47,13 @@ impl UpdateRule for LionConfig {
         state: &mut [Option<Tensor>],
         hyper: &StepHyper,
     ) -> OptimResult<Tensor> {
-        let momentum = match state[0].take() {
-            Some(momentum) => momentum,
-            None => Tensor::zeros(w.dims(), numina::DType::F32, &w.device())?,
-        };
+        let momentum = slot(state, 0, SLOTS[0])?;
         let direction = momentum
             .mul_scalar(self.beta1)?
             .add(&grad.mul_scalar(1.0 - self.beta1)?)?
             .sign()?;
-        let decayed = w.mul_scalar(1.0 - hyper.lr * hyper.weight_decay)?;
-        let next = decayed.sub(&direction.mul_scalar(hyper.lr)?)?;
+        let decayed = w.mul(&decay_keep(hyper)?)?;
+        let next = decayed.sub(&direction.mul(&hyper.lr)?)?;
         state[0] = Some(
             momentum
                 .mul_scalar(self.beta2)?
@@ -80,12 +66,10 @@ impl UpdateRule for LionConfig {
         &self,
         w: &Tensor,
         grad: &Tensor,
-        state: &mut [Option<Tensor>],
-        hyper: &StepHyper,
+        state: &[Option<Tensor>],
+        hyper: &HostStep,
     ) -> OptimResult<bool> {
-        let momentum = slot_or(state, 0, || {
-            Ok(Tensor::zeros(w.dims(), numina::DType::F32, &w.device())?)
-        })?;
+        let momentum = slot(state, 0, SLOTS[0])?;
         let update = RuleUpdate::Lion {
             lr: hyper.lr,
             beta1: self.beta1,

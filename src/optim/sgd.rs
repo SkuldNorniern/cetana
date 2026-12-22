@@ -1,17 +1,22 @@
-use std::collections::BTreeMap;
-
 use numina::DType;
 
 use super::Optimizer;
-use super::error::{OptimResult, reject_row_grads, require};
-use super::group::{Hyper, ParamGroup, flatten};
-use crate::autodiff::Var;
+use super::error::{OptimError, OptimResult, require};
+use super::hyper::Hyper;
+use super::state::{
+    Params, check_scalar, eager, fusable, guard, host_skip, leaves_of, next_step, read, scalar_on,
+    zero_step,
+};
 use crate::tensor::{SgdUpdate, Tensor};
+use crate::tree::{Tree, from_leaves};
+
+mod state;
+
+pub use state::SgdState;
 
 /// Hyperparameters for [`Sgd`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SgdConfig {
-    pub lr: f64,
     pub momentum: f64,
     pub nesterov: bool,
     /// L2 penalty added to the gradient.
@@ -21,7 +26,6 @@ pub struct SgdConfig {
 impl Default for SgdConfig {
     fn default() -> Self {
         SgdConfig {
-            lr: 1e-2,
             momentum: 0.0,
             nesterov: false,
             weight_decay: 0.0,
@@ -29,33 +33,16 @@ impl Default for SgdConfig {
     }
 }
 
-mod state;
-
-/// Stochastic gradient descent with optional momentum, Nesterov and L2 decay.
-#[derive(Debug)]
+/// Stochastic gradient descent with optional momentum, Nesterov and L2 decay. With
+/// momentum, device parameters step with one fused kernel each.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sgd {
-    params: Vec<Var>,
-    hyper: Vec<Hyper>,
     config: SgdConfig,
-    buffers: Vec<Option<Tensor>>,
 }
 
 impl Sgd {
     /// Validates the configuration.
-    pub fn new(params: Vec<Var>, config: SgdConfig) -> OptimResult<Sgd> {
-        let hyper = Hyper::uniform(config.weight_decay, params.len());
-        Sgd::build(params, hyper, config)
-    }
-
-    /// Like `new` with the weight decay of each group in place of `config.weight_decay`
-    /// and the learning rate scaled by each group's `lr_scale`.
-    pub fn with_groups(groups: Vec<ParamGroup>, config: SgdConfig) -> OptimResult<Sgd> {
-        let (params, hyper) = flatten(groups)?;
-        Sgd::build(params, hyper, config)
-    }
-
-    fn build(params: Vec<Var>, hyper: Vec<Hyper>, config: SgdConfig) -> OptimResult<Sgd> {
-        require(config.lr >= 0.0 && config.lr.is_finite(), "lr", config.lr)?;
+    pub fn new(config: SgdConfig) -> OptimResult<Sgd> {
         require(config.momentum >= 0.0, "momentum", config.momentum)?;
         require(
             !config.nesterov || config.momentum > 0.0,
@@ -67,111 +54,150 @@ impl Sgd {
             "weight_decay",
             config.weight_decay,
         )?;
-        let buffers = vec![None; params.len()];
-        Ok(Sgd {
-            params,
-            hyper,
-            config,
-            buffers,
-        })
+        Ok(Sgd { config })
     }
 
-    fn update(&mut self, index: usize, w: &Tensor, grad: &Tensor) -> OptimResult<Tensor> {
-        let config = self.config;
-        let mut g = grad.clone();
-        let decay = self.hyper[index].decay;
-        if decay != 0.0 {
-            g = g.add(&w.mul_scalar(decay)?)?;
-        }
-        if config.momentum != 0.0 {
-            let buffer = match &self.buffers[index] {
-                Some(previous) => previous.mul_scalar(config.momentum)?.add(&g)?,
-                None => g.clone(),
-            };
-            self.buffers[index] = Some(buffer.clone());
-            g = if config.nesterov {
-                g.add(&buffer.mul_scalar(config.momentum)?)?
-            } else {
-                buffer
-            };
-        }
-        Ok(w.sub(&g.mul_scalar(config.lr * self.hyper[index].lr_scale)?)?)
+    pub fn config(&self) -> &SgdConfig {
+        &self.config
     }
-}
 
-impl Sgd {
-    fn update_in_place(&mut self, index: usize, w: &Tensor, grad: &Tensor) -> OptimResult<()> {
-        let config = self.config;
-        let first = self.buffers[index].is_none();
-        let buffer = match self.buffers[index].take() {
-            Some(buffer) => buffer,
-            None => Tensor::zeros(w.dims(), DType::F32, &w.device())?,
-        };
-        let update = SgdUpdate {
-            lr: config.lr * self.hyper[index].lr_scale,
-            momentum: config.momentum,
-            nesterov: config.nesterov,
-            weight_decay: self.hyper[index].decay,
-            first,
-        };
-        let result = w.sgd_update_(grad, &buffer, &update);
-        if result.is_ok() || !first {
-            self.buffers[index] = Some(buffer);
+    fn run<P: Tree>(
+        &self,
+        state: &mut SgdState,
+        params: &mut P,
+        grads: &P,
+        lr: &Tensor,
+        flag: Option<&Tensor>,
+    ) -> OptimResult<()> {
+        check_scalar("lr", lr)?;
+        let (ws, gs) = leaves_of(params, grads, state.hyper.len())?;
+        let eager = eager(lr, &state.step);
+        let mut flag = flag;
+        if let Some(found) = flag {
+            check_scalar("found_inf", found)?;
+            if eager {
+                if host_skip(Some(found))? {
+                    return Ok(());
+                }
+                flag = None;
+            }
         }
-        Ok(result?)
+        let c = self.config;
+        let mut next_ws = ws.clone();
+        let mut buffers = state.momentum_buffer.clone();
+        let mut in_place = Vec::new();
+        for i in 0..ws.len() {
+            let hyper = state.hyper[i];
+            if hyper.frozen {
+                continue;
+            }
+            let (w, grad) = (&ws[i], &gs[i]);
+            if let Some(buf) = &buffers[i]
+                && eager
+                && fusable(w, grad, [buf])
+            {
+                in_place.push(i);
+                continue;
+            }
+            let device = w.device();
+            let lr = scalar_on(lr, &device)?.mul_scalar(hyper.lr_scale)?;
+            let w32 = w.to_dtype(DType::F32)?;
+            let mut g = grad.to_dtype(DType::F32)?;
+            if hyper.weight_decay != 0.0 {
+                g = g.add(&w32.mul_scalar(hyper.weight_decay)?)?;
+            }
+            if c.momentum != 0.0 {
+                let previous = buffers[i].as_ref().ok_or(OptimError::SlotMissing {
+                    slot: "momentum_buffer",
+                })?;
+                let buf = previous.mul_scalar(c.momentum)?.add(&g)?;
+                g = if c.nesterov {
+                    g.add(&buf.mul_scalar(c.momentum)?)?
+                } else {
+                    buf.clone()
+                };
+                buffers[i] = Some(guard(flag, previous, buf)?);
+            }
+            let next = guard(flag, &w32, w32.sub(&g.mul(&lr)?)?)?;
+            next_ws[i] = next.to_dtype(w.dtype())?;
+        }
+        if !in_place.is_empty() {
+            let lr = read(lr)?;
+            for i in in_place {
+                if let Some(buf) = &buffers[i] {
+                    let update = SgdUpdate {
+                        lr: lr * state.hyper[i].lr_scale,
+                        momentum: c.momentum,
+                        nesterov: c.nesterov,
+                        weight_decay: state.hyper[i].weight_decay,
+                        first: false,
+                    };
+                    ws[i].sgd_update_(&gs[i], buf, &update)?;
+                }
+            }
+        }
+        *params = from_leaves(params, next_ws)?;
+        state.momentum_buffer = buffers;
+        state.step = next_step(&state.step, flag)?;
+        Ok(())
     }
 }
 
 impl Optimizer for Sgd {
-    fn step(&mut self) -> OptimResult<()> {
-        reject_row_grads(&self.params)?;
-        for index in 0..self.params.len() {
-            let param = self.params[index].clone();
-            let Some(grad) = param.grad() else { continue };
-            let w = param.value();
-            if self.config.momentum != 0.0
-                && w.updates_in_place()
-                && grad.device() == w.device()
-                && grad.dims() == w.dims()
-            {
-                self.update_in_place(index, &w, &grad)?;
-                continue;
-            }
-            let next = self.update(index, &w.to_dtype(DType::F32)?, &grad.to_dtype(DType::F32)?)?;
-            param.set_value(next.to_dtype(w.dtype())?)?;
-        }
-        Ok(())
+    type State = SgdState;
+
+    fn init<P: Tree>(&self, params: &P) -> OptimResult<SgdState> {
+        let decay = self.config.weight_decay;
+        self.init_with(params, |_, _| Hyper::decay(decay))
     }
 
-    fn step_unless_inf(&mut self, found_inf: &Tensor) -> OptimResult<()> {
-        if found_inf.item::<f32>()? != 0.0 {
-            return Ok(());
-        }
-        self.step()
+    fn init_with<P: Tree>(
+        &self,
+        params: &P,
+        hyper: impl Fn(&str, &Tensor) -> Hyper,
+    ) -> OptimResult<SgdState> {
+        let Params {
+            names,
+            leaves,
+            hyper,
+        } = Params::of(params, hyper)?;
+        let momentum_buffer = leaves
+            .iter()
+            .zip(&hyper)
+            .map(|(w, h)| {
+                if h.frozen || self.config.momentum == 0.0 {
+                    return Ok(None);
+                }
+                Ok(Some(Tensor::zeros(w.dims(), DType::F32, &w.device())?))
+            })
+            .collect::<OptimResult<Vec<_>>>()?;
+        Ok(SgdState {
+            momentum_buffer,
+            step: zero_step()?,
+            names,
+            hyper,
+        })
     }
 
-    fn zero_grad(&self) {
-        self.params.iter().for_each(Var::zero_grad);
-    }
-
-    fn lr(&self) -> f64 {
-        self.config.lr
-    }
-
-    fn set_lr(&mut self, lr: f64) {
-        self.config.lr = lr;
-    }
-
-    fn state_dict(&self, names: &[String]) -> OptimResult<BTreeMap<String, Tensor>> {
-        Sgd::state_dict(self, names)
-    }
-
-    fn load_state_dict(
-        &mut self,
-        names: &[String],
-        state: &BTreeMap<String, Tensor>,
+    fn update<P: Tree>(
+        &self,
+        state: &mut SgdState,
+        params: &mut P,
+        grads: &P,
+        lr: &Tensor,
     ) -> OptimResult<()> {
-        Sgd::load_state_dict(self, names, state)
+        self.run(state, params, grads, lr, None)
+    }
+
+    fn update_unless_inf<P: Tree>(
+        &self,
+        state: &mut SgdState,
+        params: &mut P,
+        grads: &P,
+        lr: &Tensor,
+        found_inf: &Tensor,
+    ) -> OptimResult<()> {
+        self.run(state, params, grads, lr, Some(found_inf))
     }
 }
 
@@ -180,26 +206,25 @@ mod tests {
     use super::*;
     use crate::device::Device;
     use crate::nn::gpu_device;
+    use crate::optim::lr_tensor;
+    use crate::tree::{self, named_leaves};
 
-    fn param(values: &[f32], grad: &[f32], dtype: DType) -> Var {
-        let cpu = Device::cpu();
-        let n = values.len();
-        let w = Tensor::from_slice(values, &[n], &cpu)
+    fn vector(values: &[f32], dtype: DType, device: &Device) -> Tensor {
+        Tensor::from_slice(values, &[values.len()], &Device::cpu())
             .unwrap()
             .to_dtype(dtype)
-            .unwrap();
-        let var = Var::parameter(w);
-        let g = Tensor::from_slice(grad, &[n], &cpu)
             .unwrap()
-            .to_dtype(dtype)
-            .unwrap();
-        var.set_grad(Some(g));
-        var
+            .to(device)
+            .unwrap()
     }
 
-    fn read(var: &Var) -> Vec<f32> {
-        let value = var.value().to_dtype(DType::F32).unwrap();
-        value.to_vec::<f32>().unwrap()
+    fn read(t: &Tensor) -> Vec<f32> {
+        t.to(&Device::cpu())
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
     }
 
     fn close(got: &[f32], want: &[f32], tol: f32) {
@@ -209,65 +234,90 @@ mod tests {
         );
     }
 
+    fn step_once(sgd: &Sgd, state: &mut SgdState, w: &mut Tensor, lr: f64) {
+        let g = vector(&[0.5, -1.0], w.dtype(), &w.device());
+        sgd.update(state, w, &g, &lr_tensor(lr).unwrap()).unwrap();
+    }
+
     #[test]
     fn momentum_with_weight_decay_follows_hand_formula() {
-        let w = param(&[1.0, 2.0], &[0.5, -1.0], DType::F32);
-        let config = SgdConfig {
-            lr: 0.1,
+        let cpu = Device::cpu();
+        let sgd = Sgd::new(SgdConfig {
             momentum: 0.9,
             weight_decay: 0.1,
             ..SgdConfig::default()
-        };
-        let mut sgd = Sgd::new(vec![w.clone()], config).unwrap();
-        sgd.step().unwrap();
+        })
+        .unwrap();
+        let mut w = vector(&[1.0, 2.0], DType::F32, &cpu);
+        let mut state = sgd.init(&w).unwrap();
+        step_once(&sgd, &mut state, &mut w, 0.1);
         close(&read(&w), &[0.94, 2.08], 1e-6);
-        sgd.step().unwrap();
+        step_once(&sgd, &mut state, &mut w, 0.1);
         close(&read(&w), &[0.8266, 2.2312], 1e-5);
     }
 
     #[test]
-    fn groups_decay_separately_and_state_travels_through_the_trait() {
-        let decayed = param(&[1.0, 2.0], &[0.5, -1.0], DType::F32);
-        let plain = param(&[1.0, 2.0], &[0.5, -1.0], DType::F32);
-        let slow = param(&[1.0, 2.0], &[0.5, -1.0], DType::F32);
-        let config = SgdConfig {
-            lr: 0.1,
+    fn hyper_decays_separately_and_state_is_named() {
+        let cpu = Device::cpu();
+        let sgd = Sgd::new(SgdConfig {
             momentum: 0.9,
             ..SgdConfig::default()
-        };
-        let groups = vec![
-            ParamGroup::new(vec![decayed.clone()], 0.1),
-            ParamGroup::new(vec![plain.clone()], 0.0),
-            ParamGroup::new(vec![slow.clone()], 0.0).with_lr_scale(0.5),
-        ];
-        let mut sgd = Sgd::with_groups(groups, config).unwrap();
-        sgd.step().unwrap();
-        close(&read(&decayed), &[0.94, 2.08], 1e-6);
-        close(&read(&plain), &[0.95, 2.1], 1e-6);
-        close(&read(&slow), &[0.975, 2.05], 1e-6);
-        let names = ["a", "b", "c"].map(str::to_string);
-        let optimizer: &mut dyn Optimizer = &mut sgd;
-        let state = optimizer.state_dict(&names).unwrap();
-        assert_eq!(state.len(), 3);
-        optimizer.load_state_dict(&names, &state).unwrap();
+        })
+        .unwrap();
+        let mut params: Vec<Tensor> = (0..4)
+            .map(|_| vector(&[1.0, 2.0], DType::F32, &cpu))
+            .collect();
+        let mut state = sgd
+            .init_with(&params, |name, _| match name {
+                "0" => Hyper::decay(0.1),
+                "1" => Hyper::default(),
+                "2" => Hyper {
+                    lr_scale: 0.5,
+                    ..Hyper::default()
+                },
+                _ => Hyper::frozen(),
+            })
+            .unwrap();
+        let grads: Vec<Tensor> = (0..4)
+            .map(|_| vector(&[0.5, -1.0], DType::F32, &cpu))
+            .collect();
+        sgd.update(&mut state, &mut params, &grads, &lr_tensor(0.1).unwrap())
+            .unwrap();
+        close(&read(&params[0]), &[0.94, 2.08], 1e-6);
+        close(&read(&params[1]), &[0.95, 2.1], 1e-6);
+        close(&read(&params[2]), &[0.975, 2.05], 1e-6);
+        close(&read(&params[3]), &[1.0, 2.0], 0.0);
+        let names: Vec<String> = named_leaves(&state).into_keys().collect();
+        assert_eq!(
+            names,
+            [
+                "momentum_buffer.0",
+                "momentum_buffer.1",
+                "momentum_buffer.2",
+                "step"
+            ]
+        );
     }
 
     #[test]
     fn nesterov_and_bf16_keep_dtype() {
-        let w = param(&[1.0, 2.0], &[0.5, -1.0], DType::F32);
-        let config = SgdConfig {
-            lr: 0.1,
+        let cpu = Device::cpu();
+        let sgd = Sgd::new(SgdConfig {
             momentum: 0.9,
             nesterov: true,
             ..SgdConfig::default()
-        };
-        let mut sgd = Sgd::new(vec![w.clone()], config).unwrap();
-        sgd.step().unwrap();
+        })
+        .unwrap();
+        let mut w = vector(&[1.0, 2.0], DType::F32, &cpu);
+        let mut state = sgd.init(&w).unwrap();
+        step_once(&sgd, &mut state, &mut w, 0.1);
         close(&read(&w), &[0.905, 2.19], 1e-6);
 
-        let half = param(&[1.0, 2.0], &[0.5, -1.0], DType::BF16);
-        let mut sgd = Sgd::new(vec![half.clone()], SgdConfig::default()).unwrap();
-        sgd.step().unwrap();
+        let plain = Sgd::new(SgdConfig::default()).unwrap();
+        let mut half = vector(&[1.0, 2.0], DType::BF16, &cpu);
+        let mut state = plain.init(&half).unwrap();
+        assert_eq!(tree::leaf_count(&state), 1);
+        step_once(&plain, &mut state, &mut half, 1e-2);
         assert_eq!(half.dtype(), DType::BF16);
         close(&read(&half), &[0.995, 2.01], 1e-2);
     }
@@ -278,69 +328,83 @@ mod tests {
             nesterov: true,
             ..SgdConfig::default()
         };
-        assert!(Sgd::new(Vec::new(), bad).is_err());
+        assert!(Sgd::new(bad).is_err());
         let bad = SgdConfig {
-            lr: f64::NAN,
+            momentum: f64::NAN,
             ..SgdConfig::default()
         };
-        assert!(Sgd::new(Vec::new(), bad).is_err());
+        assert!(Sgd::new(bad).is_err());
     }
 
     #[test]
-    fn skips_parameters_without_grad_and_zeroes() {
-        let w = param(&[1.0], &[1.0], DType::F32);
-        let idle = Var::parameter(Tensor::ones(&[1], DType::F32, &Device::cpu()).unwrap());
-        let mut sgd = Sgd::new(vec![w.clone(), idle.clone()], SgdConfig::default()).unwrap();
-        sgd.step().unwrap();
-        assert_eq!(read(&idle), vec![1.0]);
-        sgd.zero_grad();
-        assert!(w.grad().is_none());
+    fn overflow_flag_skips_the_step() {
+        let cpu = Device::cpu();
+        let sgd = Sgd::new(SgdConfig {
+            momentum: 0.9,
+            ..SgdConfig::default()
+        })
+        .unwrap();
+        let mut devices = vec![(cpu.clone(), false)];
+        devices.push((cpu.clone(), true));
+        for (device, composed) in devices {
+            let mut w = vector(&[1.0, 2.0], DType::F32, &device);
+            let mut state = sgd.init(&w).unwrap();
+            let mut lr = lr_tensor(0.1).unwrap();
+            if composed {
+                state.step = state.step.to(&device).unwrap();
+                lr = lr.to(&device).unwrap();
+            }
+            let g = vector(&[0.5, -1.0], DType::F32, &device);
+            for flag in [1.0f32, 0.0, 1.0] {
+                let flag = vector(&[flag], DType::F32, &device);
+                sgd.update_unless_inf(&mut state, &mut w, &g, &lr, &flag)
+                    .unwrap();
+            }
+            close(&read(&w), &[0.95, 2.1], 1e-6);
+            assert_eq!(read(&state.step), [1.0]);
+        }
     }
 
+    /// The fused kernel, the composed update on the device and on the host agree.
     #[test]
-    fn fused_update_matches_cpu_reference() {
-        let Some(gpu) = gpu_device() else {
-            return;
-        };
+    fn fused_composed_and_host_updates_agree() {
+        let Some(gpu) = gpu_device() else { return };
         let values: Vec<f32> = (0..37).map(|i| (i as f32 * 0.37).sin()).collect();
         for dtype in [DType::F32, DType::BF16] {
             for nesterov in [false, true] {
-                let config = SgdConfig {
-                    lr: 0.05,
+                let sgd = Sgd::new(SgdConfig {
                     momentum: 0.9,
                     nesterov,
                     weight_decay: 0.1,
-                };
-                let make = |device: &Device| {
-                    let w = Tensor::from_slice(&values, &[37], &Device::cpu())
-                        .unwrap()
-                        .to_dtype(dtype)
-                        .unwrap()
-                        .to(device)
-                        .unwrap();
-                    let var = Var::parameter(w);
-                    (var.clone(), Sgd::new(vec![var], config).unwrap())
-                };
-                let (on_cpu, mut cpu_sgd) = make(&Device::cpu());
-                let (on_gpu, mut gpu_sgd) = make(&gpu);
-                for step in 0..6 {
-                    let g: Vec<f32> = (0..37)
-                        .map(|i| ((i + step) as f32 * 0.91).cos() * 0.5)
-                        .collect();
-                    for (var, device) in [(&on_cpu, Device::cpu()), (&on_gpu, gpu.clone())] {
-                        let grad = Tensor::from_slice(&g, &[37], &Device::cpu())
-                            .unwrap()
-                            .to_dtype(dtype)
-                            .unwrap()
-                            .to(&device)
-                            .unwrap();
-                        var.set_grad(Some(grad));
+                })
+                .unwrap();
+                let mut runs = Vec::new();
+                for (device, on_device) in [
+                    (gpu.clone(), false),
+                    (gpu.clone(), true),
+                    (Device::cpu(), false),
+                ] {
+                    let mut w = vector(&values, dtype, &device);
+                    let mut state = sgd.init(&w).unwrap();
+                    let mut lr = lr_tensor(0.05).unwrap();
+                    if on_device {
+                        lr = lr.to(&device).unwrap();
+                        state.step = state.step.to(&device).unwrap();
                     }
-                    cpu_sgd.step().unwrap();
-                    gpu_sgd.step().unwrap();
+                    let start = w.clone();
+                    for step in 0..6 {
+                        let g: Vec<f32> = (0..37)
+                            .map(|i| ((i + step) as f32 * 0.91).cos() * 0.5)
+                            .collect();
+                        let g = vector(&g, dtype, &device);
+                        sgd.update(&mut state, &mut w, &g, &lr).unwrap();
+                    }
+                    assert_eq!(w.shares_storage(&start), !on_device && !device.is_cpu());
+                    runs.push(read(&w));
                 }
                 let tol = if dtype == DType::F32 { 1e-5 } else { 2e-2 };
-                close(&read(&on_gpu), &read(&on_cpu), tol);
+                close(&runs[1], &runs[0], tol);
+                close(&runs[2], &runs[0], tol);
             }
         }
     }

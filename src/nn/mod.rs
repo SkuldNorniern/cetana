@@ -1,19 +1,22 @@
 mod activation;
 mod attention;
 mod cache;
+#[cfg(test)]
+pub(crate) mod check;
 mod conv;
 mod conv_transpose;
 mod dropout;
 mod embedding;
 mod embedding_bag;
 mod error;
+pub mod functional;
 mod group_norm;
 mod init;
 mod linear;
 mod lora;
+mod loss;
 mod module;
 mod module_dict;
-mod module_list;
 mod norm;
 mod pool;
 mod recurrent;
@@ -23,8 +26,6 @@ mod swiglu;
 mod transformer;
 mod upsample;
 
-#[cfg(test)]
-use crate::autodiff::{AutodiffResult, Var};
 #[cfg(test)]
 use crate::device::Device;
 
@@ -43,12 +44,11 @@ pub use group_norm::GroupNorm;
 pub use init::Init;
 pub use linear::Linear;
 pub use lora::Lora;
-pub use module::{Module, forward_checkpointed};
+pub use module::{Module, ModuleBox, forward_checkpointed};
 pub use module_dict::ModuleDict;
-pub use module_list::ModuleList;
 pub use norm::{BatchNorm2d, LayerNorm, RMSNorm};
 pub use pool::{AdaptiveAvgPool2d, AvgPool2d, Flatten, MaxPool2d};
-pub use recurrent::{Gru, Lstm, LstmState, RecurrentConfig};
+pub use recurrent::{Gru, Lstm, LstmState, RecurrentConfig, RecurrentWeights};
 pub use rope::{Rope, RopeAngles, RopeScaling};
 pub use sequential::Sequential;
 pub use swiglu::SwiGlu;
@@ -63,12 +63,4 @@ pub(crate) fn gpu_device() -> Option<Device> {
         Err(error) => println!("skipping gpu test: {error}"),
     }
     None
-}
-
-#[cfg(test)]
-pub(crate) fn autodiff_result(result: NnResult<Var>) -> AutodiffResult<Var> {
-    result.map_err(|error| match error {
-        NnError::Autodiff(error) => error,
-        error => panic!("{error}"),
-    })
 }

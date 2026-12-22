@@ -1,11 +1,10 @@
 use super::error::{OptimResult, require};
-use super::rule::{RuleOptimizer, StepHyper, UpdateRule};
+use super::rule::{RuleOptimizer, StepHyper, UpdateRule, decay_keep, slot};
 use crate::tensor::Tensor;
 
 /// Hyperparameters for [`Adafactor`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AdafactorConfig {
-    pub lr: f64,
     /// Added to the squared gradient before it enters the second moment.
     pub eps: f64,
     /// The update is scaled down so its root mean square is at most this.
@@ -17,7 +16,6 @@ pub struct AdafactorConfig {
 impl Default for AdafactorConfig {
     fn default() -> Self {
         AdafactorConfig {
-            lr: 1e-3,
             eps: 1e-30,
             clip_threshold: 1.0,
             decay_rate: -0.8,
@@ -27,14 +25,13 @@ impl Default for AdafactorConfig {
 
 /// Adafactor with an explicit learning rate and no first moment. Parameters of rank two or
 /// more keep the second moment as row and column averages over their last two axes;
-/// others keep it whole. Weight decay is decoupled and comes from the parameter groups.
+/// others keep it whole. Weight decay is decoupled and comes from [`Hyper`](super::Hyper).
 pub type Adafactor = RuleOptimizer<AdafactorConfig>;
 
 const SLOTS: [&str; 3] = ["exp_avg_sq_row", "exp_avg_sq_col", "exp_avg_sq"];
 
 impl UpdateRule for AdafactorConfig {
     fn validate(&self) -> OptimResult<()> {
-        require(self.lr >= 0.0 && self.lr.is_finite(), "lr", self.lr)?;
         require(self.eps > 0.0, "eps", self.eps)?;
         require(
             self.clip_threshold > 0.0,
@@ -46,14 +43,6 @@ impl UpdateRule for AdafactorConfig {
             "decay_rate",
             self.decay_rate,
         )
-    }
-
-    fn lr(&self) -> f64 {
-        self.lr
-    }
-
-    fn set_lr(&mut self, lr: f64) {
-        self.lr = lr;
     }
 
     fn slots(&self) -> &'static [&'static str] {
@@ -88,17 +77,19 @@ impl UpdateRule for AdafactorConfig {
     ) -> OptimResult<Tensor> {
         let dims = w.dims().to_vec();
         let rank = dims.len();
-        let beta = 1.0 - f64::from(hyper.step).powf(self.decay_rate);
+        let beta = hyper
+            .step
+            .pow_scalar(self.decay_rate)?
+            .mul_scalar(-1.0)?
+            .add_scalar(1.0)?;
+        let rest = beta.mul_scalar(-1.0)?.add_scalar(1.0)?;
         let squared = grad.mul(grad)?.add_scalar(self.eps)?;
-        let blend = |old: Option<Tensor>, new: Tensor| -> OptimResult<Tensor> {
-            Ok(match old {
-                Some(old) => old.mul_scalar(beta)?.add(&new.mul_scalar(1.0 - beta)?)?,
-                None => new,
-            })
+        let blend = |old: Tensor, new: Tensor| -> OptimResult<Tensor> {
+            Ok(old.mul(&beta)?.add(&new.mul(&rest)?)?)
         };
         let scaled = if rank >= 2 {
-            let row = blend(state[0].take(), squared.mean(&[rank - 1], false)?)?;
-            let col = blend(state[1].take(), squared.mean(&[rank - 2], false)?)?;
+            let row = blend(slot(state, 0, SLOTS[0])?, squared.mean(&[rank - 1], false)?)?;
+            let col = blend(slot(state, 1, SLOTS[1])?, squared.mean(&[rank - 2], false)?)?;
             let row_mean = row.mean(&[rank - 2], true)?;
             let r_factor = row
                 .unsqueeze(rank - 1)?
@@ -110,7 +101,7 @@ impl UpdateRule for AdafactorConfig {
             state[1] = Some(col);
             scaled
         } else {
-            let full = blend(state[2].take(), squared)?;
+            let full = blend(slot(state, 2, SLOTS[2])?, squared)?;
             let scaled = grad.mul(&full.rsqrt()?)?;
             state[2] = Some(full);
             scaled
@@ -119,7 +110,7 @@ impl UpdateRule for AdafactorConfig {
         let rms = scaled.mul(&scaled)?.mean(&axes, false)?.sqrt()?;
         let divisor = rms.div_scalar(self.clip_threshold)?.maximum_scalar(1.0)?;
         let update = scaled.div(&divisor)?;
-        let decayed = w.mul_scalar(1.0 - hyper.lr * hyper.weight_decay)?;
-        Ok(decayed.sub(&update.mul_scalar(hyper.lr)?)?)
+        let decayed = w.mul(&decay_keep(hyper)?)?;
+        Ok(decayed.sub(&update.mul(&hyper.lr)?)?)
     }
 }

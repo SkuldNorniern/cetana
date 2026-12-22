@@ -1,48 +1,38 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
-use numina::DType;
-
-use crate::autodiff::{AutodiffError, Var};
+use crate::autodiff::AutodiffError;
 use crate::tensor::TensorError;
+use crate::trace::TraceError;
+use crate::tree::TreeError;
 
 /// Errors from building or stepping an optimizer.
 #[derive(Debug)]
 pub enum OptimError {
     Autodiff(AutodiffError),
     Tensor(TensorError),
+    Tree(TreeError),
+    Trace(TraceError),
     InvalidHyperparameter {
         name: &'static str,
         value: f64,
     },
-    StateNameCount {
-        expected: usize,
-        got: usize,
+    /// The learning rate, step count or overflow flag is not one element.
+    NotScalar {
+        name: &'static str,
+        dims: Vec<usize>,
     },
-    StateMissing {
-        key: String,
+    /// The optimizer state has no tensor for `slot` of a parameter that keeps one.
+    SlotMissing {
+        slot: &'static str,
     },
-    StateUnexpected {
-        key: String,
-    },
-    StateShape {
-        key: String,
-        expected: Vec<usize>,
-        got: Vec<usize>,
-    },
-    StateDType {
-        key: String,
-        expected: DType,
-        got: DType,
-    },
-    StateStep {
-        key: String,
-    },
-    EmaApplied,
-    EmaNotApplied,
-    /// Parameter `param` has a row-list gradient and the update rule has no step for one.
+    /// The rule has no row-list step for parameter `param`.
     RowGradUnsupported {
         param: usize,
+    },
+    /// Stochastic rounding needs the step count in host memory outside a trace.
+    StepNotOnHost {
+        optimizer: &'static str,
     },
     /// The optimizer only steps parameters of `rank` dimensions.
     ParamRank {
@@ -57,26 +47,22 @@ impl Display for OptimError {
         match self {
             OptimError::Autodiff(error) => write!(f, "autodiff error: {error}"),
             OptimError::Tensor(error) => write!(f, "tensor error: {error}"),
+            OptimError::Tree(error) => write!(f, "tree error: {error}"),
+            OptimError::Trace(error) => write!(f, "trace error: {error}"),
             OptimError::InvalidHyperparameter { name, value } => {
                 write!(f, "invalid {name}: {value}")
             }
-            OptimError::StateNameCount { expected, got } => {
-                write!(f, "optimizer has {expected} parameters, got {got} names")
+            OptimError::NotScalar { name, dims } => {
+                write!(f, "{name} must have one element, got shape {dims:?}")
             }
-            OptimError::StateMissing { key } => write!(f, "optimizer state is missing {key}"),
-            OptimError::StateUnexpected { key } => write!(f, "optimizer state has stray {key}"),
-            OptimError::StateShape { key, expected, got } => {
-                write!(f, "{key}: expected shape {expected:?}, got {got:?}")
-            }
-            OptimError::StateDType { key, expected, got } => {
-                write!(f, "{key}: expected {expected:?}, got {got:?}")
-            }
-            OptimError::EmaApplied => write!(f, "averaged weights are already applied"),
-            OptimError::EmaNotApplied => write!(f, "averaged weights are not applied"),
-            OptimError::StateStep { key } => write!(f, "{key}: step must be a non-negative i32"),
+            OptimError::SlotMissing { slot } => write!(f, "optimizer state is missing {slot}"),
             OptimError::RowGradUnsupported { param } => write!(
                 f,
                 "parameter {param} has a row-list gradient this optimizer cannot apply"
+            ),
+            OptimError::StepNotOnHost { optimizer } => write!(
+                f,
+                "{optimizer} rounds stochastically and needs the step count on the host"
             ),
             OptimError::ParamRank {
                 optimizer,
@@ -95,6 +81,8 @@ impl Error for OptimError {
         match self {
             OptimError::Autodiff(error) => Some(error),
             OptimError::Tensor(error) => Some(error),
+            OptimError::Tree(error) => Some(error),
+            OptimError::Trace(error) => Some(error),
             _ => None,
         }
     }
@@ -112,17 +100,20 @@ impl From<TensorError> for OptimError {
     }
 }
 
-/// Result alias for [`OptimError`].
-pub type OptimResult<T> = Result<T, OptimError>;
-
-/// Fail with [`OptimError::RowGradUnsupported`] at the first of `params` holding a row-list
-/// gradient, for optimizers that only step dense gradients.
-pub(crate) fn reject_row_grads(params: &[Var]) -> OptimResult<()> {
-    match params.iter().position(|param| param.row_grad().is_some()) {
-        Some(param) => Err(OptimError::RowGradUnsupported { param }),
-        None => Ok(()),
+impl From<TreeError> for OptimError {
+    fn from(error: TreeError) -> Self {
+        OptimError::Tree(error)
     }
 }
+
+impl From<TraceError> for OptimError {
+    fn from(error: TraceError) -> Self {
+        OptimError::Trace(error)
+    }
+}
+
+/// Result alias for [`OptimError`].
+pub type OptimResult<T> = Result<T, OptimError>;
 
 pub(super) fn require(ok: bool, name: &'static str, value: f64) -> OptimResult<()> {
     if ok {

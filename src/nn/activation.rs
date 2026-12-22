@@ -1,7 +1,7 @@
 use super::error::NnResult;
 use super::module::Module;
-use crate::autodiff::Var;
-use crate::device::Device;
+use crate::tensor::Tensor;
+use crate::tree::{Tree, TreeResult};
 
 /// Parameter-free elementwise or softmax layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,8 +15,18 @@ pub enum Activation {
     Softmax(usize),
 }
 
+impl Tree for Activation {
+    fn leaves(&self, _: &mut Vec<Tensor>) {}
+
+    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Activation> {
+        Ok(*self)
+    }
+
+    fn names(&self, _: &str, _: &mut Vec<String>) {}
+}
+
 impl Module for Activation {
-    fn forward(&self, x: &Var) -> NnResult<Var> {
+    fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
         Ok(match *self {
             Activation::Relu => x.relu()?,
             Activation::Gelu => x.gelu()?,
@@ -25,13 +35,5 @@ impl Module for Activation {
             Activation::Tanh => x.tanh()?,
             Activation::Softmax(axis) => x.softmax(axis)?,
         })
-    }
-
-    fn parameters(&self) -> Vec<(String, Var)> {
-        Vec::new()
-    }
-
-    fn to(&mut self, _device: &Device) -> NnResult<()> {
-        Ok(())
     }
 }

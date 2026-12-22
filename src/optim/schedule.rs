@@ -1,16 +1,9 @@
 use std::f64::consts::PI;
 
-use super::Optimizer;
-
 /// Learning rate as a function of the step index.
 pub trait LrSchedule {
     /// Learning rate for `step`, counted from zero.
     fn lr(&self, step: usize) -> f64;
-
-    /// Set the optimizer's learning rate for `step`.
-    fn apply(&self, optimizer: &mut dyn Optimizer, step: usize) {
-        optimizer.set_lr(self.lr(step));
-    }
 }
 
 /// Fixed rate.

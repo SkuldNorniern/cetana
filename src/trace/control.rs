@@ -183,6 +183,7 @@ pub(crate) fn run_body(op: &Op, args: &[Tensor]) -> TraceResult<Vec<Tensor>> {
         }
         Op::CustomVjp { forward, .. } => forward.0.run(&args[..forward.0.inputs.len()]),
         Op::CustomJvp { function, .. } => function.0.run(&args[..function.0.inputs.len()]),
+        Op::Host(rule) => (rule.forward)(args),
         _ => Err(TensorError::NotTraceable { op: op.name() }.into()),
     }
 }

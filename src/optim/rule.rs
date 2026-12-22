@@ -1,36 +1,41 @@
-use std::collections::BTreeMap;
-
 use numina::DType;
 
 use super::Optimizer;
 use super::error::{OptimError, OptimResult};
-use super::group::{Hyper, ParamGroup, flatten};
-use super::state::{check_names, reject_unknown, step_tensor, take_step};
-use crate::autodiff::{AutodiffError, RowGrad, Var};
+use super::hyper::Hyper;
+use super::state::{
+    Params, check_scalar, eager, fusable, guard, host_skip, key, leaves_of, next_leaf, next_step,
+    read, rebuild_slot, scalar_on, zero_step,
+};
+use crate::autodiff::RowGrad;
+use crate::device::Device;
 use crate::tensor::Tensor;
+use crate::tree::{Tree, TreeError, from_leaves};
 
 /// What one step does to one parameter: a per-parameter update in `f32` over tensors of the
-/// parameter's device, with state slots the engine keeps, saves and restores.
+/// parameter's device, with state slots the optimizer creates at `init` and keeps in its
+/// state tree.
 pub trait UpdateRule {
     /// Reject hyperparameters out of range.
     fn validate(&self) -> OptimResult<()>;
 
-    /// Base learning rate.
-    fn lr(&self) -> f64;
-
-    /// Replace the base learning rate.
-    fn set_lr(&mut self, lr: f64);
-
-    /// Names of the state slots, as in the keys of the state dict (`<slot>.<parameter>`).
+    /// Names of the state slots, as in the state's leaf names (`<slot>.<parameter>`).
     fn slots(&self) -> &'static [&'static str];
 
     /// Shape of `slot` for a parameter of shape `param`, or `None` when this parameter
     /// keeps no such slot.
     fn slot_dims(&self, slot: usize, param: &[usize]) -> Option<Vec<usize>>;
 
-    /// New `f32` weights from `w` and `grad`. `state[slot]` is `None` on a parameter's first
-    /// step and must be `Some` afterwards for every slot the parameter keeps. `lr` already
-    /// carries the group's scale and `step` counts from one.
+    /// Value of `slot` before the first step, of shape `dims` on `device`: zeros unless the
+    /// rule says otherwise.
+    fn slot_init(&self, slot: usize, dims: &[usize], device: &Device) -> OptimResult<Tensor> {
+        let _ = slot;
+        Ok(Tensor::zeros(dims, DType::F32, device)?)
+    }
+
+    /// New `f32` weights from `w` and `grad` with tensor ops only, so a trace can record
+    /// them. `state[slot]` is `Some` for every slot the parameter keeps and is replaced by
+    /// its new value.
     fn update(
         &self,
         w: &Tensor,
@@ -46,300 +51,346 @@ pub trait UpdateRule {
     }
 
     /// Like [`update`](Self::update) but writes the new weights into `w`, which holds
-    /// device storage in its own dtype, and updates `state` in place with one fused kernel.
-    /// Returns `false` when the rule has no such kernel.
+    /// device storage in its own dtype, and the `state` tensors in place with one fused
+    /// kernel. Returns `false` when the rule has no such kernel.
     fn update_in_place(
         &self,
         _w: &Tensor,
         _grad: &Tensor,
-        _state: &mut [Option<Tensor>],
-        _hyper: &StepHyper,
+        _state: &[Option<Tensor>],
+        _hyper: &HostStep,
     ) -> OptimResult<bool> {
         Ok(false)
     }
 
-    /// Step only the rows a row-list `grad` names, writing `w` in place; `w` may be swapped
-    /// for an owned copy when its storage is shared. Returns `false` when the rule has no
-    /// such step.
+    /// Step only the rows a row-list `grad` names, writing `w` and `state` in place; `w`
+    /// may be swapped for an owned copy when its storage is shared. Returns `false` when
+    /// the rule has no such step.
     fn update_rows(
         &self,
         _w: &mut Tensor,
         _grad: &RowGrad,
         _state: &mut [Option<Tensor>],
-        _hyper: &StepHyper,
+        _hyper: &HostStep,
     ) -> OptimResult<bool> {
         Ok(false)
     }
 }
 
-/// `state[slot]`, created with `make` when the parameter has none yet. The tensor shares
-/// storage with the slot.
-pub(super) fn slot_or(
-    state: &mut [Option<Tensor>],
-    slot: usize,
-    make: impl FnOnce() -> OptimResult<Tensor>,
-) -> OptimResult<Tensor> {
-    let tensor = match &mut state[slot] {
-        Some(tensor) => tensor,
-        empty => empty.insert(make()?),
-    };
-    Ok(tensor.clone())
+/// Learning rate, weight decay and step of one parameter's composed update.
+#[derive(Debug, Clone)]
+pub struct StepHyper {
+    /// Rank-0 `f32` on the parameter's device, the group's `lr_scale` applied.
+    pub lr: Tensor,
+    /// Rank-0 `f32` on the parameter's device, counting from one.
+    pub step: Tensor,
+    pub weight_decay: f64,
+    /// Position of the parameter among the leaves of its tree.
+    pub param: usize,
+    /// [`step`](Self::step) when it can be read for free: outside a trace with the count
+    /// in host memory.
+    pub host_step: Option<i32>,
 }
 
-/// Learning rate, weight decay and step count of one parameter's update.
-#[derive(Debug, Clone, Copy)]
-pub struct StepHyper {
+/// Learning rate, weight decay and step of one parameter's fused or row update, as host
+/// numbers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HostStep {
     pub lr: f64,
     pub weight_decay: f64,
+    /// Counting from one.
     pub step: i32,
-    /// Position of the parameter in the optimizer.
+    /// Position of the parameter among the leaves of its tree.
     pub param: usize,
 }
 
-const STEP: &str = "step";
+/// [`RuleOptimizer`] state for one parameter tree, a tree whose leaves are named
+/// `<slot>.<param>` for every slot a trained parameter keeps, then `step`.
+#[derive(Debug, Clone)]
+pub struct RuleState {
+    slots: Vec<Vec<Option<Tensor>>>,
+    kinds: &'static [&'static str],
+    step: Tensor,
+    names: Vec<String>,
+    hyper: Vec<Hyper>,
+}
 
-#[derive(Debug)]
-struct ParamState {
-    slots: Vec<Option<Tensor>>,
-    step: i32,
+impl RuleState {
+    /// Updates applied so far as one `f32`.
+    pub fn step(&self) -> &Tensor {
+        &self.step
+    }
+
+    /// How each parameter trains.
+    pub fn hyper(&self) -> &[Hyper] {
+        &self.hyper
+    }
+}
+
+impl Tree for RuleState {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        for slots in &self.slots {
+            out.extend(slots.iter().flatten().cloned());
+        }
+        out.push(self.step.clone());
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> Result<RuleState, TreeError> {
+        let slots = self
+            .slots
+            .iter()
+            .map(|slots| {
+                slots
+                    .iter()
+                    .map(|slot| rebuild_slot(slot, leaves))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(RuleState {
+            slots,
+            kinds: self.kinds,
+            step: next_leaf(leaves)?,
+            names: self.names.clone(),
+            hyper: self.hyper.clone(),
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        for (name, slots) in self.names.iter().zip(&self.slots) {
+            for (kind, slot) in self.kinds.iter().zip(slots) {
+                if slot.is_some() {
+                    out.push(key(prefix, kind, name));
+                }
+            }
+        }
+        out.push(key(prefix, "step", ""));
+    }
 }
 
 /// An optimizer defined by an [`UpdateRule`]: [`RmsProp`](super::RmsProp),
 /// [`Adagrad`](super::Adagrad), [`RowAdagrad`](super::RowAdagrad), [`Lion`](super::Lion),
-/// [`Muon`](super::Muon) and [`Adafactor`](super::Adafactor).
-/// State is kept in `f32` on each parameter's device and parameters are updated in their own
-/// dtype.
-#[derive(Debug)]
+/// [`Muon`](super::Muon) and [`Adafactor`](super::Adafactor). Weight decay comes from
+/// [`Hyper`] and is zero for [`init`](Optimizer::init).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RuleOptimizer<R> {
-    params: Vec<Var>,
-    hyper: Vec<Hyper>,
     rule: R,
-    state: Vec<Option<ParamState>>,
 }
 
 impl<R: UpdateRule> RuleOptimizer<R> {
-    /// Validates the rule; every parameter decays by the rule's own default of zero.
-    pub fn new(params: Vec<Var>, rule: R) -> OptimResult<RuleOptimizer<R>> {
-        let hyper = Hyper::uniform(0.0, params.len());
-        RuleOptimizer::build(params, hyper, rule)
-    }
-
-    /// Like `new` with the weight decay of each group and the learning rate scaled by each
-    /// group's `lr_scale`.
-    pub fn with_groups(groups: Vec<ParamGroup>, rule: R) -> OptimResult<RuleOptimizer<R>> {
-        let (params, hyper) = flatten(groups)?;
-        RuleOptimizer::build(params, hyper, rule)
-    }
-
-    fn build(params: Vec<Var>, hyper: Vec<Hyper>, rule: R) -> OptimResult<RuleOptimizer<R>> {
+    /// Validates the rule.
+    pub fn new(rule: R) -> OptimResult<RuleOptimizer<R>> {
         rule.validate()?;
-        let state = params.iter().map(|_| None).collect();
-        Ok(RuleOptimizer {
-            params,
-            hyper,
-            rule,
-            state,
-        })
+        Ok(RuleOptimizer { rule })
+    }
+
+    pub fn rule(&self) -> &R {
+        &self.rule
+    }
+
+    /// Step the rows of `table` that the row-list `grad` names, in place and eagerly, with
+    /// `state` from `init(&table)`. `lr` and the step count are read on the host.
+    pub fn update_rows(
+        &self,
+        state: &mut RuleState,
+        table: &mut Tensor,
+        grad: &RowGrad,
+        lr: &Tensor,
+    ) -> OptimResult<()> {
+        check_scalar("lr", lr)?;
+        if state.hyper.len() != 1 {
+            return Err(TreeError::LeafCount {
+                expected: 1,
+                got: state.hyper.len(),
+            }
+            .into());
+        }
+        let hyper = state.hyper[0];
+        if hyper.frozen {
+            return Ok(());
+        }
+        let step = HostStep {
+            lr: read(lr)? * hyper.lr_scale,
+            weight_decay: hyper.weight_decay,
+            step: read(&state.step)? as i32 + 1,
+            param: 0,
+        };
+        if !self
+            .rule
+            .update_rows(table, grad, &mut state.slots[0], &step)?
+        {
+            return Err(OptimError::RowGradUnsupported { param: 0 });
+        }
+        state.step = state.step.add_scalar(1.0)?;
+        Ok(())
+    }
+
+    fn run<P: Tree>(
+        &self,
+        state: &mut RuleState,
+        params: &mut P,
+        grads: &P,
+        lr: &Tensor,
+        flag: Option<&Tensor>,
+    ) -> OptimResult<()> {
+        check_scalar("lr", lr)?;
+        let (ws, gs) = leaves_of(params, grads, state.hyper.len())?;
+        let eager = eager(lr, &state.step);
+        let mut flag = flag;
+        if let Some(found) = flag {
+            check_scalar("found_inf", found)?;
+            if eager {
+                if host_skip(Some(found))? {
+                    return Ok(());
+                }
+                flag = None;
+            }
+        }
+        let (host_lr, host_step) = if eager {
+            (read(lr)?, Some(read(&state.step)? as i32 + 1))
+        } else {
+            (0.0, None)
+        };
+        let step = state.step.add_scalar(1.0)?;
+        let mut next_ws = ws.clone();
+        let mut next_slots = state.slots.clone();
+        for i in 0..ws.len() {
+            let h = state.hyper[i];
+            if h.frozen {
+                continue;
+            }
+            let (w, grad, slots) = (&ws[i], &gs[i], &state.slots[i]);
+            if let Some(count) = host_step
+                && fusable(w, grad, slots.iter().flatten())
+            {
+                let host = HostStep {
+                    lr: host_lr * h.lr_scale,
+                    weight_decay: h.weight_decay,
+                    step: count,
+                    param: i,
+                };
+                if self.rule.update_in_place(w, grad, slots, &host)? {
+                    continue;
+                }
+            }
+            let device = w.device();
+            let hyper = StepHyper {
+                lr: scalar_on(lr, &device)?.mul_scalar(h.lr_scale)?,
+                step: scalar_on(&step, &device)?,
+                weight_decay: h.weight_decay,
+                param: i,
+                host_step,
+            };
+            let w32 = w.to_dtype(DType::F32)?;
+            let mut fresh = slots.clone();
+            let next = self
+                .rule
+                .update(&w32, &grad.to_dtype(DType::F32)?, &mut fresh, &hyper)?;
+            for (slot, (old, new)) in slots.iter().zip(fresh).enumerate() {
+                next_slots[i][slot] = match (old, new) {
+                    (Some(old), Some(new)) => Some(guard(flag, old, new)?),
+                    (_, new) => new,
+                };
+            }
+            let next = guard(flag, &w32, next)?;
+            next_ws[i] = self.rule.store(&next, w.dtype(), &hyper)?;
+        }
+        *params = from_leaves(params, next_ws)?;
+        state.slots = next_slots;
+        state.step = next_step(&state.step, flag)?;
+        Ok(())
     }
 }
 
 impl<R: UpdateRule> Optimizer for RuleOptimizer<R> {
-    fn step(&mut self) -> OptimResult<()> {
-        for index in 0..self.params.len() {
-            let param = self.params[index].clone();
-            let rows = param.row_grad();
-            let grad = param.grad();
-            if rows.is_none() && grad.is_none() {
-                continue;
-            }
-            let mut state = match self.state[index].take() {
-                Some(state) => state,
-                None => ParamState {
-                    slots: vec![None; self.rule.slots().len()],
-                    step: 0,
-                },
-            };
-            let hyper = StepHyper {
-                lr: self.rule.lr() * self.hyper[index].lr_scale,
-                weight_decay: self.hyper[index].decay,
-                step: state.step + 1,
-                param: index,
-            };
-            let grad = match (grad, rows) {
-                (Some(grad), None) => grad,
-                (grad, Some(rows)) => {
-                    let result = match grad {
-                        Some(_) => Err(AutodiffError::MixedGrad.into()),
-                        None => param.with_value_mut(|w| {
-                            self.rule.update_rows(w, &rows, &mut state.slots, &hyper)
-                        }),
-                    };
-                    let result = match result {
-                        Ok(true) => {
-                            state.step += 1;
-                            Ok(())
-                        }
-                        Ok(false) => Err(OptimError::RowGradUnsupported { param: index }),
-                        Err(error) => Err(error),
-                    };
-                    if state.step > 0 {
-                        self.state[index] = Some(state);
+    type State = RuleState;
+
+    fn init<P: Tree>(&self, params: &P) -> OptimResult<RuleState> {
+        self.init_with(params, |_, _| Hyper::default())
+    }
+
+    fn init_with<P: Tree>(
+        &self,
+        params: &P,
+        hyper: impl Fn(&str, &Tensor) -> Hyper,
+    ) -> OptimResult<RuleState> {
+        let Params {
+            names,
+            leaves,
+            hyper,
+        } = Params::of(params, hyper)?;
+        let kinds = self.rule.slots();
+        let mut slots = Vec::with_capacity(leaves.len());
+        for (w, h) in leaves.iter().zip(&hyper) {
+            let mut own = Vec::with_capacity(kinds.len());
+            for slot in 0..kinds.len() {
+                own.push(match self.rule.slot_dims(slot, w.dims()) {
+                    Some(dims) if !h.frozen => {
+                        Some(self.rule.slot_init(slot, &dims, &w.device())?)
                     }
-                    result?;
-                    continue;
-                }
-                (None, None) => continue,
-            };
-            let w = param.value();
-            if w.updates_in_place() && grad.device() == w.device() && grad.dims() == w.dims() {
-                match self
-                    .rule
-                    .update_in_place(&w, &grad, &mut state.slots, &hyper)
-                {
-                    Ok(true) => {
-                        state.step += 1;
-                        self.state[index] = Some(state);
-                        continue;
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        if state.step > 0 {
-                            self.state[index] = Some(state);
-                        }
-                        return Err(error);
-                    }
-                }
-            }
-            let result = self.rule.update(
-                &w.to_dtype(DType::F32)?,
-                &grad.to_dtype(DType::F32)?,
-                &mut state.slots,
-                &hyper,
-            );
-            match result {
-                Ok(next) => {
-                    param.set_value(self.rule.store(&next, w.dtype(), &hyper)?)?;
-                    state.step += 1;
-                    self.state[index] = Some(state);
-                }
-                Err(error) => {
-                    if state.step > 0 {
-                        self.state[index] = Some(state);
-                    }
-                    return Err(error);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn step_unless_inf(&mut self, found_inf: &Tensor) -> OptimResult<()> {
-        if found_inf.item::<f32>()? != 0.0 {
-            return Ok(());
-        }
-        self.step()
-    }
-
-    fn zero_grad(&self) {
-        self.params.iter().for_each(Var::zero_grad);
-    }
-
-    fn lr(&self) -> f64 {
-        self.rule.lr()
-    }
-
-    fn set_lr(&mut self, lr: f64) {
-        self.rule.set_lr(lr);
-    }
-
-    fn state_dict(&self, names: &[String]) -> OptimResult<BTreeMap<String, Tensor>> {
-        check_names(&self.params, names)?;
-        let mut out = BTreeMap::new();
-        for (name, state) in names.iter().zip(&self.state) {
-            let Some(state) = state else { continue };
-            for (slot, value) in self.rule.slots().iter().zip(&state.slots) {
-                if let Some(value) = value {
-                    out.insert(format!("{slot}.{name}"), value.copy()?);
-                }
-            }
-            out.insert(format!("{STEP}.{name}"), step_tensor(state.step)?);
-        }
-        Ok(out)
-    }
-
-    fn load_state_dict(
-        &mut self,
-        names: &[String],
-        state: &BTreeMap<String, Tensor>,
-    ) -> OptimResult<()> {
-        check_names(&self.params, names)?;
-        let slots = self.rule.slots();
-        let mut known = Vec::new();
-        let mut next = Vec::with_capacity(names.len());
-        for (name, param) in names.iter().zip(&self.params) {
-            let step_key = format!("{STEP}.{name}");
-            known.push(step_key.clone());
-            let mut values = Vec::with_capacity(slots.len());
-            let mut any = false;
-            for (index, slot) in slots.iter().enumerate() {
-                let key = format!("{slot}.{name}");
-                known.push(key.clone());
-                let Some(tensor) = state.get(&key) else {
-                    values.push(None);
-                    continue;
-                };
-                let expected = self.rule.slot_dims(index, &param.dims());
-                if expected.as_deref() != Some(tensor.dims()) {
-                    return Err(match expected {
-                        Some(expected) => OptimError::StateShape {
-                            key,
-                            expected,
-                            got: tensor.dims().to_vec(),
-                        },
-                        None => OptimError::StateUnexpected { key },
-                    });
-                }
-                if tensor.dtype() != DType::F32 {
-                    return Err(OptimError::StateDType {
-                        key,
-                        expected: DType::F32,
-                        got: tensor.dtype(),
-                    });
-                }
-                any = true;
-                values.push(Some(tensor.to(&param.device())?.copy()?));
-            }
-            next.push(if any || state.contains_key(&step_key) {
-                let steps = take_step(state, &step_key)?;
-                let complete = (0..slots.len()).all(|index| {
-                    values[index].is_some() == self.rule.slot_dims(index, &param.dims()).is_some()
+                    _ => None,
                 });
-                if !complete {
-                    return Err(OptimError::StateMissing { key: step_key });
-                }
-                Some(ParamState {
-                    slots: values,
-                    step: steps,
-                })
-            } else {
-                None
-            });
+            }
+            slots.push(own);
         }
-        reject_unknown(state, &known)?;
-        self.state = next;
-        Ok(())
+        Ok(RuleState {
+            slots,
+            kinds,
+            step: zero_step()?,
+            names,
+            hyper,
+        })
     }
+
+    fn update<P: Tree>(
+        &self,
+        state: &mut RuleState,
+        params: &mut P,
+        grads: &P,
+        lr: &Tensor,
+    ) -> OptimResult<()> {
+        self.run(state, params, grads, lr, None)
+    }
+
+    fn update_unless_inf<P: Tree>(
+        &self,
+        state: &mut RuleState,
+        params: &mut P,
+        grads: &P,
+        lr: &Tensor,
+        found_inf: &Tensor,
+    ) -> OptimResult<()> {
+        self.run(state, params, grads, lr, Some(found_inf))
+    }
+}
+
+/// `state[slot]`, which the rule's `slot_dims` promised.
+pub(super) fn slot(
+    state: &[Option<Tensor>],
+    index: usize,
+    name: &'static str,
+) -> OptimResult<Tensor> {
+    state[index]
+        .clone()
+        .ok_or(OptimError::SlotMissing { slot: name })
+}
+
+/// `1 - lr * weight_decay` as a rank-0 tensor.
+pub(super) fn decay_keep(hyper: &StepHyper) -> OptimResult<Tensor> {
+    Ok(hyper.lr.mul_scalar(-hyper.weight_decay)?.add_scalar(1.0)?)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
-    use crate::device::Device;
     use crate::nn::gpu_device;
     use crate::optim::{
-        Adafactor, AdafactorConfig, Adagrad, AdagradConfig, Lion, LionConfig, Muon, MuonConfig,
-        MuonLr, OptimError, ParamGroup, RmsProp, RmsPropConfig, RowAdagrad, RowAdagradConfig,
+        Adafactor, AdafactorConfig, Adagrad, AdagradConfig, LionConfig, Muon, MuonConfig, MuonLr,
+        RmsProp, RmsPropConfig, RowAdagrad, RowAdagradConfig, lr_tensor,
     };
+    use crate::trace::jit;
+    use crate::tree::{self, named_leaves};
 
     fn matmul(a: &[f64], b: &[f64], m: usize, k: usize, n: usize) -> Vec<f64> {
         let mut out = vec![0.0; m * n];
@@ -361,25 +412,24 @@ mod tests {
             .collect()
     }
 
-    fn feed(var: &Var, step: usize, device: &Device) {
-        let n = var.value().numel();
-        let g = Tensor::from_slice(&grad_at(step, n), &var.dims(), &Device::cpu())
+    fn make(values: &[f32], dims: &[usize], device: &Device) -> Tensor {
+        Tensor::from_slice(values, dims, &Device::cpu())
             .unwrap()
             .to(device)
-            .unwrap();
-        var.set_grad(Some(g));
-    }
-
-    fn make(values: &[f32], dims: &[usize], device: &Device) -> Var {
-        let w = Tensor::from_slice(values, dims, &Device::cpu())
             .unwrap()
-            .to(device)
-            .unwrap();
-        Var::parameter(w)
     }
 
-    fn read(var: &Var) -> Vec<f32> {
-        var.value().to(&Device::cpu()).unwrap().to_vec().unwrap()
+    fn grad_like(w: &Tensor, step: usize) -> Tensor {
+        make(&grad_at(step, w.numel()), w.dims(), &w.device())
+    }
+
+    fn read(t: &Tensor) -> Vec<f32> {
+        t.to(&Device::cpu())
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec()
+            .unwrap()
     }
 
     fn close(got: &[f32], want: &[f64], tol: f64) {
@@ -388,14 +438,22 @@ mod tests {
         }
     }
 
-    fn run<R: UpdateRule>(rule: R, values: &[f32], dims: &[usize], steps: usize) -> Vec<f32> {
-        let var = make(values, dims, &Device::cpu());
-        let mut optimizer = RuleOptimizer::new(vec![var.clone()], rule).unwrap();
+    fn run<R: UpdateRule>(
+        rule: R,
+        lr: f64,
+        values: &[f32],
+        dims: &[usize],
+        steps: usize,
+    ) -> Vec<f32> {
+        let optimizer = RuleOptimizer::new(rule).unwrap();
+        let mut w = make(values, dims, &Device::cpu());
+        let mut state = optimizer.init(&w).unwrap();
+        let lr = lr_tensor(lr).unwrap();
         for step in 0..steps {
-            feed(&var, step, &Device::cpu());
-            optimizer.step().unwrap();
+            let g = grad_like(&w, step);
+            optimizer.update(&mut state, &mut w, &g, &lr).unwrap();
         }
-        read(&var)
+        read(&w)
     }
 
     #[test]
@@ -405,13 +463,12 @@ mod tests {
         let g = |t: usize| -> Vec<f64> { grad_at(t, n).into_iter().map(f64::from).collect() };
 
         let rms = RmsPropConfig {
-            lr: 0.05,
             alpha: 0.9,
             eps: 1e-8,
             momentum: 0.5,
             centered: true,
         };
-        let got = run(rms, &w0, &[n], 4);
+        let got = run(rms, 0.05, &w0, &[n], 4);
         let mut w: Vec<f64> = w0.iter().map(|&v| f64::from(v)).collect();
         let (mut sq, mut avg, mut buf) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
         for t in 0..4 {
@@ -427,12 +484,11 @@ mod tests {
         close(&got, &w, 1e-4);
 
         let ada = AdagradConfig {
-            lr: 0.1,
             lr_decay: 0.2,
             eps: 1e-10,
             initial_accumulator: 0.3,
         };
-        let got = run(ada, &w0, &[n], 4);
+        let got = run(ada, 0.1, &w0, &[n], 4);
         let mut w: Vec<f64> = w0.iter().map(|&v| f64::from(v)).collect();
         let mut sum = vec![0.3; n];
         for t in 0..4 {
@@ -446,11 +502,10 @@ mod tests {
         close(&got, &w, 1e-5);
 
         let lion = LionConfig {
-            lr: 0.01,
             beta1: 0.9,
             beta2: 0.99,
         };
-        let got = run(lion, &w0, &[n], 4);
+        let got = run(lion, 0.01, &w0, &[n], 4);
         let mut w: Vec<f64> = w0.iter().map(|&v| f64::from(v)).collect();
         let mut m = vec![0.0; n];
         for t in 0..4 {
@@ -463,12 +518,8 @@ mod tests {
         }
         close(&got, &w, 1e-6);
 
-        let factor = AdafactorConfig {
-            lr: 0.02,
-            ..AdafactorConfig::default()
-        };
         let w0 = [0.5f32, -0.3, 1.2, 0.1, 0.9, -0.7];
-        let got = run(factor, &w0, &[2, 3], 3);
+        let got = run(AdafactorConfig::default(), 0.02, &w0, &[2, 3], 3);
         let mut w: Vec<f64> = w0.iter().map(|&v| f64::from(v)).collect();
         let (mut row, mut col) = (vec![0.0; 2], vec![0.0; 3]);
         for t in 0..3 {
@@ -477,19 +528,11 @@ mod tests {
             let sq: Vec<f64> = g.iter().map(|x| x * x + 1e-30).collect();
             for r in 0..2 {
                 let mean = (0..3).map(|c| sq[r * 3 + c]).sum::<f64>() / 3.0;
-                row[r] = if t == 0 {
-                    mean
-                } else {
-                    beta * row[r] + (1.0 - beta) * mean
-                };
+                row[r] = beta * row[r] + (1.0 - beta) * mean;
             }
             for c in 0..3 {
                 let mean = (0..2).map(|r| sq[r * 3 + c]).sum::<f64>() / 2.0;
-                col[c] = if t == 0 {
-                    mean
-                } else {
-                    beta * col[c] + (1.0 - beta) * mean
-                };
+                col[c] = beta * col[c] + (1.0 - beta) * mean;
             }
             let row_mean = (row[0] + row[1]) / 2.0;
             let u: Vec<f64> = (0..6)
@@ -504,11 +547,10 @@ mod tests {
         close(&got, &w, 1e-5);
 
         let row = RowAdagradConfig {
-            lr: 0.1,
             initial_accumulator: 0.3,
             ..RowAdagradConfig::default()
         };
-        let got = run(row, &w0, &[2, 3], 4);
+        let got = run(row, 0.1, &w0, &[2, 3], 4);
         let mut w: Vec<f64> = w0.iter().map(|&v| f64::from(v)).collect();
         let mut sum = [0.3; 2];
         for t in 0..4 {
@@ -523,12 +565,11 @@ mod tests {
         close(&got, &w, 1e-5);
 
         let muon = MuonConfig {
-            lr: 0.02,
             adjust_lr: MuonLr::MatchRmsAdamW,
             ..MuonConfig::default()
         };
         let w0: Vec<f32> = (0..12).map(|i| (i as f32 * 0.9).cos()).collect();
-        let got = run(muon, &w0, &[4, 3], 3);
+        let got = run(muon, 0.02, &w0, &[4, 3], 3);
         let mut w: Vec<f64> = w0.iter().map(|&v| f64::from(v)).collect();
         let mut buf = [0.0; 12];
         let (a, b, c) = muon.ns_coefficients;
@@ -560,30 +601,29 @@ mod tests {
     #[test]
     fn muon_rejects_vectors_and_row_adagrad_rounds_bf16_stochastically() {
         let cpu = Device::cpu();
-        let var = make(&[1.0, 2.0], &[2], &cpu);
-        let mut muon = Muon::new(vec![var.clone()], MuonConfig::default()).unwrap();
-        feed(&var, 0, &cpu);
-        assert!(matches!(muon.step(), Err(OptimError::ParamRank { .. })));
+        let lr = lr_tensor(1e-3).unwrap();
+        let muon = Muon::new(MuonConfig::default()).unwrap();
+        let mut w = make(&[1.0, 2.0], &[2], &cpu);
+        let mut state = muon.init(&w).unwrap();
+        let g = grad_like(&w, 0);
+        assert!(matches!(
+            muon.update(&mut state, &mut w, &g, &lr),
+            Err(OptimError::ParamRank { .. })
+        ));
 
         let n = 4096;
         let drift = |stochastic_rounding: bool| {
-            let w = Tensor::ones(&[n, 1], DType::BF16, &cpu).unwrap();
-            let var = Var::parameter(w);
             let rule = RowAdagradConfig {
-                lr: 1e-3,
                 stochastic_rounding,
                 seed: 9,
                 ..RowAdagradConfig::default()
             };
-            let mut optimizer = RowAdagrad::new(vec![var.clone()], rule).unwrap();
-            var.set_grad(Some(Tensor::ones(&[n, 1], DType::BF16, &cpu).unwrap()));
-            optimizer.step().unwrap();
-            let after = var
-                .value()
-                .to_dtype(DType::F32)
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap();
+            let optimizer = RowAdagrad::new(rule).unwrap();
+            let mut w = Tensor::ones(&[n, 1], DType::BF16, &cpu).unwrap();
+            let mut state = optimizer.init(&w).unwrap();
+            let g = Tensor::ones(&[n, 1], DType::BF16, &cpu).unwrap();
+            optimizer.update(&mut state, &mut w, &g, &lr).unwrap();
+            let after = read(&w);
             1.0 - after.iter().map(|&v| f64::from(v)).sum::<f64>() / n as f64
         };
         assert_eq!(drift(false), 0.0);
@@ -591,111 +631,120 @@ mod tests {
     }
 
     #[test]
-    fn state_resumes_identically_and_stray_keys_are_rejected() {
+    fn state_is_named_and_resumes_identically() {
         let cpu = Device::cpu();
-        let names = vec!["w".to_owned()];
+        let lr = lr_tensor(0.02).unwrap();
         let w0 = [0.5f32, -0.3, 1.2, 0.1, 0.9, -0.7];
-        let config = AdafactorConfig {
-            lr: 0.02,
-            ..AdafactorConfig::default()
-        };
-        let a_var = make(&w0, &[2, 3], &cpu);
-        let mut a = Adafactor::new(vec![a_var.clone()], config).unwrap();
-        assert!(a.state_dict(&names).unwrap().is_empty());
+        let factor = Adafactor::new(AdafactorConfig::default()).unwrap();
+        let mut a = BTreeMap::from([("w".to_string(), make(&w0, &[2, 3], &cpu))]);
+        let mut a_state = factor.init(&a).unwrap();
         for step in 0..2 {
-            feed(&a_var, step, &cpu);
-            a.step().unwrap();
+            let g = tree::map(&a, |w| -> OptimResult<Tensor> { Ok(grad_like(w, step)) }).unwrap();
+            factor.update(&mut a_state, &mut a, &g, &lr).unwrap();
         }
-        let state = a.state_dict(&names).unwrap();
+        let state = named_leaves(&a_state);
+        assert_eq!(
+            state.keys().collect::<Vec<_>>(),
+            ["exp_avg_sq_col.w", "exp_avg_sq_row.w", "step"]
+        );
         assert_eq!(state["exp_avg_sq_row.w"].dims(), [2]);
         assert_eq!(state["exp_avg_sq_col.w"].dims(), [3]);
-        assert!(!state.contains_key("exp_avg_sq.w"));
 
-        let b_var = Var::parameter(a_var.value().copy().unwrap());
-        let mut b = Adafactor::new(vec![b_var.clone()], config).unwrap();
-        b.load_state_dict(&names, &state).unwrap();
-        feed(&a_var, 2, &cpu);
-        feed(&b_var, 2, &cpu);
-        a.step().unwrap();
-        b.step().unwrap();
-        assert_eq!(read(&a_var), read(&b_var));
-
-        let mut stray = state.clone();
-        stray.insert(
-            "exp_avg_sq.w".to_owned(),
-            Tensor::zeros(&[2, 3], DType::F32, &cpu).unwrap(),
-        );
-        assert!(b.load_state_dict(&names, &stray).is_err());
-        let mut wrong = state.clone();
-        wrong.insert(
-            "exp_avg_sq_row.w".to_owned(),
-            Tensor::zeros(&[3], DType::F32, &cpu).unwrap(),
-        );
-        assert!(b.load_state_dict(&names, &wrong).is_err());
-        let mut partial = state;
-        partial.remove("exp_avg_sq_col.w");
-        assert!(b.load_state_dict(&names, &partial).is_err());
-        assert!(b.load_state_dict(&[], &stray).is_err());
+        let mut b = tree::map(&a, |w| -> OptimResult<Tensor> { Ok(w.copy()?) }).unwrap();
+        let fresh = factor.init(&b).unwrap();
+        let leaves = tree::names(&fresh)
+            .iter()
+            .map(|name| state[name].copy().unwrap())
+            .collect();
+        let mut b_state = tree::from_leaves(&fresh, leaves).unwrap();
+        let g = tree::map(&a, |w| -> OptimResult<Tensor> { Ok(grad_like(w, 2)) }).unwrap();
+        factor.update(&mut a_state, &mut a, &g, &lr).unwrap();
+        factor.update(&mut b_state, &mut b, &g, &lr).unwrap();
+        assert_eq!(read(&a["w"]), read(&b["w"]));
         assert!(
-            RmsProp::new(
-                Vec::new(),
-                RmsPropConfig {
-                    alpha: 1.0,
-                    ..RmsPropConfig::default()
-                }
-            )
+            RmsProp::new(RmsPropConfig {
+                alpha: 1.0,
+                ..RmsPropConfig::default()
+            })
             .is_err()
         );
     }
 
+    /// Each rule's fused kernel (where it has one), its composed update on the device with
+    /// rate and step moved there, and its composed update on the host agree.
     #[test]
-    fn device_updates_match_the_host() {
+    fn fused_composed_and_host_updates_agree() {
         let Some(gpu) = gpu_device() else { return };
         let values: Vec<f32> = (0..24).map(|i| (i as f32 * 0.37).sin()).collect();
-        let check = |build: &dyn Fn(Vec<Var>) -> Box<dyn Optimizer>| {
+        fn check<R: UpdateRule>(rule: R, decay: f64, gpu: &Device, values: &[f32]) {
+            let optimizer = RuleOptimizer::new(rule).unwrap();
             let mut results = Vec::new();
-            for device in [Device::cpu(), gpu.clone()] {
-                let var = make(&values, &[4, 6], &device);
-                let mut optimizer = build(vec![var.clone()]);
-                for step in 0..5 {
-                    feed(&var, step, &device);
-                    optimizer.step().unwrap();
+            for (device, on_device) in [
+                (gpu.clone(), false),
+                (gpu.clone(), true),
+                (Device::cpu(), false),
+            ] {
+                let mut w = make(values, &[4, 6], &device);
+                let mut state = optimizer.init_with(&w, |_, _| Hyper::decay(decay)).unwrap();
+                let mut lr = lr_tensor(1e-2).unwrap();
+                if on_device {
+                    lr = lr.to(&device).unwrap();
+                    state.step = state.step.to(&device).unwrap();
                 }
-                results.push(read(&var));
+                for step in 0..5 {
+                    let g = grad_like(&w, step);
+                    optimizer.update(&mut state, &mut w, &g, &lr).unwrap();
+                }
+                results.push(read(&w));
             }
-            for (a, b) in results[0].iter().zip(&results[1]) {
-                assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+            for other in &results[1..] {
+                for (a, b) in other.iter().zip(&results[0]) {
+                    assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+                }
             }
-        };
-        check(&|p| {
-            let rule = RmsPropConfig {
+        }
+        for decay in [0.0, 0.05] {
+            let rms = RmsPropConfig {
                 momentum: 0.5,
                 centered: true,
                 ..RmsPropConfig::default()
             };
-            Box::new(RmsProp::new(p, rule).unwrap())
-        });
-        check(&|p| Box::new(Adagrad::new(p, AdagradConfig::default()).unwrap()));
-        check(&|p| Box::new(Lion::new(p, LionConfig::default()).unwrap()));
-        check(&|p| Box::new(Adafactor::new(p, AdafactorConfig::default()).unwrap()));
-        let decayed = |p: Vec<Var>| vec![ParamGroup::new(p, 0.05)];
-        check(&|p| {
-            let rule = RmsPropConfig::default();
-            Box::new(RmsProp::with_groups(decayed(p), rule).unwrap())
-        });
-        check(&|p| {
-            let rule = AdagradConfig {
+            check(rms, decay, &gpu, &values);
+            check(RmsPropConfig::default(), decay, &gpu, &values);
+            let ada = AdagradConfig {
                 lr_decay: 0.1,
                 initial_accumulator: 0.2,
                 ..AdagradConfig::default()
             };
-            Box::new(Adagrad::with_groups(decayed(p), rule).unwrap())
-        });
-        check(&|p| Box::new(Lion::with_groups(decayed(p), LionConfig::default()).unwrap()));
-        check(&|p| {
-            let rule = RowAdagradConfig::default();
-            Box::new(RowAdagrad::with_groups(decayed(p), rule).unwrap())
-        });
-        check(&|p| Box::new(Muon::with_groups(decayed(p), MuonConfig::default()).unwrap()));
+            check(ada, decay, &gpu, &values);
+            check(LionConfig::default(), decay, &gpu, &values);
+            check(AdafactorConfig::default(), decay, &gpu, &values);
+            check(RowAdagradConfig::default(), decay, &gpu, &values);
+            check(MuonConfig::default(), decay, &gpu, &values);
+        }
+    }
+
+    #[test]
+    fn traced_flag_skips_the_step() {
+        let cpu = Device::cpu();
+        let optimizer = Adagrad::new(AdagradConfig::default()).unwrap();
+        let w = make(&[1.0, 2.0], &[2], &cpu);
+        let state = optimizer.init(&w).unwrap();
+        type Args = ((Tensor, RuleState), (Tensor, Tensor, Tensor));
+        let step = move |((w, state), (g, lr, flag)): &Args| -> OptimResult<(Tensor, RuleState)> {
+            let (mut w, mut state) = (w.clone(), state.clone());
+            optimizer.update_unless_inf(&mut state, &mut w, g, lr, flag)?;
+            Ok((w, state))
+        };
+        let compiled = jit(step);
+        let g = make(&[0.5, -1.0], &[2], &cpu);
+        let lr = lr_tensor(0.1).unwrap();
+        let mut current = (w, state);
+        for (flag, want) in [(1.0f32, [1.0, 2.0]), (0.0, [0.9, 2.1]), (1.0, [0.9, 2.1])] {
+            let args = (current, (g.clone(), lr.clone(), make(&[flag], &[1], &cpu)));
+            current = compiled.call(&args).unwrap();
+            close(&read(&current.0), &want, 1e-6);
+        }
+        assert_eq!(read(current.1.step()), [1.0]);
     }
 }

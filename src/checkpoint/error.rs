@@ -9,6 +9,7 @@ use crate::json::JsonParseError;
 use crate::nn::NnError;
 use crate::optim::OptimError;
 use crate::tensor::TensorError;
+use crate::tree::TreeError;
 
 /// Which part of a tensor entry has the wrong JSON shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +32,7 @@ pub enum CheckpointError {
     Tensor(TensorError),
     Module(NnError),
     Optim(OptimError),
+    Tree(TreeError),
     MissingMetadata {
         key: &'static str,
     },
@@ -115,6 +117,7 @@ impl Display for CheckpointError {
             CheckpointError::Io { path, source } => write!(f, "{}: {source}", path.display()),
             CheckpointError::Tensor(error) => write!(f, "tensor error: {error}"),
             CheckpointError::Module(error) => write!(f, "module error: {error}"),
+            CheckpointError::Tree(error) => write!(f, "tree error: {error}"),
             CheckpointError::Optim(error) => write!(f, "optimizer error: {error}"),
             CheckpointError::MissingMetadata { key } => write!(f, "missing metadata {key}"),
             CheckpointError::BadMetadata { key } => write!(f, "metadata {key} is not valid"),
@@ -185,6 +188,7 @@ impl Error for CheckpointError {
             CheckpointError::Io { source, .. } => Some(source),
             CheckpointError::Tensor(error) => Some(error),
             CheckpointError::Module(error) => Some(error),
+            CheckpointError::Tree(error) => Some(error),
             CheckpointError::Optim(error) => Some(error),
             CheckpointError::Json(error) => Some(error),
             _ => None,
@@ -201,6 +205,12 @@ impl From<TensorError> for CheckpointError {
 impl From<OptimError> for CheckpointError {
     fn from(error: OptimError) -> Self {
         CheckpointError::Optim(error)
+    }
+}
+
+impl From<TreeError> for CheckpointError {
+    fn from(error: TreeError) -> Self {
+        CheckpointError::Tree(error)
     }
 }
 

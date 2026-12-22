@@ -1,7 +1,6 @@
 use std::iter::repeat_n;
 use std::time::{Duration, Instant};
 
-use cetana::autodiff::no_grad;
 use cetana::device::Device;
 use cetana::nn::{KvCache, NnError, NnResult};
 use cetana::tensor::{SampleConfig, Tensor};
@@ -31,11 +30,11 @@ fn decode_steps(
     if device != Device::cpu() && cache.fix_positions().is_ok() {
         let fixed_cache = &*cache;
         let forward = |inputs: &[Tensor]| -> NnResult<Vec<Tensor>> {
-            Ok(vec![
-                model
-                    .forward_at(&inputs[0], &inputs[1], fixed_cache)?
-                    .value(),
-            ])
+            Ok(vec![model.forward_at(
+                &inputs[0],
+                &inputs[1],
+                fixed_cache,
+            )?])
         };
         let mut steps = Vec::new();
         while step < new_tokens {
@@ -67,7 +66,7 @@ fn decode_steps(
         return Ok(());
     }
     while step < new_tokens {
-        let logits = model.forward_cached(&ids, cache, true)?.value();
+        let logits = model.forward_cached(&ids, cache, true)?;
         match next(&logits, step)? {
             Some(following) => ids = following,
             None => return Ok(()),
@@ -100,7 +99,6 @@ pub fn generate_batch(
     if prompts.is_empty() || prompts.iter().any(|p| p.is_empty()) {
         return Err(LlamaError::EmptyPrompt);
     }
-    let _guard = no_grad();
     let device = model.device();
     let rows = prompts.len();
     let longest = prompts.iter().map(|p| p.len()).max().unwrap_or(0);
@@ -149,7 +147,7 @@ pub fn generate_batch(
     };
     let started = Instant::now();
     let ids = Tensor::from_slice(&flat, &[rows, longest], &device)?;
-    let logits = model.forward_cached(&ids, &mut cache, true)?.value();
+    let logits = model.forward_cached(&ids, &mut cache, true)?;
     let first = take(&logits, 0)?;
     let prefill = started.elapsed();
     if let Some(ids) = first {

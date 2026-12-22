@@ -1,12 +1,13 @@
 //! Functions with derivative rules supplied by the caller.
 
 use std::cell::Cell;
+use std::sync::Arc;
 
 use super::apply::apply;
 use super::error::{TraceError, TraceResult};
 use super::grad::{is_float, pull};
-use super::graph::Op;
-use super::record::{recording, unrecorded};
+use super::graph::{HostRule, Op};
+use super::record::{record_node_with, recording, unrecorded};
 use super::remat::trace_closed;
 use super::vjp::through;
 use crate::tensor::{Tensor, TensorError};
@@ -130,6 +131,31 @@ pub fn custom_jvp<E: From<TraceError>>(
         };
         Ok(apply(&op, &args.iter().collect::<Vec<_>>())?)
     }
+}
+
+/// Run `forward` on `inputs` as one node whose gradient comes from `backward`, given the
+/// inputs, the outputs and one cotangent per output. Both run as host code, so the node
+/// may hold a collective; jit replays it by calling `forward` again.
+pub(crate) fn host_op(
+    name: &'static str,
+    inputs: &[Tensor],
+    forward: impl Fn(&[Tensor]) -> TraceResult<Vec<Tensor>> + Send + Sync + 'static,
+    backward: impl Fn(&[Tensor], &[Tensor], &[Option<Tensor>]) -> TraceResult<Vec<Option<Tensor>>>
+    + Send
+    + Sync
+    + 'static,
+) -> TraceResult<Vec<Tensor>> {
+    let rule = Arc::new(HostRule {
+        name,
+        forward: Box::new(forward),
+        backward: Box::new(backward),
+    });
+    let refs: Vec<&Tensor> = inputs.iter().collect();
+    record_node_with(
+        || Op::Host(Arc::clone(&rule)),
+        &refs,
+        || (rule.forward)(inputs),
+    )
 }
 
 /// Gradients of a node with a caller-supplied rule.

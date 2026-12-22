@@ -2,13 +2,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::error::{CheckpointError, CheckpointResult};
-use super::module::check_module_state;
+use super::module::tree_from;
 use super::read::load;
 use super::write::save;
 use crate::device::Device;
-use crate::nn::Module;
-use crate::optim::{Ema, GradScaler, Optimizer};
-use crate::tensor::Tensor;
+use crate::tree::{Tree, named_leaves};
 
 const VERSION_KEY: &str = "cetana.train.version";
 const VERSION: &str = "1";
@@ -17,11 +15,6 @@ const EPOCH_KEY: &str = "cetana.train.epoch";
 const BATCHES_KEY: &str = "cetana.train.batches_done";
 const SEED_KEY: &str = "cetana.train.rng_seed";
 const OFFSET_KEY: &str = "cetana.train.rng_offset";
-
-const MODEL: &str = "model/";
-const OPTIMIZER: &str = "optimizer/";
-const AVERAGE: &str = "ema/";
-const SCALER: &str = "scaler/";
 
 /// Where a training run stood when it was saved: enough to continue it as if it had not
 /// stopped. The learning rate schedules are functions of `step`, and the data loader
@@ -41,69 +34,12 @@ pub struct TrainProgress {
     pub rng_offset: u64,
 }
 
-/// What a training checkpoint holds besides [`TrainProgress`]. The optimizer, and the
-/// average when present, must have been built from the parameters of `module` in the order
-/// of [`Module::parameters`], which also names their state.
-pub struct TrainParts<'a> {
-    pub module: &'a dyn Module,
-    pub optimizer: &'a mut dyn Optimizer,
-    pub ema: Option<&'a mut Ema>,
-    pub scaler: Option<&'a mut GradScaler>,
-}
-
-fn names(module: &dyn Module) -> Vec<String> {
-    module
-        .parameters()
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect()
-}
-
-fn insert_prefixed(
-    out: &mut BTreeMap<String, Tensor>,
-    prefix: &str,
-    state: BTreeMap<String, Tensor>,
-) {
-    out.extend(
-        state
-            .into_iter()
-            .map(|(name, tensor)| (format!("{prefix}{name}"), tensor)),
-    );
-}
-
-fn take_prefixed(tensors: &mut BTreeMap<String, Tensor>, prefix: &str) -> BTreeMap<String, Tensor> {
-    let keys: Vec<String> = tensors
-        .keys()
-        .filter(|key| key.starts_with(prefix))
-        .cloned()
-        .collect();
-    keys.into_iter()
-        .filter_map(|key| {
-            let tensor = tensors.remove(&key)?;
-            Some((key[prefix.len()..].to_owned(), tensor))
-        })
-        .collect()
-}
-
-fn gather(parts: &TrainParts<'_>) -> CheckpointResult<BTreeMap<String, Tensor>> {
-    let names = names(parts.module);
-    let mut tensors = BTreeMap::new();
-    insert_prefixed(&mut tensors, MODEL, parts.module.state_dict());
-    insert_prefixed(&mut tensors, OPTIMIZER, parts.optimizer.state_dict(&names)?);
-    if let Some(ema) = &parts.ema {
-        insert_prefixed(&mut tensors, AVERAGE, ema.state_dict(&names)?);
-    }
-    if let Some(scaler) = &parts.scaler {
-        insert_prefixed(&mut tensors, SCALER, scaler.state_dict()?);
-    }
-    Ok(tensors)
-}
-
-/// Write the model, optimizer, average, scaler and `progress` to `path` as one safetensors
-/// file, atomically as [`save`] does.
+/// Write `state`, everything a run needs to continue such as the model with its
+/// optimizer, average and scaler states in a tuple, and `progress` to `path` as one
+/// safetensors file, atomically as [`save`] does.
 pub fn save_train_state(
     path: impl AsRef<Path>,
-    parts: &TrainParts<'_>,
+    state: &impl Tree,
     progress: &TrainProgress,
 ) -> CheckpointResult<()> {
     let metadata = BTreeMap::from([
@@ -114,7 +50,7 @@ pub fn save_train_state(
         (SEED_KEY.to_owned(), progress.rng_seed.to_string()),
         (OFFSET_KEY.to_owned(), progress.rng_offset.to_string()),
     ]);
-    save(path, &gather(parts)?, Some(&metadata))
+    save(path, &named_leaves(state), Some(&metadata))
 }
 
 fn number(metadata: &BTreeMap<String, String>, key: &'static str) -> CheckpointResult<u64> {
@@ -141,63 +77,18 @@ fn progress_of(metadata: &BTreeMap<String, String>) -> CheckpointResult<TrainPro
     })
 }
 
-fn apply(
-    parts: &mut TrainParts<'_>,
-    names: &[String],
-    mut tensors: BTreeMap<String, Tensor>,
-) -> CheckpointResult<()> {
-    let model = take_prefixed(&mut tensors, MODEL);
-    let optimizer = take_prefixed(&mut tensors, OPTIMIZER);
-    let average = take_prefixed(&mut tensors, AVERAGE);
-    let scaler = take_prefixed(&mut tensors, SCALER);
-    if let Some(name) = tensors.keys().next() {
-        return Err(CheckpointError::UnexpectedTensor { name: name.clone() });
-    }
-    let stray = |name: &str, state: &BTreeMap<String, Tensor>| match state.is_empty() {
-        true => Ok(()),
-        false => Err(CheckpointError::UnexpectedTensor {
-            name: format!("{name}{}", state.keys().next().map_or("", String::as_str)),
-        }),
-    };
-    if parts.ema.is_none() {
-        stray(AVERAGE, &average)?;
-    }
-    if parts.scaler.is_none() {
-        stray(SCALER, &scaler)?;
-    }
-    check_module_state(&model, parts.module)?;
-    parts.module.load_state_dict(&model)?;
-    parts.optimizer.load_state_dict(names, &optimizer)?;
-    if let Some(ema) = parts.ema.as_deref_mut() {
-        ema.load_state_dict(names, &average)?;
-    }
-    if let Some(scaler_state) = parts.scaler.as_deref_mut() {
-        scaler_state.load_state_dict(&scaler)?;
-    }
-    Ok(())
-}
-
-/// Restore what [`save_train_state`] wrote into `parts` and return the saved progress.
-/// Everything must match: the same parameters with the same shapes and dtypes, the same
-/// optimizer state keys, and an average or scaler in the file exactly when `parts` has one.
-/// Tensors are staged on `device` and moved to each parameter's device. On error the parts
-/// are put back as they were.
-pub fn load_train_state(
+/// What [`save_train_state`] wrote, as `like` rebuilt from the file, and the saved
+/// progress. Every leaf must match in name, shape and dtype and the file may hold nothing
+/// else. Tensors are staged on `device` and moved to the device of the leaf they replace.
+pub fn load_train_state<T: Tree>(
     path: impl AsRef<Path>,
-    parts: &mut TrainParts<'_>,
+    like: &T,
     device: &Device,
-) -> CheckpointResult<TrainProgress> {
+) -> CheckpointResult<(T, TrainProgress)> {
     let (tensors, metadata) = load(path, device)?;
     let progress = progress_of(&metadata)?;
-    let before = gather(parts)?;
-    let names = names(parts.module);
-    if let Err(error) = apply(parts, &names, tensors) {
-        let _ = apply(parts, &names, before);
-        return Err(error);
-    }
-    Ok(progress)
+    Ok((tree_from(&tensors, like)?, progress))
 }
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -206,53 +97,59 @@ mod tests {
 
     use super::super::temp_path;
     use super::*;
-    use crate::autodiff::{Var, functional};
     use crate::data::{DataLoader, ShuffledSampler, TensorDataset};
-    use crate::nn::{Activation, Linear, Sequential, gpu_device};
-    use crate::optim::{Adam, AdamConfig, LrSchedule, OneCycle, ScalerConfig, Sgd, SgdConfig};
+    use crate::nn::functional::{Reduction, dropout, mse};
+    use crate::nn::{Activation, Linear, Module, NnResult, Sequential, gpu_device};
+    use crate::optim::{
+        Adam, AdamConfig, AdamState, Ema, EmaState, GradScaler, Hyper, LrSchedule, OneCycle,
+        Optimizer, ScalerConfig, ScalerState, Sgd, SgdConfig, lr_tensor,
+    };
+    use crate::tensor::Tensor;
+    use crate::trace::value_and_grad_aux;
+    use crate::tree::{Tree, from_leaves, leaves};
+
+    fn copy<T: Tree>(tree: &T) -> T {
+        from_leaves(tree, leaves(tree)).unwrap()
+    }
+
+    type State = (Sequential, AdamState, EmaState<Sequential>, ScalerState);
 
     struct Run {
-        net: Sequential,
-        optimizer: Adam,
+        state: State,
+        adam: Adam,
         scaler: GradScaler,
-        ema: Ema,
         progress: TrainProgress,
         device: Device,
     }
 
+    fn net(seed: u64, device: &Device) -> Sequential {
+        Sequential::new()
+            .push(Linear::new(3, 8, true, seed, DType::F32, device).unwrap())
+            .push(Activation::Tanh)
+            .push(Linear::new(8, 1, true, seed + 2, DType::F32, device).unwrap())
+    }
+
     impl Run {
         fn new(seed: u64, device: &Device) -> Run {
-            let cpu = Device::cpu();
-            let mut net = Sequential::new()
-                .push(Linear::new(3, 8, true, seed, DType::F32, &cpu).unwrap())
-                .push(Activation::Tanh)
-                .push(Linear::new(8, 1, true, seed + 2, DType::F32, &cpu).unwrap());
-            net.to(device).unwrap();
-            let params = net.parameter_vars();
-            let config = AdamConfig {
-                weight_decay: 0.01,
+            let net = net(seed, device);
+            let adam = Adam::new(AdamConfig {
                 decoupled_weight_decay: true,
                 ..AdamConfig::default()
-            };
+            })
+            .unwrap();
+            let opt = adam.init_with(&net, |_, _| Hyper::decay(0.01)).unwrap();
+            let ema = Ema { decay: 0.9 }.init(&net).unwrap();
+            let scaler = GradScaler::new(ScalerConfig::default()).unwrap();
+            let scaled = scaler.init(device).unwrap();
             Run {
-                optimizer: Adam::new(params.clone(), config).unwrap(),
-                scaler: GradScaler::new(ScalerConfig::default(), device).unwrap(),
-                ema: Ema::new(params, 0.9).unwrap(),
-                net,
+                state: (net, opt, ema, scaled),
+                adam,
+                scaler,
                 progress: TrainProgress {
                     rng_seed: 11,
                     ..TrainProgress::default()
                 },
                 device: device.clone(),
-            }
-        }
-
-        fn parts(&mut self) -> TrainParts<'_> {
-            TrainParts {
-                module: &self.net,
-                optimizer: &mut self.optimizer,
-                ema: Some(&mut self.ema),
-                scaler: Some(&mut self.scaler),
             }
         }
 
@@ -271,38 +168,36 @@ mod tests {
         fn train(&mut self, until: u64) -> Vec<f32> {
             let schedule = OneCycle::new(0.05, 12);
             let loader = self.loader();
-            let params = self.net.parameter_vars();
             let mut losses = Vec::new();
             while self.progress.step < until {
                 let skip = self.progress.batches_done as usize;
                 for batch in loader.iter_from(self.progress.epoch, skip) {
                     let batch = batch.unwrap();
-                    let (x, y) = (
-                        Var::new(batch.tensors[0].clone()),
-                        Var::new(batch.tensors[1].clone()),
-                    );
-                    schedule.apply(&mut self.optimizer, self.progress.step as usize);
                     let key = Tensor::random_key(
                         self.progress.rng_seed,
                         self.progress.rng_offset,
                         &self.device,
                     )
                     .unwrap();
-                    let out = functional::dropout(&self.net.forward(&x).unwrap(), 0.2, &key, true)
+                    let (net, opt, ema, scaled) = &mut self.state;
+                    let scaler = &self.scaler;
+                    let data = (batch.tensors[0].clone(), batch.tensors[1].clone(), key);
+                    let loss = |net: &Sequential,
+                                (x, y, key): &(Tensor, Tensor, Tensor)|
+                     -> NnResult<(Tensor, Tensor)> {
+                        let out = dropout(&net.forward(x)?, 0.2, key)?;
+                        let loss = mse(&out, y, Reduction::Mean)?;
+                        Ok((loss.mul(&scaled.scale)?, loss))
+                    };
+                    let ((_, loss), grads) = value_and_grad_aux(loss)(net, &data).unwrap();
+                    losses.push(loss.to(&Device::cpu()).unwrap().item::<f32>().unwrap());
+                    let (grads, found_inf) = scaler.unscale(scaled, &grads).unwrap();
+                    let lr = lr_tensor(schedule.lr(self.progress.step as usize)).unwrap();
+                    self.adam
+                        .update_unless_inf(opt, net, &grads, &lr, &found_inf)
                         .unwrap();
-                    let loss = functional::mse(&out, &y, functional::Reduction::Mean).unwrap();
-                    losses.push(
-                        loss.value()
-                            .to(&Device::cpu())
-                            .unwrap()
-                            .item::<f32>()
-                            .unwrap(),
-                    );
-                    self.optimizer.zero_grad();
-                    self.scaler.scale(&loss).unwrap().backward().unwrap();
-                    self.scaler.step(&mut self.optimizer, &params).unwrap();
-                    self.scaler.update().unwrap();
-                    self.ema.update().unwrap();
+                    scaler.update(scaled, &found_inf).unwrap();
+                    Ema { decay: 0.9 }.update(ema, net).unwrap();
                     self.progress.step += 1;
                     self.progress.batches_done += 1;
                     self.progress.rng_offset += 1;
@@ -317,10 +212,9 @@ mod tests {
         }
 
         fn weights(&self) -> Vec<Vec<f32>> {
-            self.net
-                .parameter_vars()
+            leaves(&self.state)
                 .iter()
-                .map(|p| p.value().to(&Device::cpu()).unwrap().to_vec().unwrap())
+                .map(|p| p.to(&Device::cpu()).unwrap().to_vec().unwrap())
                 .collect()
         }
     }
@@ -333,17 +227,17 @@ mod tests {
         let mut first = Run::new(1, device);
         let head = first.train(6);
         let progress = first.progress;
-        save_train_state(&path, &first.parts(), &progress).unwrap();
+        save_train_state(&path, &first.state, &progress).unwrap();
 
         let mut resumed = Run::new(90, device);
-        let loaded = load_train_state(&path, &mut resumed.parts(), &Device::cpu()).unwrap();
+        let (state, loaded) = load_train_state(&path, &resumed.state, &Device::cpu()).unwrap();
         assert_eq!(loaded, progress);
+        resumed.state = state;
         resumed.progress = loaded;
         let tail = resumed.train(12);
         assert_eq!(head, want[..6]);
         assert_eq!(tail, want[6..]);
         assert_eq!(resumed.weights(), straight.weights());
-        assert_eq!(resumed.ema.updates(), straight.ema.updates());
         let _ = fs::remove_file(&path);
     }
 
@@ -356,65 +250,55 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_or_corrupt_files_are_rejected_and_change_nothing() {
+    fn mismatched_or_corrupt_files_are_rejected() {
         let cpu = Device::cpu();
         let path = temp_path("train-guard");
         let mut source = Run::new(1, &cpu);
         source.train(3);
         let progress = source.progress;
-        save_train_state(&path, &source.parts(), &progress).unwrap();
+        save_train_state(&path, &source.state, &progress).unwrap();
 
-        let mut target = Run::new(5, &cpu);
-        let before = target.weights();
-        let params = target.net.parameter_vars();
-        let mut sgd = Sgd::new(
-            params,
-            SgdConfig {
-                momentum: 0.9,
-                ..SgdConfig::default()
-            },
-        )
+        let target = Run::new(5, &cpu);
+        let sgd = Sgd::new(SgdConfig {
+            momentum: 0.9,
+            ..SgdConfig::default()
+        })
         .unwrap();
-        let mut parts = TrainParts {
-            module: &target.net,
-            optimizer: &mut sgd,
-            ema: Some(&mut target.ema),
-            scaler: Some(&mut target.scaler),
-        };
+        let net = &target.state.0;
+        let other = (
+            copy(&target.state.0),
+            sgd.init(net).unwrap(),
+            copy(&target.state.2),
+            target.state.3.clone(),
+        );
         assert!(matches!(
-            load_train_state(&path, &mut parts, &cpu),
-            Err(CheckpointError::Optim(_))
+            load_train_state(&path, &other, &cpu),
+            Err(CheckpointError::MissingTensor { .. })
         ));
-        assert_eq!(target.weights(), before);
-
-        let mut bare = TrainParts {
-            module: &target.net,
-            optimizer: &mut target.optimizer,
-            ema: None,
-            scaler: None,
-        };
         assert!(matches!(
-            load_train_state(&path, &mut bare, &cpu),
+            load_train_state(
+                &path,
+                &(copy(&target.state.0), target.state.1.clone()),
+                &cpu
+            ),
             Err(CheckpointError::UnexpectedTensor { .. })
         ));
-        assert_eq!(target.weights(), before);
 
         let (tensors, mut metadata) = load(&path, &cpu).unwrap();
         for bad in ["-1", "99999999999999999999999", "0x10", ""] {
             metadata.insert(STEP_KEY.to_owned(), bad.to_owned());
             save(&path, &tensors, Some(&metadata)).unwrap();
             assert!(matches!(
-                load_train_state(&path, &mut target.parts(), &cpu),
+                load_train_state(&path, &target.state, &cpu),
                 Err(CheckpointError::BadMetadata { .. })
             ));
         }
         metadata.remove(STEP_KEY);
         save(&path, &tensors, Some(&metadata)).unwrap();
         assert!(matches!(
-            load_train_state(&path, &mut target.parts(), &cpu),
+            load_train_state(&path, &target.state, &cpu),
             Err(CheckpointError::MissingMetadata { .. })
         ));
-        assert_eq!(target.weights(), before);
         let _ = fs::remove_file(&path);
     }
 }
