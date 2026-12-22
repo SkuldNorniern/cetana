@@ -57,14 +57,14 @@ impl EmbeddingBag {
 
     /// Look rows up sparsely; see [`Embedding::sparse`]. Padding entries give their row no
     /// gradient.
-    pub fn sparse(mut self, on: bool) -> EmbeddingBag {
-        self.table = self.table.sparse(on);
+    pub fn sparse(mut self) -> EmbeddingBag {
+        self.table = self.table.sparse();
         self
     }
 
     /// Keep the table in host memory; see [`Embedding::host_resident`].
-    pub fn host_resident(mut self, on: bool) -> NnResult<EmbeddingBag> {
-        self.table = self.table.host_resident(on)?;
+    pub fn host_resident(mut self) -> NnResult<EmbeddingBag> {
+        self.table = self.table.host_resident()?;
         Ok(self)
     }
 
@@ -263,7 +263,7 @@ mod tests {
         let table = Var::parameter(Tensor::from_vec(vec![1.0f32; 6], &[3, 2], &cpu).unwrap());
         let bag = EmbeddingBag::from_weight(table.clone(), BagMode::Sum)
             .with_padding_idx(2)
-            .sparse(true);
+            .sparse();
         let y = bag.lookup_bags(&ids, &[0, 3]).unwrap();
         y.sum_all().unwrap().backward().unwrap();
         let grad = table.row_grad().unwrap();

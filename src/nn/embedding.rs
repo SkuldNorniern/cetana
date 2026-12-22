@@ -43,21 +43,19 @@ impl Embedding {
 
     /// Give the weight a row-list gradient of the looked-up rows instead of a dense one;
     /// see [`functional::embedding_sparse`].
-    pub fn sparse(mut self, on: bool) -> Embedding {
-        self.sparse = on;
+    pub fn sparse(mut self) -> Embedding {
+        self.sparse = true;
         self
     }
 
     /// Keep the table in host memory, where [`Module::to`] leaves it, and look rows up
     /// sparsely: ids on a device are read back to the host and only the selected rows go to
     /// the device. Moves the table to the host when it is elsewhere.
-    pub fn host_resident(mut self, on: bool) -> NnResult<Embedding> {
-        self.host = on;
-        if on {
-            self.sparse = true;
-            if self.weight.device() != Device::cpu() {
-                self.weight = moved(&self.weight, &Device::cpu())?;
-            }
+    pub fn host_resident(mut self) -> NnResult<Embedding> {
+        self.host = true;
+        self.sparse = true;
+        if self.weight.device() != Device::cpu() {
+            self.weight = moved(&self.weight, &Device::cpu())?;
         }
         Ok(self)
     }
@@ -113,7 +111,7 @@ mod tests {
         let device = gpu_device().unwrap_or_else(|| cpu.clone());
         let mut table = Embedding::new(50, 4, 3, DType::F32, &device)
             .unwrap()
-            .host_resident(true)
+            .host_resident()
             .unwrap();
         table.to(&device).unwrap();
         let weight = table.weight().clone();
