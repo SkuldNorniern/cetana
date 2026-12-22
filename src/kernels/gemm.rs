@@ -85,6 +85,9 @@ struct WmmaTile {
     bn: usize,
     waves_m: usize,
     waves_n: usize,
+    /// Transpose a stored `[k][m]` operand four `k` rows at a time, which keeps CUDA's large
+    /// tiles within the 128 registers that fit two blocks per SM.
+    transpose_halves: bool,
 }
 
 impl WmmaTile {
@@ -100,6 +103,7 @@ impl WmmaTile {
             bn,
             waves_m,
             waves_n,
+            transpose_halves: big && backend == BackendPreference::Cuda,
         }
     }
 
@@ -196,7 +200,7 @@ if gk < p.k && gr + {e}u32 < {row_limit} {{
     }
 }
 
-fn stage_a_km(bm: usize, threads: usize) -> String {
+fn stage_a_km(bm: usize, threads: usize, halves: bool) -> String {
     let mblocks = bm / 8;
     let blocks = WMMA_BK / 8 * mblocks;
     let pitch = WMMA_PITCH;
@@ -213,26 +217,32 @@ let gr = block_row + mb * 8u32
 if gk + 8u32 <= p.k && gr + 8u32 <= p.m && a_vec == 0u32 {{
 "
     );
-    for i in 0..8 {
-        out.push_str(&format!(
-            "let r{i} = a4[(a_base + (gk + {i}u32) * p.a_ld + gr) / 8u32]\n"
-        ));
-    }
-    for j in 0..8 {
-        let comp = ["x", "y", "z", "w"][j / 2];
-        let mut lanes = Vec::new();
-        for w in 0..4 {
-            let (lo, hi) = (2 * w, 2 * w + 1);
-            lanes.push(if j % 2 == 0 {
-                format!("(r{lo}.{comp} & 65535u32) | (r{hi}.{comp} << 16u32)")
+    let (parts, rows) = if halves { (2, 4) } else { (1, 8) };
+    for part in 0..parts {
+        for i in rows * part..rows * (part + 1) {
+            out.push_str(&format!(
+                "let r{i} = a4[(a_base + (gk + {i}u32) * p.a_ld + gr) / 8u32]\n"
+            ));
+        }
+        for j in 0..8 {
+            let comp = ["x", "y", "z", "w"][j / 2];
+            let mut lanes = Vec::new();
+            for w in rows / 2 * part..rows / 2 * (part + 1) {
+                let (lo, hi) = (2 * w, 2 * w + 1);
+                lanes.push(if j % 2 == 0 {
+                    format!("(r{lo}.{comp} & 65535u32) | (r{hi}.{comp} << 16u32)")
+                } else {
+                    format!("(r{lo}.{comp} >> 16u32) | (r{hi}.{comp} & 4294901760u32)")
+                });
+            }
+            let k = if part == 0 { "" } else { " + 4u32" };
+            let at = format!("(mb * 8u32 + {j}u32) * {pitch}u32 + kb * 8u32{k}");
+            out.push_str(&if halves {
+                format!("a_s2[({at}) / 4u32] = u32x2({})\n", lanes.join(", "))
             } else {
-                format!("(r{lo}.{comp} >> 16u32) | (r{hi}.{comp} & 4294901760u32)")
+                format!("a_s4[({at}) / 8u32] = u32x4({})\n", lanes.join(", "))
             });
         }
-        out.push_str(&format!(
-            "a_s4[((mb * 8u32 + {j}u32) * {pitch}u32 + kb * 8u32) / 8u32] = u32x4({})\n",
-            lanes.join(", ")
-        ));
     }
     out.push_str("} else {\n");
     for i in 0..8 {
@@ -381,7 +391,7 @@ fn wmma_source(
     };
     let bias_add = if bias { "v = v + bias[col]\n" } else { "" };
     let stage_a = if ta {
-        stage_a_km(bm, threads)
+        stage_a_km(bm, threads, tile.transpose_halves)
     } else {
         WmmaStage {
             x: "a",
@@ -485,6 +495,11 @@ if row < p.m && col < p.n {{
     } else {
         (String::new(), "")
     };
+    let halves_view = if ta && tile.transpose_halves {
+        "view a_s2: array<u32x2> = a_s\n"
+    } else {
+        ""
+    };
     format!(
         "push P {{ m: u32, n: u32, k: u32, n1: u32, a_off: u32, a_s0: u32, a_s1: u32, a_ld: u32, b_off: u32, b_s0: u32, b_s1: u32, b_ld: u32, splits: u32, ks: u32 }}
 @workgroup_size({threads})
@@ -492,7 +507,7 @@ kernel gemm(a: device buffer<bf16>, b: device buffer<bf16>, c: device mut buffer
 shared a_s: array<bf16, {}>
 shared b_s: array<bf16, {}>
 view a_s4: array<u32x4> = a_s
-view b_s4: array<u32x4> = b_s
+{halves_view}view b_s4: array<u32x4> = b_s
 {staged_decl}let tid = local_id().x
 let block_row = group_id().y * {bm}u32
 let block_col = group_id().x * {bn}u32
