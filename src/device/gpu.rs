@@ -15,8 +15,7 @@ use super::recording::Held;
 
 pub struct Gpu {
     pub(crate) device: Arc<zengpu::Device>,
-    #[allow(dead_code)]
-    pub(super) instance: Instance,
+    pub(super) _instance: Instance,
     pub(crate) backend: BackendPreference,
     /// SMs or CUs, 0 when the backend does not say. Sizes split-k grids.
     pub(crate) compute_units: u32,

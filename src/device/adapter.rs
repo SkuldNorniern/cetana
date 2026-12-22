@@ -35,7 +35,7 @@ impl Gpu {
         let compute_units = device.limits().compute_units;
         Ok(Arc::new_cyclic(|me| Self {
             device,
-            instance,
+            _instance: instance,
             backend,
             compute_units,
             api,
