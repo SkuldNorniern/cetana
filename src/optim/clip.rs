@@ -4,8 +4,8 @@ use super::error::OptimResult;
 use crate::autodiff::RowGrad;
 use crate::device::Device;
 use crate::tensor::{Tensor, clip_factor, scale_many_by, sum_of_squares_tensor};
-use crate::trace::recording;
-use crate::tree::{self, Tree};
+use crate::trace::{TraceResult, host_op, recording};
+use crate::tree::{self, Tree, TreeError};
 
 /// Indices of `tensors` per device, in order of first appearance.
 fn by_device(tensors: &[Tensor]) -> Vec<(Device, Vec<usize>)> {
@@ -20,10 +20,26 @@ fn by_device(tensors: &[Tensor]) -> Vec<(Device, Vec<usize>)> {
     groups
 }
 
+/// The device of `tensors` when it is one accelerator for all of them, so a trace can run
+/// their multi-tensor kernels as one node.
+fn traced_on(tensors: &[Tensor]) -> Option<Device> {
+    let device = tensors.first()?.device();
+    (!device.is_cpu() && tensors.iter().all(|t| t.device() == device)).then_some(device)
+}
+
 /// Sum of squares of every element of `tensors`, as one `f32` on `device`. Each device
-/// reduces its own tensors; only the per-device totals move. Inside a trace it is composed
-/// of tensor ops.
+/// reduces its own tensors; only the per-device totals move. Inside a trace it is one node
+/// when every tensor is on `device`, else composed of tensor ops.
 pub(super) fn joint_sum_of_squares(tensors: &[Tensor], device: &Device) -> OptimResult<Tensor> {
+    if recording() && traced_on(tensors).as_ref() == Some(device) {
+        let count = tensors.len();
+        let forward =
+            |v: &[Tensor]| -> TraceResult<Vec<Tensor>> { Ok(vec![sum_of_squares_tensor(v)?]) };
+        let mut out = host_op("sum_of_squares", tensors, forward, move |_, _, _| {
+            Ok(vec![None; count])
+        })?;
+        return Ok(out.pop().ok_or(TreeError::TooFewLeaves)?);
+    }
     if recording() {
         let mut total = Tensor::zeros(&[1], DType::F32, device)?;
         for t in tensors {
@@ -51,6 +67,20 @@ pub(super) fn joint_sum_of_squares(tensors: &[Tensor], device: &Device) -> Optim
 /// Every tensor times the one-element `scale`, which is copied to each device that needs
 /// it.
 pub(super) fn scale_all(tensors: &[Tensor], scale: &Tensor) -> OptimResult<Vec<Tensor>> {
+    if recording()
+        && let Some(device) = traced_on(tensors)
+    {
+        let count = tensors.len();
+        let mut inputs = tensors.to_vec();
+        inputs.push(scale.reshape(&[1])?.to_dtype(DType::F32)?.to(&device)?);
+        let forward = |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
+            let (scale, tensors) = v.split_last().ok_or(TreeError::TooFewLeaves)?;
+            Ok(scale_many_by(tensors, scale)?)
+        };
+        return Ok(host_op("scale_all", &inputs, forward, move |_, _, _| {
+            Ok(vec![None; count + 1])
+        })?);
+    }
     if recording() {
         return tensors
             .iter()
@@ -87,8 +117,8 @@ fn clip_scale(total: &Tensor, max_norm: f64, eps: f64) -> OptimResult<(Tensor, T
 /// as a one-element `f32` on the device of the first leaf (a host zero without leaves).
 ///
 /// On a device the norm, the factor `min(1, max_norm / (norm + 1e-6))` and the scaling run
-/// as kernels with nothing copied to the host, and inside a trace as tensor ops. Gradients
-/// are left alone when the norm is not finite.
+/// as kernels with nothing copied to the host, and inside a trace as one node of them when
+/// every leaf is on that device. Gradients are left alone when the norm is not finite.
 pub fn clip_grad_norm<P: Tree>(grads: &P, max_norm: f64) -> OptimResult<(P, Tensor)> {
     clip_grad_norm_with_rows(grads, &mut [], max_norm)
 }
@@ -112,7 +142,23 @@ pub fn clip_grad_norm_with_rows<P: Tree>(
         let zero = Tensor::zeros(&[1], DType::F32, &Device::cpu())?;
         return Ok((tree::from_leaves(grads, Vec::new())?, zero));
     };
-    let total = joint_sum_of_squares(&tensors, &first.device())?;
+    let device = first.device();
+    if recording() && rows.is_empty() && traced_on(&tensors).is_some() {
+        let count = tensors.len();
+        let forward = move |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
+            let total = sum_of_squares_tensor(v)?;
+            let (norm, scale) = clip_factor(&total, max_norm, 1e-6)?;
+            let mut outs = scale_many_by(v, &scale)?;
+            outs.push(norm);
+            Ok(outs)
+        };
+        let mut outs = host_op("clip_grad_norm", &tensors, forward, move |_, _, _| {
+            Ok(vec![None; count])
+        })?;
+        let norm = outs.pop().ok_or(TreeError::TooFewLeaves)?;
+        return Ok((tree::from_leaves(grads, outs)?, norm));
+    }
+    let total = joint_sum_of_squares(&tensors, &device)?;
     let (norm, scale) = clip_scale(&total, max_norm, 1e-6)?;
     let mut scaled = scale_all(&tensors, &scale)?;
     for (row, values) in rows.iter_mut().zip(scaled.split_off(dense)) {
@@ -185,11 +231,13 @@ mod tests {
                 let grads = vec![vector(&[3.0, -1.0], &device), vector(&[4.0], &device)];
                 let (want, want_norm) = clip_grad_norm(&grads, max_norm).unwrap();
                 let compiled = jit(move |g: &Vec<Tensor>| clip_grad_norm(g, max_norm));
-                let (got, got_norm) = compiled.call(&grads).unwrap();
-                assert!((host(&got_norm)[0] - host(&want_norm)[0]).abs() < 1e-5);
-                for (g, w) in got.iter().zip(&want) {
-                    for (a, b) in host(g).iter().zip(host(w)) {
-                        assert!((a - b).abs() < 1e-6, "{device:?} {a} vs {b}");
+                for _ in 0..3 {
+                    let (got, got_norm) = compiled.call(&grads).unwrap();
+                    assert!((host(&got_norm)[0] - host(&want_norm)[0]).abs() < 1e-5);
+                    for (g, w) in got.iter().zip(&want) {
+                        for (a, b) in host(g).iter().zip(host(w)) {
+                            assert!((a - b).abs() < 1e-6, "{device:?} {a} vs {b}");
+                        }
                     }
                 }
             }
