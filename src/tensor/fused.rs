@@ -357,7 +357,7 @@ impl Tensor {
 
     /// Gradients of [`layer_norm`](Tensor::layer_norm) with respect to its input, scale
     /// and shift, given the output gradient `dy` and the saved `mean` and `rstd`.
-    pub fn layer_norm_backward(
+    pub(crate) fn layer_norm_backward(
         &self,
         dy: &Tensor,
         gamma: &Tensor,
@@ -446,7 +446,7 @@ fn gelu_slope(x: &Tensor) -> TensorResult<Tensor> {
 
 impl Tensor {
     /// Gradient of [`gelu`](Tensor::gelu) at `self`, given the output gradient `dy`.
-    pub fn gelu_backward(&self, dy: &Tensor) -> TensorResult<Tensor> {
+    pub(crate) fn gelu_backward(&self, dy: &Tensor) -> TensorResult<Tensor> {
         record(
             || Op::GeluBackward,
             &[self, dy],
@@ -474,7 +474,12 @@ impl Tensor {
 
     /// Gradient of [`softmax`](Tensor::softmax), or of [`log_softmax`](Tensor::log_softmax)
     /// when `log`, along `axis`, with `self` the forward output and `dy` its gradient.
-    pub fn softmax_backward(&self, dy: &Tensor, axis: usize, log: bool) -> TensorResult<Tensor> {
+    pub(crate) fn softmax_backward(
+        &self,
+        dy: &Tensor,
+        axis: usize,
+        log: bool,
+    ) -> TensorResult<Tensor> {
         record(
             || Op::SoftmaxBackward { axis, log },
             &[self, dy],
@@ -511,7 +516,7 @@ impl Tensor {
 
     /// Negative log-likelihood of integer `targets` under the softmax of each row of this
     /// `[rows, classes]` tensor, plus each row's log-sum-exp in `f32` for the backward pass.
-    pub fn cross_entropy_rows(&self, targets: &Tensor) -> TensorResult<(Tensor, Tensor)> {
+    pub(crate) fn cross_entropy_rows(&self, targets: &Tensor) -> TensorResult<(Tensor, Tensor)> {
         let outs = record_many(
             || Op::CrossEntropyRows,
             &[self, targets],
@@ -550,7 +555,7 @@ impl Tensor {
 
     /// Gradient of [`cross_entropy_rows`](Tensor::cross_entropy_rows) with respect to the
     /// logits `self`, given the gradient `g` of each row's loss and the saved `lse`.
-    pub fn cross_entropy_backward(
+    pub(crate) fn cross_entropy_backward(
         &self,
         targets: &Tensor,
         lse: &Tensor,

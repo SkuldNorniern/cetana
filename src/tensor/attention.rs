@@ -212,7 +212,7 @@ impl Tensor {
     /// Gradients of [`attention`](Tensor::attention) with respect to the queries, keys
     /// and values, given its output `out`, log-sum-exp `lse` and the output gradient
     /// `dout`; the scores are recomputed rather than saved.
-    pub fn attention_backward(
+    pub(crate) fn attention_backward(
         &self,
         k: &Tensor,
         v: &Tensor,

@@ -211,7 +211,7 @@ impl Tensor {
 
     /// Gradient of [`conv2d`](Tensor::conv2d) with respect to its input, for the output
     /// gradient `self`: a product with the weights followed by col2im.
-    pub fn conv2d_backward_input(
+    pub(crate) fn conv2d_backward_input(
         &self,
         weight: &Tensor,
         input_dims: &[usize],
@@ -263,7 +263,7 @@ impl Tensor {
     /// Gradient of [`conv2d`](Tensor::conv2d) with respect to its weights, for the output
     /// gradient `self` and the forward input `x`: one product of the gradient with the
     /// unfolded input over the whole batch.
-    pub fn conv2d_backward_weight(
+    pub(crate) fn conv2d_backward_weight(
         &self,
         x: &Tensor,
         weight_dims: &[usize],

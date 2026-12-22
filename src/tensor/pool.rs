@@ -314,7 +314,7 @@ impl Tensor {
     }
 
     /// Gradient of [`max_pool2d`](Tensor::max_pool2d) for the output gradient `self`.
-    pub fn max_pool2d_backward(
+    pub(crate) fn max_pool2d_backward(
         &self,
         indices: &Tensor,
         input_dims: &[usize],
@@ -394,7 +394,7 @@ impl Tensor {
     }
 
     /// Gradient of [`avg_pool2d`](Tensor::avg_pool2d) for the output gradient `self`.
-    pub fn avg_pool2d_backward(
+    pub(crate) fn avg_pool2d_backward(
         &self,
         input_dims: &[usize],
         spec: &Pool2dSpec,
@@ -459,7 +459,10 @@ impl Tensor {
 
     /// Gradient of [`adaptive_avg_pool2d`](Tensor::adaptive_avg_pool2d) for the output
     /// gradient `self`.
-    pub fn adaptive_avg_pool2d_backward(&self, input_dims: &[usize]) -> TensorResult<Tensor> {
+    pub(crate) fn adaptive_avg_pool2d_backward(
+        &self,
+        input_dims: &[usize],
+    ) -> TensorResult<Tensor> {
         record(
             || Op::AdaptiveAvgPool2dBackward {
                 input_dims: input_dims.to_vec(),
