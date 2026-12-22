@@ -9,7 +9,7 @@ use super::anomaly::check;
 use super::error::{AnomalyPhase, AutodiffError, AutodiffResult};
 use super::row_grad::RowGrad;
 use crate::device::Device;
-use crate::storage::Storage;
+use crate::tensor::Storage;
 use crate::tensor::{Tensor, TensorError};
 use crate::trace::{Op, vjp_rule};
 

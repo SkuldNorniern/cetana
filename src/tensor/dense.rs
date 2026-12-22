@@ -6,7 +6,7 @@ use numina::{Array, ArrayView, DType, Element, Layout, Location, NdArray, Shape}
 
 use super::error::{TensorError, TensorResult};
 use crate::device::Device;
-use crate::storage::Storage;
+use crate::tensor::Storage;
 use crate::trace::Tag;
 use crate::trace::{Op, forbid_read, record};
 

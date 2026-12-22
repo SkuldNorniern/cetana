@@ -5,13 +5,11 @@ use numina::{DType, Location, NuminaError};
 
 #[cfg(feature = "gpu")]
 use crate::device::DeviceError;
-use crate::storage::StorageError;
 
 /// Errors from [`Tensor`](super::Tensor) operations.
 #[derive(Debug)]
 pub enum TensorError {
     Numina(NuminaError),
-    Storage(StorageError),
     #[cfg(feature = "gpu")]
     Device(DeviceError),
     DeviceMismatch {
@@ -137,7 +135,6 @@ impl Display for TensorError {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
             TensorError::Numina(error) => write!(f, "array error: {error}"),
-            TensorError::Storage(error) => write!(f, "storage error: {error}"),
             #[cfg(feature = "gpu")]
             TensorError::Device(error) => write!(f, "device error: {error}"),
             TensorError::DeviceMismatch { left, right } => {
@@ -209,7 +206,6 @@ impl Error for TensorError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             TensorError::Numina(error) => Some(error),
-            TensorError::Storage(error) => Some(error),
             #[cfg(feature = "gpu")]
             TensorError::Device(error) => Some(error),
             _ => None,
@@ -226,12 +222,6 @@ impl From<EinsumError> for TensorError {
 impl From<NuminaError> for TensorError {
     fn from(error: NuminaError) -> Self {
         TensorError::Numina(error)
-    }
-}
-
-impl From<StorageError> for TensorError {
-    fn from(error: StorageError) -> Self {
-        TensorError::Storage(error)
     }
 }
 

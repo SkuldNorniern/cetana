@@ -8,7 +8,7 @@ use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
 use super::random::philox4x32_10;
 use crate::device::Device;
-use crate::storage::Storage;
+use crate::tensor::Storage;
 use crate::trace::forbid;
 
 /// One row-wise Adagrad step over a row list for [`Tensor::row_adagrad_`].

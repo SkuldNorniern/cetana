@@ -5,7 +5,7 @@ use numina::{Array, DType, NdArray, Shape};
 #[cfg(feature = "gpu")]
 use crate::device::{HostBytes, PendingDownload, PendingUpload};
 #[cfg(feature = "gpu")]
-use crate::storage::Storage;
+use crate::tensor::Storage;
 
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};

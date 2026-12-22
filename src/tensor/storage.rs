@@ -5,12 +5,12 @@ use numina::{Array, DType, Layout, Location, NdArray};
 #[cfg(feature = "gpu")]
 use numina::{ArrayView, BFloat16, Float16, as_bytes};
 
-use super::error::Result;
+use super::error::TensorResult as Result;
 use crate::device::Device;
 #[cfg(feature = "gpu")]
 use crate::device::{DeviceBuffer, DeviceError, Gpu, write_epoch};
 
-pub enum Storage {
+pub(crate) enum Storage {
     Host(Array),
     #[cfg(feature = "gpu")]
     Device {
@@ -22,7 +22,7 @@ pub enum Storage {
 
 impl Storage {
     /// Stamp for [`modified_after`](Storage::modified_after); later in-place writes exceed it.
-    pub fn write_epoch() -> u64 {
+    pub(crate) fn write_epoch() -> u64 {
         #[cfg(feature = "gpu")]
         {
             write_epoch()
@@ -34,7 +34,7 @@ impl Storage {
     }
 
     /// True when an in-place write landed after `epoch` came from [`write_epoch`](Storage::write_epoch).
-    pub fn modified_after(&self, epoch: u64) -> bool {
+    pub(crate) fn modified_after(&self, epoch: u64) -> bool {
         match self {
             Storage::Host(_) => {
                 let _ = epoch;
@@ -45,7 +45,7 @@ impl Storage {
         }
     }
 
-    pub fn to_device(&self, device: &Device) -> Result<Storage> {
+    pub(crate) fn to_device(&self, device: &Device) -> Result<Storage> {
         match (self, device) {
             (Storage::Host(array), Device::Cpu) => Ok(Storage::Host(array.clone())),
             #[cfg(feature = "gpu")]
@@ -57,7 +57,7 @@ impl Storage {
         }
     }
 
-    pub fn to_host(&self) -> Result<Array> {
+    pub(crate) fn to_host(&self) -> Result<Array> {
         match self {
             Storage::Host(array) => Ok(array.clone()),
             #[cfg(feature = "gpu")]
@@ -127,7 +127,7 @@ impl NdArray for Storage {
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "gpu")]
-    use super::super::StorageError;
+    use crate::tensor::TensorError;
     use numina::Shape;
 
     use super::*;
@@ -222,7 +222,7 @@ mod tests {
         let host = Storage::Host(Array::from_slice(shape([2]), &[1u32, 2]).unwrap());
         assert!(matches!(
             host.to_device(&device),
-            Err(StorageError::Device(DeviceError::UnsupportedDType { .. }))
+            Err(TensorError::Device(DeviceError::UnsupportedDType { .. }))
         ));
     }
 }

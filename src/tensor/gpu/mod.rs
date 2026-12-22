@@ -13,7 +13,7 @@ use numina::{DType, Layout};
 
 use crate::device::DeviceBuffer;
 use crate::kernels::Operand;
-use crate::storage::Storage;
+use crate::tensor::Storage;
 use crate::tensor::{Tensor, TensorError, TensorResult};
 
 pub(super) use cache::{write_slice, write_slice_at};
