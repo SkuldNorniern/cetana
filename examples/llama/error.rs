@@ -3,10 +3,10 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::io;
 use std::path::PathBuf;
 
-use crate::checkpoint::CheckpointError;
-use crate::json::JsonParseError;
-use crate::nn::NnError;
-use crate::tensor::TensorError;
+use cetana::checkpoint::CheckpointError;
+use cetana::json::JsonParseError;
+use cetana::nn::NnError;
+use cetana::tensor::TensorError;
 
 /// Errors from reading or running a Llama-family model.
 #[derive(Debug)]
@@ -48,6 +48,7 @@ pub enum LlamaError {
         expected: Vec<usize>,
         got: Vec<usize>,
     },
+    EmptyPrompt,
 }
 
 impl Display for LlamaError {
@@ -76,6 +77,7 @@ impl Display for LlamaError {
                 expected,
                 got,
             } => write!(f, "weight {name} has shape {got:?}, expected {expected:?}"),
+            LlamaError::EmptyPrompt => write!(f, "prompt is empty"),
         }
     }
 }

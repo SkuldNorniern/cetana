@@ -2,23 +2,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+use cetana::checkpoint::load;
+use cetana::device::Device;
+use cetana::json::Json;
+use cetana::tensor::Tensor;
+
 use super::config::LlamaConfig;
 use super::error::{LlamaError, LlamaResult};
 use super::model::{Llama, LlamaOptions};
-use crate::checkpoint::load;
-use crate::device::Device;
-use crate::json::Json;
-use crate::tensor::Tensor;
 
 const INDEX: &str = "model.safetensors.index.json";
 const SINGLE: &str = "model.safetensors";
 
 /// Every tensor of the safetensors weights in a Hugging Face model directory, placed on
 /// `device`: the shards listed in `model.safetensors.index.json`, or `model.safetensors`.
-pub fn load_weights(
-    dir: impl AsRef<Path>,
-    device: &Device,
-) -> LlamaResult<BTreeMap<String, Tensor>> {
+fn load_weights(dir: impl AsRef<Path>, device: &Device) -> LlamaResult<BTreeMap<String, Tensor>> {
     let dir = dir.as_ref();
     let index = dir.join(INDEX);
     let files = if index.exists() {

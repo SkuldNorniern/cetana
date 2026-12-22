@@ -52,11 +52,8 @@ pub enum NnError {
         expected: Vec<usize>,
         got: Vec<usize>,
     },
-    EmptyPrompt,
     /// The cache was not prepared with [`KvCache::fix_positions`](super::KvCache::fix_positions).
     CacheNotFixed,
-    /// The model has no fixed-shape decoding step.
-    NoFixedStep,
     OddRotaryDim {
         dim: usize,
     },
@@ -71,9 +68,6 @@ pub enum NnError {
     PaddingTooLong {
         pad: usize,
         len: usize,
-    },
-    NotStandalone {
-        module: &'static str,
     },
     GroupsDoNotDivide {
         channels: usize,
@@ -135,9 +129,7 @@ impl Display for NnError {
             NnError::CacheShape { expected, got } => {
                 write!(f, "cached tensor has shape {got:?}, expected {expected:?}")
             }
-            NnError::EmptyPrompt => write!(f, "generation needs at least one prompt token"),
             NnError::CacheNotFixed => write!(f, "cache positions are not fixed on the device"),
-            NnError::NoFixedStep => write!(f, "model has no fixed-shape decoding step"),
             NnError::OddRotaryDim { dim } => {
                 write!(f, "rotary embedding needs an even head width, got {dim}")
             }
@@ -146,9 +138,6 @@ impl Display for NnError {
             }
             NnError::PaddingRows { rows, batch } => {
                 write!(f, "padding given for {rows} rows of a batch of {batch}")
-            }
-            NnError::NotStandalone { module } => {
-                write!(f, "{module} runs only inside the model that owns it")
             }
             NnError::GroupsDoNotDivide { channels, groups } => {
                 write!(f, "{groups} groups do not divide {channels} channels")

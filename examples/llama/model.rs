@@ -1,16 +1,15 @@
 use std::collections::BTreeMap;
 
-use numina::DType;
+use cetana::DType;
+use cetana::autodiff::{Var, functional};
+use cetana::device::Device;
+use cetana::nn::{
+    Embedding, KvCache, Linear, Lora, Module, NnError, NnResult, RMSNorm, Rope, RopeAngles, SwiGlu,
+};
+use cetana::tensor::Tensor;
 
 use super::config::LlamaConfig;
 use super::error::{LlamaError, LlamaResult};
-use crate::autodiff::{Var, functional};
-use crate::device::Device;
-use crate::nn::{
-    CausalLm, Embedding, Init, KvCache, Linear, Lora, Module, ModuleList, NnError, NnResult,
-    RMSNorm, Rope, RopeAngles, SwiGlu,
-};
-use crate::tensor::Tensor;
 
 /// How a [`Llama`] is placed and sized.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -46,17 +45,10 @@ impl Projection {
         }
     }
 
-    fn module(&self) -> &dyn Module {
+    fn forward(&self, x: &Var) -> NnResult<Var> {
         match self {
-            Projection::Plain(linear) => linear,
-            Projection::Adapted(lora) => lora,
-        }
-    }
-
-    fn module_mut(&mut self) -> &mut dyn Module {
-        match self {
-            Projection::Plain(linear) => linear,
-            Projection::Adapted(lora) => lora,
+            Projection::Plain(linear) => linear.forward(x),
+            Projection::Adapted(lora) => lora.forward(x),
         }
     }
 }
@@ -98,11 +90,11 @@ impl LlamaAttention {
 
     fn forward(&self, x: &Var, pass: &mut Pass<'_, '_>, layer: usize) -> NnResult<Var> {
         let dims = x.dims();
-        let q = self.q_proj.module().forward(x)?;
+        let q = self.q_proj.forward(x)?;
         let q = self.split(q, self.heads, self.q_norm.as_ref(), Some(pass))?;
         let k = self.k_proj.forward(x)?;
         let k = self.split(k, self.kv_heads, self.k_norm.as_ref(), Some(pass))?;
-        let v = self.split(self.v_proj.module().forward(x)?, self.kv_heads, None, None)?;
+        let v = self.split(self.v_proj.forward(x)?, self.kv_heads, None, None)?;
         let (k, v, causal) = match &mut pass.cache {
             Slots::Append(cache) => {
                 let (keys, values) = cache.append(layer, &k.value(), &v.value())?;
@@ -122,42 +114,6 @@ impl LlamaAttention {
             self.heads * self.head_dim,
         ])?;
         self.o_proj.forward(&merged)
-    }
-}
-
-impl Module for LlamaAttention {
-    fn forward(&self, _x: &Var) -> NnResult<Var> {
-        Err(NnError::NotStandalone {
-            module: "LlamaAttention",
-        })
-    }
-
-    fn children(&self) -> Vec<(String, &dyn Module)> {
-        let mut out: Vec<(String, &dyn Module)> = vec![
-            ("q_proj".to_string(), self.q_proj.module()),
-            ("k_proj".to_string(), &self.k_proj),
-            ("v_proj".to_string(), self.v_proj.module()),
-            ("o_proj".to_string(), &self.o_proj),
-        ];
-        if let (Some(q), Some(k)) = (&self.q_norm, &self.k_norm) {
-            out.push(("q_norm".to_string(), q));
-            out.push(("k_norm".to_string(), k));
-        }
-        out
-    }
-
-    fn children_mut(&mut self) -> Vec<(String, &mut dyn Module)> {
-        let mut out: Vec<(String, &mut dyn Module)> = vec![
-            ("q_proj".to_string(), self.q_proj.module_mut()),
-            ("k_proj".to_string(), &mut self.k_proj),
-            ("v_proj".to_string(), self.v_proj.module_mut()),
-            ("o_proj".to_string(), &mut self.o_proj),
-        ];
-        if let (Some(q), Some(k)) = (&mut self.q_norm, &mut self.k_norm) {
-            out.push(("q_norm".to_string(), q));
-            out.push(("k_norm".to_string(), k));
-        }
-        out
     }
 }
 
@@ -182,68 +138,6 @@ impl LlamaBlock {
     }
 }
 
-impl Module for LlamaBlock {
-    fn forward(&self, _x: &Var) -> NnResult<Var> {
-        Err(NnError::NotStandalone {
-            module: "LlamaBlock",
-        })
-    }
-
-    fn children(&self) -> Vec<(String, &dyn Module)> {
-        vec![
-            ("input_layernorm".to_string(), &self.input_layernorm),
-            ("self_attn".to_string(), &self.self_attn),
-            (
-                "post_attention_layernorm".to_string(),
-                &self.post_attention_layernorm,
-            ),
-            ("mlp".to_string(), &self.mlp),
-        ]
-    }
-
-    fn children_mut(&mut self) -> Vec<(String, &mut dyn Module)> {
-        vec![
-            ("input_layernorm".to_string(), &mut self.input_layernorm),
-            ("self_attn".to_string(), &mut self.self_attn),
-            (
-                "post_attention_layernorm".to_string(),
-                &mut self.post_attention_layernorm,
-            ),
-            ("mlp".to_string(), &mut self.mlp),
-        ]
-    }
-}
-
-struct LlamaBody {
-    embed_tokens: Embedding,
-    layers: ModuleList<LlamaBlock>,
-    norm: RMSNorm,
-}
-
-impl Module for LlamaBody {
-    fn forward(&self, _x: &Var) -> NnResult<Var> {
-        Err(NnError::NotStandalone {
-            module: "LlamaBody",
-        })
-    }
-
-    fn children(&self) -> Vec<(String, &dyn Module)> {
-        vec![
-            ("embed_tokens".to_string(), &self.embed_tokens),
-            ("layers".to_string(), &self.layers),
-            ("norm".to_string(), &self.norm),
-        ]
-    }
-
-    fn children_mut(&mut self) -> Vec<(String, &mut dyn Module)> {
-        vec![
-            ("embed_tokens".to_string(), &mut self.embed_tokens),
-            ("layers".to_string(), &mut self.layers),
-            ("norm".to_string(), &mut self.norm),
-        ]
-    }
-}
-
 enum Slots<'c> {
     None,
     Append(&'c mut KvCache),
@@ -257,10 +151,11 @@ struct Pass<'r, 'c> {
     mask: Option<Tensor>,
 }
 
-/// A Llama-family decoder with Hugging Face parameter names, so its state dict reads and
-/// writes the same safetensors layout.
+/// A Llama-family decoder built from Hugging Face weights.
 pub struct Llama {
-    model: LlamaBody,
+    embed_tokens: Embedding,
+    layers: Vec<LlamaBlock>,
+    norm: RMSNorm,
     lm_head: Option<Linear>,
     rope: Rope,
     config: LlamaConfig,
@@ -315,55 +210,6 @@ impl Weights {
     }
 }
 
-/// Every weight a model of `config` reads, with its shape and whether it is a norm scale.
-fn weight_shapes(config: &LlamaConfig) -> Vec<(String, Vec<usize>, bool)> {
-    let c = config;
-    let (h, q, kv) = (c.hidden_size, c.heads * c.head_dim, c.kv_heads * c.head_dim);
-    let mut out = vec![(
-        "model.embed_tokens.weight".to_string(),
-        vec![c.vocab_size, h],
-        false,
-    )];
-    for i in 0..c.layers {
-        let p = format!("model.layers.{i}");
-        let mut add = |name: String, shape: Vec<usize>, norm: bool| out.push((name, shape, norm));
-        add(format!("{p}.input_layernorm.weight"), vec![h], true);
-        for (proj, rows) in [("q_proj", q), ("k_proj", kv), ("v_proj", kv)] {
-            add(format!("{p}.self_attn.{proj}.weight"), vec![rows, h], false);
-            if c.qkv_bias {
-                add(format!("{p}.self_attn.{proj}.bias"), vec![rows], false);
-            }
-        }
-        add(format!("{p}.self_attn.o_proj.weight"), vec![h, q], false);
-        if c.qk_norm {
-            add(
-                format!("{p}.self_attn.q_norm.weight"),
-                vec![c.head_dim],
-                true,
-            );
-            add(
-                format!("{p}.self_attn.k_norm.weight"),
-                vec![c.head_dim],
-                true,
-            );
-        }
-        add(
-            format!("{p}.post_attention_layernorm.weight"),
-            vec![h],
-            true,
-        );
-        let m = c.intermediate_size;
-        add(format!("{p}.mlp.gate_proj.weight"), vec![m, h], false);
-        add(format!("{p}.mlp.up_proj.weight"), vec![m, h], false);
-        add(format!("{p}.mlp.down_proj.weight"), vec![h, m], false);
-    }
-    out.push(("model.norm.weight".to_string(), vec![h], true));
-    if !c.tie_embeddings {
-        out.push(("lm_head.weight".to_string(), vec![c.vocab_size, h], false));
-    }
-    out
-}
-
 impl Llama {
     /// Model of `config` from tensors named as in a Hugging Face checkpoint. Every tensor
     /// must be used, except rotary frequency buffers and a tied output head.
@@ -382,7 +228,7 @@ impl Llama {
         let (h, q, kv) = (c.hidden_size, c.heads * c.head_dim, c.kv_heads * c.head_dim);
         let eps = c.rms_norm_eps;
         let embed = w.take("model.embed_tokens.weight", &[c.vocab_size, h])?;
-        let mut layers = ModuleList::new();
+        let mut layers = Vec::new();
         for i in 0..c.layers {
             let p = format!("model.layers.{i}");
             let a = format!("{p}.self_attn");
@@ -441,11 +287,9 @@ impl Llama {
             device,
         )?;
         Ok(Llama {
-            model: LlamaBody {
-                embed_tokens: Embedding::from_weight(embed),
-                layers,
-                norm,
-            },
+            embed_tokens: Embedding::from_weight(embed),
+            layers,
+            norm,
             lm_head,
             rope,
             config,
@@ -454,42 +298,14 @@ impl Llama {
         })
     }
 
-    /// Model of `config` with random weights: projections and embeddings normal with
-    /// standard deviation `0.02`, norm scales one.
-    pub fn random(
-        config: LlamaConfig,
-        options: LlamaOptions,
-        seed: u64,
-        device: &Device,
-    ) -> LlamaResult<Llama> {
-        let mut map = BTreeMap::new();
-        for (i, (name, shape, norm)) in weight_shapes(&config).into_iter().enumerate() {
-            let init = if norm {
-                Init::Ones
-            } else {
-                Init::Normal {
-                    mean: 0.0,
-                    std: 0.02,
-                }
-            };
-            let tensor = init.tensor(&shape, options.dtype, seed + i as u64, device)?;
-            map.insert(name, tensor);
-        }
-        Llama::from_weights(config, map, options, device)
-    }
-
     pub fn config(&self) -> &LlamaConfig {
         &self.config
-    }
-
-    pub fn options(&self) -> &LlamaOptions {
-        &self.options
     }
 
     /// Wrap every query and value projection in a [`Lora`] adapter of `rank` and scale
     /// `alpha / rank`, seeded from `seed`.
     pub fn add_lora(&mut self, rank: usize, alpha: f64, seed: u64) -> NnResult<()> {
-        for (i, block) in self.model.layers.iter_mut().enumerate() {
+        for (i, block) in self.layers.iter_mut().enumerate() {
             let s = seed.wrapping_add(4 * i as u64);
             block.self_attn.q_proj.adapt(rank, alpha, s)?;
             block.self_attn.v_proj.adapt(rank, alpha, s + 2)?;
@@ -499,8 +315,7 @@ impl Llama {
 
     /// Trainable adapter weights added by [`add_lora`](Llama::add_lora).
     pub fn lora_parameters(&self) -> Vec<Var> {
-        self.model
-            .layers
+        self.layers
             .iter()
             .flat_map(|b| {
                 let mut out = b.self_attn.q_proj.adapters();
@@ -512,7 +327,7 @@ impl Llama {
 
     /// Fold every adapter into its projection's weight.
     pub fn merge_lora(&mut self) -> NnResult<()> {
-        for block in self.model.layers.iter_mut() {
+        for block in self.layers.iter_mut() {
             for proj in [&mut block.self_attn.q_proj, &mut block.self_attn.v_proj] {
                 if let Projection::Adapted(lora) = proj {
                     *proj = Projection::Plain(lora.merged()?);
@@ -534,8 +349,8 @@ impl Llama {
 
     fn run(&self, ids: &Tensor, mut pass: Pass<'_, '_>, last_only: bool) -> NnResult<Var> {
         let t = ids.dims().get(1).copied().unwrap_or(0);
-        let mut x = self.model.embed_tokens.lookup(ids)?;
-        for (layer, block) in self.model.layers.iter().enumerate() {
+        let mut x = self.embed_tokens.lookup(ids)?;
+        for (layer, block) in self.layers.iter().enumerate() {
             x = block.forward(&x, &mut pass, layer)?;
         }
         let x = if last_only && t > 1 {
@@ -543,14 +358,10 @@ impl Llama {
         } else {
             x
         };
-        let x = self.model.norm.forward(&x)?;
+        let x = self.norm.forward(&x)?;
         match &self.lm_head {
             Some(head) => head.forward(&x),
-            None => Ok(functional::linear(
-                &x,
-                self.model.embed_tokens.weight(),
-                None,
-            )?),
+            None => Ok(functional::linear(&x, self.embed_tokens.weight(), None)?),
         }
     }
 
@@ -574,10 +385,9 @@ impl Llama {
         };
         self.run(ids, pass, false)
     }
-}
 
-impl CausalLm for Llama {
-    fn new_cache(&self, batch: usize) -> NnResult<KvCache> {
+    /// An empty cache for `batch` sequences, sized for this model.
+    pub fn new_cache(&self, batch: usize) -> NnResult<KvCache> {
         KvCache::new(
             self.config.layers,
             batch,
@@ -589,7 +399,14 @@ impl CausalLm for Llama {
         )
     }
 
-    fn forward_cached(&self, ids: &Tensor, cache: &mut KvCache, last_only: bool) -> NnResult<Var> {
+    /// Logits for the ids that follow the positions `cache` holds, or only those of the
+    /// last position when `last_only`. Advances the cache past the ids.
+    pub fn forward_cached(
+        &self,
+        ids: &Tensor,
+        cache: &mut KvCache,
+        last_only: bool,
+    ) -> NnResult<Var> {
         let t = ids.dims().get(1).copied().unwrap_or(0);
         self.check_context(cache.len() + t)?;
         let positions = cache.positions(t)?;
@@ -605,7 +422,10 @@ impl CausalLm for Llama {
         Ok(logits)
     }
 
-    fn forward_at(&self, ids: &Tensor, pos: &Tensor, cache: &KvCache) -> NnResult<Var> {
+    /// Logits of one id per sequence at the position held in `pos`, from a cache after
+    /// [`KvCache::fix_positions`]. Every call has the same shapes, so it can be recorded
+    /// once and replayed. Does not advance the cache.
+    pub fn forward_at(&self, ids: &Tensor, pos: &Tensor, cache: &KvCache) -> NnResult<Var> {
         let pass = Pass {
             rope: &self.rope,
             angles: self.rope.angles_at(&cache.positions_at(pos)?)?,
@@ -615,51 +435,102 @@ impl CausalLm for Llama {
         self.run(ids, pass, false)
     }
 
-    fn device(&self) -> Device {
+    pub fn device(&self) -> Device {
         self.device.clone()
-    }
-}
-
-impl Module for Llama {
-    /// `x` holds `I32` ids `[batch, time]`; gives logits as [`Llama::logits`].
-    fn forward(&self, x: &Var) -> NnResult<Var> {
-        self.logits(&x.value())
-    }
-
-    fn children(&self) -> Vec<(String, &dyn Module)> {
-        let mut out: Vec<(String, &dyn Module)> = vec![("model".to_string(), &self.model)];
-        if let Some(head) = &self.lm_head {
-            out.push(("lm_head".to_string(), head));
-        }
-        out
-    }
-
-    fn children_mut(&mut self) -> Vec<(String, &mut dyn Module)> {
-        let mut out: Vec<(String, &mut dyn Module)> = vec![("model".to_string(), &mut self.model)];
-        if let Some(head) = &mut self.lm_head {
-            out.push(("lm_head".to_string(), head));
-        }
-        out
-    }
-
-    fn to(&mut self, device: &Device) -> NnResult<()> {
-        self.model.to(device)?;
-        if let Some(head) = &mut self.lm_head {
-            head.to(device)?;
-        }
-        self.rope.to(device)?;
-        self.device = device.clone();
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use cetana::autodiff::no_grad;
+    use cetana::json::Json;
+    use cetana::nn::Init;
+    use cetana::tensor::SampleParams;
+
     use super::*;
-    use crate::autodiff::no_grad;
-    use crate::json::Json;
-    use crate::nn::{generate, generate_batch, gpu_device};
-    use crate::tensor::SampleParams;
+    use crate::generate::generate_batch;
+
+    /// Every weight a model of `config` reads, with its shape and whether it is a norm scale.
+    fn weight_shapes(config: &LlamaConfig) -> Vec<(String, Vec<usize>, bool)> {
+        let c = config;
+        let (h, q, kv) = (c.hidden_size, c.heads * c.head_dim, c.kv_heads * c.head_dim);
+        let mut out = vec![(
+            "model.embed_tokens.weight".to_string(),
+            vec![c.vocab_size, h],
+            false,
+        )];
+        for i in 0..c.layers {
+            let p = format!("model.layers.{i}");
+            let mut add =
+                |name: String, shape: Vec<usize>, norm: bool| out.push((name, shape, norm));
+            add(format!("{p}.input_layernorm.weight"), vec![h], true);
+            for (proj, rows) in [("q_proj", q), ("k_proj", kv), ("v_proj", kv)] {
+                add(format!("{p}.self_attn.{proj}.weight"), vec![rows, h], false);
+                if c.qkv_bias {
+                    add(format!("{p}.self_attn.{proj}.bias"), vec![rows], false);
+                }
+            }
+            add(format!("{p}.self_attn.o_proj.weight"), vec![h, q], false);
+            if c.qk_norm {
+                add(
+                    format!("{p}.self_attn.q_norm.weight"),
+                    vec![c.head_dim],
+                    true,
+                );
+                add(
+                    format!("{p}.self_attn.k_norm.weight"),
+                    vec![c.head_dim],
+                    true,
+                );
+            }
+            add(
+                format!("{p}.post_attention_layernorm.weight"),
+                vec![h],
+                true,
+            );
+            let m = c.intermediate_size;
+            add(format!("{p}.mlp.gate_proj.weight"), vec![m, h], false);
+            add(format!("{p}.mlp.up_proj.weight"), vec![m, h], false);
+            add(format!("{p}.mlp.down_proj.weight"), vec![h, m], false);
+        }
+        out.push(("model.norm.weight".to_string(), vec![h], true));
+        if !c.tie_embeddings {
+            out.push(("lm_head.weight".to_string(), vec![c.vocab_size, h], false));
+        }
+        out
+    }
+
+    fn random(config: &LlamaConfig, seed: u64, device: &Device) -> BTreeMap<String, Tensor> {
+        let mut map = BTreeMap::new();
+        for (i, (name, shape, norm)) in weight_shapes(config).into_iter().enumerate() {
+            let init = if norm {
+                Init::Ones
+            } else {
+                Init::Normal {
+                    mean: 0.0,
+                    std: 0.02,
+                }
+            };
+            let tensor = init.tensor(&shape, DType::F32, seed + i as u64, device);
+            map.insert(name, tensor.unwrap());
+        }
+        map
+    }
+
+    fn model(kind: &str, dtype: DType, seed: u64, device: &Device) -> Llama {
+        let config = tiny(kind);
+        let weights = random(&config, seed, &Device::cpu());
+        Llama::from_weights(config, weights, options(dtype), device).unwrap()
+    }
+
+    fn gpu_device() -> Option<Device> {
+        #[cfg(feature = "gpu")]
+        match Device::default_gpu() {
+            Ok(device) => return Some(device),
+            Err(error) => println!("skipping gpu test: {error}"),
+        }
+        None
+    }
 
     fn tiny(model_type: &str) -> LlamaConfig {
         let text = format!(
@@ -691,7 +562,7 @@ mod tests {
         let _guard = no_grad();
         let cpu = Device::cpu();
         for kind in ["qwen3", "qwen2", "llama"] {
-            let model = Llama::random(tiny(kind), options(DType::F32), 7, &cpu).unwrap();
+            let model = model(kind, DType::F32, 7, &cpu);
             let seq = [3, 9, 27, 1, 14, 5, 33, 8];
             let full = host(&model.logits(&ids(&[&seq], &cpu)).unwrap());
             let mut cache = model.new_cache(1).unwrap();
@@ -732,11 +603,16 @@ mod tests {
             ..SampleParams::default()
         };
         for device in &devices {
-            let model = Llama::random(tiny("qwen3"), options(DType::F32), 11, device).unwrap();
+            let model = model("qwen3", DType::F32, 11, device);
             let prompts: [&[i32]; 3] = [&[5, 17, 2, 30, 8, 1], &[12], &[7, 7, 3]];
             let alone: Vec<Vec<i32>> = prompts
                 .iter()
-                .map(|p| generate(&model, p, 6, &greedy).unwrap().tokens)
+                .map(|p| {
+                    generate_batch(&model, &[p], 6, &greedy, &[])
+                        .unwrap()
+                        .tokens[0]
+                        .clone()
+                })
                 .collect();
             let batch = generate_batch(&model, &prompts, 6, &greedy, &[]).unwrap();
             assert_eq!(batch.tokens, alone, "{device:?}");
@@ -754,13 +630,8 @@ mod tests {
         };
         let _guard = no_grad();
         let cpu = Device::cpu();
-        let reference = Llama::random(tiny("qwen3"), options(DType::F32), 3, &cpu).unwrap();
-        let mut weights = BTreeMap::new();
-        for (name, var) in reference.parameters() {
-            weights.insert(name, var.value());
-        }
-        let model = Llama::from_weights(tiny("qwen3"), weights, options(DType::BF16), &gpu);
-        let model = model.unwrap();
+        let reference = model("qwen3", DType::F32, 3, &cpu);
+        let model = model("qwen3", DType::BF16, 3, &gpu);
         let seq = [3, 9, 27, 1, 14, 5, 33, 8, 19, 22, 4];
         let want = host(&reference.logits(&ids(&[&seq], &cpu)).unwrap());
         let got = host(&model.logits(&ids(&[&seq], &gpu)).unwrap());

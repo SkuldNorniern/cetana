@@ -1,9 +1,10 @@
 use std::fs;
 use std::path::Path;
 
+use cetana::json::Json;
+use cetana::nn::RopeScaling;
+
 use super::error::{LlamaError, LlamaResult};
-use crate::json::Json;
-use crate::nn::RopeScaling;
 
 /// Shape and options of a Llama-family decoder, read from a Hugging Face `config.json`.
 /// Covers Llama 2 and 3, Mistral, Qwen 2 and 2.5 (bias on the query, key and value
@@ -20,11 +21,9 @@ pub struct LlamaConfig {
     pub rms_norm_eps: f64,
     pub rope_theta: f64,
     pub rope_scaling: RopeScaling,
-    pub max_position: usize,
     pub tie_embeddings: bool,
     pub qkv_bias: bool,
     pub qk_norm: bool,
-    pub bos_token: Option<i32>,
     pub eos_tokens: Vec<i32>,
 }
 
@@ -145,12 +144,9 @@ impl LlamaConfig {
             rms_norm_eps: optional(doc, "rms_norm_eps", Json::as_f64)?.unwrap_or(1e-6),
             rope_theta: optional(doc, "rope_theta", Json::as_f64)?.unwrap_or(10_000.0),
             rope_scaling: rope_scaling(doc)?,
-            max_position: optional(doc, "max_position_embeddings", Json::as_usize)?.unwrap_or(4096),
             tie_embeddings: optional(doc, "tie_word_embeddings", Json::as_bool)?.unwrap_or(false),
             qkv_bias: bias.unwrap_or(qkv_bias),
             qk_norm,
-            bos_token: optional(doc, "bos_token_id", token_ids)?
-                .and_then(|ids| ids.first().copied()),
             eos_tokens: optional(doc, "eos_token_id", token_ids)?.unwrap_or_default(),
         })
     }

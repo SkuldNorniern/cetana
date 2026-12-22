@@ -29,11 +29,18 @@ use cetana::autodiff::{functional, no_grad};
 use cetana::device::Device;
 #[cfg(feature = "gpu")]
 use cetana::device::launches;
-use cetana::llama::{Llama, LlamaOptions};
-use cetana::nn::{CausalLm, generate_batch};
 use cetana::optim::{AdamConfig, AdamW, Optimizer, clip_grad_norm};
 use cetana::tensor::{SampleParams, Tensor};
 use cetana::tokenizer::Tokenizer;
+
+use generate::generate_batch;
+use model::{Llama, LlamaOptions};
+
+mod config;
+mod error;
+mod generate;
+mod model;
+mod weights;
 
 #[cfg(feature = "gpu")]
 fn launch_count() -> u64 {
