@@ -68,6 +68,11 @@ impl RowGrad {
         Ok(RowGrad { rows, values })
     }
 
+    /// The same rows with `values` in place of the current ones.
+    pub(crate) fn with_values(&self, values: Tensor) -> AutodiffResult<RowGrad> {
+        RowGrad::new(self.rows.clone(), values)
+    }
+
     /// Entries of both lists, `self` first.
     pub fn concat(&self, other: &RowGrad) -> AutodiffResult<RowGrad> {
         if self.values.dims()[1] != other.values.dims()[1] {
