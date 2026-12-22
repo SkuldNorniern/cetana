@@ -1,15 +1,18 @@
+use std::collections::HashMap;
+use std::result::Result as StdResult;
 use std::slice::from_ref;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use numina::DType;
 
 use super::ddp::{pack, wait_all};
 use super::group::ProcessGroup;
 use super::reduce::ReduceOp;
+use super::work::Work;
 use super::zero::{Result, clip_across};
 use crate::device::Device;
 use crate::tensor::{Tensor, TensorResult};
-use crate::trace::{TraceResult, host_op};
+use crate::trace::{TraceError, TraceResult, checkpoint, host_op, recording};
 use crate::tree::{self, Tree, TreeResult, join};
 
 struct Leaf {
@@ -128,6 +131,133 @@ impl<P: Tree> Sharded<P> {
     }
 }
 
+/// The outputs of a unit of a [`Sharded::chain`].
+type Outputs<E> = StdResult<Vec<Tensor>, E>;
+
+/// Gathers of [`Sharded::chain`] units started ahead of their turn, and where the chain
+/// last ran, which tells the forward pass from the backward one.
+pub struct Prefetch {
+    depth: usize,
+    state: Mutex<Ahead>,
+}
+
+#[derive(Default)]
+struct Ahead {
+    last: usize,
+    /// Bumped each time the first unit runs forward; a gather started in an earlier
+    /// round holds stale weights.
+    round: u64,
+    started: HashMap<usize, (u64, Gathering)>,
+}
+
+impl Prefetch {
+    /// Gather `depth` units ahead of the one running, in whichever direction the chain
+    /// runs: later units during the forward pass, earlier ones during the backward pass.
+    pub fn new(depth: usize) -> Arc<Prefetch> {
+        Arc::new(Prefetch {
+            depth,
+            state: Mutex::new(Ahead::default()),
+        })
+    }
+}
+
+impl<P: Tree> Sharded<P> {
+    /// Run `units` one after another on `inputs`, each through `f` with its full tree.
+    ///
+    /// Inside a gradient each unit is one rematerialized node: its gathered weights and
+    /// everything `f` computes are dropped after the forward pass and gathered and
+    /// computed again during the backward pass, so at most a unit and the `prefetch` units
+    /// gathering ahead of it are ever whole. Every rank must run the same chain.
+    pub fn chain<E: From<TraceError>>(
+        units: &[Sharded<P>],
+        prefetch: &Arc<Prefetch>,
+        inputs: &[Tensor],
+        f: impl Fn(&P, &[Tensor]) -> Outputs<E>,
+    ) -> Outputs<E> {
+        let mut h = inputs.to_vec();
+        for at in 0..units.len() {
+            let body = |xs: &[Tensor]| -> Outputs<E> {
+                let full = units[at].gather_in(units, at, prefetch)?;
+                f(&full, xs)
+            };
+            h = if recording() {
+                checkpoint(body)(&h)?
+            } else {
+                body(&h)?
+            };
+        }
+        Ok(h)
+    }
+
+    /// [`gather`](Self::gather) of unit `at` of `units`, starting the gathers of the units
+    /// next in line.
+    fn gather_in(
+        &self,
+        units: &[Sharded<P>],
+        at: usize,
+        prefetch: &Arc<Prefetch>,
+    ) -> TraceResult<P> {
+        let depth = if self.layout.world > 1 {
+            prefetch.depth
+        } else {
+            0
+        };
+        let near: Vec<usize> = (1..=depth)
+            .flat_map(|by| [at.checked_add(by), at.checked_sub(by)])
+            .flatten()
+            .filter(|&j| j < units.len())
+            .collect();
+        let mut inputs = self.slices.clone();
+        let mut spans = Vec::with_capacity(near.len());
+        for &j in &near {
+            spans.push((j, inputs.len(), units[j].slices.len()));
+            inputs.extend(units[j].slices.iter().cloned());
+        }
+        let layouts: HashMap<usize, Arc<Layout>> = near
+            .iter()
+            .map(|&j| (j, Arc::clone(&units[j].layout)))
+            .collect();
+        let (group, layout, prefetch) = (
+            self.group.clone(),
+            Arc::clone(&self.layout),
+            Arc::clone(prefetch),
+        );
+        let own: Arc<[usize]> = (0..self.slices.len()).collect();
+        let indices = Arc::clone(&own);
+        let forward = move |xs: &[Tensor]| -> TraceResult<Vec<Tensor>> {
+            let mut ahead = prefetch
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let forward = at > ahead.last || (at == 0 && ahead.last != 1);
+            if at == 0 && forward {
+                ahead.round += 1;
+            }
+            ahead.last = at;
+            let round = ahead.round;
+            for &(j, start, len) in &spans {
+                if (j > at) != forward || ahead.started.contains_key(&j) {
+                    continue;
+                }
+                let layout = &layouts[&j];
+                let all: Vec<usize> = (0..len).collect();
+                let started = start_gather(&group, layout, &all, &xs[start..start + len])?;
+                ahead.started.insert(j, (round, started));
+            }
+            let mine = ahead.started.remove(&at).filter(|(r, _)| *r == round);
+            drop(ahead);
+            let own = &xs[..indices.len()];
+            let gathering = match mine {
+                Some((_, started)) => started,
+                None => start_gather(&group, &layout, &indices, own)?,
+            };
+            finish_gather(&layout, &indices, gathering)
+        };
+        let full = gather_node(&self.group, &self.layout, own, &inputs, forward)?;
+        Ok(tree::from_leaves(&self.skeleton, full)?)
+    }
+}
+
 impl<P: Tree> Tree for Sharded<P> {
     fn leaves(&self, out: &mut Vec<Tensor>) {
         out.extend(self.slices.iter().cloned());
@@ -183,16 +313,21 @@ fn by_kind(layout: &Layout, indices: &[usize]) -> Vec<Vec<usize>> {
     groups
 }
 
-/// The full leaves `indices` of `layout` from this rank's `slices` of them: one all-gather
-/// per dtype and device.
-fn gather_slices(
+/// An all-gather of some leaves of one tree, started or done.
+enum Gathering {
+    Done(Vec<Tensor>),
+    Started(Vec<Work<Tensor>>),
+}
+
+/// Start gathering the full leaves `indices` of `layout` from this rank's `slices` of
+/// them: one all-gather per dtype and device.
+fn start_gather(
     group: &ProcessGroup,
     layout: &Layout,
     indices: &[usize],
     slices: &[Tensor],
-) -> TraceResult<Vec<Tensor>> {
-    let kinds = by_kind(layout, indices);
-    let packed = kinds
+) -> TraceResult<Gathering> {
+    let packed = by_kind(layout, indices)
         .iter()
         .map(|kind| {
             let parts: Vec<Tensor> = kind.iter().map(|&k| slices[k].clone()).collect();
@@ -200,11 +335,24 @@ fn gather_slices(
             pack(&parts, len)
         })
         .collect::<TensorResult<Vec<_>>>()?;
-    let gathered = if layout.world == 1 {
-        packed
+    Ok(if layout.world == 1 {
+        Gathering::Done(packed)
     } else {
-        wait_all(packed.iter().map(|p| group.all_gather_async(p)).collect())?
+        Gathering::Started(packed.iter().map(|p| group.all_gather_async(p)).collect())
+    })
+}
+
+/// The full leaves a [`start_gather`] of the same `indices` began.
+fn finish_gather(
+    layout: &Layout,
+    indices: &[usize],
+    gathering: Gathering,
+) -> TraceResult<Vec<Tensor>> {
+    let gathered = match gathering {
+        Gathering::Done(packed) => packed,
+        Gathering::Started(works) => wait_all(works)?,
     };
+    let kinds = by_kind(layout, indices);
     let mut out: Vec<Option<Tensor>> = vec![None; indices.len()];
     for (kind, flat) in kinds.iter().zip(&gathered) {
         let total: usize = kind.iter().map(|&k| layout.leaves[indices[k]].len).sum();
@@ -223,6 +371,20 @@ fn gather_slices(
         }
     }
     Ok(out.into_iter().flatten().collect())
+}
+
+/// The full leaves `indices` of `layout` from this rank's `slices` of them.
+fn gather_slices(
+    group: &ProcessGroup,
+    layout: &Layout,
+    indices: &[usize],
+    slices: &[Tensor],
+) -> TraceResult<Vec<Tensor>> {
+    finish_gather(
+        layout,
+        indices,
+        start_gather(group, layout, indices, slices)?,
+    )
 }
 
 /// This rank's slices of the mean over ranks of the full leaves `fulls`, which are the
@@ -281,36 +443,45 @@ fn gather_op(
     slices: &[Tensor],
 ) -> TraceResult<Vec<Tensor>> {
     let (group_f, layout_f, indices_f) = (group.clone(), Arc::clone(layout), Arc::clone(&indices));
+    let forward = move |xs: &[Tensor]| gather_slices(&group_f, &layout_f, &indices_f, xs);
+    gather_node(group, layout, indices, slices, forward)
+}
+
+/// A node that gathers the full leaves `indices` of `layout` with `forward` from the
+/// first `indices.len()` of `inputs`, this rank's slices of them; the rest of `inputs` get
+/// no gradient. Its backward reduce-scatters the full gradients into slice gradients.
+fn gather_node(
+    group: &ProcessGroup,
+    layout: &Arc<Layout>,
+    indices: Arc<[usize]>,
+    inputs: &[Tensor],
+    forward: impl Fn(&[Tensor]) -> TraceResult<Vec<Tensor>> + Send + Sync + 'static,
+) -> TraceResult<Vec<Tensor>> {
     let (group_b, layout_b) = (group.clone(), Arc::clone(layout));
-    host_op(
-        "fsdp_gather",
-        slices,
-        move |xs| gather_slices(&group_f, &layout_f, &indices_f, xs),
-        move |ins, outs, gs| {
-            let float: Vec<usize> = (0..ins.len()).filter(|&k| ins[k].is_float()).collect();
-            let mut grads = vec![None; ins.len()];
-            if float.iter().all(|&k| gs.get(k).is_none_or(Option::is_none)) {
-                return Ok(grads);
-            }
-            let fulls = float
-                .iter()
-                .map(|&k| match gs.get(k).cloned().flatten() {
-                    Some(g) => Ok(g),
-                    None => Ok(Tensor::zeros(
-                        outs[k].dims(),
-                        outs[k].dtype(),
-                        &outs[k].device(),
-                    )?),
-                })
-                .collect::<TraceResult<Vec<_>>>()?;
-            let sub: Arc<[usize]> = float.iter().map(|&k| indices[k]).collect();
-            let sliced = scatter_op(&group_b, &layout_b, sub, &fulls)?;
-            for (k, grad) in float.into_iter().zip(sliced) {
-                grads[k] = Some(grad);
-            }
-            Ok(grads)
-        },
-    )
+    host_op("fsdp_gather", inputs, forward, move |ins, outs, gs| {
+        let float: Vec<usize> = (0..indices.len()).filter(|&k| ins[k].is_float()).collect();
+        let mut grads = vec![None; ins.len()];
+        if float.iter().all(|&k| gs.get(k).is_none_or(Option::is_none)) {
+            return Ok(grads);
+        }
+        let fulls = float
+            .iter()
+            .map(|&k| match gs.get(k).cloned().flatten() {
+                Some(g) => Ok(g),
+                None => Ok(Tensor::zeros(
+                    outs[k].dims(),
+                    outs[k].dtype(),
+                    &outs[k].device(),
+                )?),
+            })
+            .collect::<TraceResult<Vec<_>>>()?;
+        let sub: Arc<[usize]> = float.iter().map(|&k| indices[k]).collect();
+        let sliced = scatter_op(&group_b, &layout_b, sub, &fulls)?;
+        for (k, grad) in float.into_iter().zip(sliced) {
+            grads[k] = Some(grad);
+        }
+        Ok(grads)
+    })
 }
 
 fn scatter_op(
@@ -367,7 +538,7 @@ mod tests {
     type Units = Vec<Sharded<TransformerBlock>>;
 
     fn blocks(device: &Device) -> Blocks {
-        (0..2)
+        (0..4)
             .map(|i| {
                 let norm = BlockNorm::Layer(1e-5);
                 TransformerBlock::new(EMBD, 2, TIME, norm, 20 + 10 * i, DType::F32, device).unwrap()
@@ -431,7 +602,9 @@ mod tests {
         weights(&net)
     }
 
-    fn train_rank(group: ProcessGroup, device: &Device) -> (Vec<f32>, usize) {
+    /// Train with every unit gathered by [`Sharded::gather`], or run as a
+    /// [`Sharded::chain`] prefetching `chain` units ahead.
+    fn train_rank(group: ProcessGroup, device: &Device, chain: Option<usize>) -> (Vec<f32>, usize) {
         let net = blocks(device);
         let net = if group.rank() == 0 { net } else { skew(&net) };
         let mut units: Units = net
@@ -444,9 +617,20 @@ mod tests {
         let lr = lr_tensor(0.05).unwrap();
         let per = BATCH / group.world_size();
         let rows = group.rank() * per..(group.rank() + 1) * per;
+        let ahead = Prefetch::new(chain.unwrap_or(0));
+        let chained = |units: &Units, data: &(Tensor, Tensor)| -> Result<Tensor> {
+            let forward = |block: &TransformerBlock, h: &[Tensor]| -> Result<Vec<Tensor>> {
+                Ok(vec![block.forward(&h[0])?])
+            };
+            let h = Sharded::chain(units, &ahead, from_ref(&data.0), forward)?;
+            Ok(mse(&h[0], &data.1, Reduction::Mean)?)
+        };
         for step in 0..STEPS {
             let data = batch(step, rows.clone(), device);
-            let (_, grads) = value_and_grad(sharded_loss)(&units, &data).unwrap();
+            let (_, grads) = match chain {
+                Some(_) => value_and_grad(chained)(&units, &data).unwrap(),
+                None => value_and_grad(sharded_loss)(&units, &data).unwrap(),
+            };
             let (grads, _) = clip_grad_norm_across(&group, &grads, CLIP).unwrap();
             sgd.update(&mut state, &mut units, &grads, &lr).unwrap();
         }
@@ -463,9 +647,12 @@ mod tests {
     fn sharded_training_matches_one_rank_with_the_whole_batch() {
         let want = single_rank();
         for world in [2, 3] {
-            for (got, numel) in on_local_ranks(world, |g| train_rank(g, &Device::cpu())) {
-                close(&got, &want, 1e-4);
-                assert!(numel < want.len().div_ceil(world) + 64 * world);
+            for chain in [None, Some(0), Some(2)] {
+                let cpu = Device::cpu();
+                for (got, numel) in on_local_ranks(world, |g| train_rank(g, &cpu, chain)) {
+                    close(&got, &want, 1e-4);
+                    assert!(numel < want.len().div_ceil(world) + 64 * world);
+                }
             }
         }
     }
@@ -521,7 +708,7 @@ mod tests {
         let want = single_rank();
         for (got, _) in on_local_ranks(2, |g| {
             let device = devices[g.rank()].clone();
-            train_rank(g, &device)
+            train_rank(g, &device, Some(2))
         }) {
             close(&got, &want, 1e-3);
         }

@@ -21,7 +21,7 @@ mod zero;
 
 pub use ddp::{DEFAULT_BUCKET_BYTES, Ddp, DdpError};
 pub use error::{CollectiveError, CollectiveResult, IoContext, LinkFault, ShmField};
-pub use fsdp::{Sharded, clip_grad_norm_across};
+pub use fsdp::{Prefetch, Sharded, clip_grad_norm_across};
 pub use group::ProcessGroup;
 pub use handshake::TcpConfig;
 pub use mesh::Mesh;
