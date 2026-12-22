@@ -6,11 +6,13 @@
 //!
 //! Flags: `--device cpu|gpu|gpu:N`, `--dtype f32|bf16`, `--data FILE` (default: generated
 //! sentences), `--save FILE` (checkpoint written after training), `--steps`, `--batch`, `--block`, `--layers`, `--heads`, `--embd`, `--lr`,
-//! `--log-every`, `--seed`, `--bucket-mb` (gradient bucket size for `--ddp`), `--prefetch` (blocks `--zero 3` gathers ahead, default 2).
+//! `--log-every`, `--seed`, `--vocab` (output classes, at least the 256 byte values; larger
+//! sizes the embedding and head like a real tokenizer would), `--ce-chunk N` (the loss takes
+//! the head and cross entropy `N` rows at a time, so the full logits never exist), `--bucket-mb` (gradient bucket size for `--ddp`), `--prefetch` (blocks `--zero 3` gathers ahead, default 2).
 //!
 //! `--profile FILE` records a scoped profile of the run and writes it as a Chrome trace (open in
-//! `chrome://tracing` or Perfetto), then prints the kernels with the most host time. Times are
-//! host wall time.
+//! `chrome://tracing` or Perfetto), then prints the kernels that took longest, on the device
+//! when it has timestamps and on the host otherwise.
 //!
 //! `--load FILE` reads a checkpoint before anything else (and skips training unless `--steps`
 //! is given). `--generate N` then continues `--prompt TEXT` by N bytes from a key-value cache,
@@ -55,6 +57,7 @@ mod parallel;
 
 const VALIDATION_BATCHES: usize = 10;
 
+use std::cmp::Reverse;
 use std::env;
 use std::error::Error;
 use std::path::Path;
@@ -156,13 +159,17 @@ impl Options {
             Some(other) => return Err(Failure(format!("unknown dtype {other}"))),
         };
         let config = Config {
-            vocab: 256,
+            vocab: number("--vocab", 256)?,
             block: number("--block", 64)?,
             layers: number("--layers", 4)?,
             heads: number("--heads", 4)?,
             embd: number("--embd", 128)?,
             remat: env::args().any(|a| a == "--remat"),
+            ce_chunk: number("--ce-chunk", 0)?,
         };
+        if config.vocab < 256 {
+            return Err(Failure("--vocab must cover the 256 byte values".into()));
+        }
         if config.embd % config.heads != 0 {
             return Err(Failure("embd must be divisible by heads".into()));
         }
@@ -723,7 +730,9 @@ where
             profiler::write_trace(Path::new(path))?;
             println!("wrote trace {path}");
         }
-        for stat in profiler::kernel_stats().iter().take(10) {
+        let mut stats = profiler::kernel_stats();
+        stats.sort_by_key(|stat| Reverse(stat.gpu_ns.max(stat.host_ns)));
+        for stat in stats.iter().take(24) {
             println!(
                 "{:<32} {:>8} launches {:>10.3} ms host {:>10.3} ms device",
                 stat.name,

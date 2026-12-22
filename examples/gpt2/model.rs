@@ -5,7 +5,7 @@ use crate::Failure;
 use cetana::DType;
 use cetana::collective::{Prefetch, ProcessGroup, Sharded, ZeroError};
 use cetana::device::Device;
-use cetana::nn::functional::{NllConfig, cross_entropy};
+use cetana::nn::functional::{NllConfig, cross_entropy, linear_cross_entropy};
 use cetana::nn::{
     BlockNorm, Embedding, KvCache, LayerNorm, Linear, Module, NnResult, TransformerBlock,
 };
@@ -20,6 +20,8 @@ pub struct Config {
     pub heads: usize,
     pub embd: usize,
     pub remat: bool,
+    /// Rows of logits the loss makes at once, or 0 for all of them.
+    pub ce_chunk: usize,
 }
 
 pub struct Gpt {
@@ -113,15 +115,9 @@ impl Gpt {
             .add(&self.positions.lookup(&pos)?)?)
     }
 
-    /// Logits shaped `[batch, time, vocab]` for `ids` shaped `[batch, time]`.
-    pub fn logits(&self, ids: &Tensor) -> NnResult<Tensor> {
-        let x = self.blocks.forward(&self.embed(ids)?)?;
-        self.head.forward(&self.ln_f.forward(&x)?)
-    }
-
     pub fn loss(&self, ids: &Tensor, targets: &Tensor) -> NnResult<Tensor> {
-        let logits = self.logits(ids)?.to_dtype(DType::F32)?;
-        cross_entropy(&logits, targets, &NllConfig::default())
+        let x = self.blocks.forward(&self.embed(ids)?)?;
+        head_loss(&self.ln_f, &self.head, &x, targets, self.config.ce_chunk)
     }
 
     pub fn new_cache(&self, batch: usize) -> NnResult<KvCache> {
@@ -164,6 +160,23 @@ impl Gpt {
     pub fn device(&self) -> Device {
         self.device.clone()
     }
+}
+
+/// Mean cross entropy of the head over the final norm of `x`, in chunks of `chunk` rows
+/// when it is not 0.
+fn head_loss(
+    ln_f: &LayerNorm,
+    head: &Linear,
+    x: &Tensor,
+    targets: &Tensor,
+    chunk: usize,
+) -> NnResult<Tensor> {
+    let x = ln_f.forward(x)?;
+    if chunk > 0 {
+        return linear_cross_entropy(&x, &head.weight, targets, chunk);
+    }
+    let logits = head.forward(&x)?.to_dtype(DType::F32)?;
+    cross_entropy(&logits, targets, &NllConfig::default())
 }
 
 /// A [`Gpt`] whose parameters are sliced across the ranks of a group: the embeddings, each
@@ -236,8 +249,7 @@ impl ShardedGpt {
         let x = Sharded::chain(&self.blocks, &self.prefetch, from_ref(&x), block)?;
         let x = &x[0];
         let (ln_f, head) = self.top.gather()?;
-        let logits = head.forward(&ln_f.forward(x)?)?.to_dtype(DType::F32)?;
-        Ok(cross_entropy(&logits, targets, &NllConfig::default())?)
+        Ok(head_loss(&ln_f, &head, x, targets, self.config.ce_chunk)?)
     }
 
     /// The whole model, gathered on every rank.
