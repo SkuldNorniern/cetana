@@ -570,13 +570,23 @@ mod tests {
                 let want = want.to_vec::<f32>().unwrap();
                 let mut cache = KvCache::new(2, 2, 2, 32, 24, dtype, device).unwrap();
                 let mut at = 0;
-                for chunk in [12, 1, 1, 3, 1, 1, 1] {
-                    let part = Var::new(x.value().narrow(1, at, chunk).unwrap());
-                    let mut y = part;
-                    for (layer, block) in blocks.iter().enumerate() {
-                        y = block.forward_cached(&y, &mut cache, layer).unwrap();
+                let chunks = [12, 1, 1, 3, 1, 1, 1];
+                let fixed_last = *device != Device::cpu();
+                for (i, chunk) in chunks.into_iter().enumerate() {
+                    let mut y = Var::new(x.value().narrow(1, at, chunk).unwrap());
+                    if fixed_last && i + 1 == chunks.len() {
+                        cache.fix_positions().unwrap();
+                        let pos = Tensor::from_slice(&[at as i32], &[1], device).unwrap();
+                        let bias = cache.bias_at(&pos).unwrap();
+                        for (layer, block) in blocks.iter().enumerate() {
+                            y = block.forward_at(&y, &cache, layer, &pos, &bias).unwrap();
+                        }
+                    } else {
+                        for (layer, block) in blocks.iter().enumerate() {
+                            y = block.forward_cached(&y, &mut cache, layer).unwrap();
+                        }
+                        cache.advance(chunk).unwrap();
                     }
-                    cache.advance(chunk).unwrap();
                     let got = y.value().to(&Device::cpu()).unwrap();
                     let got = got.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
                     for b in 0..2 {
@@ -593,10 +603,11 @@ mod tests {
                     }
                     at += chunk;
                 }
-                assert_eq!(cache.len(), 20);
+                let held = if fixed_last { 19 } else { 20 };
+                assert_eq!(cache.len(), held);
                 assert!(matches!(
-                    cache.advance(5),
-                    Err(NnError::CacheFull { len: 20, .. })
+                    cache.advance(6),
+                    Err(NnError::CacheFull { len, .. }) if len == held
                 ));
             }
         }
