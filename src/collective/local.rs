@@ -200,6 +200,12 @@ impl LocalLink {
                     ReduceOp::Sum | ReduceOp::Mean => mine.add(&incoming)?,
                     ReduceOp::Max => mine.maximum(&incoming)?,
                     ReduceOp::Min => mine.minimum(&incoming)?,
+                    ReduceOp::Prod => {
+                        return Err(CollectiveError::UnsupportedReduce {
+                            op,
+                            dtype: mine.dtype(),
+                        });
+                    }
                 };
             }
         }

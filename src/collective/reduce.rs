@@ -1,15 +1,7 @@
 use numina::DType;
 
 use super::error::{CollectiveError, Result};
-
-/// Element-wise combination applied across ranks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReduceOp {
-    Sum,
-    Mean,
-    Max,
-    Min,
-}
+pub use crate::trace::ReduceOp;
 
 /// Element width in bytes for the dtypes collectives carry.
 pub(super) fn width(dtype: DType) -> Result<usize> {
@@ -24,7 +16,7 @@ pub(super) fn width(dtype: DType) -> Result<usize> {
 pub(super) fn check_reduce(op: ReduceOp, dtype: DType) -> Result<()> {
     width(dtype)?;
     match (op, dtype) {
-        (ReduceOp::Mean, DType::I32 | DType::I64) => {
+        (ReduceOp::Mean, DType::I32 | DType::I64) | (ReduceOp::Prod, _) => {
             Err(CollectiveError::UnsupportedReduce { op, dtype })
         }
         _ => Ok(()),
@@ -96,15 +88,6 @@ fn fold<const N: usize, T: Copy>(
 
 /// `dst = dst op src` over bf16 buffers, computed in f32 and rounded once. `Mean` is the
 /// mean of two ranks, so it halves the sum before rounding.
-fn fold_bf16(dst: &mut [u8], src: &[u8], op: ReduceOp) {
-    match op {
-        ReduceOp::Sum => fold_bf16_with(dst, src, |a, b| a + b),
-        ReduceOp::Mean => fold_bf16_with(dst, src, |a, b| (a + b) * 0.5),
-        ReduceOp::Max => fold_bf16_with(dst, src, fmax),
-        ReduceOp::Min => fold_bf16_with(dst, src, fmin),
-    }
-}
-
 fn fold_bf16_with(dst: &mut [u8], src: &[u8], combine: impl Fn(f32, f32) -> f32) {
     for (d, s) in dst.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
         d.copy_from_slice(&f32_to_bf16(combine(bf16_to_f32(d), bf16_to_f32(s))));
@@ -121,7 +104,10 @@ pub(super) fn combine_bytes(dst: &mut [u8], src: &[u8], dtype: DType, op: Reduce
         });
     }
     match (dtype, op) {
-        (DType::BF16, op) => fold_bf16(dst, src, op),
+        (DType::BF16, ReduceOp::Sum) => fold_bf16_with(dst, src, |a, b| a + b),
+        (DType::BF16, ReduceOp::Mean) => fold_bf16_with(dst, src, |a, b| (a + b) * 0.5),
+        (DType::BF16, ReduceOp::Max) => fold_bf16_with(dst, src, fmax),
+        (DType::BF16, ReduceOp::Min) => fold_bf16_with(dst, src, fmin),
         (DType::F32, ReduceOp::Sum | ReduceOp::Mean) => {
             fold(dst, src, f32::from_le_bytes, f32::to_le_bytes, |a, b| a + b)
         }

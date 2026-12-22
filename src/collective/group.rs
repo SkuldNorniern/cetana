@@ -760,6 +760,7 @@ mod tests {
                     .collect(),
                 ReduceOp::Max => reference(world, n, f32_data, f32::max),
                 ReduceOp::Min => reference(world, n, f32_data, f32::min),
+                ReduceOp::Prod => unreachable!(),
             };
             close(&got, &want);
         }
@@ -787,10 +788,12 @@ mod tests {
             .map(|v| v as i32)
             .collect();
         assert_eq!(got, want);
-        assert!(matches!(
-            group.all_reduce(&z, ReduceOp::Mean),
-            Err(CollectiveError::UnsupportedReduce { .. })
-        ));
+        for (t, op) in [(&z, ReduceOp::Mean), (&x, ReduceOp::Prod)] {
+            assert!(matches!(
+                group.all_reduce(t, op),
+                Err(CollectiveError::UnsupportedReduce { .. })
+            ));
+        }
         let b = x.to_dtype(DType::BF16).unwrap();
         let got = group.all_reduce(&b, ReduceOp::Sum).unwrap();
         assert_eq!(got.dtype(), DType::BF16);
@@ -937,6 +940,7 @@ mod tests {
                         .collect(),
                     ReduceOp::Max => reference(world, n, f32_data, f32::max),
                     ReduceOp::Min => reference(world, n, f32_data, f32::min),
+                    ReduceOp::Prod => unreachable!(),
                 };
                 let got = group
                     .reduce_scatter(&own, op)

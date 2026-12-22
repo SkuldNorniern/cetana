@@ -19,7 +19,7 @@ impl ValueId {
     }
 }
 
-/// Which reduction a [`Op::Reduce`] performs.
+/// Which reduction a [`Op::Reduce`] or a collective performs. Collectives reject `Prod`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReduceOp {
     Sum,
