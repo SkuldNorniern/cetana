@@ -6,7 +6,7 @@
 //!
 //! Flags: `--device cpu|gpu|gpu:N`, `--dtype f32|bf16`, `--data FILE` (default: generated
 //! sentences), `--save FILE` (checkpoint written after training), `--steps`, `--batch`, `--block`, `--layers`, `--heads`, `--embd`, `--lr`,
-//! `--log-every`, `--seed`, `--bucket-mb` (gradient bucket size for `--ddp`).
+//! `--log-every`, `--seed`, `--bucket-mb` (gradient bucket size for `--ddp`), `--prefetch` (blocks `--zero 3` gathers ahead, default 2).
 //!
 //! `--profile FILE` records a scoped profile of the run and writes it as a Chrome trace (open in
 //! `chrome://tracing` or Perfetto), then prints the kernels with the most host time. Times are
@@ -37,7 +37,8 @@
 //!
 //! `--zero 2|3` shards memory across the ranks of a `--ddp` group: 2 keeps a slice of the
 //! Adam state per rank and reduce-scatters gradients into slices, 3 also keeps parameters as
-//! slices, gathering each transformer block only while it runs. The loss curve matches plain
+//! slices, gathering each transformer block while it runs and again in the backward pass,
+//! which recomputes the block. The loss curve matches plain
 //! `--ddp`. It does not combine with `--grad-scaler`.
 //!
 //! `--tp N` splits every layer across N ranks (attention heads, the MLP, the embedding and
@@ -133,6 +134,7 @@ struct Options {
     jit: bool,
     master_weights: bool,
     zero: Option<u8>,
+    prefetch: usize,
     grad_scaler: bool,
     save: Option<String>,
     profile: Option<String>,
@@ -183,6 +185,7 @@ impl Options {
                 Some("3") => Some(3),
                 Some(other) => return Err(Failure(format!("bad --zero value {other}"))),
             },
+            prefetch: number("--prefetch", 2)?,
             grad_scaler: env::args().any(|a| a == "--grad-scaler"),
             save: flag("--save"),
             profile: flag("--profile"),
@@ -515,7 +518,7 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
         .transpose()?;
     match (options.zero, &group) {
         (Some(3), Some(group)) => {
-            let sharded = ShardedGpt::new(group, &model)?;
+            let sharded = ShardedGpt::new(group, model, options.prefetch)?;
             let trainer = Trainer {
                 optimizer: adam(options)?,
                 sync: GradSync::Sharded(group.clone()),

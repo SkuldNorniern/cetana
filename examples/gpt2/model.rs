@@ -1,13 +1,16 @@
+use std::slice::from_ref;
+use std::sync::Arc;
+
 use crate::Failure;
 use cetana::DType;
-use cetana::collective::{ProcessGroup, Sharded, ZeroError};
+use cetana::collective::{Prefetch, ProcessGroup, Sharded, ZeroError};
 use cetana::device::Device;
 use cetana::nn::functional::{NllConfig, cross_entropy};
 use cetana::nn::{
     BlockNorm, Embedding, KvCache, LayerNorm, Linear, Module, NnResult, TransformerBlock,
 };
 use cetana::tensor::Tensor;
-use cetana::tree::{Tree, TreeResult, from_leaves, join, leaves};
+use cetana::tree::{Tree, TreeResult, join};
 
 #[derive(Clone, Copy)]
 pub struct Config {
@@ -169,6 +172,7 @@ pub struct ShardedGpt {
     embed: Sharded<(Embedding, Embedding)>,
     blocks: Vec<Sharded<TransformerBlock>>,
     top: Sharded<(LayerNorm, Linear)>,
+    prefetch: Arc<Prefetch>,
     positions_index: Tensor,
     config: Config,
     dtype: DType,
@@ -187,6 +191,7 @@ impl Tree for ShardedGpt {
             embed: self.embed.rebuild(leaves)?,
             blocks: self.blocks.rebuild(leaves)?,
             top: self.top.rebuild(leaves)?,
+            prefetch: Arc::clone(&self.prefetch),
             positions_index: self.positions_index.clone(),
             config: self.config,
             dtype: self.dtype,
@@ -202,10 +207,8 @@ impl Tree for ShardedGpt {
 }
 
 impl ShardedGpt {
-    /// Rank 0's `model`, sliced across `group`.
-    pub fn new(group: &ProcessGroup, model: &Gpt) -> Result<ShardedGpt, ZeroError> {
-        let copy = |tree: &Gpt| from_leaves(tree, leaves(tree));
-        let model = copy(model)?;
+    /// Rank 0's `model`, sliced across `group`, gathering `prefetch` blocks ahead.
+    pub fn new(group: &ProcessGroup, model: Gpt, prefetch: usize) -> Result<ShardedGpt, ZeroError> {
         Ok(ShardedGpt {
             embed: Sharded::new(group, &(model.tokens, model.positions))?,
             blocks: model
@@ -214,6 +217,7 @@ impl ShardedGpt {
                 .map(|block| Sharded::new(group, block))
                 .collect::<Result<_, _>>()?,
             top: Sharded::new(group, &(model.ln_f, model.head))?,
+            prefetch: Prefetch::new(prefetch),
             positions_index: model.positions_index,
             config: model.config,
             dtype: model.dtype,
@@ -225,12 +229,14 @@ impl ShardedGpt {
         let t = ids.dims()[1];
         let pos = self.positions_index.narrow(1, 0, t)?;
         let (tokens, positions) = self.embed.gather()?;
-        let mut x = tokens.lookup(ids)?.add(&positions.lookup(&pos)?)?;
-        for block in &self.blocks {
-            x = block.gather()?.forward(&x)?;
-        }
+        let x = tokens.lookup(ids)?.add(&positions.lookup(&pos)?)?;
+        let block = |block: &TransformerBlock, h: &[Tensor]| -> Result<Vec<Tensor>, ZeroError> {
+            Ok(vec![block.forward(&h[0])?])
+        };
+        let x = Sharded::chain(&self.blocks, &self.prefetch, from_ref(&x), block)?;
+        let x = &x[0];
         let (ln_f, head) = self.top.gather()?;
-        let logits = head.forward(&ln_f.forward(&x)?)?.to_dtype(DType::F32)?;
+        let logits = head.forward(&ln_f.forward(x)?)?.to_dtype(DType::F32)?;
         Ok(cross_entropy(&logits, targets, &NllConfig::default())?)
     }
 
