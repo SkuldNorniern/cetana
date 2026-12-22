@@ -11,11 +11,16 @@ use crate::device::{DeviceBuffer, DeviceError};
 use crate::kernels::{KDA_MAX_DIM, KdaShape};
 use crate::trace::forbid;
 
+mod chunked;
+
 const OP: &str = "kda";
 
 /// Steps between the states the backward pass keeps; it recomputes the rest one chunk at a
 /// time.
 pub(crate) const CHUNK: usize = 64;
+
+/// The shortest sequence that makes a call run in chunks.
+const CHUNKED_FROM: usize = CHUNK;
 
 fn invalid() -> TensorError {
     TensorError::Numina(NuminaError::InvalidOperand { op: OP })
@@ -43,6 +48,12 @@ impl Extent {
 
     fn state_dims(&self) -> [usize; 4] {
         [self.seqs(), self.heads, self.k, self.v]
+    }
+
+    /// Whether a sequence is long enough for the chunked form to pay off; decode-sized
+    /// calls keep the token-by-token recurrence.
+    pub(crate) fn chunked(&self) -> bool {
+        self.spans.windows(2).any(|w| w[1] - w[0] >= CHUNKED_FROM)
     }
 }
 
@@ -188,7 +199,11 @@ pub(crate) fn kda(
     }
     let inputs = Host::read(x)?;
     let h0 = state.map(host).transpose()?;
-    let (o, ht) = inputs.forward(&e, h0.as_deref(), scale);
+    let (o, ht) = if e.chunked() {
+        inputs.forward_chunked(&e, h0.as_deref(), scale)
+    } else {
+        inputs.forward(&e, h0.as_deref(), scale)
+    };
     Ok((
         tensor(o, v.dims(), dtype)?,
         tensor(ht, &e.state_dims(), state_dtype(dtype))?,
@@ -225,7 +240,12 @@ pub(crate) fn kda_backward(
     let inputs = Host::read(x)?;
     let h0 = state.map(host).transpose()?;
     let dht = dstate.map(host).transpose()?;
-    let g = inputs.backward(&e, h0.as_deref(), scale, &host(dout)?, dht.as_deref());
+    let dout = host(dout)?;
+    let g = if e.chunked() {
+        inputs.backward_chunked(&e, h0.as_deref(), scale, &dout, dht.as_deref())
+    } else {
+        inputs.backward(&e, h0.as_deref(), scale, &dout, dht.as_deref())
+    };
     let dh0 = match state {
         Some(_) => Some(tensor(g.dh0, &e.state_dims(), state_dtype(dtype))?),
         None => None,
