@@ -70,6 +70,7 @@ fn api_of(backend: BackendPreference) -> Result<DeviceApi> {
     match backend {
         BackendPreference::Hip => Ok(DeviceApi::Hip),
         BackendPreference::Cuda => Ok(DeviceApi::Cuda),
+        BackendPreference::Metal => Ok(DeviceApi::Metal),
         BackendPreference::Vulkan => Ok(DeviceApi::Vulkan),
         backend => Err(DeviceError::UnsupportedBackend { backend }),
     }
@@ -94,8 +95,8 @@ pub(super) fn infos() -> Vec<DeviceInfo> {
         .collect()
 }
 
-/// First backend with a device: HIP, then CUDA (with the `cuda` feature), then Vulkan.
-/// `CETANA_BACKEND=hip|cuda|vulkan` tries only that one.
+/// First backend with a device: HIP, then CUDA (with the `cuda` feature), then Metal, then
+/// Vulkan. `CETANA_BACKEND=hip|cuda|metal|vulkan` tries only that one.
 fn build_instance() -> zengpu::Result<(Instance, BackendPreference)> {
     let wanted = env::var("CETANA_BACKEND").ok();
     let allowed = |name: &str| wanted.as_deref().is_none_or(|w| w == name);
@@ -111,6 +112,13 @@ fn build_instance() -> zengpu::Result<(Instance, BackendPreference)> {
         let instance = Instance::builder().cuda().build();
         if !instance.enumerate_adapters().is_empty() {
             return Ok((instance, BackendPreference::Cuda));
+        }
+    }
+
+    if allowed("metal") {
+        let instance = Instance::builder().metal().build();
+        if !instance.enumerate_adapters().is_empty() {
+            return Ok((instance, BackendPreference::Metal));
         }
     }
 
