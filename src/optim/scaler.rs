@@ -3,11 +3,11 @@ use std::collections::BTreeMap;
 use numina::DType;
 
 use super::Optimizer;
-use super::clip::clip_grad_norm;
+use super::clip::{Grads, clip_grad_norm, joint_sum_of_squares, scale_all};
 use super::error::{OptimError, OptimResult, require};
 use crate::autodiff::Var;
 use crate::device::Device;
-use crate::tensor::{Tensor, scale_many_by, sum_of_squares_tensor};
+use crate::tensor::Tensor;
 
 /// Hyperparameters of a [`GradScaler`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -100,29 +100,25 @@ impl GradScaler {
         Ok(loss.mul(&Var::new(factor))?)
     }
 
-    /// Divide every gradient of `params` by the scale and set the overflow flag if any of
-    /// them is not finite. Does nothing when already called since the last
+    /// Divide every gradient of `params`, row-list gradients included, by the scale and set
+    /// the overflow flag if any of them is not finite. Does nothing when already called since the last
     /// [`update`](GradScaler::update).
     pub fn unscale_(&mut self, params: &[Var]) -> OptimResult<()> {
         if self.unscaled {
             return Ok(());
         }
         self.unscaled = true;
-        let grads: Vec<Tensor> = params.iter().filter_map(Var::grad).collect();
-        if grads.is_empty() {
+        let grads = Grads::of(params, false)?;
+        if grads.tensors.is_empty() {
             self.found_inf = self.zero.clone();
             return Ok(());
         }
         let inverse = self.one.div(&self.scale)?;
-        let unscaled = scale_many_by(&grads, &inverse)?;
-        let total = sum_of_squares_tensor(&unscaled)?;
+        let unscaled = scale_all(&grads.tensors, &inverse)?;
+        let total = joint_sum_of_squares(&unscaled, &self.scale.device())?;
         let finite = total.sub(&total)?.eq(&self.zero)?;
         self.found_inf = finite.where_(&self.zero, &self.one)?;
-        let owners = params.iter().filter(|param| param.grad().is_some());
-        for (param, grad) in owners.zip(unscaled) {
-            param.set_grad(Some(grad));
-        }
-        Ok(())
+        grads.store(params, unscaled)
     }
 
     /// [`unscale_`](GradScaler::unscale_) and then [`clip_grad_norm`]. The norm is
@@ -231,6 +227,7 @@ mod tests {
     use std::slice::from_ref;
 
     use super::*;
+    use crate::autodiff::RowGrad;
     #[cfg(feature = "gpu")]
     use crate::device::downloads;
     use crate::nn::gpu_device;
@@ -340,6 +337,39 @@ mod tests {
             ..ScalerConfig::default()
         };
         assert!(GradScaler::new(bad, &cpu).is_err());
+    }
+
+    #[test]
+    fn row_grads_are_unscaled_and_checked() {
+        let cpu = Device::cpu();
+        let mut devices = vec![cpu.clone()];
+        devices.extend(gpu_device());
+        for device in devices {
+            for bad in [false, true] {
+                let config = ScalerConfig {
+                    init_scale: 4.0,
+                    ..ScalerConfig::default()
+                };
+                let mut scaler = GradScaler::new(config, &device).unwrap();
+                let a = Var::parameter(Tensor::zeros(&[2], DType::F32, &device).unwrap());
+                let g = Tensor::from_slice(&[4.0f32, 8.0], &[2], &cpu).unwrap();
+                a.set_grad(Some(g.to(&device).unwrap()));
+                let table = Var::parameter(Tensor::zeros(&[3, 2], DType::F32, &cpu).unwrap());
+                let last = if bad { f32::INFINITY } else { 12.0 };
+                let grad = RowGrad::new(
+                    Tensor::from_slice(&[1i32, 1], &[2], &cpu).unwrap(),
+                    Tensor::from_slice(&[4.0f32, 2.0, -8.0, last], &[2, 2], &cpu).unwrap(),
+                )
+                .unwrap();
+                table.set_row_grad(Some(grad));
+                scaler.unscale_(&[a.clone(), table.clone()]).unwrap();
+                assert_eq!(host(&a.grad().unwrap()), [1.0, 2.0]);
+                let values = host(table.row_grad().unwrap().values());
+                assert_eq!(values[..3], [1.0, 0.5, -2.0]);
+                let flag = scaler.found_inf().to(&cpu).unwrap().item::<f32>().unwrap();
+                assert_eq!(flag, if bad { 1.0 } else { 0.0 });
+            }
+        }
     }
 
     #[test]
