@@ -281,11 +281,29 @@ fn run() -> Result<(), Failure> {
 }
 
 #[cfg(feature = "gpu")]
-fn report_peak(rank: usize, device: &Device) {
+fn first_step_peak(device: &Device) -> u64 {
+    match device {
+        Device::Gpu(gpu) => {
+            let peak = gpu.memory_stats().peak_allocated_bytes;
+            gpu.reset_peak_memory_stats();
+            peak
+        }
+        _ => 0,
+    }
+}
+
+#[cfg(not(feature = "gpu"))]
+fn first_step_peak(_device: &Device) -> u64 {
+    0
+}
+
+#[cfg(feature = "gpu")]
+fn report_peak(rank: usize, device: &Device, first: u64) {
     if let Device::Gpu(gpu) = device {
         let stats = gpu.memory_stats();
         println!(
-            "rank {rank} peak {} MiB allocated, {} MiB reserved",
+            "rank {rank} peak {} MiB allocated ({} MiB after the first step), {} MiB reserved",
+            stats.peak_allocated_bytes.max(first) >> 20,
             stats.peak_allocated_bytes >> 20,
             stats.reserved_bytes >> 20
         );
@@ -293,7 +311,7 @@ fn report_peak(rank: usize, device: &Device) {
 }
 
 #[cfg(not(feature = "gpu"))]
-fn report_peak(_rank: usize, _device: &Device) {}
+fn report_peak(_rank: usize, _device: &Device, _first: u64) {}
 
 fn queued_dispatch(on_gpu: bool, world: usize) {
     if on_gpu && world > 1 && env::var_os("AMD_DIRECT_DISPATCH").is_none() {
@@ -619,7 +637,6 @@ where
         );
     }
 
-    let state = trainer.optimizer.init_with(&model, decay)?;
     let scaled = trainer.scaler.map(|s| s.init(device)).transpose()?;
     let schedule = Cosine {
         base: lr,
@@ -635,7 +652,8 @@ where
             false => t.clone(),
         })
     };
-    let mut carry: Carry<M, O::State> = (model, map(&state, on_step_device)?, scaled);
+    let state = map(&trainer.optimizer.init_with(&model, decay)?, on_step_device)?;
+    let mut carry: Carry<M, O::State> = (model, state, scaled);
     let trainer = Arc::new(trainer);
     let compiled = jitted.then(|| {
         let trainer = Arc::clone(&trainer);
@@ -647,6 +665,7 @@ where
     let mut window = Instant::now();
     let mut timed = Instant::now();
     let mut launched = profiler::launches();
+    let mut first_peak = 0;
     let tracing = lead && options.profile.is_some();
     if tracing {
         profiler::enable();
@@ -664,6 +683,9 @@ where
             None => trainer.step(&carry, &(ids, targets, lr_now))?,
         };
         carry = next;
+        if step == 0 {
+            first_peak = first_step_peak(device);
+        }
 
         let logging = (step + 1) % log_every == 0 || step == 0;
         if logging || step + 1 == warm || step + 1 == steps {
@@ -712,7 +734,7 @@ where
         }
     }
 
-    report_peak(rank, device);
+    report_peak(rank, device, first_peak);
     let model = carry.0;
     let mut total = 0.0;
     for held_out in validation.iter(0) {

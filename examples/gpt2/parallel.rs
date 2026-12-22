@@ -389,7 +389,7 @@ pub fn train(
         );
     }
 
-    report_peak(mesh.rank(), device);
+    report_peak(mesh.rank(), device, 0);
     let mut total = 0.0;
     for held_out in validation.iter(0) {
         let [ids, targets] = held_out?.into_array()?;
