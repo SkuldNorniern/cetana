@@ -1,11 +1,11 @@
 use numina::DType;
 
-use super::conv::Window;
 use crate::device::{DeviceBuffer, Gpu, Result, expect_dtype, expect_len};
+use crate::tensor::Geom;
 
-impl Window {
+impl Geom {
     fn outputs(&self) -> usize {
-        self.planes * self.out[0] * self.out[1]
+        self.planes() * self.out[0] * self.out[1]
     }
 }
 
@@ -215,7 +215,7 @@ impl Gpu {
     pub(crate) fn max_pool_dev(
         &self,
         x: &DeviceBuffer,
-        win: &Window,
+        win: &Geom,
     ) -> Result<(DeviceBuffer, DeviceBuffer)> {
         let op = "max_pool";
         let ty = Self::window_type(x)?;
@@ -233,7 +233,7 @@ impl Gpu {
         &self,
         g: &DeviceBuffer,
         arg: &DeviceBuffer,
-        win: &Window,
+        win: &Geom,
     ) -> Result<DeviceBuffer> {
         let op = "max_pool_backward";
         let ty = Self::window_type(g)?;
@@ -255,7 +255,7 @@ impl Gpu {
     }
 
     /// Window means with zero padding counted in the divisor.
-    pub(crate) fn avg_pool_dev(&self, x: &DeviceBuffer, win: &Window) -> Result<DeviceBuffer> {
+    pub(crate) fn avg_pool_dev(&self, x: &DeviceBuffer, win: &Geom) -> Result<DeviceBuffer> {
         let op = "avg_pool";
         let ty = Self::window_type(x)?;
         expect_len(op, x.len(), win.pixels())?;
@@ -270,7 +270,7 @@ impl Gpu {
     pub(crate) fn avg_pool_backward_dev(
         &self,
         g: &DeviceBuffer,
-        win: &Window,
+        win: &Geom,
     ) -> Result<DeviceBuffer> {
         let op = "avg_pool_backward";
         let ty = Self::window_type(g)?;
@@ -283,7 +283,7 @@ impl Gpu {
     }
 
     /// Mean over the `ceil`/`floor` partition of each plane into `oh * ow` regions.
-    pub(crate) fn adaptive_pool_dev(&self, x: &DeviceBuffer, win: &Window) -> Result<DeviceBuffer> {
+    pub(crate) fn adaptive_pool_dev(&self, x: &DeviceBuffer, win: &Geom) -> Result<DeviceBuffer> {
         let op = "adaptive_pool";
         let ty = Self::window_type(x)?;
         expect_len(op, x.len(), win.pixels())?;
@@ -298,7 +298,7 @@ impl Gpu {
     pub(crate) fn adaptive_pool_backward_dev(
         &self,
         g: &DeviceBuffer,
-        win: &Window,
+        win: &Geom,
     ) -> Result<DeviceBuffer> {
         let op = "adaptive_pool_backward";
         let ty = Self::window_type(g)?;

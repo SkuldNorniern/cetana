@@ -32,7 +32,6 @@ mod update;
 mod walk;
 
 pub(crate) use attention::{AttentionShape, AttentionView, MAX_HEAD_DIM};
-pub(crate) use conv::Window;
 pub(crate) use gemm::{Gemm, GemmOperand};
 pub(crate) use kda::{KDA_MAX_DIM, KdaShape};
 pub(crate) use math::has_double_form;

@@ -6,7 +6,7 @@ use super::error::{TensorError, TensorResult};
 
 /// Geometry of an NCHW window sweep: input extents, output extents and the window.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Geom {
+pub(crate) struct Geom {
     pub n: usize,
     pub c: usize,
     pub size: [usize; 2],
@@ -148,7 +148,7 @@ impl Geom {
         })
     }
 
-    pub(super) fn taps(&self) -> usize {
+    pub(crate) fn taps(&self) -> usize {
         self.kernel[0] * self.kernel[1]
     }
 

@@ -3,32 +3,19 @@ use zengpu::Scalar;
 use super::launch::groups_for;
 use super::walk::float_buffer;
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_len};
+use crate::tensor::Geom;
 
-/// Sliding-window geometry over `planes` images of `h * w` pixels producing `oh * ow`
-/// outputs per plane with a `kh * kw` window.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Window {
-    pub planes: usize,
-    pub size: [usize; 2],
-    pub out: [usize; 2],
-    pub kernel: [usize; 2],
-    pub stride: [usize; 2],
-    pub pad: [usize; 2],
-    pub dilation: [usize; 2],
-    pub count_pad: bool,
-}
-
-impl Window {
-    fn taps(&self) -> usize {
-        self.kernel[0] * self.kernel[1]
+impl Geom {
+    pub(super) fn planes(&self) -> usize {
+        self.n * self.c
     }
 
     pub(super) fn pixels(&self) -> usize {
-        self.planes * self.size[0] * self.size[1]
+        self.planes() * self.size[0] * self.size[1]
     }
 
     fn columns(&self) -> usize {
-        self.planes * self.taps() * self.out[0] * self.out[1]
+        self.planes() * self.taps() * self.out[0] * self.out[1]
     }
 
     fn scalars(&self, op: &'static str, total: usize) -> Result<Vec<Scalar>> {
@@ -117,7 +104,7 @@ impl Gpu {
         op: &'static str,
         body: &str,
         buffers: &[&DeviceBuffer],
-        win: &Window,
+        win: &Geom,
         total: usize,
         ty: &'static str,
     ) -> Result<()> {
@@ -138,7 +125,7 @@ impl Gpu {
     }
 
     /// Unfold `x`, shaped `[planes, h, w]`, into `[planes * kh * kw, oh * ow]` columns.
-    pub(crate) fn im2col_dev(&self, x: &DeviceBuffer, win: &Window) -> Result<DeviceBuffer> {
+    pub(crate) fn im2col_dev(&self, x: &DeviceBuffer, win: &Geom) -> Result<DeviceBuffer> {
         let op = "im2col";
         let ty = Self::window_type(x)?;
         expect_len(op, x.len(), win.pixels())?;
@@ -151,7 +138,7 @@ impl Gpu {
 
     /// Fold columns back into `[planes, h, w]`, summing overlapping taps: the adjoint of
     /// [`Gpu::im2col_dev`].
-    pub(crate) fn col2im_dev(&self, cols: &DeviceBuffer, win: &Window) -> Result<DeviceBuffer> {
+    pub(crate) fn col2im_dev(&self, cols: &DeviceBuffer, win: &Geom) -> Result<DeviceBuffer> {
         let op = "col2im";
         let ty = Self::window_type(cols)?;
         expect_len(op, cols.len(), win.columns())?;
