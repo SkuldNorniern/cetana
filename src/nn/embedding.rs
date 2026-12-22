@@ -100,3 +100,38 @@ impl Module for Embedding {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nn::gpu_device;
+    use crate::optim::{Optimizer, RowAdagrad, RowAdagradConfig};
+
+    #[test]
+    fn host_table_serves_device_ids_and_steps_in_place() {
+        let cpu = Device::cpu();
+        let device = gpu_device().unwrap_or_else(|| cpu.clone());
+        let mut table = Embedding::new(50, 4, 3, DType::F32, &device)
+            .unwrap()
+            .host_resident(true)
+            .unwrap();
+        table.to(&device).unwrap();
+        let weight = table.weight().clone();
+        assert_eq!(weight.device(), cpu);
+        let before = weight.value().to_vec::<f32>().unwrap();
+        let key = weight.value().storage_key();
+        let ids = Tensor::from_slice(&[7i32, 2, 7], &[3], &cpu).unwrap();
+        let out = table.forward(&Var::new(ids.to(&device).unwrap())).unwrap();
+        assert_eq!((out.device(), out.dims()), (device, vec![3, 4]));
+        out.sum_all().unwrap().backward().unwrap();
+        let params = vec![weight.clone()];
+        let mut optimizer = RowAdagrad::new(params, RowAdagradConfig::default()).unwrap();
+        optimizer.step().unwrap();
+        let after = weight.value().to_vec::<f32>().unwrap();
+        assert_eq!(weight.value().storage_key(), key);
+        for row in 0..50 {
+            let (a, b) = (&after[row * 4..row * 4 + 4], &before[row * 4..row * 4 + 4]);
+            assert_eq!(a == b, row != 2 && row != 7, "row {row}");
+        }
+    }
+}
