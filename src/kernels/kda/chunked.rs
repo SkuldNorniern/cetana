@@ -33,32 +33,50 @@ fn load_rows(code: &str) -> Load<'_> {
     }
 }
 
-fn stage(tile: &str, rows: usize, inner: &str, l: &Load) -> String {
-    let (row, x) = if l.x_fast {
-        ("idx / 16u32".to_string(), "idx % 16u32".to_string())
+/// The tile position of the `e`-th value a thread stages: `row` and `xx`.
+fn place(rows: usize, e: usize, l: &Load) -> String {
+    let idx = format!("(tid + {}u32)", e * THREADS);
+    if l.x_fast {
+        format!("let row = {idx} / 16u32\nlet xx = {idx} % 16u32\n")
     } else {
-        (format!("idx % {rows}u32"), format!("idx / {rows}u32"))
-    };
-    format!(
-        "for e in 0..{loads}u32 {{
-let idx = tid + e * {THREADS}u32
-let row = {row}
-let xx = {x}
-let x = x0 + xx
+        format!("let row = {idx} % {rows}u32\nlet xx = {idx} / {rows}u32\n")
+    }
+}
+
+/// Loads the thread's share of the tile starting at inner index `x0` into the registers
+/// `{regs}0`, `{regs}1`, ...
+fn fetch(regs: &str, rows: usize, inner: &str, x0: &str, l: &Load) -> String {
+    let mut s = String::new();
+    for e in 0..rows * 16 / THREADS {
+        s.push_str(&format!(
+            "{at}let x = {x0} + xx
 let val: f32 = 0.0
 if x < {inner} {{
 {code}
 }}
-{tile}[row * {PITCH}u32 + xx] = val
-}}
+{regs}{e} = val
 ",
-        loads = rows * 16 / THREADS,
-        code = l.code,
-    )
+            at = place(rows, e, l),
+            code = l.code,
+        ));
+    }
+    s
+}
+
+fn put(tile: &str, regs: &str, rows: usize, l: &Load) -> String {
+    let mut s = String::new();
+    for e in 0..rows * 16 / THREADS {
+        s.push_str(&format!(
+            "{at}{tile}[row * {PITCH}u32 + xx] = {regs}{e}\n",
+            at = place(rows, e, l)
+        ));
+    }
+    s
 }
 
 /// ZSL adding to `acc` the 64-row by `cols` product of `a` (rows by inner) and `b`
-/// (`cols` by inner) over an inner extent `inner`, through the shared tiles `sa` and `sb`.
+/// (`cols` by inner) over an inner extent `inner`, through the shared tiles `sa` and `sb`;
+/// each step loads the next tiles into registers while it works on the current one.
 /// Thread `(ty, tx)` holds rows `4 ty + i` and columns `tx + 16 j` at `acc[i * cols / 16 + j]`.
 fn product(acc: &str, cols: usize, inner: &str, a: &Load, b: &Load) -> String {
     let nj = cols / 16;
@@ -78,17 +96,29 @@ fn product(acc: &str, cols: usize, inner: &str, a: &Load, b: &Load) -> String {
             fma.push_str(&format!("{acc}[{n}] = {acc}[{n}] + a{i} * b{j}\n"));
         }
     }
+    let mut regs = String::new();
+    for (name, rows) in [("ra", C), ("rb", cols)] {
+        for e in 0..rows * 16 / THREADS {
+            regs.push_str(&format!("let {name}{e}: f32 = 0.0\n"));
+        }
+    }
     format!(
-        "for x0b in 0..({inner} + 15u32) / 16u32 {{
-let x0 = x0b * 16u32
-{sa}{sb}barrier()
+        "{regs}{fa}{fb}let steps = ({inner} + 15u32) / 16u32
+for x0b in 0..steps {{
+{pa}{pb}barrier()
+if x0b + 1u32 < steps {{
+{na}{nb}}}
 for xx in 0..16u32 {{
 {fma}}}
 barrier()
 }}
 ",
-        sa = stage("sa", C, inner, a),
-        sb = stage("sb", cols, inner, b),
+        fa = fetch("ra", C, inner, "0u32", a),
+        fb = fetch("rb", cols, inner, "0u32", b),
+        pa = put("sa", "ra", C, a),
+        pb = put("sb", "rb", cols, b),
+        na = fetch("ra", C, inner, "(x0b + 1u32) * 16u32", a),
+        nb = fetch("rb", cols, inner, "(x0b + 1u32) * 16u32", b),
     )
 }
 
@@ -138,7 +168,7 @@ let len = meta[p.cmeta + p.chunks + ch]
 let base = (ch * p.heads + h) * 64u32
 ";
 
-const STATE_PUSH: &str = "push P { heads: u32, seqs: u32, scale: f32, has_state: u32, keep: u32 }";
+const STATE_PUSH: &str = "push P { heads: u32, seqs: u32, scale: f32, has_state: u32 }";
 
 const STATE_PROLOGUE: &str = "let tid = local_id().x
 let ty = tid / 16u32
@@ -171,10 +201,108 @@ fn state_rows(k: usize) -> usize {
 fn shared_words(k: usize) -> [usize; 3] {
     let tiles = 2 * C * PITCH;
     [
-        3 * C * PITCH + C * (C + 1) + tiles,
+        C * PITCH + C * (C + 1) + 256 + tiles,
         state_rows(k) * STATE_COLS + C * STATE_COLS + tiles,
         2 * C * C + 3 * C * DECAY_COLS + C,
     ]
+}
+
+/// ZSL running sums down the 64 rows of each of the 16 columns of the shared `arr` (row
+/// pitch `pitch`), from the top or, `reverse`, from the bottom, through the shared `sums`.
+fn column_sums(arr: &str, pitch: usize, reverse: bool) -> String {
+    let row = |j: &str| {
+        if reverse {
+            format!("(63u32 - (cs_s * 4u32 + {j}))")
+        } else {
+            format!("(cs_s * 4u32 + {j})")
+        }
+    };
+    format!(
+        "let cs_c = tid % 16u32
+let cs_s = tid / 16u32
+let cs_v: f32 = 0.0
+for j in 0..4u32 {{
+let at = {r} * {pitch}u32 + cs_c
+cs_v = cs_v + {arr}[at]
+{arr}[at] = cs_v
+}}
+sums[cs_s * 16u32 + cs_c] = cs_v
+barrier()
+if tid < 16u32 {{
+let run: f32 = 0.0
+for s in 0..16u32 {{
+let x = sums[s * 16u32 + tid]
+sums[s * 16u32 + tid] = run
+run = run + x
+}}
+}}
+barrier()
+let off = sums[cs_s * 16u32 + cs_c]
+for j in 0..4u32 {{
+let at = {r} * {pitch}u32 + cs_c
+{arr}[at] = {arr}[at] + off
+}}
+barrier()
+",
+        r = row("j"),
+    )
+}
+
+/// ZSL that inverts the unit lower triangular `I + L` held in the shared `ms` (pitch 65),
+/// with the strictly lower `L` stored transposed above the diagonal and ones on it: the
+/// inverse lands on and below the diagonal. Inverts the four diagonal 16 by 16 blocks row by
+/// row, then fills the blocks below them one block diagonal at a time, using `gt` as
+/// scratch.
+fn invert() -> &'static str {
+    "for i in 1..16u32 {
+if tid < 64u32 {
+let b = (tid / 16u32) * 16u32
+let j = tid % 16u32
+if j < i {
+let s: f32 = 0.0
+for m in j..i {
+s = s + ms[(b + m) * 65u32 + b + i] * ms[(b + m) * 65u32 + b + j]
+}
+ms[(b + i) * 65u32 + b + j] = 0.0 - s
+}
+}
+barrier()
+}
+for d in 1..4u32 {
+for e in 0..3u32 {
+let idx = tid + e * 256u32
+let blk = idx / 256u32
+if blk + d < 4u32 {
+let bi = (blk + d) * 16u32
+let bj = blk * 16u32
+let r = (idx % 256u32) / 16u32
+let c = idx % 16u32
+let s: f32 = 0.0
+for m in bj + c..bi {
+s = s + ms[m * 65u32 + bi + r] * ms[m * 65u32 + bj + c]
+}
+gt[idx] = s
+}
+}
+barrier()
+for e in 0..3u32 {
+let idx = tid + e * 256u32
+let blk = idx / 256u32
+if blk + d < 4u32 {
+let bi = (blk + d) * 16u32
+let bj = blk * 16u32
+let r = (idx % 256u32) / 16u32
+let c = idx % 16u32
+let s: f32 = 0.0
+for q in 0..r + 1u32 {
+s = s + ms[(bi + r) * 65u32 + bi + q] * gt[blk * 256u32 + q * 16u32 + c]
+}
+ms[(bi + r) * 65u32 + bj + c] = 0.0 - s
+}
+}
+barrier()
+}
+"
 }
 
 /// The per-chunk part of the forward: the decay inside the chunk, the decay-weighted key
@@ -186,10 +314,10 @@ fn intra_source(ty: &str, k: usize, v: usize) -> String {
     for i in 0..4 {
         gram.push_str(&format!(
             "let gr{i} = gt[(ty * 4u32 + {i}u32) * {p}u32 + rr]
-let qr{i} = qt[(ty * 4u32 + {i}u32) * {p}u32 + rr]
-let kr{i} = kt[(ty * 4u32 + {i}u32) * {p}u32 + rr]
+let qr{i} = sb[(ty * 4u32 + {i}u32) * {p}u32 + rr]
+let kr{i} = sa[(ty * 4u32 + {i}u32) * {p}u32 + rr]
 let gc{i} = gt[(tx * 4u32 + {i}u32) * {p}u32 + rr]
-let kc{i} = kt[(tx * 4u32 + {i}u32) * {p}u32 + rr]
+let kc{i} = sa[(tx * 4u32 + {i}u32) * {p}u32 + rr]
 "
         ));
     }
@@ -221,7 +349,12 @@ bt = bb[(first + t) * p.heads + h]
                 "let c = tx * 4u32 + {j}u32
 pm[(base + t) * 64u32 + c] = select(c <= t, pa[{n}], 0.0)
 am[(base + t) * 64u32 + c] = select(c < t, aa[{n}], 0.0)
-ms[t * 65u32 + c] = select(c < t, aa[{n}] * bt, select(c == t, 1.0, 0.0))
+if c < t {{
+ms[c * 65u32 + t] = aa[{n}] * bt
+}}
+if c == t {{
+ms[t * 65u32 + t] = 1.0
+}}
 "
             ));
         }
@@ -230,7 +363,11 @@ ms[t * 65u32 + c] = select(c < t, aa[{n}] * bt, select(c == t, 1.0, 0.0))
         "acc",
         64,
         "64u32",
-        &load("val = ms[row * 65u32 + x]"),
+        &load(
+            "if x <= row {
+val = ms[row * 65u32 + x]
+}",
+        ),
         &load_rows(&format!(
             "if x < len && cb * 64u32 + row < {k}u32 {{
 val = kg[(base + x) * {k}u32 + cb * 64u32 + row] * bb[(first + x) * p.heads + h]
@@ -241,7 +378,11 @@ val = kg[(base + x) * {k}u32 + cb * 64u32 + row] * bb[(first + x) * p.heads + h]
         "acc",
         64,
         "64u32",
-        &load("val = ms[row * 65u32 + x]"),
+        &load(
+            "if x <= row {
+val = ms[row * 65u32 + x]
+}",
+        ),
         &load_rows(&format!(
             "if x < len && cb * 64u32 + row < {v}u32 {{
 val = vb[((first + x) * p.heads + h) * {v}u32 + cb * 64u32 + row] * bb[(first + x) * p.heads + h]
@@ -252,10 +393,9 @@ val = vb[((first + x) * p.heads + h) * {v}u32 + cb * 64u32 + row] * bb[(first + 
         "{CHUNK_PUSH}
 @workgroup_size({THREADS})
 kernel kda_intra(qb: device buffer<{ty}>, kb: device buffer<{ty}>, vb: device buffer<{ty}>, gb: device buffer<{ty}>, bb: device buffer<{ty}>, meta: device buffer<u32>, qg: device mut buffer<f32>, kd: device mut buffer<f32>, kg: device mut buffer<f32>, gl: device mut buffer<f32>, pm: device mut buffer<f32>, am: device mut buffer<f32>, tm: device mut buffer<f32>, wm: device mut buffer<f32>, um: device mut buffer<f32>, p: P) {{
-shared kt: array<f32, {tile}>
-shared qt: array<f32, {tile}>
 shared gt: array<f32, {tile}>
 shared ms: array<f32, {square}>
+shared sums: array<f32, 256>
 {tiles}{CHUNK_PROLOGUE}{pa}{aa}for rt in 0..{rtiles}u32 {{
 let r0 = rt * 16u32
 for e in 0..4u32 {{
@@ -272,27 +412,21 @@ kx = kb[at]
 qx = qb[at]
 gx = gb[at]
 }}
-kt[t * {p}u32 + rr] = kx
-qt[t * {p}u32 + rr] = qx
+sa[t * {p}u32 + rr] = kx
+sb[t * {p}u32 + rr] = qx
 gt[t * {p}u32 + rr] = gx
 }}
 barrier()
-if tid < 16u32 {{
-for t in 1..64u32 {{
-gt[t * {p}u32 + tid] = gt[t * {p}u32 + tid] + gt[(t - 1u32) * {p}u32 + tid]
-}}
-}}
-barrier()
-for e in 0..4u32 {{
+{scan}for e in 0..4u32 {{
 let idx = tid + e * {THREADS}u32
 let t = idx / 16u32
 let rr = idx % 16u32
 let r = r0 + rr
 if r < {k}u32 {{
 let gx = gt[t * {p}u32 + rr]
-let kx = kt[t * {p}u32 + rr]
+let kx = sa[t * {p}u32 + rr]
 let at = (base + t) * {k}u32 + r
-qg[at] = qt[t * {p}u32 + rr] * exp(gx)
+qg[at] = sb[t * {p}u32 + rr] * exp(gx)
 kg[at] = kx * exp(gx)
 kd[at] = kx * exp(gt[63u32 * {p}u32 + rr] - gx)
 if t == 63u32 {{
@@ -307,22 +441,11 @@ for rr in 0..16u32 {{
 barrier()
 }}
 {keep}barrier()
-for i in 1..64u32 {{
-let s: f32 = 0.0
-if tid < i {{
-for m in tid..i {{
-s = s + ms[i * 65u32 + m] * ms[m * 65u32 + tid]
-}}
-}}
-barrier()
-if tid < i {{
-ms[i * 65u32 + tid] = 0.0 - s
-}}
-barrier()
-}}
-for e in 0..16u32 {{
+{invert}for e in 0..16u32 {{
 let idx = tid + e * {THREADS}u32
-tm[base * 64u32 + idx] = ms[(idx / 64u32) * 65u32 + idx % 64u32]
+let r = idx / 64u32
+let c = idx % 64u32
+tm[base * 64u32 + idx] = select(c <= r, ms[r * 65u32 + c], 0.0)
 }}
 {acc}for cb in 0..{kb}u32 {{
 {clear}{solve_w}{store_w}}}
@@ -332,6 +455,8 @@ for cb in 0..{vbl}u32 {{
 ",
         tile = C * p,
         square = C * (C + 1),
+        scan = column_sums("gt", p, false),
+        invert = invert(),
         tiles = tiles(),
         pa = zero("pa", 64, true),
         aa = zero("aa", 64, true),
@@ -436,10 +561,10 @@ st[r * {sc}u32 + col] = gl[(ch * p.heads + h) * {k}u32 + r] * st[r * {sc}u32 + c
     )
 }
 
-/// The sequential pass of the forward over the chunks of each sequence: one workgroup per
-/// sequence, head and 32 value columns, the state in shared memory. With `keep` it stores
-/// each chunk's starting state and residuals instead of the output.
-fn state_source(ty: &str, k: usize, v: usize) -> String {
+/// The sequential pass over the chunks of each sequence: one workgroup per sequence, head
+/// and 32 value columns, the state in shared memory. Keeps each chunk's starting state and
+/// its residuals times beta, and gives the final state.
+fn state_source(k: usize, v: usize) -> String {
     let sc = STATE_COLS;
     let residual = product(
         "acc",
@@ -448,40 +573,17 @@ fn state_source(ty: &str, k: usize, v: usize) -> String {
         &load(&format!("val = wm[(base + row) * {k}u32 + x]")),
         &load_rows(&format!("val = st[x * {sc}u32 + row]")),
     );
-    let output = format!(
-        "{q}{pp}",
-        q = product(
-            "acc",
-            sc,
-            &format!("{k}u32"),
-            &load(&format!("val = qg[(base + row) * {k}u32 + x]")),
-            &load_rows(&format!("val = st[x * {sc}u32 + row]")),
-        ),
-        pp = product(
-            "acc",
-            sc,
-            "64u32",
-            &load("val = pm[(base + row) * 64u32 + x]"),
-            &load_rows(&format!("val = us[x * {sc}u32 + row]")),
-        ),
-    );
     format!(
         "{STATE_PUSH}
 @workgroup_size({THREADS})
-kernel kda_state(qg: device buffer<f32>, kd: device buffer<f32>, gl: device buffer<f32>, pm: device buffer<f32>, wm: device buffer<f32>, um: device buffer<f32>, h0: device buffer<f32>, meta: device buffer<u32>, ob: device mut buffer<{ty}>, ht: device mut buffer<f32>, states: device mut buffer<f32>, ub: device mut buffer<f32>, p: P) {{
+kernel kda_state(kd: device buffer<f32>, gl: device buffer<f32>, wm: device buffer<f32>, um: device buffer<f32>, h0: device buffer<f32>, meta: device buffer<u32>, ht: device mut buffer<f32>, states: device mut buffer<f32>, ub: device mut buffer<f32>, p: P) {{
 shared st: array<f32, {stl}>
 shared us: array<f32, {usl}>
 {tiles}{STATE_PROLOGUE}{acc}{init}barrier()
 for cc in 0..nch {{
 let ch = fc + cc
-let first = t0 + cc * 64u32
-let len = min(64u32, t1 - first)
 let base = (ch * p.heads + h) * 64u32
-if p.keep == 1u32 {{
-{keep}}}
-{clear}{residual}{store_u}barrier()
-if p.keep == 0u32 {{
-{clear}{output}{store_o}}}
+{keep}{clear}{residual}{store_u}barrier()
 {step}}}
 {fin}}}
 ",
@@ -503,21 +605,9 @@ if p.keep == 0u32 {{
                 "let u: f32 = 0.0
 if c0 + col < {v}u32 {{
 u = um[(base + t) * {v}u32 + c0 + col] - a
-if p.keep == 1u32 {{
 ub[(base + t) * {v}u32 + c0 + col] = u
 }}
-}}
 us[t * {sc}u32 + col] = u
-"
-            )
-        ),
-        store_o = each(
-            "acc",
-            sc,
-            &format!(
-                "if t < len && c0 + col < {v}u32 {{
-ob[((first + t) * p.heads + h) * {v}u32 + c0 + col] = a * p.scale
-}}
 "
             )
         ),
@@ -526,6 +616,53 @@ ob[((first + t) * p.heads + h) * {v}u32 + c0 + col] = a * p.scale
             k,
             v,
             &format!("ht[((n * p.heads + h) * {k}u32 + r) * {v}u32 + c0 + c] = st[idx]")
+        ),
+    )
+}
+
+/// Per chunk and block of 64 value columns: `o = scale (qg S + pm u)` from the chunk's
+/// starting state `S` and residuals `u`.
+fn output_source(ty: &str, k: usize, v: usize) -> String {
+    format!(
+        "{CHUNK_PUSH}
+@workgroup_size({THREADS})
+kernel kda_output(qg: device buffer<f32>, pm: device buffer<f32>, states: device buffer<f32>, ub: device buffer<f32>, meta: device buffer<u32>, ob: device mut buffer<{ty}>, p: P) {{
+{tiles}{CHUNK_PROLOGUE}let cb = group_id().z * 64u32
+{acc}{inter}{intra}{store}}}
+",
+        tiles = tiles(),
+        acc = zero("acc", 64, true),
+        inter = product(
+            "acc",
+            64,
+            &format!("{k}u32"),
+            &load(&format!("val = qg[(base + row) * {k}u32 + x]")),
+            &load_rows(&format!(
+                "if cb + row < {v}u32 {{
+val = states[((ch * p.heads + h) * {k}u32 + x) * {v}u32 + cb + row]
+}}"
+            )),
+        ),
+        intra = product(
+            "acc",
+            64,
+            "64u32",
+            &load("val = pm[(base + row) * 64u32 + x]"),
+            &load_rows(&format!(
+                "if cb + row < {v}u32 {{
+val = ub[(base + x) * {v}u32 + cb + row]
+}}"
+            )),
+        ),
+        store = each(
+            "acc",
+            64,
+            &format!(
+                "if t < len && cb + col < {v}u32 {{
+ob[((first + t) * p.heads + h) * {v}u32 + cb + col] = a * p.scale
+}}
+"
+            )
         ),
     )
 }
@@ -1028,15 +1165,51 @@ impl Gpu {
         op: &'static str,
         shape: &KdaShape,
         has_state: bool,
-        keep: bool,
-    ) -> DeviceResult<[Scalar; 5]> {
+    ) -> DeviceResult<[Scalar; 4]> {
         Ok([
             count(op, shape.heads)?,
             count(op, shape.seqs)?,
             Scalar::F32(shape.scale),
             Scalar::U32(u32::from(has_state)),
-            Scalar::U32(u32::from(keep)),
         ])
+    }
+
+    /// Runs [`state_source`]: gives the final state, each chunk's starting state and the
+    /// residuals.
+    fn kda_states(
+        &self,
+        intra: &Intra,
+        h0: Option<&DeviceBuffer>,
+        meta: &DeviceBuffer,
+        shape: &KdaShape,
+        ty: &'static str,
+    ) -> DeviceResult<[DeviceBuffer; 3]> {
+        let op = "kda_state";
+        let (k, v) = (shape.k, shape.v);
+        let states_len = shape.chunks * shape.heads * k * v;
+        index_bound(op, &[states_len])?;
+        let ht = self.f32_buffer(shape.seqs * shape.heads * k * v)?;
+        let states = self.f32_buffer(states_len)?;
+        let ub = self.f32_buffer(shape.chunks * shape.heads * C * v)?;
+        self.launch_sized(
+            Kernel::new("kda_state", ty).with(key(k, v)),
+            || Ok(state_source(k, v)),
+            THREADS as u32,
+            &[
+                &intra.kd,
+                &intra.gl,
+                &intra.wm,
+                &intra.um,
+                h0.unwrap_or(&intra.gl),
+                meta,
+                &ht,
+                &states,
+                &ub,
+            ],
+            &self.state_push(op, shape, h0.is_some())?,
+            grid(op, [v.div_ceil(STATE_COLS), shape.heads, shape.seqs])?,
+        )?;
+        Ok([ht, states, ub])
     }
 
     /// The chunked forward of Kimi delta attention, for long sequences: the same result as
@@ -1052,35 +1225,23 @@ impl Gpu {
         let dtype = x[0].dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         let out = self.alloc_dev_dtype(shape.tokens * shape.heads * shape.v, dtype)?;
-        let ht = self.f32_buffer(shape.seqs * shape.heads * shape.k * shape.v)?;
         if shape.chunks * shape.heads * shape.v == 0 || shape.k == 0 {
-            if shape.seqs * shape.heads * shape.k * shape.v != 0 {
+            let ht = self.f32_buffer(shape.seqs * shape.heads * shape.k * shape.v)?;
+            if !ht.is_empty() {
                 return Err(DeviceError::InvalidShape { op });
             }
             return Ok((out, ht));
         }
         let intra = self.kda_intra(x, meta, shape, ty)?;
+        let [ht, states, ub] = self.kda_states(&intra, h0, meta, shape, ty)?;
         let (k, v) = (shape.k, shape.v);
         self.launch_sized(
-            Kernel::new("kda_state", ty).with(key(k, v)),
-            || Ok(state_source(ty, k, v)),
+            Kernel::new("kda_output", ty).with(key(k, v)),
+            || Ok(output_source(ty, k, v)),
             THREADS as u32,
-            &[
-                &intra.qg,
-                &intra.kd,
-                &intra.gl,
-                &intra.pm,
-                &intra.wm,
-                &intra.um,
-                h0.unwrap_or(&intra.gl),
-                meta,
-                &out,
-                &ht,
-                &intra.gl,
-                &intra.gl,
-            ],
-            &self.state_push(op, shape, h0.is_some(), false)?,
-            grid(op, [v.div_ceil(STATE_COLS), shape.heads, shape.seqs])?,
+            &[&intra.qg, &intra.pm, &states, &ub, meta, &out],
+            &self.chunk_push(op, shape)?,
+            grid(op, [shape.chunks, shape.heads, v.div_ceil(64)])?,
         )?;
         Ok((out, ht))
     }
@@ -1119,32 +1280,9 @@ impl Gpu {
         let states_len = shape.chunks * shape.heads * k * v;
         index_bound(op, &[states_len, rows * k.max(v).max(C)])?;
         let intra = self.kda_intra(x, meta, shape, ty)?;
-        let states = self.f32_buffer(states_len)?;
-        let ub = self.f32_buffer(rows * v)?;
-        let scratch = self.f32_buffer(state_len)?;
+        let [_, states, ub] = self.kda_states(&intra, h0, meta, shape, ty)?;
         let key = key(k, v);
         let state_grid = grid(op, [v.div_ceil(STATE_COLS), shape.heads, shape.seqs])?;
-        self.launch_sized(
-            Kernel::new("kda_state", ty).with(key),
-            || Ok(state_source(ty, k, v)),
-            THREADS as u32,
-            &[
-                &intra.qg,
-                &intra.kd,
-                &intra.gl,
-                &intra.pm,
-                &intra.wm,
-                &intra.um,
-                h0.unwrap_or(&intra.gl),
-                meta,
-                &grads[2],
-                &scratch,
-                &states,
-                &ub,
-            ],
-            &self.state_push(op, shape, h0.is_some(), true)?,
-            state_grid,
-        )?;
         let dstates = self.f32_buffer(states_len)?;
         let dub = self.f32_buffer(rows * v)?;
         self.launch_sized(
@@ -1164,7 +1302,7 @@ impl Gpu {
                 &dub,
                 &dh0,
             ],
-            &self.state_push(op, shape, dht.is_some(), false)?,
+            &self.state_push(op, shape, dht.is_some())?,
             state_grid,
         )?;
         let push = self.chunk_push(op, shape)?;
