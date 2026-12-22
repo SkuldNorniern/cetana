@@ -159,7 +159,8 @@ impl Replays {
             Device::Gpu(gpu) => Some(gpu),
             Device::Cpu => None,
         });
-        let Some(gpu) = gpu else {
+        let host_input = inputs.iter().any(|t| t.device().is_cpu());
+        let Some(gpu) = gpu.filter(|_| !host_input) else {
             self.store(key, Entry::Plain);
             return run(inputs);
         };
@@ -407,5 +408,15 @@ mod tests {
             }
             assert_eq!((recorded.recorded(), recorded.replayed()), (0, 0));
         }
+        let Some(device) = gpu() else { return };
+        let mixed = capture(|v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
+            Ok(vec![v[1].add(&v[0].to(&v[1].device())?)?])
+        });
+        for seed in [1, 2, 3] {
+            let (x, y) = (rand(&[2], seed, &Device::cpu()), rand(&[2], 9, &device));
+            let want = y.add(&x.to(&device).unwrap()).unwrap();
+            assert_close(&mixed.call(&[x, y]).unwrap(), &[want], 1e-6);
+        }
+        assert_eq!((mixed.recorded(), mixed.replayed()), (0, 0));
     }
 }
