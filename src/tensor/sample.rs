@@ -4,6 +4,7 @@ use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
 #[cfg(feature = "gpu")]
 use super::gpu::{buffer, dense, wrap};
+use super::random::RandomKind;
 use crate::device::Device;
 #[cfg(feature = "gpu")]
 use crate::kernels::SampleSettings;
@@ -149,6 +150,55 @@ impl Tensor {
             .map(|(r, row)| draw(row, config, r as u32))
             .collect();
         Tensor::from_vec(picks, &[rows], &Device::cpu())?.to(&device)
+    }
+}
+
+impl Tensor {
+    /// `samples` class indices, `I32`, drawn from each row of the non-negative weights
+    /// `self`, `[classes]` or `[rows, classes]`; the weights need not sum to one. Without
+    /// `replacement` no class repeats within a row (Gumbel top-k), so `samples` is at most
+    /// `classes`. The uniform draws come from the stream of `key`, as in
+    /// [`Tensor::random`], so a traced function given the key as an argument draws anew
+    /// for each key.
+    pub fn multinomial(
+        &self,
+        samples: usize,
+        replacement: bool,
+        key: &Tensor,
+    ) -> TensorResult<Tensor> {
+        let invalid = || TensorError::from(NuminaError::InvalidOperand { op: "multinomial" });
+        let (rows, classes) = match *self.dims() {
+            [c] => (1, c),
+            [r, c] => (r, c),
+            _ => return Err(invalid()),
+        };
+        if classes == 0 || (!replacement && samples > classes) {
+            return Err(invalid());
+        }
+        let p = self.reshape(&[rows, classes])?.to_dtype(DType::F32)?;
+        let picked = if replacement {
+            let cdf = p.cumsum(1)?;
+            let total = cdf.narrow(1, classes - 1, 1)?;
+            let u = Tensor::random(RandomKind::Uniform, &[rows, samples], DType::F32, key)?
+                .mul(&total)?;
+            let below = cdf.unsqueeze(1)?.le(&u.unsqueeze(2)?)?;
+            let one = Tensor::full(&[1], 1.0, DType::F32, &p.device())?;
+            let zero = Tensor::full(&[1], 0.0, DType::F32, &p.device())?;
+            below
+                .where_(&one, &zero)?
+                .sum(&[2], false)?
+                .minimum_scalar((classes - 1) as f64)?
+                .to_dtype(DType::I32)?
+        } else {
+            let u = Tensor::random(RandomKind::Uniform, &[rows, classes], DType::F32, key)?
+                .maximum_scalar(1e-30)?;
+            let gumbel = u.log()?.neg()?.log()?.neg()?;
+            p.log()?.add(&gumbel)?.topk(samples, 1, true)?.1
+        };
+        match self.rank() {
+            1 => picked.reshape(&[samples]),
+            _ => Ok(picked),
+        }
     }
 }
 

@@ -585,6 +585,62 @@ mod tests {
     }
 
     #[test]
+    fn index_add_matches_differences_and_device() {
+        let add = |v: &[Tensor]| {
+            let at = ids(&[2, 0, 2], &[3], &v[0].device());
+            Ok(v[0].index_add(1, &at, &v[1])?.tanh()?)
+        };
+        let parts = [
+            input(&[2, 4], 162, -1.0, 1.0),
+            input(&[2, 3], 163, -1.0, 1.0),
+        ];
+        check_numeric(&add, &parts, 1e-6);
+        check_device(&add, &parts, DType::F32, 1e-4);
+        let cpu = Device::cpu();
+        let x = Tensor::zeros(&[2, 4], DType::F32, &cpu).unwrap();
+        let src = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], &cpu).unwrap();
+        let got = x.index_add(1, &ids(&[2, 0, 2], &[3], &cpu), &src).unwrap();
+        assert_eq!(
+            got.to_vec::<f32>().unwrap(),
+            [2.0, 0.0, 4.0, 0.0, 5.0, 0.0, 10.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn multinomial_follows_the_weights() {
+        let mut devices = vec![Device::cpu()];
+        devices.extend(gpu());
+        for device in devices {
+            let p = Tensor::from_slice(&[1.0f32, 2.0, 7.0, 0.0], &[4], &device).unwrap();
+            let key = Tensor::random_key(5, 0, &device).unwrap();
+            let n = 20000;
+            let draws = p.multinomial(n, true, &key).unwrap();
+            let draws = draws.to(&Device::cpu()).unwrap().to_vec::<i32>().unwrap();
+            let rows = Tensor::stack(&vec![p.clone(); 4000], 0).unwrap();
+            let picks = rows.multinomial(3, false, &key).unwrap();
+            let picks = picks.to(&Device::cpu()).unwrap().to_vec::<i32>().unwrap();
+            assert!(
+                picks
+                    .chunks(3)
+                    .all(|r| r[0] != r[1] && r[1] != r[2] && r[0] != r[2])
+            );
+            assert!(rows.multinomial(5, false, &key).is_err());
+            for (class, want) in [0.1, 0.2, 0.7, 0.0].into_iter().enumerate() {
+                let share = |v: &[i32], step| {
+                    let hits = v
+                        .iter()
+                        .step_by(step)
+                        .filter(|&&c| c == class as i32)
+                        .count();
+                    hits as f64 / (v.len() / step) as f64
+                };
+                assert!((share(&draws, 1) - want).abs() < 0.02);
+                assert!((share(&picks, 3) - want).abs() < 0.03);
+            }
+        }
+    }
+
+    #[test]
     fn dropout_follows_key_and_scales() {
         let cpu = Device::cpu();
         let x = Tensor::ones(&[1000], DType::F32, &cpu).unwrap();

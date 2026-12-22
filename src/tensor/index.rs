@@ -291,6 +291,14 @@ impl Tensor {
         hit.where_(&src.scatter_add(axis, index, dims)?, self)
     }
 
+    /// `self` plus the slices of `src` added along `axis` at the positions in the rank-1
+    /// `index`; `src` is shaped like `self` but with `index.numel()` slices along `axis`.
+    /// A position named more than once gets every slice added.
+    pub fn index_add(&self, axis: usize, index: &Tensor, src: &Tensor) -> TensorResult<Tensor> {
+        let spread = select_index(src.dims(), axis, index)?;
+        self.add(&src.scatter_add(axis, &spread, self.dims())?)
+    }
+
     /// `1` at each class in the integer tensor `self` along a new last axis of `classes`.
     pub fn one_hot(&self, classes: usize, dtype: DType) -> TensorResult<Tensor> {
         let last = self.rank();
