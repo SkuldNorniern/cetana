@@ -101,8 +101,7 @@ impl Gpu {
             && shape.b.batch_strides[1] == 0
             && aligned(&shape.a, shape.a.batch_strides[0])
             && aligned(&shape.b, shape.b.batch_strides[0])
-            && self.backend == zengpu::BackendPreference::Hip
-            && self.bf16_wmma()
+            && self.bf16_fragment_kernels()
             && u32::try_from(m * n * shape.batch[0]).is_ok();
         if !fits {
             return Ok(false);

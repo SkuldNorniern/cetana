@@ -124,6 +124,15 @@ impl Gpu {
             .any(|shape| shape.a == zengpu::DType::Bf16 && shape.b == zengpu::DType::Bf16)
     }
 
+    /// Whether the hand-tiled `bf16` fragment kernels (flash attention, wave gemv) run here:
+    /// HIP and CUDA lower ZSL fragments to native wave matrix ops and report a `bf16` shape.
+    pub(crate) fn bf16_fragment_kernels(&self) -> bool {
+        matches!(
+            self.backend,
+            BackendPreference::Hip | BackendPreference::Cuda
+        ) && self.bf16_wmma()
+    }
+
     pub(super) fn pipeline_name(&self, pipeline: PipelineHandle) -> String {
         self.pipeline_keys
             .lock()

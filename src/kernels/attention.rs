@@ -471,10 +471,7 @@ struct Plan {
 impl Gpu {
     /// Whether attention of `dim`-wide heads in `dtype` runs on wave matrix instructions.
     pub(crate) fn attention_wmma(&self, dtype: numina::DType, dim: usize) -> bool {
-        dtype == numina::DType::BF16
-            && flash::supported_dim(dim)
-            && self.backend == zengpu::BackendPreference::Hip
-            && self.bf16_wmma()
+        dtype == numina::DType::BF16 && flash::supported_dim(dim) && self.bf16_fragment_kernels()
     }
 
     fn attention_plan(
