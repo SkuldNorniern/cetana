@@ -8,6 +8,10 @@ pub use super::loss::{
     NllConfig, Reduction, bce, bce_with_logits, check_targets, cross_entropy, huber, kl_div, l1,
     mse, nll, smooth_l1,
 };
+pub use super::moe::{
+    Dispatch, RouterConfig, RouterScore, Routing, dispatch, drop_over_capacity,
+    load_balancing_loss, permute, route, router_z_loss, unpermute,
+};
 use crate::device::Device;
 pub use crate::tensor::AttentionConfig;
 use crate::tensor::{Conv2dSpec, RandomKind, Tensor};

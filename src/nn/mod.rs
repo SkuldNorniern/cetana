@@ -17,6 +17,7 @@ mod lora;
 mod loss;
 mod module;
 mod module_dict;
+mod moe;
 mod norm;
 mod pool;
 mod recurrent;
