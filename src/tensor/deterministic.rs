@@ -4,17 +4,6 @@ use super::error::{TensorError, TensorResult};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Force reproducible results: operations whose device kernel accumulates in an
-/// unspecified order take a fixed-order path instead, and an operation with no such path
-/// fails with [`TensorError::NonDeterministic`]. Off by default; process wide.
-///
-/// Affected operations: `scatter_add` on a device (so the backward of `gather`,
-/// embeddings and indexed reads) runs on the host in index order. Random draws are
-/// already a pure function of their key, and every other kernel reduces in a fixed order.
-pub fn set_deterministic(on: bool) {
-    ENABLED.store(on, Ordering::Relaxed);
-}
-
 pub fn is_deterministic() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
@@ -25,7 +14,14 @@ pub struct DeterministicGuard {
     previous: bool,
 }
 
-/// Turn deterministic mode on for the life of the guard.
+/// Force reproducible results for the life of the guard: operations whose device kernel
+/// accumulates in an unspecified order take a fixed-order path instead, and an operation
+/// with no such path fails with [`TensorError::NonDeterministic`]. Off by default; process
+/// wide.
+///
+/// Affected operations: `scatter_add` on a device (so the backward of `gather`,
+/// embeddings and indexed reads) runs on the host in index order. Random draws are
+/// already a pure function of their key, and every other kernel reduces in a fixed order.
 pub fn deterministic_guard() -> DeterministicGuard {
     DeterministicGuard {
         previous: ENABLED.swap(true, Ordering::Relaxed),

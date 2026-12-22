@@ -8,14 +8,6 @@ thread_local! {
     static ENABLED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Check every operation's forward value and gradient for NaN and infinity, failing with
-/// [`AutodiffError::NonFiniteValue`](super::AutodiffError::NonFiniteValue) at the first one.
-/// Off by default and per thread, like [`no_grad`](super::no_grad); while on, each checked tensor is read back from its device, so use it
-/// to find a bad op and not in a timed run. Traced regions are not checked.
-pub fn set_detect_anomaly(on: bool) {
-    ENABLED.with(|flag| flag.set(on));
-}
-
 pub fn detect_anomaly() -> bool {
     ENABLED.with(Cell::get)
 }
@@ -26,7 +18,12 @@ pub struct AnomalyGuard {
     previous: bool,
 }
 
-/// Turn anomaly detection on for the life of the guard.
+/// Check every operation's forward value and gradient for NaN and infinity for the life of
+/// the guard, failing with
+/// [`AutodiffError::NonFiniteValue`](super::AutodiffError::NonFiniteValue) at the first one.
+/// Off by default and per thread, like [`no_grad`](super::no_grad); while on, each checked
+/// tensor is read back from its device, so use it to find a bad op and not in a timed run.
+/// Traced regions are not checked.
 pub fn detect_anomaly_guard() -> AnomalyGuard {
     AnomalyGuard {
         previous: ENABLED.with(|flag| flag.replace(true)),

@@ -42,7 +42,6 @@ pub use conv::Conv2dSpec;
 pub use dense::Tensor;
 pub use deterministic::{
     DeterministicGuard, deterministic_guard, is_deterministic, require_deterministic,
-    set_deterministic,
 };
 pub use error::{EinsumError, TensorError, TensorResult};
 pub(crate) use fused::{clip_factor, scale_many_by, sum_of_squares_tensor};
