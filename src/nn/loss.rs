@@ -3,7 +3,7 @@ use numina::DType;
 use super::error::{NnError, NnResult};
 use crate::device::Device;
 use crate::tensor::Tensor;
-use crate::trace::recording;
+use crate::trace::{TraceError, checkpoint, recording};
 
 /// How per-element losses combine into the result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +190,60 @@ pub fn cross_entropy(logits: &Tensor, targets: &Tensor, config: &NllConfig) -> N
     }
 }
 
+/// Mean cross entropy of the logits `x @ weight^T` against `targets`, with `x` shaped
+/// `[.., features]`, `weight` `[classes, features]` and one target per row of `x`, taken
+/// `chunk` rows at a time. Each chunk's logits are computed, widened to `f32` from a half
+/// type, and under a
+/// gradient computed again during the backward pass instead of kept, so at most `chunk` rows
+/// of logits exist at once. The mean is the sum of per-chunk sums divided by the row count,
+/// which adds in a different order from [`cross_entropy`] over the full logits.
+pub fn linear_cross_entropy(
+    x: &Tensor,
+    weight: &Tensor,
+    targets: &Tensor,
+    chunk: usize,
+) -> NnResult<Tensor> {
+    let features = x.dims().last().copied().unwrap_or(1);
+    let rows = targets.numel();
+    if rows == 0 {
+        return Ok(Tensor::zeros(&[], DType::F32, &x.device())?);
+    }
+    let x = x.reshape(&[rows, features])?;
+    let targets = targets.reshape(&[rows])?;
+    let chunk = chunk.clamp(1, rows);
+    let piece = checkpoint(|v: &[Tensor]| -> NnResult<Vec<Tensor>> {
+        let logits = v[0].matmul(&v[1].transpose(0, 1)?)?;
+        let logits = match logits.dtype() {
+            DType::BF16 | DType::F16 => logits.to_dtype(DType::F32)?,
+            _ => logits,
+        };
+        let (per_row, _) = logits.cross_entropy_rows(&v[2])?;
+        Ok(vec![per_row.sum_all()?])
+    });
+    let mut total: Option<Tensor> = None;
+    for start in (0..rows).step_by(chunk) {
+        let len = chunk.min(rows - start);
+        let args = [
+            x.narrow(0, start, len)?,
+            weight.clone(),
+            targets.narrow(0, start, len)?,
+        ];
+        let part = piece(&args)?.into_iter().next().ok_or(TraceError::Arity {
+            expected: 1,
+            got: 0,
+        })?;
+        total = Some(match total {
+            Some(sum) => sum.add(&part)?,
+            None => part,
+        });
+    }
+    let total = total.ok_or(TraceError::Arity {
+        expected: 1,
+        got: 0,
+    })?;
+    Ok(total.div_scalar(rows as f64)?)
+}
+
 /// Label-smoothed [`nll`] of `log_probs`, shaped `[n, classes, ..]`, with the per-target
 /// losses shaped `dims` before the reduction. `Mean` divides by the summed weights of the
 /// targets that are kept.
@@ -316,7 +370,7 @@ mod tests {
 
     use super::*;
     use crate::device::Device;
-    use crate::nn::check::{check_device, check_numeric, input, tensor};
+    use crate::nn::check::{check_device, check_numeric, grads, input, tensor};
 
     const REDUCTIONS: [Reduction; 3] = [Reduction::Mean, Reduction::Sum, Reduction::None];
 
@@ -649,5 +703,32 @@ mod tests {
         assert!((scalar(&kl) - 0.5).abs() < 1e-6);
         let batch = kl_div(&half, &zero, false, Reduction::BatchMean).unwrap();
         assert!((scalar(&batch) - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn chunked_linear_cross_entropy_matches_full_logits() {
+        let cpu = Device::cpu();
+        let x = input(&[2, 4, 3], 31, -1.0, 1.0);
+        let w = input(&[5, 3], 32, -1.0, 1.0);
+        let targets = Tensor::from_slice(&[4i32, 0, 1, 3, 2, 2, 0, 1], &[2, 4], &cpu).unwrap();
+        let full = |v: &[Tensor]| {
+            let logits = v[0].matmul(&v[1].transpose(0, 1)?)?;
+            cross_entropy(&logits, &targets, &NllConfig::default())
+        };
+        for chunk in [1, 3, 8, 50] {
+            let chunked = |v: &[Tensor]| linear_cross_entropy(&v[0], &v[1], &targets, chunk);
+            let inputs = [x.clone(), w.clone()];
+            check_numeric(&chunked, &inputs, 1e-6);
+            let want = grads(&full, &inputs, DType::F64, &cpu);
+            let got = grads(&chunked, &inputs, DType::F64, &cpu);
+            for (a, b) in want.iter().flatten().zip(got.iter().flatten()) {
+                assert!((a - b).abs() <= 1e-12, "{a} vs {b}");
+            }
+            let on_gpu = |v: &[Tensor]| {
+                let t = targets.to(&v[0].device())?;
+                linear_cross_entropy(&v[0], &v[1], &t, chunk)
+            };
+            check_device(&on_gpu, &inputs, DType::BF16, 3e-2);
+        }
     }
 }

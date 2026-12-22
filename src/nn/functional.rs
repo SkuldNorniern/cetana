@@ -7,7 +7,7 @@ pub use super::conv_transpose::conv_transpose2d;
 use super::error::{NnError, NnResult};
 pub use super::loss::{
     NllConfig, Reduction, bce, bce_with_logits, check_targets, cross_entropy, huber, kl_div, l1,
-    mse, nll, smooth_l1,
+    linear_cross_entropy, mse, nll, smooth_l1,
 };
 pub use super::moe::{
     Dispatch, RouterConfig, RouterScore, Routing, dispatch, drop_over_capacity,
