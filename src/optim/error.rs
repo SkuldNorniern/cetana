@@ -40,6 +40,10 @@ pub enum OptimError {
     },
     EmaApplied,
     EmaNotApplied,
+    /// Parameter `param` has a row-list gradient and the update rule has no step for one.
+    RowGradUnsupported {
+        param: usize,
+    },
     /// The optimizer only steps parameters of `rank` dimensions.
     ParamRank {
         optimizer: &'static str,
@@ -70,6 +74,10 @@ impl Display for OptimError {
             OptimError::EmaApplied => write!(f, "averaged weights are already applied"),
             OptimError::EmaNotApplied => write!(f, "averaged weights are not applied"),
             OptimError::StateStep { key } => write!(f, "{key}: step must be a non-negative i32"),
+            OptimError::RowGradUnsupported { param } => write!(
+                f,
+                "parameter {param} has a row-list gradient this optimizer cannot apply"
+            ),
             OptimError::ParamRank {
                 optimizer,
                 rank,

@@ -6,7 +6,7 @@ use super::Optimizer;
 use super::error::{OptimError, OptimResult};
 use super::group::{Hyper, ParamGroup, flatten};
 use super::state::{check_names, reject_unknown, step_tensor, take_step};
-use crate::autodiff::Var;
+use crate::autodiff::{AutodiffError, RowGrad, Var};
 use crate::tensor::Tensor;
 
 /// What one step does to one parameter: a per-parameter update in `f32` over tensors of the
@@ -52,6 +52,19 @@ pub trait UpdateRule {
         &self,
         _w: &Tensor,
         _grad: &Tensor,
+        _state: &mut [Option<Tensor>],
+        _hyper: &StepHyper,
+    ) -> OptimResult<bool> {
+        Ok(false)
+    }
+
+    /// Step only the rows a row-list `grad` names, writing `w` in place; `w` may be swapped
+    /// for an owned copy when its storage is shared. Returns `false` when the rule has no
+    /// such step.
+    fn update_rows(
+        &self,
+        _w: &mut Tensor,
+        _grad: &RowGrad,
         _state: &mut [Option<Tensor>],
         _hyper: &StepHyper,
     ) -> OptimResult<bool> {
@@ -134,8 +147,11 @@ impl<R: UpdateRule> Optimizer for RuleOptimizer<R> {
     fn step(&mut self) -> OptimResult<()> {
         for index in 0..self.params.len() {
             let param = self.params[index].clone();
-            let Some(grad) = param.grad() else { continue };
-            let w = param.value();
+            let rows = param.row_grad();
+            let grad = param.grad();
+            if rows.is_none() && grad.is_none() {
+                continue;
+            }
             let mut state = match self.state[index].take() {
                 Some(state) => state,
                 None => ParamState {
@@ -149,6 +165,32 @@ impl<R: UpdateRule> Optimizer for RuleOptimizer<R> {
                 step: state.step + 1,
                 param: index,
             };
+            let grad = match (grad, rows) {
+                (Some(grad), None) => grad,
+                (grad, Some(rows)) => {
+                    let result = match grad {
+                        Some(_) => Err(AutodiffError::MixedGrad.into()),
+                        None => param.with_value_mut(|w| {
+                            self.rule.update_rows(w, &rows, &mut state.slots, &hyper)
+                        }),
+                    };
+                    let result = match result {
+                        Ok(true) => {
+                            state.step += 1;
+                            Ok(())
+                        }
+                        Ok(false) => Err(OptimError::RowGradUnsupported { param: index }),
+                        Err(error) => Err(error),
+                    };
+                    if state.step > 0 {
+                        self.state[index] = Some(state);
+                    }
+                    result?;
+                    continue;
+                }
+                (None, None) => continue,
+            };
+            let w = param.value();
             if w.updates_in_place() && grad.device() == w.device() && grad.dims() == w.dims() {
                 match self
                     .rule

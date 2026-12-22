@@ -44,7 +44,7 @@ fn mul_hi(out: &mut String, name: &str, a: &str, m: u32) {
 }
 
 /// Philox4x32-10 of counter `[t, 0, c2, c3]` and key `[k0, k1]` into `w0..w3`.
-fn philox_rounds(s: &mut String) {
+pub(super) fn philox_rounds(s: &mut String) {
     s.push_str("let c0: u32 = t\nlet c1: u32 = 0u32\nfor r in 0..10 {\n");
     mul_hi(s, "h0", "c0", M0);
     mul_hi(s, "h1", "c2", M1);

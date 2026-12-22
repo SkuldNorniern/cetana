@@ -6,6 +6,7 @@ mod matmul;
 mod pool;
 mod random;
 mod reduce;
+mod rows;
 mod window;
 
 use numina::{DType, Layout};
@@ -27,6 +28,7 @@ pub(super) use pool::{
 };
 pub(super) use random::{random, random_seeded, stochastic_round_bf16};
 pub(super) use reduce::{arg_reduce, prod, reduce, scan, softmax, sort};
+pub(super) use rows::row_adagrad;
 pub(super) use window::{col2im, im2col};
 
 pub(super) fn unsupported(op: &'static str, dtype: DType) -> TensorError {

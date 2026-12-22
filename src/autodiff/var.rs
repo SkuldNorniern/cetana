@@ -292,6 +292,13 @@ impl Var {
         self.replace_value(value)
     }
 
+    /// Run `f` on the value of this leaf under its write lock, for an optimizer step that
+    /// writes it in place or swaps in an owned copy of the same shape, dtype and device.
+    /// `f` must not read this leaf.
+    pub(crate) fn with_value_mut<R>(&self, f: impl FnOnce(&mut Tensor) -> R) -> R {
+        f(&mut self.0.value.write().unwrap_or_else(PoisonError::into_inner))
+    }
+
     /// Extents of the value.
     pub fn dims(&self) -> Vec<usize> {
         self.value().dims().to_vec()
