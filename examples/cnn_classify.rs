@@ -17,7 +17,7 @@ use cetana::nn::{
     Module, Sequential,
 };
 use cetana::optim::{Adam, AdamConfig, Optimizer};
-use cetana::tensor::{Conv2dSpec, Pool2dSpec, Tensor};
+use cetana::tensor::{Pool2dSpec, Tensor};
 
 struct Failure(String);
 
@@ -121,10 +121,10 @@ fn conv(inputs: usize, outputs: usize, seed: u64, cpu: &Device) -> Result<Conv2d
         in_channels: inputs,
         out_channels: outputs,
         kernel: [3, 3],
-        spec: Conv2dSpec {
-            padding: [1, 1],
-            ..Conv2dSpec::default()
-        },
+        stride: [1, 1],
+        padding: [1, 1],
+        dilation: [1, 1],
+        groups: 1,
         bias: false,
     };
     Ok(Conv2d::new(&config, seed, DType::F32, cpu)?)

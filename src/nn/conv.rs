@@ -13,7 +13,10 @@ pub struct Conv2dConfig {
     pub in_channels: usize,
     pub out_channels: usize,
     pub kernel: [usize; 2],
-    pub spec: Conv2dSpec,
+    pub stride: [usize; 2],
+    pub padding: [usize; 2],
+    pub dilation: [usize; 2],
+    pub groups: usize,
     pub bias: bool,
 }
 
@@ -38,10 +41,18 @@ impl Conv2d {
             in_channels,
             out_channels,
             kernel,
-            spec,
+            stride,
+            padding,
+            dilation,
+            groups,
             bias,
         } = *config;
-        let groups = spec.groups;
+        let spec = Conv2dSpec {
+            stride,
+            padding,
+            dilation,
+            groups,
+        };
         if groups == 0 || in_channels % groups != 0 || out_channels % groups != 0 {
             return Err(TensorError::InvalidWindow {
                 op: "Conv2d",
@@ -140,17 +151,14 @@ impl Conv1d {
         dtype: DType,
         device: &Device,
     ) -> NnResult<Conv1d> {
-        let spec = Conv2dSpec {
-            stride: [1, config.stride],
-            padding: [0, config.padding],
-            dilation: [1, config.dilation],
-            groups: config.groups,
-        };
         let lifted = Conv2dConfig {
             in_channels: config.in_channels,
             out_channels: config.out_channels,
             kernel: [1, config.kernel],
-            spec,
+            stride: [1, config.stride],
+            padding: [0, config.padding],
+            dilation: [1, config.dilation],
+            groups: config.groups,
             bias: config.bias,
         };
         let inner = Conv2d::new(&lifted, seed, dtype, device)?;
@@ -158,7 +166,7 @@ impl Conv1d {
         Ok(Conv1d {
             weight,
             bias: inner.bias,
-            spec,
+            spec: inner.spec,
         })
     }
 
@@ -224,15 +232,14 @@ mod tests {
         assert_eq!(y.to_vec::<f32>().unwrap(), [4.5, 6.5, 10.5, 12.5]);
         let names: Vec<String> = layer.parameters().into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, ["weight", "bias"]);
-        let grouped = Conv2dSpec {
-            groups: 2,
-            ..Conv2dSpec::default()
-        };
         let config = Conv2dConfig {
             in_channels: 3,
             out_channels: 4,
             kernel: [3, 3],
-            spec: grouped,
+            stride: [1, 1],
+            padding: [0, 0],
+            dilation: [1, 1],
+            groups: 2,
             bias: true,
         };
         assert!(Conv2d::new(&config, 1, DType::F32, &cpu).is_err());
@@ -252,7 +259,10 @@ mod tests {
             in_channels: 2,
             out_channels: 3,
             kernel: [3, 3],
-            spec: Conv2dSpec::default(),
+            stride: [1, 1],
+            padding: [0, 0],
+            dilation: [1, 1],
+            groups: 1,
             bias: true,
         };
         let mut layer = Conv2d::new(&config, 1, DType::F32, &Device::cpu()).unwrap();
