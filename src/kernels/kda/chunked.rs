@@ -203,7 +203,7 @@ fn shared_words(k: usize) -> [usize; 3] {
     [
         C * PITCH + C * (C + 1) + 256 + tiles,
         state_rows(k) * STATE_COLS + C * STATE_COLS + tiles,
-        2 * C * C + 3 * C * DECAY_COLS + C,
+        3 * C * DECAY_COLS + 3 * 1536 + C + 256,
     ]
 }
 
@@ -764,8 +764,9 @@ dub[(base + t) * {v}u32 + c0 + col] = a
 }
 
 /// Per chunk and block of 64 key channels: `dqg = scale dout S^T`, `dkd = u dS^T` and
-/// `dwm = du S^T` for the chunk's starting state `S` and final state gradient `dS`, and the
-/// per-channel `dgl = sum dS * S`.
+/// `dwm = du S^T` for the chunk's starting state `S` and final state gradient `dS`, and per
+/// channel the gradient through the decay to the chunk's last token, `dgl = gl sum dS * S +
+/// sum kd * dkd`.
 fn dense_source(ty: &str, k: usize, v: usize) -> String {
     let sb = |buf: &str| {
         format!(
@@ -790,16 +791,31 @@ val = {buf}[(sbase + rb * 64u32 + row) * {v}u32 + x]
     format!(
         "{CHUNK_PUSH}
 @workgroup_size({THREADS})
-kernel kda_grad_dense(dout: device buffer<{ty}>, ub: device buffer<f32>, dub: device buffer<f32>, states: device buffer<f32>, dstates: device buffer<f32>, meta: device buffer<u32>, dqg: device mut buffer<f32>, dkd: device mut buffer<f32>, dwm: device mut buffer<f32>, dgl: device mut buffer<f32>, p: P) {{
+kernel kda_grad_dense(dout: device buffer<{ty}>, ub: device buffer<f32>, dub: device buffer<f32>, states: device buffer<f32>, dstates: device buffer<f32>, kd: device buffer<f32>, gl: device buffer<f32>, meta: device buffer<u32>, dqg: device mut buffer<f32>, dkd: device mut buffer<f32>, dwm: device mut buffer<f32>, dgl: device mut buffer<f32>, p: P) {{
+shared lp: array<f32, 1024>
 {tiles}{CHUNK_PROLOGUE}let rb = group_id().z
 let sbase = (ch * p.heads + h) * {k}u32
-{acc}{p1}{s1}{clear}{p2}{s2}{clear}{p3}{s3}if tid < 64u32 && rb * 64u32 + tid < {k}u32 {{
-let r = sbase + rb * 64u32 + tid
+{acc}{p1}{s1}{clear}{p2}{s2}{part}{clear}{p3}{s3}let rl = tid / 4u32
+let q = tid % 4u32
+let r = rb * 64u32 + rl
 let s: f32 = 0.0
-for c in 0..{v}u32 {{
-s = s + dstates[r * {v}u32 + c] * states[r * {v}u32 + c]
+if r < {k}u32 {{
+for c in 0..{vq}u32 {{
+let cc = q + c * 4u32
+if cc < {v}u32 {{
+s = s + dstates[(sbase + r) * {v}u32 + cc] * states[(sbase + r) * {v}u32 + cc]
 }}
-dgl[r] = s
+}}
+}}
+s = s + subgroup_shuffle_xor(s, 1u32)
+s = s + subgroup_shuffle_xor(s, 2u32)
+barrier()
+if q == 0u32 && r < {k}u32 {{
+let lv: f32 = 0.0
+for z in 0..16u32 {{
+lv = lv + lp[z * 64u32 + rl]
+}}
+dgl[sbase + r] = gl[sbase + r] * s + lv
 }}
 }}
 ",
@@ -826,6 +842,28 @@ val = dout[((first + row) * p.heads + h) * {v}u32 + x]
             &load(&sb("dstates")),
         ),
         s2 = store("dkd", ""),
+        vq = v.div_ceil(4),
+        part = {
+            let mut part = String::new();
+            for j in 0..4 {
+                part.push_str(&format!(
+                    "let col = tx + {o}u32
+let pj: f32 = 0.0
+if rb * 64u32 + col < {k}u32 {{
+"
+                    ,
+                    o = 16 * j
+                ));
+                for i in 0..4 {
+                    part.push_str(&format!(
+                        "pj = pj + kd[(base + ty * 4u32 + {i}u32) * {k}u32 + rb * 64u32 + col] * acc[{n}]\n",
+                        n = i * 4 + j
+                    ));
+                }
+                part.push_str("}\nlp[ty * 64u32 + col] = pj\n");
+            }
+            part
+        },
         p3 = product(
             "acc",
             64,
@@ -899,13 +937,13 @@ dv[((first + t) * p.heads + h) * {v}u32 + c] = a * bt
 }
 
 /// Per chunk: the strictly lower `dmm = -(dx wm^T + dy um^T)` and lower `dpm =
-/// scale dout u^T`, then `dbeta`.
+/// scale dout u^T`, each also transposed, then `dbeta`.
 fn gram_grad_source(ty: &str, k: usize, v: usize) -> String {
     let (ki, vi) = (format!("{k}u32"), format!("{v}u32"));
     format!(
         "{CHUNK_PUSH}
 @workgroup_size({THREADS})
-kernel kda_grad_gram(vb: device buffer<{ty}>, dout: device buffer<{ty}>, ub: device buffer<f32>, wm: device buffer<f32>, um: device buffer<f32>, am: device buffer<f32>, kg: device buffer<f32>, dxm: device buffer<f32>, dym: device buffer<f32>, meta: device buffer<u32>, dmm: device mut buffer<f32>, dpm: device mut buffer<f32>, db: device mut buffer<{ty}>, p: P) {{
+kernel kda_grad_gram(vb: device buffer<{ty}>, dout: device buffer<{ty}>, ub: device buffer<f32>, wm: device buffer<f32>, um: device buffer<f32>, am: device buffer<f32>, kg: device buffer<f32>, dxm: device buffer<f32>, dym: device buffer<f32>, meta: device buffer<u32>, dmm: device mut buffer<f32>, dpm: device mut buffer<f32>, dmt: device mut buffer<f32>, dpt: device mut buffer<f32>, db: device mut buffer<{ty}>, p: P) {{
 {tiles}{CHUNK_PROLOGUE}{acc}{p1}{p2}{s1}{clear}{p3}{s3}barrier()
 if tid < len {{
 let t = tid
@@ -944,7 +982,10 @@ db[(first + t) * p.heads + h] = s
         s1 = each(
             "acc",
             64,
-            "dmm[(base + t) * 64u32 + col] = select(col < t, 0.0 - a, 0.0)\n"
+            "let x = select(col < t, 0.0 - a, 0.0)
+dmm[(base + t) * 64u32 + col] = x
+dmt[(base + col) * 64u32 + t] = x
+"
         ),
         p3 = product(
             "acc",
@@ -960,32 +1001,109 @@ val = dout[((first + row) * p.heads + h) * {v}u32 + x]
         s3 = each(
             "acc",
             64,
-            "dpm[(base + t) * 64u32 + col] = select(col <= t, a * p.scale, 0.0)\n"
+            "let x = select(col <= t, a * p.scale, 0.0)
+dpm[(base + t) * 64u32 + col] = x
+dpt[(base + col) * 64u32 + t] = x
+"
         ),
     )
 }
 
 /// Per chunk and 16 key channels: the query, key and decay gradients, through the
 /// decay-weighted products with `dpm` and `dmm`, and the decay's reverse sum over the chunk.
+/// Thread `t + 64 quad` takes row `t` and channels `4 quad..4 quad + 4`. A product over `i`
+/// in an earlier 16-row block than `t` splits `e^(G_t - G_i)` at the first row `s` of `t`'s
+/// block into `e^(G_t - G_s) e^(G_s - G_i)`, a later block at the last row of `t`'s block,
+/// so neither factor exceeds one; `t`'s own block takes each exponential whole.
 fn decay_source(ty: &str, k: usize) -> String {
-    let dc = DECAY_COLS;
+    let quad = |body: &dyn Fn(usize) -> String| -> String { (0..4).map(body).collect() };
+    let lower = quad(&|j| {
+        format!(
+            "let y{j} = ys[yo + i * 16u32 + c0 + {j}u32]
+qa{j} = qa{j} + dp * y{j}
+pa{j} = pa{j} + dm * y{j}
+"
+        )
+    });
+    let lower_diag = quad(&|j| {
+        format!(
+            "let w{j} = select(i <= t, exp(g{j} - gs[i * 16u32 + c0 + {j}u32]), 0.0) * ks[i * 16u32 + c0 + {j}u32]
+qa{j} = qa{j} + dp * w{j}
+pa{j} = pa{j} + dm * w{j}
+"
+        )
+    });
+    let upper = quad(&|j| {
+        format!(
+            "mi{j} = mi{j} + dp * zq[zo + i * 16u32 + c0 + {j}u32] + dm * zk[zo + i * 16u32 + c0 + {j}u32]\n"
+        )
+    });
+    let upper_diag = quad(&|j| {
+        format!(
+            "let w{j} = select(i >= t, exp(gs[i * 16u32 + c0 + {j}u32] - g{j}), 0.0)
+mi{j} = mi{j} + (dp * qs[i * 16u32 + c0 + {j}u32] + dm * bs[i] * ks[i * 16u32 + c0 + {j}u32]) * w{j}
+"
+        )
+    });
+    let finish = quad(&|j| {
+        format!(
+            "let rc{j} = r0 + c0 + {j}u32
+let dgv{j}: f32 = 0.0
+if rc{j} < {k}u32 {{
+let at = (base + t) * {k}u32 + rc{j}
+qa{j} = qa{j} + dqg[at] * exp(g{j})
+pa{j} = pa{j} + dxm[at] * exp(g{j})
+mi{j} = mi{j} + dkd[at] * exp(gs[1008u32 + c0 + {j}u32] - g{j})
+let pl = bs[t] * pa{j}
+if t < len {{
+let tok = ((first + t) * p.heads + h) * {k}u32 + rc{j}
+dq[tok] = qa{j}
+dk[tok] = pl + mi{j}
+}}
+dgv{j} = qs[t * 16u32 + c0 + {j}u32] * qa{j} + ks[t * 16u32 + c0 + {j}u32] * (pl - mi{j})
+}}
+"
+        )
+    });
+    let scale_lower = quad(&|j| {
+        format!(
+            "let f{j} = exp(g{j} - gs[bi * 256u32 + c0 + {j}u32])
+qa{j} = qa{j} * f{j}
+pa{j} = pa{j} * f{j}
+"
+        )
+    });
+    let scale_upper = quad(&|j| {
+        format!("mi{j} = mi{j} * exp(gs[(bi * 16u32 + 15u32) * 16u32 + c0 + {j}u32] - g{j})\n")
+    });
+    let mut decl = String::new();
+    for j in 0..4 {
+        decl.push_str(&format!(
+            "let g{j} = gs[t * 16u32 + c0 + {j}u32]
+let qa{j}: f32 = 0.0
+let pa{j}: f32 = 0.0
+let mi{j}: f32 = 0.0
+"
+        ));
+    }
+    let store_dg = quad(&|j| format!("gs[t * 16u32 + c0 + {j}u32] = dgv{j}\n"));
     format!(
         "{CHUNK_PUSH}
 @workgroup_size({THREADS})
-kernel kda_grad_decay(qb: device buffer<{ty}>, kb: device buffer<{ty}>, gb: device buffer<{ty}>, bb: device buffer<{ty}>, kd: device buffer<f32>, gl: device buffer<f32>, dqg: device buffer<f32>, dkd: device buffer<f32>, dgl: device buffer<f32>, dxm: device buffer<f32>, dmm: device buffer<f32>, dpm: device buffer<f32>, meta: device buffer<u32>, dq: device mut buffer<{ty}>, dk: device mut buffer<{ty}>, dg: device mut buffer<{ty}>, p: P) {{
-shared dps: array<f32, 4096>
-shared dms: array<f32, 4096>
-shared kt: array<f32, {tile}>
-shared qt: array<f32, {tile}>
-shared gt: array<f32, {tile}>
+kernel kda_grad_decay(qb: device buffer<{ty}>, kb: device buffer<{ty}>, gb: device buffer<{ty}>, bb: device buffer<{ty}>, dqg: device buffer<f32>, dkd: device buffer<f32>, dgl: device buffer<f32>, dxm: device buffer<f32>, dmm: device buffer<f32>, dpm: device buffer<f32>, dmt: device buffer<f32>, dpt: device buffer<f32>, meta: device buffer<u32>, dq: device mut buffer<{ty}>, dk: device mut buffer<{ty}>, dg: device mut buffer<{ty}>, p: P) {{
+shared gs: array<f32, 1024>
+shared ks: array<f32, 1024>
+shared qs: array<f32, 1024>
+shared ys: array<f32, 1536>
+shared zq: array<f32, 1536>
+shared zk: array<f32, 1536>
 shared bs: array<f32, 64>
-{CHUNK_PROLOGUE}let r0 = group_id().z * {dc}u32
-let rr = tid % {dc}u32
-let r = r0 + rr
-for e in 0..{loads}u32 {{
+shared sums: array<f32, 256>
+{CHUNK_PROLOGUE}let r0 = group_id().z * 16u32
+for e in 0..4u32 {{
 let idx = tid + e * {THREADS}u32
-let t = idx / {dc}u32
-let cr = idx % {dc}u32
+let t = idx / 16u32
+let cr = idx % 16u32
 let kx: f32 = 0.0
 let qx: f32 = 0.0
 let gx: f32 = 0.0
@@ -995,14 +1113,9 @@ kx = kb[at]
 qx = qb[at]
 gx = gb[at]
 }}
-kt[idx] = kx
-qt[idx] = qx
-gt[idx] = gx
-}}
-for e in 0..16u32 {{
-let idx = tid + e * {THREADS}u32
-dps[idx] = dpm[base * 64u32 + idx]
-dms[idx] = dmm[base * 64u32 + idx]
+ks[idx] = kx
+qs[idx] = qx
+gs[idx] = gx
 }}
 if tid < 64u32 {{
 let bt: f32 = 0.0
@@ -1012,76 +1125,60 @@ bt = bb[(first + tid) * p.heads + h]
 bs[tid] = bt
 }}
 barrier()
-if tid < {dc}u32 {{
-for t in 1..64u32 {{
-gt[t * {dc}u32 + tid] = gt[t * {dc}u32 + tid] + gt[(t - 1u32) * {dc}u32 + tid]
-}}
-}}
-barrier()
-let last = gt[63u32 * {dc}u32 + rr]
-let dgs: array<f32, 4>
-for e in 0..4u32 {{
-let t = tid / {dc}u32 + e * 16u32
-let gtr = gt[t * {dc}u32 + rr]
-let at = (base + t) * {k}u32 + r
-let qa: f32 = 0.0
-let pa: f32 = 0.0
-let mi: f32 = 0.0
-if r < {k}u32 {{
-qa = dqg[at] * exp(gtr)
-pa = dxm[at] * exp(gtr)
-mi = dkd[at] * exp(last - gtr)
-}}
-for i in 0..64u32 {{
-let gi = gt[i * {dc}u32 + rr]
-let ki = kt[i * {dc}u32 + rr]
-let qi = qt[i * {dc}u32 + rr]
-let ex = exp(select(i <= t, gtr - gi, gi - gtr))
-let lo = select(i <= t, ex, 0.0)
-let hi = select(i >= t, ex, 0.0)
-qa = qa + dps[t * 64u32 + i] * ki * lo
-pa = pa + dms[t * 64u32 + i] * ki * lo
-mi = mi + (dps[i * 64u32 + t] * qi + bs[i] * dms[i * 64u32 + t] * ki) * hi
-}}
-let pl = bs[t] * pa
-if t < len && r < {k}u32 {{
-let tok = ((first + t) * p.heads + h) * {k}u32 + r
-dq[tok] = qa
-dk[tok] = pl + mi
-}}
-dgs[e] = qt[t * {dc}u32 + rr] * qa + kt[t * {dc}u32 + rr] * (pl - mi)
+{scan}for e in 0..6u32 {{
+let idx = tid + e * {THREADS}u32
+let c = idx % 16u32
+let yb = select(idx < 256u32, 1u32, select(idx < 768u32, 2u32, 3u32))
+let yr = (idx - (yb - 1u32) * yb / 2u32 * 256u32) / 16u32
+ys[idx] = ks[yr * 16u32 + c] * exp(gs[yb * 256u32 + c] - gs[yr * 16u32 + c])
+let zb = select(idx < 768u32, 0u32, select(idx < 1280u32, 1u32, 2u32))
+let zr = select(idx < 768u32, idx, select(idx < 1280u32, idx - 768u32, idx - 1280u32)) / 16u32 + zb * 16u32 + 16u32
+let ez = exp(gs[zr * 16u32 + c] - gs[(zb * 16u32 + 15u32) * 16u32 + c])
+zq[idx] = qs[zr * 16u32 + c] * ez
+zk[idx] = ks[zr * 16u32 + c] * ez * bs[zr]
 }}
 barrier()
-for e in 0..4u32 {{
-let t = tid / {dc}u32 + e * 16u32
-kt[t * {dc}u32 + rr] = dgs[e]
+let t = tid % 64u32
+let c0 = (tid / 64u32) * 4u32
+let bi = t / 16u32
+{decl}let yo = select(bi == 1u32, 0u32, select(bi == 2u32, 256u32, 768u32))
+for i in 0..bi * 16u32 {{
+let dp = dpt[(base + i) * 64u32 + t]
+let dm = dmt[(base + i) * 64u32 + t]
+{lower}}}
+{scale_lower}for ii in 0..16u32 {{
+let i = bi * 16u32 + ii
+let dp = dpt[(base + i) * 64u32 + t]
+let dm = dmt[(base + i) * 64u32 + t]
+{lower_diag}}}
+let zo = select(bi == 0u32, 0u32, select(bi == 1u32, 768u32, 1280u32)) - (bi * 16u32 + 16u32) * 16u32
+for i in bi * 16u32 + 16u32..64u32 {{
+let dp = dpm[(base + i) * 64u32 + t]
+let dm = dmm[(base + i) * 64u32 + t]
+{upper}}}
+{scale_upper}for ii in 0..16u32 {{
+let i = bi * 16u32 + ii
+let dp = dpm[(base + i) * 64u32 + t]
+let dm = dmm[(base + i) * 64u32 + t]
+{upper_diag}}}
+{finish}barrier()
+{store_dg}barrier()
+if tid < 16u32 && r0 + tid < {k}u32 {{
+gs[1008u32 + tid] = gs[1008u32 + tid] + dgl[(ch * p.heads + h) * {k}u32 + r0 + tid]
 }}
 barrier()
-if tid < {dc}u32 && r < {k}u32 {{
-let cr = (ch * p.heads + h) * {k}u32 + r
-let s: f32 = gl[cr] * dgl[cr]
-for i in 0..64u32 {{
-s = s + kd[(base + i) * {k}u32 + r] * dkd[(base + i) * {k}u32 + r]
-}}
-let acc: f32 = kt[63u32 * {dc}u32 + tid] + s
-kt[63u32 * {dc}u32 + tid] = acc
-for j in 1..64u32 {{
-let t = 63u32 - j
-acc = acc + kt[t * {dc}u32 + tid]
-kt[t * {dc}u32 + tid] = acc
-}}
-}}
-barrier()
-for e in 0..4u32 {{
-let t = tid / {dc}u32 + e * 16u32
-if t < len && r < {k}u32 {{
-dg[((first + t) * p.heads + h) * {k}u32 + r] = kt[t * {dc}u32 + rr]
+{rscan}for e in 0..4u32 {{
+let idx = tid + e * {THREADS}u32
+let t = idx / 16u32
+let cr = idx % 16u32
+if t < len && r0 + cr < {k}u32 {{
+dg[((first + t) * p.heads + h) * {k}u32 + r0 + cr] = gs[idx]
 }}
 }}
 }}
 ",
-        tile = C * dc,
-        loads = C * dc / THREADS,
+        scan = column_sums("gs", 16, false),
+        rscan = column_sums("gs", 16, true),
     )
 }
 
@@ -1317,7 +1414,8 @@ impl Gpu {
             || Ok(dense_source(ty, k, v)),
             THREADS as u32,
             &[
-                dout, &ub, &dub, &states, &dstates, meta, &dqg, &dkd, &dwm, &dgl,
+                dout, &ub, &dub, &states, &dstates, &intra.kd, &intra.gl, meta, &dqg, &dkd, &dwm,
+                &dgl,
             ],
             &push,
             grid(op, [shape.chunks, shape.heads, k.div_ceil(64)])?,
@@ -1335,13 +1433,14 @@ impl Gpu {
             )?,
         )?;
         let (dmm, dpm) = (self.f32_buffer(rows * C)?, self.f32_buffer(rows * C)?);
+        let (dmt, dpt) = (self.f32_buffer(rows * C)?, self.f32_buffer(rows * C)?);
         self.launch_sized(
             Kernel::new("kda_grad_gram", ty).with(key),
             || Ok(gram_grad_source(ty, k, v)),
             THREADS as u32,
             &[
                 x[2], dout, &ub, &intra.wm, &intra.um, &intra.am, &intra.kg, &dxm, &dym, meta,
-                &dmm, &dpm, &grads[4],
+                &dmm, &dpm, &dmt, &dpt, &grads[4],
             ],
             &push,
             grid(op, [shape.chunks, shape.heads, 1])?,
@@ -1352,8 +1451,8 @@ impl Gpu {
             || Ok(decay_source(ty, k)),
             THREADS as u32,
             &[
-                x[0], x[1], x[3], x[4], &intra.kd, &intra.gl, &dqg, &dkd, &dgl, &dxm, &dmm, &dpm,
-                meta, dq, dk, dg,
+                x[0], x[1], x[3], x[4], &dqg, &dkd, &dgl, &dxm, &dmm, &dpm, &dmt, &dpt, meta, dq,
+                dk, dg,
             ],
             &push,
             grid(op, [shape.chunks, shape.heads, k.div_ceil(DECAY_COLS)])?,
