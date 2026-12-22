@@ -75,6 +75,12 @@ pub enum TensorError {
         after: usize,
     },
     Einsum(EinsumError),
+    /// Sequence offsets that do not run from zero, never decreasing, to the token count.
+    SeqLens {
+        index: usize,
+        value: i64,
+        tokens: usize,
+    },
 }
 
 /// What is wrong with an einsum equation or its operands.
@@ -187,6 +193,14 @@ impl Display for TensorError {
                 "cannot pad axis {axis} of extent {extent} by {before} and {after}"
             ),
             TensorError::Einsum(error) => write!(f, "einsum: {error}"),
+            TensorError::SeqLens {
+                index,
+                value,
+                tokens,
+            } => write!(
+                f,
+                "cu_seqlens[{index}] = {value} does not run from 0 up to {tokens} tokens"
+            ),
         }
     }
 }

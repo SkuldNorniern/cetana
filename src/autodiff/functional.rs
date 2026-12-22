@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use numina::DType;
 
@@ -11,7 +11,7 @@ pub use super::loss::{
 use super::row_grad::RowGrad;
 use super::var::{Var, with_no_grad};
 use crate::device::Device;
-use crate::tensor::{Conv2dSpec, RandomKind, Tensor, TensorError};
+use crate::tensor::{Conv2dSpec, RandomKind, Tensor, TensorError, kda as tensor_kda, kda_backward};
 use crate::trace::{Op, TraceError, record_node, recording, trace_closed};
 
 /// `f(inputs)` with its intermediates recomputed during backward instead of kept, for
@@ -115,6 +115,86 @@ pub fn attention(
 /// matrix products and a softmax is as fast.
 pub fn attention_is_fused(q: &Var, k: &Var) -> bool {
     q.value().attention_is_fused(&k.value())
+}
+
+/// Kimi delta attention: the gated delta rule with a decay per key channel, as fla's
+/// `chunk_kda`. Gives the output `o` and the final state.
+///
+/// `q` and `k` are `[batch, time, heads, K]`, `v` is `[batch, time, heads, V]`, `g` is the
+/// log decay `[batch, time, heads, K]` (`g <= 0`) and `beta` is `[batch, time, heads]`, in
+/// `(0, 2)`. For each sequence and head the `[K, V]` state `S` starts at `initial_state`,
+/// or zero, and each token `t` does, in this order,
+///
+/// ```text
+/// S   = diag(exp(g_t)) S
+/// S   = S + beta_t k_t (v_t - S^T k_t)^T
+/// o_t = scale S^T q_t
+/// ```
+///
+/// with `scale` defaulting to `1 / sqrt(K)`. `q` and `k` are used as given; normalize them
+/// first for fla's `use_qk_l2norm_in_kernel`.
+///
+/// With `cu_seqlens`, an `I32` tensor `[N + 1]` of token offsets running from 0 up to
+/// `time`, `batch` must be 1 and the tokens hold `N` packed sequences, each starting from its
+/// own state; otherwise there are `N = batch` sequences. It is read on the host, so keep it
+/// there. `initial_state` and the final state are `[N, heads, K, V]` in `f32` (`f64` for
+/// `f64` inputs), and the state and every sum are kept in that precision; `o` has the input
+/// dtype.
+///
+/// The backward pass recomputes the states, keeping one per 64 tokens plus the 64 of the
+/// chunk in hand. Eager only: tracing it fails with
+/// [`NotTraceable`](TensorError::NotTraceable).
+#[allow(clippy::too_many_arguments)]
+pub fn kda(
+    q: &Var,
+    k: &Var,
+    v: &Var,
+    g: &Var,
+    beta: &Var,
+    initial_state: Option<&Var>,
+    cu_seqlens: Option<&Tensor>,
+    scale: Option<f64>,
+) -> AutodiffResult<(Var, Var)> {
+    let x = [q, k, v, g, beta].map(Var::value);
+    let h0 = initial_state.map(Var::value);
+    let [qv, kv, vv, gv, bv] = &x;
+    let refs = [qv, kv, vv, gv, bv];
+    let (o, ht) = tensor_kda(refs, h0.as_ref(), cu_seqlens, scale)?;
+    let mut inputs = vec![q, k, v, g, beta];
+    inputs.extend(initial_state);
+    let state_grad: Arc<Mutex<Option<Tensor>>> = Arc::default();
+    let pending = state_grad.clone();
+    let cu = cu_seqlens.cloned();
+    let rule = Arc::new(
+        move |grad: &Tensor| -> AutodiffResult<Vec<Option<Tensor>>> {
+            let dht = pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            let [qv, kv, vv, gv, bv] = &x;
+            let (grads, dh0) = kda_backward(
+                [qv, kv, vv, gv, bv],
+                h0.as_ref(),
+                cu.as_ref(),
+                scale,
+                (grad, dht.as_ref()),
+            )?;
+            let mut grads: Vec<Option<Tensor>> = grads.into_iter().map(Some).collect();
+            grads.extend(dh0.map(Some));
+            Ok(grads)
+        },
+    );
+    let (dims, dtype, device) = (o.dims().to_vec(), o.dtype(), o.device());
+    let out = Var::custom(&inputs, o, rule);
+    let to_out = Arc::new(
+        move |grad: &Tensor| -> AutodiffResult<Vec<Option<Tensor>>> {
+            *state_grad.lock().unwrap_or_else(PoisonError::into_inner) = Some(grad.clone());
+            Ok(vec![Some(Tensor::zeros(&dims, dtype, &device)?)])
+        },
+    );
+    // The output's node always runs after this one, so it takes the state's gradient too.
+    let state = Var::custom(&[&out], ht, to_out);
+    Ok((out, state))
 }
 
 /// Result of [`batch_norm_train`]: the normalised value and the statistics it used.
@@ -437,6 +517,43 @@ mod tests {
         check_device(&causal, &all, DType::F32, 1e-3);
         check_device(&masked, &all, DType::F32, 1e-3);
         check_device(&causal, &all, DType::BF16, 1e-1);
+    }
+
+    #[test]
+    fn kda_matches_finite_differences() {
+        let cpu = Device::cpu();
+        let weight = |dims: &[usize], seed, like: &Var| {
+            let n = dims.iter().product();
+            let t = Tensor::from_vec(values(n, seed, 0.5, 1.5), dims, &cpu).unwrap();
+            Var::new(t.to_dtype(like.dtype()).unwrap())
+        };
+        let packed = [1, 70, 1, 3, 2];
+        let inputs = |[b, t, h, k, v]: [usize; 5], n, seed| {
+            vec![
+                input(&[b, t, h, k], seed, -1.0, 1.0),
+                input(&[b, t, h, k], seed + 1, -0.5, 0.5),
+                input(&[b, t, h, v], seed + 2, -1.0, 1.0),
+                input(&[b, t, h, k], seed + 3, -0.3, -0.01),
+                input(&[b, t, h], seed + 4, 0.2, 1.8),
+                input(&[n, h, k, v], seed + 5, -1.0, 1.0),
+            ]
+        };
+        let cu = ids(&[0, 5, 70], &[3], &cpu);
+        let both = |x: &[Var]| {
+            let state = x.get(5);
+            let (o, s) = kda(&x[0], &x[1], &x[2], &x[3], &x[4], state, Some(&cu), None)?;
+            let wo = weight(&o.dims(), 160, &o);
+            let ws = weight(&s.dims(), 161, &s);
+            o.mul(&wo)?.sum_all()?.add(&s.mul(&ws)?.sum_all()?)
+        };
+        check_numeric(&both, &inputs(packed, 2, 162), 1e-5);
+        let batched = |x: &[Var]| {
+            let (o, _) = kda(&x[0], &x[1], &x[2], &x[3], &x[4], None, None, Some(0.7))?;
+            Ok(o)
+        };
+        let mut plain = inputs([2, 4, 2, 3, 2], 2, 170);
+        plain.pop();
+        check_numeric(&batched, &plain, 1e-5);
     }
 
     #[test]
