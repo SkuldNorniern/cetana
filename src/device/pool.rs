@@ -1,15 +1,24 @@
-use std::sync::PoisonError;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use zengpu::{BufferDesc, BufferUsage, MemoryUsage};
 
 use super::Gpu;
 
-/// Recycled buffers kept per size bucket: at least this many...
+/// Recycled buffers kept per size bucket: at least this many, or as many as were ever live at
+/// once...
 const POOL_BUCKET_CAP: usize = 32;
 /// ...and more while the bucket holds at most this many idle bytes. A transformer step has more
 /// live activations of one shape than the count cap, and each overflow frees and reallocates.
 const POOL_BUCKET_BYTES: usize = 64 << 20;
+
+/// Buffers of one size handed out and not yet pooled again, and the most there have been.
+#[derive(Default)]
+struct SizeUse {
+    live: usize,
+    most: usize,
+}
 
 #[derive(Default)]
 pub(super) struct PoolStats {
@@ -18,6 +27,7 @@ pub(super) struct PoolStats {
     reserved: AtomicU64,
     allocations: AtomicU64,
     device_allocations: AtomicU64,
+    sizes: Mutex<HashMap<usize, SizeUse>>,
 }
 
 /// Device memory counters, like `torch.cuda.memory_stats` reduced to what training needs.
@@ -41,10 +51,19 @@ impl PoolStats {
         let live = self.live.fetch_add(bytes, Ordering::Relaxed) + bytes;
         self.peak.fetch_max(live, Ordering::Relaxed);
         self.allocations.fetch_add(1, Ordering::Relaxed);
+        let mut sizes = self.sizes.lock().unwrap_or_else(PoisonError::into_inner);
+        let size = sizes.entry(byte_size).or_default();
+        size.live += 1;
+        size.most = size.most.max(size.live);
     }
 
-    fn give(&self, byte_size: usize) {
+    /// Returns the most buffers of `byte_size` live at once so far.
+    fn give(&self, byte_size: usize) -> usize {
         self.live.fetch_sub(byte_size as u64, Ordering::Relaxed);
+        let mut sizes = self.sizes.lock().unwrap_or_else(PoisonError::into_inner);
+        let size = sizes.entry(byte_size).or_default();
+        size.live = size.live.saturating_sub(1);
+        size.most
     }
 }
 
@@ -121,9 +140,11 @@ impl Gpu {
     }
 
     pub(super) fn pool_buffer(&self, buf: zengpu::BufferHandle, byte_size: usize) {
-        self.stats.give(byte_size);
+        let most = self.stats.give(byte_size);
         let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
-        let already_pooled = pool.values().any(|bucket| bucket.contains(&buf));
+        let already_pooled = pool
+            .get(&byte_size)
+            .is_some_and(|bucket| bucket.contains(&buf));
         debug_assert!(
             !already_pooled,
             "device buffer recycled twice: index={}, generation={}",
@@ -137,7 +158,9 @@ impl Gpu {
             return;
         }
         let bucket = pool.entry(byte_size).or_default();
-        if bucket.len() < POOL_BUCKET_CAP || (bucket.len() + 1) * byte_size <= POOL_BUCKET_BYTES {
+        if bucket.len() < POOL_BUCKET_CAP.max(most)
+            || (bucket.len() + 1) * byte_size <= POOL_BUCKET_BYTES
+        {
             bucket.push(buf);
         } else {
             drop(pool);

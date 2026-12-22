@@ -156,6 +156,23 @@ mod tests {
     }
 
     #[test]
+    fn pool_keeps_as_many_buffers_as_were_live_at_once() {
+        let Ok(gpu) = Gpu::new() else {
+            println!("skipping pool_keeps_as_many_buffers_as_were_live_at_once: no adapter");
+            return;
+        };
+        let take = || {
+            (0..40)
+                .map(|_| gpu.alloc_dev(1 << 20).unwrap())
+                .collect::<Vec<_>>()
+        };
+        drop(take());
+        let created = gpu.memory_stats().device_allocation_count;
+        drop(take());
+        assert_eq!(gpu.memory_stats().device_allocation_count, created);
+    }
+
+    #[test]
     fn memory_stats_track_live_peak_and_reserved() {
         let Ok(gpu) = Gpu::new() else {
             println!("skipping memory_stats_track_live_peak_and_reserved: no adapter");
