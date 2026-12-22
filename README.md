@@ -38,7 +38,7 @@ let y = trace::jit(f).call(&[t])?;
 ## What's in it
 
 - `nn`: linear, conv, norms, attention, LSTM/GRU, LoRA, KV cache and `generate`.
-- `optim`: SGD, Adam(W), RMSprop, Adagrad, Lion, Adafactor, schedules, EMA.
+- `optim`: SGD, Adam(W), RMSprop, Adagrad, row-wise Adagrad, Lion, Adafactor, Muon, schedules, EMA.
 - `trace`: `grad`, `vmap`, `jit`, `jvp`, remat, `scan`/`cond`/`while_loop`.
 - `checkpoint`: safetensors and full training state.
 - `llama`: Llama and Qwen weights from Hugging Face.
