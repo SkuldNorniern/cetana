@@ -5,8 +5,6 @@ use std::result::Result as StdResult;
 use std::slice::from_ref;
 use std::sync::Arc;
 
-use numina::DType;
-
 use super::ddp::{pack, plan, wait_all};
 use super::error::CollectiveError;
 use super::group::ProcessGroup;
@@ -15,7 +13,9 @@ use super::shard_state::{load_rank, save_rank};
 use crate::checkpoint::CheckpointError;
 use crate::device::Device;
 use crate::nn::NnError;
-use crate::optim::{Hyper, OptimError, OptimResult, Optimizer};
+use crate::optim::{
+    Hyper, OptimError, OptimResult, Optimizer, clip_scale, joint_sum_of_squares, scale_all,
+};
 use crate::tensor::{Tensor, TensorError};
 use crate::trace::{TraceError, TraceResult, host_op};
 use crate::tree::{self, Tree, TreeError, TreeResult, join};
@@ -570,32 +570,22 @@ pub(super) fn clip_across(
     group: &ProcessGroup,
     tensors: &[Tensor],
     max_norm: f64,
-) -> TraceResult<(Vec<Tensor>, Tensor)> {
+) -> OptimResult<(Vec<Tensor>, Tensor)> {
     let device = tensors
         .first()
         .map(Tensor::device)
         .unwrap_or_else(Device::cpu);
-    let mut total = Tensor::zeros(&[1], DType::F32, &device)?;
-    for t in tensors.iter().filter(|t| t.is_float()) {
-        let t = t.to_dtype(DType::F32)?;
-        let part = t.mul(&t)?.sum_all()?.reshape(&[1])?.to(&device)?;
-        total = total.add(&part)?;
-    }
+    let float: Vec<usize> = (0..tensors.len())
+        .filter(|&i| tensors[i].is_float())
+        .collect();
+    let floats: Vec<Tensor> = float.iter().map(|&i| tensors[i].clone()).collect();
+    let total = joint_sum_of_squares(&floats, &device)?;
     let total = all_reduce_one(group, &total, ReduceOp::Sum)?;
-    let one = Tensor::ones(&[1], DType::F32, &device)?;
-    let norm = total.sqrt()?;
-    let ratio = Tensor::full(&[1], max_norm, DType::F32, &device)?.div(&norm.add_scalar(1e-6)?)?;
-    let below = ratio.lt(&one)?.where_(&ratio, &one)?;
-    let scale = norm.isfinite()?.where_(&below, &one)?;
-    let scaled = tensors
-        .iter()
-        .map(|t| {
-            if !t.is_float() {
-                return Ok(t.clone());
-            }
-            Ok(t.mul(&scale.to(&t.device())?.to_dtype(t.dtype())?)?)
-        })
-        .collect::<TraceResult<Vec<_>>>()?;
+    let (norm, scale) = clip_scale(&total, max_norm, 1e-6)?;
+    let mut scaled = tensors.to_vec();
+    for (i, t) in float.into_iter().zip(scale_all(&floats, &scale)?) {
+        scaled[i] = t;
+    }
     Ok((scaled, norm))
 }
 

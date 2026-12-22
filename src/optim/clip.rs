@@ -30,7 +30,7 @@ fn traced_on(tensors: &[Tensor]) -> Option<Device> {
 /// Sum of squares of every element of `tensors`, as one `f32` on `device`. Each device
 /// reduces its own tensors; only the per-device totals move. Inside a trace it is one node
 /// when every tensor is on `device`, else composed of tensor ops.
-pub(super) fn joint_sum_of_squares(tensors: &[Tensor], device: &Device) -> OptimResult<Tensor> {
+pub(crate) fn joint_sum_of_squares(tensors: &[Tensor], device: &Device) -> OptimResult<Tensor> {
     if recording() && traced_on(tensors).as_ref() == Some(device) {
         let count = tensors.len();
         let forward =
@@ -66,7 +66,7 @@ pub(super) fn joint_sum_of_squares(tensors: &[Tensor], device: &Device) -> Optim
 
 /// Every tensor times the one-element `scale`, which is copied to each device that needs
 /// it.
-pub(super) fn scale_all(tensors: &[Tensor], scale: &Tensor) -> OptimResult<Vec<Tensor>> {
+pub(crate) fn scale_all(tensors: &[Tensor], scale: &Tensor) -> OptimResult<Vec<Tensor>> {
     if recording()
         && let Some(device) = traced_on(tensors)
     {
@@ -100,7 +100,7 @@ pub(super) fn scale_all(tensors: &[Tensor], scale: &Tensor) -> OptimResult<Vec<T
 
 /// The norm `sqrt(total)` and the factor `min(1, max_norm / (norm + eps))`, 1 when the norm
 /// is not finite, as one-element `f32` tensors on the device of `total`.
-fn clip_scale(total: &Tensor, max_norm: f64, eps: f64) -> OptimResult<(Tensor, Tensor)> {
+pub(crate) fn clip_scale(total: &Tensor, max_norm: f64, eps: f64) -> OptimResult<(Tensor, Tensor)> {
     if !recording() {
         return Ok(clip_factor(total, max_norm, eps)?);
     }

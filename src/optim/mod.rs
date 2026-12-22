@@ -46,6 +46,7 @@ pub use adafactor::{Adafactor, AdafactorConfig};
 pub use adagrad::{Adagrad, AdagradConfig};
 pub use adam::{Adam, AdamConfig, AdamState};
 pub use clip::{clip_grad_norm, clip_grad_norm_with_rows, clip_grad_value, clip_row_grad_value};
+pub(crate) use clip::{clip_scale, joint_sum_of_squares, scale_all};
 pub use ema::{Ema, EmaState};
 pub use error::{OptimError, OptimResult};
 pub use hyper::Hyper;
