@@ -73,7 +73,7 @@ pub(super) fn signature(inputs: &[Tensor]) -> String {
 
 /// `traced` optimised, and fused into device kernels when it runs on a device.
 fn compile(traced: &Graph) -> Result<Graph, TraceError> {
-    let optimized = traced.optimize()?;
+    let optimized = traced.reuse_recomputed().optimize()?;
     let on_device = optimized
         .values()
         .iter()

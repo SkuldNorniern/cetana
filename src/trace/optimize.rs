@@ -5,6 +5,7 @@ use numina::cpu::BinaryOp;
 use super::apply::apply;
 use super::error::TraceResult;
 use super::graph::{Graph, Node, Op, ValueId};
+use super::record::recomputable;
 use crate::tensor::Tensor;
 
 /// Largest constant, in elements, that folding may materialise.
@@ -204,6 +205,40 @@ impl Graph {
             }
             nodes.push(node);
         }
+        let identity: Vec<ValueId> = (0..self.values.len() as u32).map(ValueId).collect();
+        rebuild(self, nodes, &identity)
+    }
+
+    /// Replace nodes that rematerialize one cheap node by that node, so common
+    /// subexpression elimination hands the backward pass the value the forward pass made
+    /// instead of computing it again.
+    pub(crate) fn reuse_recomputed(&self) -> Graph {
+        let nodes = self
+            .nodes
+            .iter()
+            .map(|node| {
+                let Op::Remat(body) = &node.op else {
+                    return node.clone();
+                };
+                let graph = body.graph();
+                let mut inner = graph.nodes.iter().filter(|n| !matches!(n.op, Op::Input(_)));
+                let (Some(only), None) = (inner.next(), inner.next()) else {
+                    return node.clone();
+                };
+                let direct = recomputable(&only.op)
+                    && only.inputs == graph.inputs
+                    && only.outputs == graph.outputs
+                    && graph.inputs.len() == node.inputs.len();
+                if !direct {
+                    return node.clone();
+                }
+                Node {
+                    op: only.op.clone(),
+                    inputs: node.inputs.clone(),
+                    outputs: node.outputs.clone(),
+                }
+            })
+            .collect();
         let identity: Vec<ValueId> = (0..self.values.len() as u32).map(ValueId).collect();
         rebuild(self, nodes, &identity)
     }
