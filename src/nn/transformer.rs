@@ -10,8 +10,6 @@ use crate::autodiff::{Var, functional};
 use crate::device::Device;
 use crate::tensor::Tensor;
 
-const MASKED: f64 = -1e9;
-
 /// Multi-head scaled dot-product self-attention over `[batch, time, embd]` with one fused
 /// query-key-value projection. [`forward`](Module::forward) lets each position attend to
 /// itself and earlier ones; [`forward_with_mask`](CausalSelfAttention::forward_with_mask)
@@ -21,7 +19,6 @@ pub struct CausalSelfAttention {
     proj: Box<dyn Module>,
     heads: usize,
     head_dim: usize,
-    mask: Var,
     max_seq: usize,
 }
 
@@ -40,14 +37,11 @@ impl CausalSelfAttention {
         if heads == 0 || embd % heads != 0 {
             return Err(NnError::HeadsDoNotDivide { embd, heads });
         }
-        let future = Tensor::triangle_mask(max_seq, max_seq, 1, false, device)?;
-        let zeros = Tensor::zeros(&[max_seq, max_seq], dtype, device)?;
         Ok(CausalSelfAttention {
             qkv: Box::new(Linear::new(embd, 3 * embd, true, seed, dtype, device)?),
             proj: Box::new(Linear::new(embd, embd, true, seed + 2, dtype, device)?),
             heads,
             head_dim: embd / heads,
-            mask: Var::new(future.masked_fill(&zeros, MASKED)?),
             max_seq,
         })
     }
@@ -62,19 +56,14 @@ impl CausalSelfAttention {
         heads: usize,
         head_dim: usize,
         max_seq: usize,
-        dtype: DType,
-        device: &Device,
-    ) -> NnResult<CausalSelfAttention> {
-        let future = Tensor::triangle_mask(max_seq, max_seq, 1, false, device)?;
-        let zeros = Tensor::zeros(&[max_seq, max_seq], dtype, device)?;
-        Ok(CausalSelfAttention {
+    ) -> CausalSelfAttention {
+        CausalSelfAttention {
             qkv,
             proj,
             heads,
             head_dim,
-            mask: Var::new(future.masked_fill(&zeros, MASKED)?),
             max_seq,
-        })
+        }
     }
 
     /// Attention with `mask` added to the scores before the softmax; it broadcasts against
@@ -166,20 +155,14 @@ impl CausalSelfAttention {
                 max: self.max_seq,
             });
         }
-        let fused = functional::attention_is_fused(&q, &k);
         let attended = match mask {
             Some(mask)
                 if mask.requires_grad()
                     || mask.dims() != [t, t]
                     || mask.dtype() != x.dtype()
-                    || mask.device() != x.device()
-                    || !fused =>
+                    || mask.device() != x.device() =>
             {
                 self.compose(&q, &k, &v, mask, scale)?
-            }
-            None if !fused => {
-                let future = self.mask.narrow(0, 0, t)?.narrow(1, 0, t)?;
-                self.compose(&q, &k, &v, &future, scale)?
             }
             _ => {
                 let bias = mask.map(Var::value);
@@ -212,7 +195,6 @@ impl Module for CausalSelfAttention {
     fn to(&mut self, device: &Device) -> NnResult<()> {
         self.qkv.to(device)?;
         self.proj.to(device)?;
-        self.mask = Var::new(self.mask.value().to(device)?);
         Ok(())
     }
 }

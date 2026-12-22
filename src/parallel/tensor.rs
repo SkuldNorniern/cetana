@@ -361,9 +361,7 @@ impl TransformerBlock {
             local_heads,
             embd / heads,
             max_seq,
-            dtype,
-            device,
-        )?;
+        );
         Ok(TransformerBlock::from_parts(
             norm.build(embd, dtype, device)?,
             attn,

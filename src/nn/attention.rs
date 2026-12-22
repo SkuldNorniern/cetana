@@ -166,11 +166,9 @@ impl MultiheadAttention {
             .as_ref()
             .map(|m| additive(m, dtype))
             .transpose()?;
-        let fused = masks.key_padding.is_none()
-            && weights.is_none()
-            && (!masks.causal || tk >= tq)
-            && functional::attention_is_fused(&q, &k);
-        let (attended, weights) = if fused {
+        let direct =
+            masks.key_padding.is_none() && weights.is_none() && (!masks.causal || tk >= tq);
+        let (attended, weights) = if direct {
             let out = functional::attention(&q, &k, &v, attn.as_ref(), masks.causal, scale)?;
             (out, None)
         } else {

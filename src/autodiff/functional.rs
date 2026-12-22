@@ -14,6 +14,8 @@ use crate::device::Device;
 use crate::tensor::{Conv2dSpec, RandomKind, Tensor, TensorError, kda as tensor_kda, kda_backward};
 use crate::trace::{Op, TraceError, record_node, recording, trace_closed};
 
+const MASKED: f64 = -1e30;
+
 /// `f(inputs)` with its intermediates recomputed during backward instead of kept, for
 /// eager [`Var::backward`] and traced gradients alike.
 ///
@@ -87,9 +89,10 @@ pub fn layer_norm(x: &Var, gamma: &Var, beta: &Var, eps: f64) -> AutodiffResult<
 }
 
 /// Scaled dot-product attention of `q` over `k` and `v`, all shaped
-/// `[batch, heads, time, dim]`, without storing the score matrix on a device. With
-/// `causal` query `i` sees keys up to `i + tk - tq`; `mask`, shaped `[tq, tk]`, is a
-/// constant added to the scores.
+/// `[batch, heads, time, dim]`. With `causal` query `i` sees keys up to `i + tk - tq`;
+/// `mask`, shaped `[tq, tk]` or `[batch, tq, tk]`, is a constant added to the scores.
+/// Where fused device kernels pay off they run without storing the score matrix;
+/// elsewhere the result is composed of matrix products and a softmax.
 pub fn attention(
     q: &Var,
     k: &Var,
@@ -99,6 +102,11 @@ pub fn attention(
     scale: f64,
 ) -> AutodiffResult<Var> {
     let (qv, kv, vv) = (q.value(), k.value(), v.value());
+    if !qv.attention_is_fused(&kv)
+        && let Some(out) = composed_attention(q, k, v, mask, causal, scale)?
+    {
+        return Ok(out);
+    }
     let (out, lse) = qv.attention(&kv, &vv, mask, causal, scale)?;
     let mut saved = vec![qv, kv, vv];
     saved.extend(mask.cloned());
@@ -111,10 +119,59 @@ pub fn attention(
     )
 }
 
-/// Whether [`attention`] on `q` and `k` runs fused device kernels; elsewhere composing
-/// matrix products and a softmax is as fast.
-pub fn attention_is_fused(q: &Var, k: &Var) -> bool {
-    q.value().attention_is_fused(&k.value())
+/// [`attention`] as matrix products and a softmax, or `None` for operands the fused op
+/// rejects with its own error.
+fn composed_attention(
+    q: &Var,
+    k: &Var,
+    v: &Var,
+    mask: Option<&Tensor>,
+    causal: bool,
+    scale: f64,
+) -> AutodiffResult<Option<Var>> {
+    let (qd, kd) = (q.dims(), k.dims());
+    let valid = qd.len() == 4
+        && kd.len() == 4
+        && v.dims() == kd
+        && qd[0] == kd[0]
+        && qd[3] == kd[3]
+        && kd[1] != 0
+        && qd[1] % kd[1] == 0
+        && !(causal && kd[2] < qd[2])
+        && q.dtype() == k.dtype()
+        && q.dtype() == v.dtype()
+        && mask.is_none_or(|m| {
+            (m.dims() == [qd[2], kd[2]] || m.dims() == [qd[0], qd[2], kd[2]])
+                && m.dtype() == q.dtype()
+                && m.device() == q.device()
+        });
+    if !valid {
+        return Ok(None);
+    }
+    let (tq, tk, group) = (qd[2], kd[2], qd[1] / kd[1]);
+    let (k, v) = if group > 1 {
+        (
+            k.repeat_interleave(group, 1)?,
+            v.repeat_interleave(group, 1)?,
+        )
+    } else {
+        (k.clone(), v.clone())
+    };
+    let mut scores = q.matmul(&k.transpose(2, 3)?)?.mul_scalar(scale)?;
+    if let Some(mask) = mask {
+        let mask = match mask.dims().len() {
+            3 => mask.unsqueeze(1)?,
+            _ => mask.clone(),
+        };
+        scores = scores.add(&Var::new(mask))?;
+    }
+    if causal {
+        let device = q.device();
+        let future = Tensor::triangle_mask(tq, tk, (tk - tq) as isize + 1, false, &device)?;
+        let zeros = Tensor::zeros(&[tq, tk], q.dtype(), &device)?;
+        scores = scores.add(&Var::new(future.masked_fill(&zeros, MASKED)?))?;
+    }
+    Ok(Some(scores.softmax(3)?.matmul(&v)?))
 }
 
 /// Kimi delta attention: the gated delta rule with a decay per key channel, as fla's
@@ -487,6 +544,34 @@ mod tests {
         check_device(&causal, &all, DType::F32, 1e-3);
         check_device(&masked, &all, DType::F32, 1e-3);
         check_device(&causal, &all, DType::BF16, 1e-1);
+    }
+
+    #[test]
+    fn composed_attention_matches_the_tensor_op() {
+        let cpu = Device::cpu();
+        let t = |dims: &[usize], seed| {
+            let n = dims.iter().product();
+            Tensor::from_vec(values(n, seed, -1.0, 1.0), dims, &cpu)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+        };
+        let (q, k, v) = (
+            t(&[2, 4, 3, 8], 160),
+            t(&[2, 2, 5, 8], 161),
+            t(&[2, 2, 5, 8], 162),
+        );
+        let mask = t(&[2, 3, 5], 163);
+        for (mask, causal) in [(None, true), (Some(&mask), false), (Some(&mask), true)] {
+            let want = q.attention(&k, &v, mask, causal, 0.4).unwrap().0;
+            let vars = [&q, &k, &v].map(|x| Var::new(x.clone()));
+            let got = composed_attention(&vars[0], &vars[1], &vars[2], mask, causal, 0.4)
+                .unwrap()
+                .unwrap()
+                .value();
+            let (got, want) = (got.to_vec::<f32>().unwrap(), want.to_vec::<f32>().unwrap());
+            assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-5));
+        }
     }
 
     #[test]

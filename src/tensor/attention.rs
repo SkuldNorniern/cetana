@@ -304,7 +304,7 @@ impl Tensor {
 impl Tensor {
     /// Whether [`attention`](Tensor::attention) on these operands runs the fused device
     /// kernels rather than composed tensor ops.
-    pub fn attention_is_fused(&self, k: &Tensor) -> bool {
+    pub(crate) fn attention_is_fused(&self, k: &Tensor) -> bool {
         #[cfg(feature = "gpu")]
         if self.on_gpu() && self.dims().len() == 4 && k.dims().len() == 4 {
             let e = Extent {
