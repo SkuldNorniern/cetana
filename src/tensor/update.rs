@@ -5,7 +5,7 @@ use super::error::TensorResult;
 #[cfg(feature = "gpu")]
 use super::gpu::{buffer, dense};
 #[cfg(feature = "gpu")]
-use crate::kernels::{AdamScalars, AdamSlot, RuleStep, SgdScalars, adam_slots};
+use crate::kernels::{AdamClock, AdamScalars, AdamSlot, RuleStep, SgdScalars, adam_slots};
 #[cfg(feature = "gpu")]
 use crate::trace::forbid;
 
@@ -36,6 +36,17 @@ pub(crate) struct AdamTensors<'a> {
     /// A one-element `f32` count of the steps among `step` that a device `skip` flag
     /// turned into no-ops; bias correction then uses `step` minus it, on the device.
     pub skipped: Option<&'a Tensor>,
+}
+
+/// The learning rate and one-based count of steps taken, skipped ones left out, of an
+/// [`adam_update_many`] call as one-element `f32` tensors on the device, read there rather
+/// than by the host; the rate is multiplied by `lr_scale` and `step` replaces every
+/// item's own count.
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+pub(crate) struct UpdateClock<'a> {
+    pub lr: &'a Tensor,
+    pub step: &'a Tensor,
+    pub lr_scale: f64,
 }
 
 /// One SGD step for [`Tensor::sgd_update_`].
@@ -181,8 +192,12 @@ pub(crate) fn adam_update_many(
     items: &[AdamTensors<'_>],
     update: &AdamUpdate,
     skip: Option<&Tensor>,
+    clock: Option<&UpdateClock<'_>>,
 ) -> TensorResult<()> {
     forbid("adam_update_many")?;
+    let clock_parts = clock
+        .map(|c| -> TensorResult<_> { Ok((dense(c.lr)?, dense(c.step)?, c.lr_scale)) })
+        .transpose()?;
     let mut dense_parts = Vec::with_capacity(items.len());
     for item in items {
         let master = item.master.map(dense).transpose()?;
@@ -199,7 +214,7 @@ pub(crate) fn adam_update_many(
                 items[i].weight.dtype(),
                 dense_parts[i].0.dtype(),
                 dense_parts[i].3.is_some(),
-                items[i].step,
+                if clock.is_some() { 0 } else { items[i].step },
             )
         };
         let same_count = |i: usize| match (items[i].skipped, items[first].skipped) {
@@ -234,6 +249,7 @@ pub(crate) fn adam_update_many(
             dense_parts[first].3.is_some(),
             skip.is_some(),
             counted.is_some(),
+            clock.is_some(),
         );
         for chunk in group.chunks(width) {
             let mut slots = Vec::with_capacity(chunk.len());
@@ -249,10 +265,23 @@ pub(crate) fn adam_update_many(
             }
             let flag = skip.as_ref().map(buffer).transpose()?;
             let count = counted.as_ref().map(buffer).transpose()?;
+            let on_device = match &clock_parts {
+                Some((lr, step, lr_scale)) => Some(AdamClock {
+                    lr: buffer(lr)?,
+                    step: buffer(step)?,
+                    lr_scale: *lr_scale as f32,
+                    decay: if update.decoupled {
+                        update.weight_decay as f32
+                    } else {
+                        0.0
+                    },
+                }),
+                None => None,
+            };
             slots[0]
                 .weight
                 .gpu()
-                .adam_group_dev(&slots, scalars, flag, count)?;
+                .adam_group_dev(&slots, scalars, flag, count, on_device)?;
         }
         for &i in &group {
             done[i] = true;
@@ -300,6 +329,7 @@ pub(crate) fn adam_update_many(
     _items: &[AdamTensors<'_>],
     _update: &AdamUpdate,
     _skip: Option<&Tensor>,
+    _clock: Option<&UpdateClock<'_>>,
 ) -> TensorResult<()> {
     Err(TensorError::NotDeviceResident)
 }

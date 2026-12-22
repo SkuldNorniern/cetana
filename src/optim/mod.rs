@@ -204,17 +204,21 @@ mod tests {
                 ..AdamConfig::default()
             };
             let adam = Adam::new(config).unwrap();
-            type Args = (Mlp, AdamState, Mlp, Tensor);
-            let step = move |(params, state, grads, lr): &Args| -> OptimResult<(Mlp, AdamState)> {
+            type Args = (Mlp, AdamState, Mlp, (Tensor, Tensor));
+            let step = move |(params, state, grads, (lr, found)): &Args| {
                 let (mut params, mut state) = (params.clone(), state.clone());
-                adam.update(&mut state, &mut params, grads, lr)?;
-                Ok((params, state))
+                adam.update_unless_inf(&mut state, &mut params, grads, lr, found)?;
+                OptimResult::Ok((params, state))
             };
             let compiled = jit(step);
             let mut params = init(&device);
             let on_device = |t: &Tensor| -> OptimResult<Tensor> { Ok(t.to(&device)?) };
             let mut state = tree::map(&adam.init(&params).unwrap(), on_device).unwrap();
-            let mut eager = (params.clone(), state.clone());
+            let copy = |t: &Tensor| -> OptimResult<Tensor> { Ok(t.copy()?) };
+            let mut eager = (
+                tree::map(&params, copy).unwrap(),
+                tree::map(&state, copy).unwrap(),
+            );
             for k in 0..3 {
                 let grads = tree::map(&params, |t| -> OptimResult<Tensor> {
                     Ok(t.mul_scalar(0.5)?.add_scalar(k as f64 * 0.1)?)
@@ -224,11 +228,13 @@ mod tests {
                     .unwrap()
                     .to(&device)
                     .unwrap();
+                let found = Tensor::full(&[1], f64::from(k == 1), DType::F32, &device).unwrap();
                 (params, state) = compiled
-                    .call(&(params, state, grads.clone(), lr.clone()))
+                    .call(&(params, state, grads.clone(), (lr.clone(), found.clone())))
                     .unwrap();
                 let (mut p, mut s) = eager;
-                adam.update(&mut s, &mut p, &grads, &lr).unwrap();
+                adam.update_unless_inf(&mut s, &mut p, &grads, &lr, &found)
+                    .unwrap();
                 eager = (p, s);
             }
             let (got, want) = (tree::leaves(&params), tree::leaves(&eager.0));
@@ -239,6 +245,7 @@ mod tests {
                 }
             }
             assert_eq!(host(state.step()), [3.0]);
+            assert_eq!(host(state.skipped()), [1.0]);
             assert_eq!(compiled.compiles(), 1);
         }
     }

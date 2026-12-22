@@ -14,10 +14,16 @@ const ADAM_SLOTS: usize = 5;
 const ADAM_MASTER_SLOTS: usize = 4;
 const ADAM_COUNTED_MASTER_SLOTS: usize = 3;
 
-/// Tensors one Adam launch takes; master copies, a skip flag and a skipped-step count
-/// leave room for fewer.
-pub(crate) fn adam_slots(master: bool, skip: bool, counted: bool) -> usize {
-    if master && counted {
+/// Tensors one Adam launch takes; master copies, a skip flag, a skipped-step count and a
+/// clock on the device leave room for fewer.
+pub(crate) fn adam_slots(master: bool, skip: bool, counted: bool, clocked: bool) -> usize {
+    if clocked {
+        if master {
+            ADAM_COUNTED_MASTER_SLOTS
+        } else {
+            ADAM_MASTER_SLOTS
+        }
+    } else if master && counted {
         ADAM_COUNTED_MASTER_SLOTS
     } else if master || skip || counted {
         ADAM_MASTER_SLOTS
@@ -102,18 +108,27 @@ scale[0] = s
 
 /// `1 - beta^t` for `t = p.t - skipped[0]`, as `-expm1(t * ln beta)`: a Taylor series near
 /// zero keeps the small corrections of early steps exact to f32 rounding.
-fn bias_correction(k: &str) -> String {
+fn bias_correction(k: &str, t: &str) -> String {
     format!(
-        "let bias_x{k} = (p.t - skipped[0]) * p.ln_b{k}
+        "let bias_x{k} = ({t}) * p.ln_b{k}
 let bias_s{k} = bias_x{k} * (1.0 + bias_x{k} * (0.5 + bias_x{k} * (0.16666667 + bias_x{k} * (0.041666668 + bias_x{k} * (0.008333334 + bias_x{k} * (0.0013888889 + bias_x{k} * (0.0001984127 + bias_x{k} * 0.0000248015873)))))))
 let bias{k} = 0.0 - select(bias_x{k} > -0.5, bias_s{k}, exp(bias_x{k}) - 1.0)
 "
     )
 }
 
-fn adam_source(weight: &str, grad: &str, master: bool, skip: bool, counted: bool) -> String {
-    let slots = adam_slots(master, skip, counted);
-    let mut s = String::from(if counted {
+fn adam_source(
+    weight: &str,
+    grad: &str,
+    master: bool,
+    skip: bool,
+    counted: bool,
+    clocked: bool,
+) -> String {
+    let slots = adam_slots(master, skip, counted, clocked);
+    let mut s = String::from(if clocked {
+        "push P { lr_scale: f32, b1: f32, b2: f32, eps: f32, l2: f32, decay: f32, ln_b1: f32, ln_b2: f32"
+    } else if counted {
         "push P { lr: f32, b1: f32, b2: f32, eps: f32, l2: f32, keep: f32, t: f32, ln_b1: f32, ln_b2: f32"
     } else {
         "push P { step: f32, b1: f32, b2: f32, eps: f32, l2: f32, keep: f32, inv_bias2: f32"
@@ -137,13 +152,26 @@ fn adam_source(weight: &str, grad: &str, master: bool, skip: bool, counted: bool
     if counted {
         s.push_str("skipped: device buffer<f32>, ");
     }
+    if clocked {
+        s.push_str("lr_now: device buffer<f32>, step_now: device buffer<f32>, ");
+    }
     s.push_str("p: P, id: global_id) {\nlet t = group_id().y\nlet i = id.x\n");
-    if counted {
-        s.push_str(&bias_correction("1"));
-        s.push_str(&bias_correction("2"));
-        s.push_str("let step = p.lr / bias1\nlet ib2 = 1.0 / bias2\n");
+    if clocked {
+        let t = if counted {
+            "step_now[0] - skipped[0]"
+        } else {
+            "step_now[0]"
+        };
+        s.push_str("let lr = lr_now[0] * p.lr_scale\nlet keep = 1.0 - lr * p.decay\n");
+        s.push_str(&bias_correction("1", t));
+        s.push_str(&bias_correction("2", t));
+        s.push_str("let step = lr / bias1\nlet ib2 = 1.0 / bias2\n");
+    } else if counted {
+        s.push_str(&bias_correction("1", "p.t - skipped[0]"));
+        s.push_str(&bias_correction("2", "p.t - skipped[0]"));
+        s.push_str("let keep = p.keep\nlet step = p.lr / bias1\nlet ib2 = 1.0 / bias2\n");
     } else {
-        s.push_str("let step = p.step\nlet ib2 = p.inv_bias2\n");
+        s.push_str("let keep = p.keep\nlet step = p.step\nlet ib2 = p.inv_bias2\n");
     }
     let live = if skip { " && skip[0] == 0.0" } else { "" };
     for k in 0..slots {
@@ -155,7 +183,7 @@ fn adam_source(weight: &str, grad: &str, master: bool, skip: bool, counted: bool
         let _ = write!(
             s,
             "if t == {k}u32 && i < p.n{k}{live} {{
-let wv = {read} * p.keep
+let wv = {read} * keep
 let gv = g{k}[i] + p.l2 * wv
 let mn = p.b1 * m{k}[i] + (1.0 - p.b1) * gv
 let vn = p.b2 * v{k}[i] + (1.0 - p.b2) * gv * gv
@@ -174,6 +202,16 @@ let nw = wv - step * mn / (sqrt(vn * ib2) + p.eps)
 enum Scale<'a> {
     Value(f32),
     Device(&'a DeviceBuffer),
+}
+
+/// The learning rate and one-based step count of an Adam launch, read from one-element
+/// `f32` device buffers so a recorded launch replays with new values; the rate is scaled
+/// by `lr_scale` and the weight decays by `decay` times it.
+pub(crate) struct AdamClock<'a> {
+    pub lr: &'a DeviceBuffer,
+    pub step: &'a DeviceBuffer,
+    pub lr_scale: f32,
+    pub decay: f32,
 }
 
 /// One tensor of a multi-tensor Adam launch.
@@ -341,6 +379,7 @@ impl Gpu {
         s: AdamScalars,
         skip: Option<&DeviceBuffer>,
         skipped: Option<&DeviceBuffer>,
+        clock: Option<AdamClock<'_>>,
     ) -> DeviceResult<()> {
         let op = "adam_update";
         let counted = skipped.is_some();
@@ -348,7 +387,7 @@ impl Gpu {
             return Ok(());
         };
         let with_master = first.master.is_some();
-        let slot_count = adam_slots(with_master, skip.is_some(), counted);
+        let slot_count = adam_slots(with_master, skip.is_some(), counted, clock.is_some());
         let (wd, gd) = (first.weight.dtype(), first.grad.dtype());
         let wt = float_buffer(wd).ok_or(DeviceError::UnsupportedDType { dtype: wd })?;
         let gt = float_buffer(gd).ok_or(DeviceError::UnsupportedDType { dtype: gd })?;
@@ -356,15 +395,28 @@ impl Gpu {
             return Err(DeviceError::InvalidShape { op });
         }
         let mut buffers: Vec<&DeviceBuffer> = Vec::new();
-        let mut scalars = vec![
-            Scalar::F32(if counted { s.lr } else { s.lr / s.bias1 }),
-            Scalar::F32(s.beta1),
-            Scalar::F32(s.beta2),
-            Scalar::F32(s.eps),
-            Scalar::F32(s.l2),
-            Scalar::F32(s.keep),
-        ];
-        if counted {
+        let mut scalars = match &clock {
+            Some(clock) => vec![
+                Scalar::F32(clock.lr_scale),
+                Scalar::F32(s.beta1),
+                Scalar::F32(s.beta2),
+                Scalar::F32(s.eps),
+                Scalar::F32(s.l2),
+                Scalar::F32(clock.decay),
+                Scalar::F32(s.ln_beta1),
+                Scalar::F32(s.ln_beta2),
+            ],
+            None => vec![
+                Scalar::F32(if counted { s.lr } else { s.lr / s.bias1 }),
+                Scalar::F32(s.beta1),
+                Scalar::F32(s.beta2),
+                Scalar::F32(s.eps),
+                Scalar::F32(s.l2),
+                Scalar::F32(s.keep),
+            ],
+        };
+        if clock.is_some() {
+        } else if counted {
             scalars.extend([
                 Scalar::F32(s.step),
                 Scalar::F32(s.ln_beta1),
@@ -419,6 +471,15 @@ impl Gpu {
             }
             buffers.push(count);
         }
+        if let Some(clock) = &clock {
+            for scalar in [clock.lr, clock.step] {
+                expect_dtype(op, scalar.dtype(), numina::DType::F32)?;
+                if scalar.len() != 1 {
+                    return Err(DeviceError::InvalidShape { op });
+                }
+                buffers.push(scalar);
+            }
+        }
         let blocks =
             u32::try_from(widest.div_ceil(256)).map_err(|_| DeviceError::SizeOverflow { op })?;
         for slot in slots {
@@ -433,9 +494,19 @@ impl Gpu {
             Kernel::new("adam_multi", wt).alt(gt).with(
                 u64::from(with_master)
                     | (u64::from(skip.is_some()) << 1)
-                    | (u64::from(counted) << 2),
+                    | (u64::from(counted) << 2)
+                    | (u64::from(clock.is_some()) << 3),
             ),
-            || Ok(adam_source(wt, gt, with_master, skip.is_some(), counted)),
+            || {
+                Ok(adam_source(
+                    wt,
+                    gt,
+                    with_master,
+                    skip.is_some(),
+                    counted,
+                    clock.is_some(),
+                ))
+            },
             &buffers,
             &scalars,
             [blocks, slot_count as u32, 1],

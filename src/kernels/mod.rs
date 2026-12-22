@@ -35,7 +35,7 @@ pub(crate) use attention::{AttentionShape, AttentionView, MAX_HEAD_DIM};
 pub(crate) use gemm::{Gemm, GemmOperand};
 pub(crate) use kda::{KDA_MAX_DIM, KdaShape};
 pub(crate) use math::has_double_form;
-pub(crate) use multi::{AdamSlot, SCALE_SLOTS, SUM_SQ_SLOTS, adam_slots};
+pub(crate) use multi::{AdamClock, AdamSlot, SCALE_SLOTS, SUM_SQ_SLOTS, adam_slots};
 pub(crate) use random::{RandomKey, RandomMode};
 pub(crate) use reduce::ReduceKind;
 pub(crate) use row_update::RowAdagradScalars;

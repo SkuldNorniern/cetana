@@ -57,7 +57,9 @@ pub use sample::SampleConfig;
 pub use scan::ScanOp;
 pub(crate) use statistics::{finite_max, reduced_count, reduced_dims, variance_divisor};
 pub(crate) use storage::Storage;
-pub(crate) use update::{AdamTensors, AdamUpdate, RuleUpdate, SgdUpdate, adam_update_many};
+pub(crate) use update::{
+    AdamTensors, AdamUpdate, RuleUpdate, SgdUpdate, UpdateClock, adam_update_many,
+};
 pub(crate) use view::roll_split;
 #[cfg(feature = "gpu")]
 pub(crate) use window::Geom;

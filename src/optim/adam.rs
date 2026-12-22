@@ -7,8 +7,10 @@ use super::state::{
     Params, check_scalar, eager, fusable, guard, hit, leaves_of, on_host, read, scalar_on,
     zero_step,
 };
-use crate::tensor::{AdamTensors, AdamUpdate, Tensor, adam_update_many};
-use crate::tree::{Tree, from_leaves};
+use crate::device::Device;
+use crate::tensor::{AdamTensors, AdamUpdate, Tensor, UpdateClock, adam_update_many};
+use crate::trace::{TraceResult, host_op, recording};
+use crate::tree::{Tree, TreeError, from_leaves};
 
 mod state;
 
@@ -90,6 +92,9 @@ impl Adam {
     ) -> OptimResult<()> {
         check_scalar("lr", lr)?;
         let (ws, gs) = leaves_of(params, grads, state.hyper.len())?;
+        if let Some(device) = self.traced_device(state, &ws, &gs) {
+            return self.traced(state, params, &ws, &gs, lr, flag, &device);
+        }
         let eager = eager(lr, &state.step);
         let mut flag = flag;
         if let Some(found) = flag {
@@ -155,6 +160,144 @@ impl Adam {
         state.master = next_master;
         state.step = step;
         state.skipped = skipped;
+        Ok(())
+    }
+
+    /// The device every trained leaf lives on when a trace is recording and all of them
+    /// can take the fused kernels.
+    fn traced_device(&self, state: &AdamState, ws: &[Tensor], gs: &[Tensor]) -> Option<Device> {
+        if !recording() {
+            return None;
+        }
+        let mut device = None;
+        for i in (0..ws.len()).filter(|&i| !state.hyper[i].frozen) {
+            let slots = [&state.exp_avg[i], &state.exp_avg_sq[i], &state.master[i]];
+            if !fusable(&ws[i], &gs[i], slots.into_iter().flatten()) {
+                return None;
+            }
+            let here = ws[i].device();
+            if here.is_cpu() || device.as_ref().is_some_and(|d| *d != here) {
+                return None;
+            }
+            device = Some(here);
+        }
+        device
+    }
+
+    /// The step as one node of the trace that runs the fused kernels, reading the rate and
+    /// step count on the device, and updates the weights and state in place.
+    #[allow(clippy::too_many_arguments)]
+    fn traced<P: Tree>(
+        &self,
+        state: &mut AdamState,
+        params: &mut P,
+        ws: &[Tensor],
+        gs: &[Tensor],
+        lr: &Tensor,
+        flag: Option<&Tensor>,
+        device: &Device,
+    ) -> OptimResult<()> {
+        let on = |t: &Tensor| -> OptimResult<Tensor> {
+            Ok(t.reshape(&[1])?.to_dtype(DType::F32)?.to(device)?)
+        };
+        let mut inputs = vec![on(lr)?, on(&state.step)?, on(&state.skipped)?];
+        if let Some(flag) = flag {
+            inputs.push(on(flag)?);
+        }
+        let head = inputs.len();
+        let trained: Vec<usize> = (0..ws.len()).filter(|&i| !state.hyper[i].frozen).collect();
+        let mut layout = Vec::with_capacity(trained.len());
+        for &i in &trained {
+            let (Some(m), Some(v)) = (&state.exp_avg[i], &state.exp_avg_sq[i]) else {
+                return Err(OptimError::SlotMissing { slot: "exp_avg" });
+            };
+            inputs.extend([ws[i].clone(), gs[i].clone(), m.clone(), v.clone()]);
+            inputs.extend(state.master[i].clone());
+            layout.push((state.hyper[i], state.master[i].is_some()));
+        }
+        let config = self.config;
+        let has_flag = flag.is_some();
+        let forward = move |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
+            let (lr, step, skipped) = (&v[0], &v[1], &v[2]);
+            let flag = has_flag.then(|| &v[3]);
+            let step = step.add_scalar(1.0)?;
+            let skipped = match flag {
+                Some(flag) => {
+                    let device = flag.device();
+                    let zero = Tensor::zeros(&[1], DType::F32, &device)?;
+                    let one = Tensor::ones(&[1], DType::F32, &device)?;
+                    skipped.add(&flag.ne(&zero)?.where_(&one, &zero)?)?
+                }
+                None => skipped.clone(),
+            };
+            let count = step.sub(&skipped)?;
+            let mut at = head;
+            let mut leaves = Vec::with_capacity(layout.len());
+            for &(hyper, master) in &layout {
+                let width = if master { 5 } else { 4 };
+                leaves.push((hyper, &v[at..at + width]));
+                at += width;
+            }
+            let mut hypers: Vec<Hyper> = Vec::new();
+            for (hyper, _) in &leaves {
+                if !hypers.contains(hyper) {
+                    hypers.push(*hyper);
+                }
+            }
+            for hyper in hypers {
+                let items: Vec<AdamTensors<'_>> = leaves
+                    .iter()
+                    .filter(|(h, _)| *h == hyper)
+                    .map(|(_, t)| AdamTensors {
+                        weight: &t[0],
+                        grad: &t[1],
+                        m: &t[2],
+                        v: &t[3],
+                        master: t.get(4),
+                        step: 0,
+                        skipped: None,
+                    })
+                    .collect();
+                let update = AdamUpdate {
+                    lr: 0.0,
+                    beta1: config.beta1,
+                    beta2: config.beta2,
+                    eps: config.eps,
+                    weight_decay: hyper.weight_decay,
+                    decoupled: config.decoupled_weight_decay,
+                };
+                let clock = UpdateClock {
+                    lr,
+                    step: &count,
+                    lr_scale: hyper.lr_scale,
+                };
+                adam_update_many(&items, &update, flag, Some(&clock))?;
+            }
+            let mut outs = vec![step, skipped];
+            for (_, t) in &leaves {
+                outs.push(t[0].clone());
+                outs.extend(t[2..].iter().cloned());
+            }
+            Ok(outs)
+        };
+        let count = inputs.len();
+        let outs = host_op("adam", &inputs, forward, move |_, _, _| {
+            Ok(vec![None; count])
+        })?;
+        let mut outs = outs.into_iter();
+        let mut next = || outs.next().ok_or(TreeError::TooFewLeaves);
+        state.step = next()?;
+        state.skipped = next()?;
+        let mut next_ws = ws.to_vec();
+        for &i in &trained {
+            next_ws[i] = next()?;
+            state.exp_avg[i] = Some(next()?);
+            state.exp_avg_sq[i] = Some(next()?);
+            if state.master[i].is_some() {
+                state.master[i] = Some(next()?);
+            }
+        }
+        *params = from_leaves(params, next_ws)?;
         Ok(())
     }
 
@@ -256,7 +399,7 @@ impl Adam {
                     skipped: counted,
                 });
             }
-            adam_update_many(&items, &update, clock.flag)?;
+            adam_update_many(&items, &update, clock.flag, None)?;
         }
         Ok(())
     }
