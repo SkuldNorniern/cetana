@@ -2,6 +2,7 @@ use numina::DType;
 use zengpu::{BackendPreference, Bindings, Scalar};
 
 use super::double::{compute_buffer, kernel_text};
+use super::launch::groups_for;
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype};
 
 /// One operand of a [`Gemm`]: where it starts, how far apart its batch entries are along
@@ -282,7 +283,48 @@ b_s[k * {pitch}u32 + c0 + {e}u32] = bv{e}
     out
 }
 
-fn wmma_source(ta: bool, tb: bool, tile: &WmmaTile, bias: bool) -> String {
+/// k splits that bring `blocks` up to about two per compute unit, keeping at least 4 k tiles
+/// per split. One block per SM leaves its load latency bare.
+fn split_count(blocks: usize, k_tiles: usize, compute_units: usize) -> usize {
+    let target = 2 * compute_units;
+    if blocks == 0 || blocks >= target {
+        return 1;
+    }
+    target.div_ceil(blocks).min(k_tiles / 4).clamp(1, 16)
+}
+
+/// Adds the f32 partials of each split, then the bias, rounding once to bf16.
+fn split_sum_source(bias: bool) -> String {
+    let (bias_param, bias_add) = if bias {
+        ("bias: device buffer<bf16>, ", "v = v + bias[rc % p.n]\n")
+    } else {
+        ("", "")
+    };
+    format!(
+        "push P {{ total: u32, mn: u32, n: u32, splits: u32 }}
+@workgroup_size(256)
+kernel gemm_split_sum(ws: device buffer<f32>, c: device mut buffer<bf16>, {bias_param}p: P, id: global_id) {{
+let i = id.x
+if i < p.total {{
+let b = i / p.mn
+let rc = i - b * p.mn
+let base = b * p.splits * p.mn + rc
+let v: f32 = 0.0
+for s in 0..p.splits {{
+v = v + ws[base + s * p.mn]
+}}
+{bias_add}c[i] = v
+}}
+}}
+"
+    )
+}
+
+/// `split`: block `z` sums k tiles `[split * ks, split * ks + ks)` of batch `z / splits` and
+/// writes f32 partials to `c[z]`, for [`split_sum_source`] to add up. No bias then.
+fn wmma_source(ta: bool, tb: bool, tile: &WmmaTile, bias: bool, split: bool) -> String {
+    let bias = bias && !split;
+    let out = if split { "f32" } else { "bf16" };
     let (bm, bn) = (tile.bm, tile.bn);
     let threads = tile.threads();
     let mi = bm / (16 * tile.waves_m);
@@ -370,7 +412,7 @@ let row = block_row + wave_row + {}u32 + frag_row(acc{i}_{j}, e)
 let col = block_col + wave_col + {}u32 + frag_col(acc{i}_{j}, e)
 let v = frag_get(acc{i}_{j}, e)
 if row < p.m && col < p.n {{
-{bias_add}c[batch * p.m * p.n + row * p.n + col] = v
+{bias_add}c[z * p.m * p.n + row * p.n + col] = v
 }}
 }}
 ",
@@ -380,9 +422,9 @@ if row < p.m && col < p.n {{
         }
     }
     format!(
-        "push P {{ m: u32, n: u32, k: u32, n1: u32, a_off: u32, a_s0: u32, a_s1: u32, a_ld: u32, b_off: u32, b_s0: u32, b_s1: u32, b_ld: u32 }}
+        "push P {{ m: u32, n: u32, k: u32, n1: u32, a_off: u32, a_s0: u32, a_s1: u32, a_ld: u32, b_off: u32, b_s0: u32, b_s1: u32, b_ld: u32, splits: u32, ks: u32 }}
 @workgroup_size({threads})
-kernel gemm(a: device buffer<bf16>, b: device buffer<bf16>, c: device mut buffer<bf16>, {bias_param}a4: device buffer<u32x4>, b4: device buffer<u32x4>, p: P) {{
+kernel gemm(a: device buffer<bf16>, b: device buffer<bf16>, c: device mut buffer<{out}>, {bias_param}a4: device buffer<u32x4>, b4: device buffer<u32x4>, p: P) {{
 shared a_s: array<bf16, {}>
 shared b_s: array<bf16, {}>
 view a_s4: array<u32x4> = a_s
@@ -390,7 +432,9 @@ view b_s4: array<u32x4> = b_s
 let tid = local_id().x
 let block_row = group_id().y * {bm}u32
 let block_col = group_id().x * {bn}u32
-let batch = group_id().z
+let z = group_id().z
+let batch = z / p.splits
+let split = z - batch * p.splits
 let z0 = batch / p.n1
 let z1 = batch - z0 * p.n1
 let a_base = p.a_off + z0 * p.a_s0 + z1 * p.a_s1
@@ -401,7 +445,12 @@ let wave = tid / 32u32
 let wave_row = (wave / {}u32) * {}u32
 let wave_col = (wave % {}u32) * {}u32
 {zero}let tiles = (p.k + {WMMA_BK}u32 - 1u32) / {WMMA_BK}u32
-for t in 0..tiles {{
+let t0 = split * p.ks
+let t1 = t0 + p.ks
+if t1 > tiles {{
+t1 = tiles
+}}
+for t in t0..t1 {{
 {stage_a}{stage_b}barrier()
 {steps}barrier()
 }}
@@ -591,12 +640,11 @@ impl Gpu {
         let (ta, tb) = (shape.a.transposed, shape.b.transposed);
         let big = dtype != DType::F64
             && shape.batch[0] * shape.batch[1] * m.div_ceil(128) * n.div_ceil(128) >= 96;
-        let name = Kernel::new("gemm", tag).with(
-            u64::from(ta)
-                | u64::from(tb) << 1
-                | u64::from(big) << 2
-                | u64::from(bias.is_some()) << 3,
-        );
+        let name_bits = u64::from(ta)
+            | u64::from(tb) << 1
+            | u64::from(big) << 2
+            | u64::from(bias.is_some()) << 3;
+        let name = Kernel::new("gemm", tag).with(name_bits);
         let tile = if big { 128 } else { 64 };
         let wmma = dtype == DType::BF16 && self.bf16_wmma();
         let layout = WmmaTile::new(big, self.backend);
@@ -605,15 +653,28 @@ impl Gpu {
         } else {
             (tile, tile)
         };
+        let k_tiles = k.div_ceil(WMMA_BK);
+        let splits = if wmma && !big && self.backend == BackendPreference::Cuda {
+            let blocks = entries * m.div_ceil(tile_m) * n.div_ceil(tile_n);
+            split_count(blocks, k_tiles, self.compute_units as usize)
+        } else {
+            1
+        };
+        let ks = k_tiles.div_ceil(splits);
+        let splits = k_tiles.div_ceil(ks.max(1)).max(1);
+        let split = splits > 1;
+        let name = if split {
+            name.with(name_bits | 1 << 4)
+        } else {
+            name
+        };
         let pipeline = match self.cached_pipeline(name) {
             Some(pipeline) => pipeline,
-            None if wmma => {
-                self.pipeline_text(
-                    name,
-                    || Ok(wmma_source(ta, tb, &layout, bias.is_some())),
-                    [layout.threads() as u32, 1, 1],
-                )?
-            }
+            None if wmma => self.pipeline_text(
+                name,
+                || Ok(wmma_source(ta, tb, &layout, bias.is_some(), split)),
+                [layout.threads() as u32, 1, 1],
+            )?,
             None => self.pipeline_text(
                 name,
                 || {
@@ -625,7 +686,7 @@ impl Gpu {
                 [THREADS as u32, 1, 1],
             )?,
         };
-        let scalars = [
+        let mut scalars = vec![
             word(m)?,
             word(n)?,
             word(k)?,
@@ -639,8 +700,20 @@ impl Gpu {
             word(shape.b.batch_strides[1])?,
             word(shape.b.ld)?,
         ];
-        let mut indices = vec![a.buf.index(), b.buf.index(), c.buf.index()];
-        indices.extend(bias.map(|bias| bias.buf.index()));
+        if wmma {
+            scalars.extend([word(splits)?, word(ks)?]);
+        }
+        let partials = if split {
+            let len = c_len.checked_mul(splits).ok_or_else(too_big)?;
+            Some(self.alloc_dev_dtype(len, DType::F32)?)
+        } else {
+            None
+        };
+        let out = partials.as_ref().unwrap_or(&c);
+        let mut indices = vec![a.buf.index(), b.buf.index(), out.buf.index()];
+        if !split {
+            indices.extend(bias.map(|bias| bias.buf.index()));
+        }
         if wmma {
             indices.extend([a.buf.index(), b.buf.index()]);
         }
@@ -653,9 +726,20 @@ impl Gpu {
         let grid = [
             u32::try_from(n.div_ceil(tile_n)).map_err(|_| too_big())?,
             u32::try_from(m.div_ceil(tile_m)).map_err(|_| too_big())?,
-            u32::try_from(entries).map_err(|_| too_big())?,
+            u32::try_from(entries * splits).map_err(|_| too_big())?,
         ];
         self.dispatch_profiled(pipeline, bindings, grid)?;
+        if let Some(partials) = &partials {
+            let mut buffers = vec![partials, &c];
+            buffers.extend(bias);
+            self.launch_groups(
+                Kernel::new("gemm_split_sum", tag).with(u64::from(bias.is_some())),
+                || Ok(split_sum_source(bias.is_some())),
+                &buffers,
+                &[word(c_len)?, word(m * n)?, word(n)?, word(splits)?],
+                groups_for(op, c_len)?,
+            )?;
+        }
         Ok(c)
     }
 }
@@ -700,6 +784,8 @@ mod tests {
             (24, 130, 130, 24),
             (1, 1, 37, 64),
             (3, 5, 29, 96),
+            // Few blocks over a long k: split k on CUDA.
+            (2, 37, 70, 600),
         ] {
             for dtype in [DType::F32, DType::BF16] {
                 let quant = |x: &f32| {
@@ -803,11 +889,13 @@ mod tests {
                     gpu.synchronize()?;
                     wall = wall.min(start.elapsed().as_secs_f64() * 1e6 / 200.0);
                     profiler::disable();
-                    let (ns, launches) = profiler::kernel_stats()
+                    // Split k adds a sum launch per product: both count.
+                    let ns: u64 = profiler::kernel_stats()
                         .iter()
                         .filter(|s| s.name.starts_with("gemm"))
-                        .fold((0, 0), |(ns, l), s| (ns + s.gpu_ns, l + s.launches));
-                    device = device.min(ns as f64 / 1e3 / launches.max(1) as f64);
+                        .map(|s| s.gpu_ns)
+                        .sum();
+                    device = device.min(ns as f64 / 1e3 / 200.0);
                 }
                 total_us += device;
                 let tflops = 2.0 * (batch * m * n * k) as f64 / (device * 1e6);

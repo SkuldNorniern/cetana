@@ -18,6 +18,8 @@ pub struct Gpu {
     #[allow(dead_code)]
     pub(super) instance: Instance,
     pub(crate) backend: BackendPreference,
+    /// SMs or CUs, 0 when the backend does not say. Sizes split-k grids.
+    pub(crate) compute_units: u32,
     pub(super) api: DeviceApi,
     pub(super) ordinal: usize,
     pub(super) me: Weak<Gpu>,

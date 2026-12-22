@@ -32,10 +32,12 @@ impl Gpu {
         let device_name = adapter.info().name.clone();
         let device = Arc::new(adapter.open(zengpu::DeviceRequest::default())?);
         let api = api_of(backend)?;
+        let compute_units = device.limits().compute_units;
         Ok(Arc::new_cyclic(|me| Self {
             device,
             instance,
             backend,
+            compute_units,
             api,
             ordinal: index,
             me: me.clone(),
