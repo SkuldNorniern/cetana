@@ -89,7 +89,7 @@ fn merge_pair(
 
 impl Graph {
     /// Evaluate nodes whose inputs are all constants and replace them by constants.
-    pub fn fold_constants(&self) -> TraceResult<Graph> {
+    pub(crate) fn fold_constants(&self) -> TraceResult<Graph> {
         self.fold_up_to(FOLD_LIMIT)
     }
 
@@ -131,7 +131,7 @@ impl Graph {
     }
 
     /// Merge nodes that apply the same operation to the same values.
-    pub fn eliminate_common_subexpressions(&self) -> Graph {
+    pub(crate) fn eliminate_common_subexpressions(&self) -> Graph {
         let mut remap: Vec<ValueId> = (0..self.values.len() as u32).map(ValueId).collect();
         let mut seen: HashMap<String, Vec<ValueId>> = HashMap::new();
         let mut nodes = Vec::with_capacity(self.nodes.len());
@@ -161,7 +161,7 @@ impl Graph {
     }
 
     /// Drop nodes that no output depends on; inputs stay.
-    pub fn eliminate_dead_code(&self) -> Graph {
+    pub(crate) fn eliminate_dead_code(&self) -> Graph {
         let mut live: HashSet<ValueId> = self.outputs.iter().copied().collect();
         let mut keep = vec![false; self.nodes.len()];
         for (at, node) in self.nodes.iter().enumerate().rev() {
@@ -183,7 +183,7 @@ impl Graph {
 
     /// Replace sums of `scatter_slice` results over disjoint ranges of one axis by a single
     /// `scatter_slices`, which writes every part into one zeroed buffer.
-    pub fn merge_scatter_slices(&self) -> Graph {
+    pub(crate) fn merge_scatter_slices(&self) -> Graph {
         let mut uses = vec![0usize; self.values.len()];
         for id in self.nodes.iter().flat_map(|node| &node.inputs) {
             uses[id.index()] += 1;
