@@ -1,6 +1,6 @@
 # Cetana
 
-Rust library for training and running neural networks. PyTorch-like eager API plus JAX-style `grad`, `vmap` and `jit`. CPU, or GPU through ZenGPU (HIP, CUDA and Vulkan).
+Rust library for training and running neural networks. PyTorch-like eager API plus JAX-style `grad`, `vmap` and `jit`. CPU, or GPU through ZenGPU (HIP, CUDA, Metal and Vulkan).
 
 ## Build
 
@@ -55,5 +55,5 @@ CETANA_JOIN_TOKEN=<hex> cargo run --release --example gpt2 --features gpu -- --d
 ## Limits
 
 - gpt2 6x384 bf16 on one RX 9060 XT: ~148k tokens/s (PyTorch 2.9 ROCm ~98k, `torch.compile` ~121k).
-- HIP and Vulkan are tested on AMD. CUDA builds but has no bf16 matrix-core kernels yet. No Metal.
+- HIP and Vulkan are tested on AMD. CUDA runs on an RTX 3080 Ti but about 4x slower than PyTorch. Metal is untested.
 - Tensor and pipeline parallel run in one process only.
