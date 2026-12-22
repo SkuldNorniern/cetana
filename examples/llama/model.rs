@@ -445,7 +445,7 @@ mod tests {
     use cetana::autodiff::no_grad;
     use cetana::json::Json;
     use cetana::nn::Init;
-    use cetana::tensor::SampleParams;
+    use cetana::tensor::SampleConfig;
 
     use super::*;
     use crate::generate::generate_batch;
@@ -598,9 +598,9 @@ mod tests {
     fn batched_generation_matches_one_prompt_at_a_time() {
         let mut devices = vec![Device::cpu()];
         devices.extend(gpu_device());
-        let greedy = SampleParams {
+        let greedy = SampleConfig {
             temperature: 0.0,
-            ..SampleParams::default()
+            ..SampleConfig::default()
         };
         for device in &devices {
             let model = model("qwen3", DType::F32, 11, device);

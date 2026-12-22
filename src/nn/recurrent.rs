@@ -33,7 +33,7 @@ impl Cell {
 
 /// Shape of a recurrent stack beyond its sizes.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct RecurrentOptions {
+pub struct RecurrentConfig {
     /// Run a second pass over the sequence backwards in every layer and concatenate both
     /// outputs, so a layer yields `2 * hidden` features and the state has one entry per
     /// layer and direction, ordered layer by layer, forward then reverse.
@@ -79,7 +79,7 @@ impl Stack {
         input: usize,
         hidden: usize,
         layers: usize,
-        options: RecurrentOptions,
+        config: RecurrentConfig,
         seed: u64,
         dtype: DType,
         device: &Device,
@@ -90,13 +90,13 @@ impl Stack {
                 field: "size",
             });
         }
-        if !(0.0..1.0).contains(&options.dropout) {
+        if !(0.0..1.0).contains(&config.dropout) {
             return Err(NnError::InvalidConfig {
                 module: cell.module(),
                 field: "dropout",
             });
         }
-        let directions = if options.bidirectional { 2 } else { 1 };
+        let directions = if config.bidirectional { 2 } else { 1 };
         let bound = 1.0 / (hidden as f64).sqrt();
         let init = Init::Uniform {
             low: -bound,
@@ -131,7 +131,7 @@ impl Stack {
             layers: stack,
             hidden,
             directions,
-            dropout: options.dropout,
+            dropout: config.dropout,
             seed: seed.wrapping_add(0x9e37_79b9),
             calls: AtomicU64::new(0),
             training: true,
@@ -286,11 +286,11 @@ impl Lstm {
         dtype: DType,
         device: &Device,
     ) -> NnResult<Lstm> {
-        Lstm::with_options(
+        Lstm::with_config(
             input,
             hidden,
             layers,
-            RecurrentOptions::default(),
+            RecurrentConfig::default(),
             seed,
             dtype,
             device,
@@ -298,11 +298,11 @@ impl Lstm {
     }
 
     /// [`new`](Self::new) with bidirectional layers and dropout between layers.
-    pub fn with_options(
+    pub fn with_config(
         input: usize,
         hidden: usize,
         layers: usize,
-        options: RecurrentOptions,
+        config: RecurrentConfig,
         seed: u64,
         dtype: DType,
         device: &Device,
@@ -312,7 +312,7 @@ impl Lstm {
             input,
             hidden,
             layers,
-            options,
+            config,
             seed,
             dtype,
             device,
@@ -369,11 +369,11 @@ impl Gru {
         dtype: DType,
         device: &Device,
     ) -> NnResult<Gru> {
-        Gru::with_options(
+        Gru::with_config(
             input,
             hidden,
             layers,
-            RecurrentOptions::default(),
+            RecurrentConfig::default(),
             seed,
             dtype,
             device,
@@ -381,11 +381,11 @@ impl Gru {
     }
 
     /// [`new`](Self::new) with bidirectional layers and dropout between layers.
-    pub fn with_options(
+    pub fn with_config(
         input: usize,
         hidden: usize,
         layers: usize,
-        options: RecurrentOptions,
+        config: RecurrentConfig,
         seed: u64,
         dtype: DType,
         device: &Device,
@@ -395,7 +395,7 @@ impl Gru {
             input,
             hidden,
             layers,
-            options,
+            config,
             seed,
             dtype,
             device,
@@ -553,11 +553,11 @@ mod tests {
     #[test]
     fn bidirectional_halves_match_one_way_runs_and_dropout_guards_hold() {
         let cpu = Device::cpu();
-        let options = RecurrentOptions {
+        let options = RecurrentConfig {
             bidirectional: true,
             dropout: 0.0,
         };
-        let bi = Lstm::with_options(3, 2, 1, options, 4, DType::F32, &cpu).unwrap();
+        let bi = Lstm::with_config(3, 2, 1, options, 4, DType::F32, &cpu).unwrap();
         let params = bi.parameters();
         assert_eq!(params[4].0, "weight_ih_l0_reverse");
         let data: Vec<f32> = (0..18).map(|i| (i as f32 * 0.41).cos()).collect();
@@ -593,11 +593,11 @@ mod tests {
             }
         }
 
-        let dropped = RecurrentOptions {
+        let dropped = RecurrentConfig {
             bidirectional: false,
             dropout: 0.5,
         };
-        let mut gru = Gru::with_options(3, 4, 2, dropped, 1, DType::F32, &cpu).unwrap();
+        let mut gru = Gru::with_config(3, 4, 2, dropped, 1, DType::F32, &cpu).unwrap();
         let x = Var::new(Tensor::from_vec(data, &[2, 3, 3], &cpu).unwrap());
         let train = gru.forward(&x).unwrap().value().to_vec::<f32>().unwrap();
         gru.train(false);
@@ -607,10 +607,10 @@ mod tests {
             gru.forward(&x).unwrap().value().to_vec::<f32>().unwrap()
         );
         assert_ne!(train, first);
-        let bad = RecurrentOptions {
+        let bad = RecurrentConfig {
             bidirectional: false,
             dropout: 1.0,
         };
-        assert!(Lstm::with_options(3, 2, 2, bad, 1, DType::F32, &cpu).is_err());
+        assert!(Lstm::with_config(3, 2, 2, bad, 1, DType::F32, &cpu).is_err());
     }
 }

@@ -78,7 +78,7 @@ use cetana::optim::{
 };
 use cetana::parallel::Schedule;
 use cetana::profiler;
-use cetana::tensor::{SampleParams, Tensor};
+use cetana::tensor::{SampleConfig, Tensor};
 use cetana::trace::{TraceError, jit, value_and_grad};
 
 use model::{Config, Gpt};
@@ -140,7 +140,7 @@ struct Options {
     load: Option<String>,
     generate: usize,
     prompt: String,
-    sampling: SampleParams,
+    sampling: SampleConfig,
     tp: usize,
     pp: usize,
     microbatches: usize,
@@ -192,7 +192,7 @@ impl Options {
             load,
             generate: number("--generate", 0)?,
             prompt: flag("--prompt").unwrap_or_else(|| "The ".into()),
-            sampling: SampleParams {
+            sampling: SampleConfig {
                 temperature: number("--temperature", 0.8)?,
                 top_k: number("--top-k", 40)?,
                 top_p: number("--top-p", 0.95)?,
@@ -733,7 +733,7 @@ fn sample_text(model: &Gpt, options: &Options) -> Result<(), Failure> {
     let started = Instant::now();
     for step in 0..options.generate {
         let logits = model.forward_cached(&ids, &mut cache, true)?.value();
-        let params = SampleParams {
+        let params = SampleConfig {
             step: step as u64,
             ..options.sampling
         };

@@ -48,7 +48,7 @@ pub use module_dict::ModuleDict;
 pub use module_list::ModuleList;
 pub use norm::{BatchNorm2d, LayerNorm, RMSNorm};
 pub use pool::{AdaptiveAvgPool2d, AvgPool2d, Flatten, MaxPool2d};
-pub use recurrent::{Gru, Lstm, LstmState, RecurrentOptions};
+pub use recurrent::{Gru, Lstm, LstmState, RecurrentConfig};
 pub use rope::{Rope, RopeAngles, RopeScaling};
 pub use sequential::Sequential;
 pub use swiglu::SwiGlu;

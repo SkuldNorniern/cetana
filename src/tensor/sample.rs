@@ -12,7 +12,7 @@ use crate::trace::forbid;
 
 /// How [`Tensor::sample_logits`] draws a token from each row of logits.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SampleParams {
+pub struct SampleConfig {
     /// Logits are divided by this before the softmax; zero or less picks the first
     /// largest logit.
     pub temperature: f32,
@@ -28,9 +28,9 @@ pub struct SampleParams {
     pub step: u64,
 }
 
-impl Default for SampleParams {
-    fn default() -> SampleParams {
-        SampleParams {
+impl Default for SampleConfig {
+    fn default() -> SampleConfig {
+        SampleConfig {
             temperature: 1.0,
             top_k: 0,
             top_p: 1.0,
@@ -54,8 +54,8 @@ fn fold(value: u64) -> u32 {
     (value ^ (value >> 32)) as u32
 }
 
-fn draw(row: &[f32], params: &SampleParams, index: u32) -> i32 {
-    if params.temperature <= 0.0 {
+fn draw(row: &[f32], config: &SampleConfig, index: u32) -> i32 {
+    if config.temperature <= 0.0 {
         let mut best = 0;
         for (j, &v) in row.iter().enumerate() {
             if v > row[best] {
@@ -65,24 +65,24 @@ fn draw(row: &[f32], params: &SampleParams, index: u32) -> i32 {
         return best as i32;
     }
     let top = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let temp = params.temperature.max(1e-6);
+    let temp = config.temperature.max(1e-6);
     let weights: Vec<f32> = row.iter().map(|&v| ((v - top) / temp).exp()).collect();
     let mut order: Vec<usize> = (0..row.len()).collect();
     order.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
     let mut keep = vec![true; row.len()];
     let mut limit = row.len();
-    if params.top_k > 0 && params.top_k < limit {
-        limit = params.top_k;
+    if config.top_k > 0 && config.top_k < limit {
+        limit = config.top_k;
         let edge = row[order[limit - 1]];
         limit = order.iter().take_while(|&&j| row[j] >= edge).count();
     }
     let kept_mass: f32 = order[..limit].iter().map(|&j| weights[j]).sum();
-    if params.top_p < 1.0 {
+    if config.top_p < 1.0 {
         let mut mass = 0.0;
         let mut cut = limit;
         for (n, &j) in order[..limit].iter().enumerate() {
             mass += weights[j];
-            if mass >= params.top_p * kept_mass {
+            if mass >= config.top_p * kept_mass {
                 cut = n + 1;
                 break;
             }
@@ -100,7 +100,7 @@ fn draw(row: &[f32], params: &SampleParams, index: u32) -> i32 {
         .filter(|&j| keep[j])
         .map(|j| weights[j])
         .sum();
-    let want = uniform(fold(params.seed), fold(params.step), index) * total;
+    let want = uniform(fold(config.seed), fold(config.step), index) * total;
     let (mut acc, mut last) = (0.0, 0);
     for j in (0..row.len()).filter(|&j| keep[j]) {
         acc += weights[j];
@@ -114,15 +114,15 @@ fn draw(row: &[f32], params: &SampleParams, index: u32) -> i32 {
 
 impl Tensor {
     /// One `I32` token per row of this `[rows, vocab]` tensor of logits, drawn as
-    /// described by `params`, on the device of the logits with no host copy.
-    pub fn sample_logits(&self, params: &SampleParams) -> TensorResult<Tensor> {
+    /// described by `config`, on the device of the logits with no host copy.
+    pub fn sample_logits(&self, config: &SampleConfig) -> TensorResult<Tensor> {
         let invalid = TensorError::Numina(NuminaError::InvalidOperand {
             op: "sample_logits",
         });
         let &[rows, vocab] = self.dims() else {
             return Err(invalid);
         };
-        if vocab == 0 || !params.top_p.is_finite() || !params.temperature.is_finite() {
+        if vocab == 0 || !config.top_p.is_finite() || !config.temperature.is_finite() {
             return Err(invalid);
         }
         #[cfg(feature = "gpu")]
@@ -131,11 +131,11 @@ impl Tensor {
             let logits = dense(self)?;
             let buf = buffer(&logits)?;
             let settings = SampleSettings {
-                temperature: params.temperature,
-                top_k: u32::try_from(params.top_k).unwrap_or(u32::MAX),
-                top_p: params.top_p,
-                seed: fold(params.seed),
-                step: fold(params.step),
+                temperature: config.temperature,
+                top_k: u32::try_from(config.top_k).unwrap_or(u32::MAX),
+                top_p: config.top_p,
+                seed: fold(config.seed),
+                step: fold(config.step),
             };
             let out = buf.gpu().sample_rows_dev(buf, rows, vocab, settings)?;
             return wrap(out, &[rows]);
@@ -146,7 +146,7 @@ impl Tensor {
         let picks: Vec<i32> = values
             .chunks(vocab)
             .enumerate()
-            .map(|(r, row)| draw(row, params, r as u32))
+            .map(|(r, row)| draw(row, config, r as u32))
             .collect();
         Tensor::from_vec(picks, &[rows], &Device::cpu())?.to(&device)
     }
@@ -167,8 +167,8 @@ mod tests {
         Tensor::from_vec(data, &[rows, vocab], device).unwrap()
     }
 
-    fn picks(t: &Tensor, params: &SampleParams) -> Vec<i32> {
-        let out = t.sample_logits(params).unwrap();
+    fn picks(t: &Tensor, config: &SampleConfig) -> Vec<i32> {
+        let out = t.sample_logits(config).unwrap();
         out.to(&Device::cpu()).unwrap().to_vec::<i32>().unwrap()
     }
 
@@ -188,27 +188,27 @@ mod tests {
         #[cfg(not(feature = "gpu"))]
         let gpu: Option<Device> = None;
         let devices: Vec<Device> = once(cpu).chain(gpu).collect();
-        let greedy = SampleParams {
+        let greedy = SampleConfig {
             temperature: 0.0,
-            ..SampleParams::default()
+            ..SampleConfig::default()
         };
         let best: Vec<i32> = flat.chunks(300).map(|r| ranked(r)[0] as i32).collect();
         for device in &devices {
             let t = host.to(device).unwrap();
             assert_eq!(picks(&t, &greedy), best);
             for step in 0..40 {
-                let top_k = SampleParams {
+                let top_k = SampleConfig {
                     top_k: 5,
                     temperature: 2.0,
                     seed: 3,
                     step,
-                    ..SampleParams::default()
+                    ..SampleConfig::default()
                 };
-                let top_p = SampleParams {
+                let top_p = SampleConfig {
                     top_p: 0.3,
                     seed: 4,
                     step,
-                    ..SampleParams::default()
+                    ..SampleConfig::default()
                 };
                 for (r, (&k, &p)) in picks(&t, &top_k).iter().zip(&picks(&t, &top_p)).enumerate() {
                     let order = ranked(&flat[r * 300..(r + 1) * 300]);
@@ -227,30 +227,30 @@ mod tests {
                     assert!(order[..nucleus].contains(&(p as usize)));
                 }
             }
-            let free = SampleParams {
+            let free = SampleConfig {
                 seed: 9,
-                ..SampleParams::default()
+                ..SampleConfig::default()
             };
             assert_eq!(picks(&t, &free), picks(&t, &free));
-            let later = SampleParams { step: 1, ..free };
+            let later = SampleConfig { step: 1, ..free };
             let draws: Vec<Vec<i32>> = (0..8)
-                .map(|s| picks(&t, &SampleParams { step: s, ..free }))
+                .map(|s| picks(&t, &SampleConfig { step: s, ..free }))
                 .collect();
             assert!(draws.iter().any(|d| d != &draws[0]));
             assert_eq!(draws[1], picks(&t, &later));
         }
         if devices.len() > 1 {
-            let free = SampleParams {
+            let free = SampleConfig {
                 temperature: 0.7,
                 top_k: 40,
                 top_p: 0.9,
                 seed: 5,
-                ..SampleParams::default()
+                ..SampleConfig::default()
             };
             let gpu = host.to(&devices[1]).unwrap();
             let same = (0..30)
                 .filter(|&s| {
-                    let params = SampleParams { step: s, ..free };
+                    let params = SampleConfig { step: s, ..free };
                     picks(&host, &params) == picks(&gpu, &params)
                 })
                 .count();

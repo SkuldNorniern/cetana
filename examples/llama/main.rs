@@ -29,7 +29,7 @@ use cetana::autodiff::{functional, no_grad};
 use cetana::device::Device;
 use cetana::optim::{Adam, AdamConfig, Optimizer, clip_grad_norm};
 use cetana::profiler;
-use cetana::tensor::{SampleParams, Tensor};
+use cetana::tensor::{SampleConfig, Tensor};
 use cetana::tokenizer::Tokenizer;
 
 use generate::generate_batch;
@@ -210,7 +210,7 @@ fn run() -> Result<(), Failure> {
         finetune(&mut model, &tokenizer, &path)?;
         model.merge_lora()?;
     }
-    let params = SampleParams {
+    let params = SampleConfig {
         temperature: number("--temperature", 0.7)?,
         top_p: number("--top-p", 0.9)?,
         top_k: number("--top-k", 0)?,

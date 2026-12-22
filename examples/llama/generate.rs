@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use cetana::autodiff::no_grad;
 use cetana::device::Device;
 use cetana::nn::{KvCache, NnError, NnResult};
-use cetana::tensor::{SampleParams, Tensor};
+use cetana::tensor::{SampleConfig, Tensor};
 use cetana::trace::capture;
 
 use super::error::{LlamaError, LlamaResult};
@@ -94,7 +94,7 @@ pub fn generate_batch(
     model: &Llama,
     prompts: &[&[i32]],
     new_tokens: usize,
-    params: &SampleParams,
+    params: &SampleConfig,
     stop: &[i32],
 ) -> LlamaResult<BatchGenerated> {
     if prompts.is_empty() || prompts.iter().any(|p| p.is_empty()) {
@@ -130,7 +130,7 @@ pub fn generate_batch(
     let mut done = vec![false; rows];
     let mut take = |logits: &Tensor, step: usize| -> NnResult<Option<Tensor>> {
         let vocab = logits.dims()[2];
-        let draw = SampleParams {
+        let draw = SampleConfig {
             step: step as u64,
             ..*params
         };
