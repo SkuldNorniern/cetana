@@ -64,7 +64,9 @@ fn dilate_axis(x: &Tensor, axis: usize, stride: usize) -> NnResult<Tensor> {
         .narrow(axis, 0, (len - 1) * stride + 1)?)
 }
 
-fn conv_transpose2d(
+/// Transposed 2-D convolution of `[n, c, h, w]` `x` with a `[in, out / groups, kh, kw]`
+/// `weight`, plus `bias` per output channel when given.
+pub fn conv_transpose2d(
     x: &Tensor,
     weight: &Tensor,
     bias: Option<&Tensor>,

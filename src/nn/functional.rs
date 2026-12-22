@@ -3,6 +3,7 @@
 
 use numina::DType;
 
+pub use super::conv_transpose::conv_transpose2d;
 use super::error::{NnError, NnResult};
 pub use super::loss::{
     NllConfig, Reduction, bce, bce_with_logits, check_targets, cross_entropy, huber, kl_div, l1,
@@ -39,6 +40,45 @@ pub fn conv2d(
         Some(bias) => y.add(&bias.reshape(&[1, bias.numel(), 1, 1])?)?,
         None => y,
     })
+}
+
+/// `silu(gate) * up`, the gate of SwiGLU feed-forward blocks.
+pub fn swiglu(gate: &Tensor, up: &Tensor) -> NnResult<Tensor> {
+    Ok(gate.silu()?.mul(up)?)
+}
+
+/// `gelu(gate) * up` with the tanh form of GELU, the gate of GeGLU feed-forward blocks.
+pub fn geglu(gate: &Tensor, up: &Tensor) -> NnResult<Tensor> {
+    Ok(gate.gelu()?.mul(up)?)
+}
+
+/// Normalise `x`, shaped `[n, c, ..]`, over each of `groups` channel groups and the
+/// axes after the channels, then scale by `weight` and shift by `bias`, both `[c]`.
+pub fn group_norm(
+    x: &Tensor,
+    groups: usize,
+    weight: &Tensor,
+    bias: &Tensor,
+    eps: f64,
+) -> NnResult<Tensor> {
+    let dims = x.dims().to_vec();
+    let channels = weight.numel();
+    if dims.len() < 2 || dims[1] != channels || groups == 0 || channels % groups != 0 {
+        return Err(NnError::InvalidInput {
+            module: "group_norm",
+            dims,
+        });
+    }
+    let per_group = dims[1..].iter().product::<usize>() / groups;
+    let grouped = x.reshape(&[dims[0], groups, per_group])?;
+    let mean = grouped.mean(&[2], true)?;
+    let centered = grouped.sub(&mean)?;
+    let var = centered.mul(&centered)?.mean(&[2], true)?;
+    let normalised = centered.mul(&var.add_scalar(eps)?.rsqrt()?)?;
+    let mut view = vec![1; dims.len()];
+    view[1] = channels;
+    let scaled = normalised.reshape(&dims)?.mul(&weight.reshape(&view)?)?;
+    Ok(scaled.add(&bias.reshape(&view)?)?)
 }
 
 /// Normalise over the last axis, then scale by `gamma` and shift by `beta`.
@@ -528,6 +568,19 @@ mod tests {
             for (a, b) in want.iter().zip(&got) {
                 assert!((a - b).abs() < 1e-4, "{a} {b}");
             }
+        }
+    }
+
+    #[test]
+    fn gates_match_differences_and_device() {
+        let pair = [
+            input(&[3, 5], 160, -2.0, 2.0),
+            input(&[3, 5], 161, -2.0, 2.0),
+        ];
+        for op in [swiglu, geglu] {
+            let f = |v: &[Tensor]| op(&v[0], &v[1]);
+            check_numeric(&f, &pair, 1e-6);
+            check_device(&f, &pair, DType::F32, 1e-4);
         }
     }
 

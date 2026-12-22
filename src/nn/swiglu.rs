@@ -1,6 +1,7 @@
 use numina::DType;
 
 use super::error::NnResult;
+use super::functional::swiglu;
 use super::linear::Linear;
 use super::module::Module;
 use crate::device::Device;
@@ -58,7 +59,7 @@ impl Tree for SwiGlu {
 
 impl Module for SwiGlu {
     fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
-        let gated = self.gate.forward(x)?.silu()?.mul(&self.up.forward(x)?)?;
+        let gated = swiglu(&self.gate.forward(x)?, &self.up.forward(x)?)?;
         self.down.forward(&gated)
     }
 }

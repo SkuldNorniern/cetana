@@ -1,6 +1,7 @@
 use numina::DType;
 
 use super::error::{NnError, NnResult};
+use super::functional::group_norm;
 use super::init::Init;
 use super::module::Module;
 use crate::device::Device;
@@ -61,27 +62,7 @@ impl Tree for GroupNorm {
 
 impl Module for GroupNorm {
     fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
-        let dims = x.dims().to_vec();
-        let channels = self.weight.numel();
-        if dims.len() < 2 || dims[1] != channels || self.groups == 0 || channels % self.groups != 0
-        {
-            return Err(NnError::InvalidInput {
-                module: "GroupNorm",
-                dims,
-            });
-        }
-        let per_group = dims[1..].iter().product::<usize>() / self.groups;
-        let grouped = x.reshape(&[dims[0], self.groups, per_group])?;
-        let mean = grouped.mean(&[2], true)?;
-        let centered = grouped.sub(&mean)?;
-        let var = centered.mul(&centered)?.mean(&[2], true)?;
-        let normalised = centered.mul(&var.add_scalar(self.eps)?.rsqrt()?)?;
-        let mut view = vec![1; dims.len()];
-        view[1] = channels;
-        let scaled = normalised
-            .reshape(&dims)?
-            .mul(&self.weight.reshape(&view)?)?;
-        Ok(scaled.add(&self.bias.reshape(&view)?)?)
+        group_norm(x, self.groups, &self.weight, &self.bias, self.eps)
     }
 }
 
