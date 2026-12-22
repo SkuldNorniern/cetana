@@ -2,7 +2,13 @@ use numina::{DType, NuminaError};
 
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
+#[cfg(feature = "gpu")]
+use super::gpu::{buffer, dense, wrap};
 use crate::device::Device;
+#[cfg(feature = "gpu")]
+use crate::device::{DeviceBuffer, DeviceError};
+#[cfg(feature = "gpu")]
+use crate::kernels::{KDA_MAX_DIM, KdaShape};
 use crate::trace::forbid;
 
 const OP: &str = "kda";
@@ -169,7 +175,16 @@ pub(crate) fn kda(
     let dtype = q.dtype();
     #[cfg(feature = "gpu")]
     if q.on_gpu() {
-        return Err(TensorError::UnsupportedOnDevice { op: OP, dtype });
+        let shape = device_shape(&e, dtype, scale)?;
+        let (x, meta) = (dense_all(x)?, meta(&e, &q.device())?);
+        let h0 = state.map(dense).transpose()?;
+        let (o, ht) = buffer(&x[0])?.gpu().kda_dev(
+            buffers(&x)?,
+            h0.as_ref().map(buffer).transpose()?,
+            buffer(&meta)?,
+            &shape,
+        )?;
+        return Ok((wrap(o, v.dims())?, wrap(ht, &e.state_dims())?));
     }
     let inputs = Host::read(x)?;
     let h0 = state.map(host).transpose()?;
@@ -205,7 +220,7 @@ pub(crate) fn kda_backward(
     }
     #[cfg(feature = "gpu")]
     if q.on_gpu() {
-        return Err(TensorError::UnsupportedOnDevice { op: OP, dtype });
+        return device_backward(x, state, &e, scale, (dout, dstate));
     }
     let inputs = Host::read(x)?;
     let h0 = state.map(host).transpose()?;
@@ -223,6 +238,102 @@ pub(crate) fn kda_backward(
             tensor(dv, v.dims(), dtype)?,
             tensor(dg, q.dims(), dtype)?,
             tensor(db, beta.dims(), dtype)?,
+        ],
+        dh0,
+    ))
+}
+
+#[cfg(feature = "gpu")]
+fn device_shape(e: &Extent, dtype: DType, scale: f64) -> TensorResult<KdaShape> {
+    if !matches!(dtype, DType::F32 | DType::BF16) || e.k > KDA_MAX_DIM {
+        return Err(TensorError::UnsupportedOnDevice { op: OP, dtype });
+    }
+    let chunks = (0..e.seqs())
+        .map(|n| (e.spans[n + 1] - e.spans[n]).div_ceil(CHUNK))
+        .sum();
+    Ok(KdaShape {
+        tokens: e.tokens,
+        heads: e.heads,
+        seqs: e.seqs(),
+        chunks,
+        k: e.k,
+        v: e.v,
+        scale: scale as f32,
+    })
+}
+
+/// The sequence offsets, then the index of each sequence's first chunk, as `I32` on
+/// `device`.
+#[cfg(feature = "gpu")]
+fn meta(e: &Extent, device: &Device) -> TensorResult<Tensor> {
+    let mut words = e.spans.clone();
+    let mut first = 0;
+    for n in 0..e.seqs() {
+        words.push(first);
+        first += (e.spans[n + 1] - e.spans[n]).div_ceil(CHUNK);
+    }
+    let words = words
+        .into_iter()
+        .map(i32::try_from)
+        .collect::<Result<Vec<i32>, _>>()
+        .map_err(|_| DeviceError::SizeOverflow { op: OP })?;
+    let len = words.len();
+    Tensor::from_vec(words, &[len], device)
+}
+
+#[cfg(feature = "gpu")]
+fn dense_all(x: [&Tensor; 5]) -> TensorResult<[Tensor; 5]> {
+    let [q, k, v, g, b] = x;
+    Ok([dense(q)?, dense(k)?, dense(v)?, dense(g)?, dense(b)?])
+}
+
+#[cfg(feature = "gpu")]
+fn buffers(x: &[Tensor; 5]) -> TensorResult<[&DeviceBuffer; 5]> {
+    let [q, k, v, g, b] = x;
+    Ok([buffer(q)?, buffer(k)?, buffer(v)?, buffer(g)?, buffer(b)?])
+}
+
+#[cfg(feature = "gpu")]
+fn device_backward(
+    x: [&Tensor; 5],
+    state: Option<&Tensor>,
+    e: &Extent,
+    scale: f64,
+    (dout, dstate): (&Tensor, Option<&Tensor>),
+) -> TensorResult<([Tensor; 5], Option<Tensor>)> {
+    let [q, _, v, _, beta] = x;
+    let dtype = q.dtype();
+    let shape = device_shape(e, dtype, scale)?;
+    let (x, meta) = (dense_all(x)?, meta(e, &q.device())?);
+    let h0 = state.map(dense).transpose()?;
+    let dout = dense(dout)?;
+    let dht = dstate.map(dense).transpose()?;
+    let (dv, part, dh0, blocks) = buffer(&x[0])?.gpu().kda_backward_dev(
+        buffers(&x)?,
+        h0.as_ref().map(buffer).transpose()?,
+        buffer(&meta)?,
+        (buffer(&dout)?, dht.as_ref().map(buffer).transpose()?),
+        &shape,
+    )?;
+    let rows = e.tokens * e.heads;
+    let sums = wrap(part, &[blocks, rows, 3 * e.k + 1])?.sum(&[0], false)?;
+    let pick = |at: usize, len: usize, dims: &[usize]| {
+        sums.narrow(1, at, len)?
+            .contiguous()?
+            .reshape(dims)?
+            .to_dtype(dtype)
+    };
+    let dh0 = match state {
+        Some(_) => Some(wrap(dh0, &e.state_dims())?),
+        None => None,
+    };
+    Ok((
+        [
+            pick(0, e.k, q.dims())?,
+            pick(e.k, e.k, q.dims())?,
+            wrap(dv, v.dims())?,
+            pick(2 * e.k, e.k, q.dims())?,
+            pick(3 * e.k, 1, beta.dims())?,
         ],
         dh0,
     ))
@@ -422,6 +533,97 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "gpu")]
+    use crate::autodiff::check::{gpu, values};
+
+    #[cfg(feature = "gpu")]
+    fn close(want: &Tensor, got: &Tensor, tol: f64, what: &str) {
+        let read = |t: &Tensor| host(&t.to(&Device::cpu()).unwrap()).unwrap();
+        let (a, b) = (read(want), read(got));
+        assert_eq!(a.len(), b.len());
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert!(
+                (x - y).abs() <= tol * (1.0 + x.abs()),
+                "{what} {i}: {x} {y}"
+            );
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn compare(
+        [time, heads, k, v]: [usize; 4],
+        cu: Option<&[i32]>,
+        with_state: bool,
+        dtype: DType,
+    ) {
+        let Some(device) = gpu() else { return };
+        let cpu = Device::cpu();
+        let seqs = cu.map_or(2, |cu| cu.len() - 1);
+        let batch = if cu.is_some() { 1 } else { 2 };
+        let make = |dims: &[usize], seed, low: f64, high: f64, dtype| {
+            let n = dims.iter().product();
+            Tensor::from_vec(values(n, seed, low, high), dims, &cpu)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap()
+        };
+        let kr = 1.0 / (k as f64).sqrt();
+        let qd = [batch, time, heads, k];
+        let vd = [batch, time, heads, v];
+        let sd = [seqs, heads, k, v];
+        let x = [
+            make(&qd, 1, -1.0, 1.0, dtype),
+            make(&qd, 2, -kr, kr, dtype),
+            make(&vd, 3, -1.0, 1.0, dtype),
+            make(&qd, 4, -0.3, -0.01, dtype),
+            make(&[batch, time, heads], 5, 0.2, 1.8, dtype),
+        ];
+        let h0 = with_state.then(|| make(&sd, 6, -1.0, 1.0, DType::F32));
+        let dout = make(&vd, 7, -1.0, 1.0, dtype);
+        let dht = with_state.then(|| make(&sd, 8, -1.0, 1.0, DType::F32));
+        let cu = cu.map(|cu| Tensor::from_slice(cu, &[cu.len()], &cpu).unwrap());
+        let run = |on: &Device| {
+            let x: Vec<Tensor> = x.iter().map(|t| t.to(on).unwrap()).collect();
+            let x = [&x[0], &x[1], &x[2], &x[3], &x[4]];
+            let h0 = h0.as_ref().map(|t| t.to(on).unwrap());
+            let dout = dout.to(on).unwrap();
+            let dht = dht.as_ref().map(|t| t.to(on).unwrap());
+            let (o, ht) = kda(x, h0.as_ref(), cu.as_ref(), None).unwrap();
+            let (grads, dh0) =
+                kda_backward(x, h0.as_ref(), cu.as_ref(), None, (&dout, dht.as_ref())).unwrap();
+            (o, ht, grads, dh0)
+        };
+        let (want, got) = (run(&cpu), run(&device));
+        let tol = if dtype == DType::BF16 { 3e-2 } else { 1e-4 };
+        close(&want.0, &got.0, tol, "o");
+        close(&want.1, &got.1, 1e-4, "final state");
+        for (name, (a, b)) in ["dq", "dk", "dv", "dg", "dbeta"]
+            .iter()
+            .zip(want.2.iter().zip(&got.2))
+        {
+            assert_eq!(a.dtype(), b.dtype());
+            close(a, b, tol, name);
+        }
+        assert_eq!(want.3.is_some(), got.3.is_some());
+        if let (Some(a), Some(b)) = (&want.3, &got.3) {
+            close(a, b, 1e-4, "dh0");
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn device_kda_matches_the_host_reference() {
+        compare(
+            [150, 2, 128, 128],
+            Some(&[0, 3, 3, 70, 150]),
+            true,
+            DType::F32,
+        );
+        compare([70, 2, 64, 48], None, false, DType::F32);
+        compare([40, 1, 20, 70], Some(&[0, 40]), true, DType::F32);
+        compare([66, 1, 97, 9], None, true, DType::F32);
+        compare([90, 2, 64, 64], Some(&[0, 20, 90]), true, DType::BF16);
+    }
 
     #[test]
     fn bad_seqlens_are_rejected() {

@@ -525,7 +525,12 @@ mod tests {
         let weight = |dims: &[usize], seed, like: &Var| {
             let n = dims.iter().product();
             let t = Tensor::from_vec(values(n, seed, 0.5, 1.5), dims, &cpu).unwrap();
-            Var::new(t.to_dtype(like.dtype()).unwrap())
+            Var::new(
+                t.to_dtype(like.dtype())
+                    .unwrap()
+                    .to(&like.device())
+                    .unwrap(),
+            )
         };
         let packed = [1, 70, 1, 3, 2];
         let inputs = |[b, t, h, k, v]: [usize; 5], n, seed| {
@@ -547,6 +552,7 @@ mod tests {
             o.mul(&wo)?.sum_all()?.add(&s.mul(&ws)?.sum_all()?)
         };
         check_numeric(&both, &inputs(packed, 2, 162), 1e-5);
+        check_device(&both, &inputs(packed, 2, 162), DType::F32, 1e-4);
         let batched = |x: &[Var]| {
             let (o, _) = kda(&x[0], &x[1], &x[2], &x[3], &x[4], None, None, Some(0.7))?;
             Ok(o)
