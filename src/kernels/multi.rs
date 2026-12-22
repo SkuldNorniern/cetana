@@ -19,9 +19,9 @@ const ADAM_COUNTED_MASTER_SLOTS: usize = 3;
 pub(crate) fn adam_slots(master: bool, skip: bool, counted: bool, clocked: bool) -> usize {
     if clocked {
         if master {
-            ADAM_COUNTED_MASTER_SLOTS
-        } else {
             ADAM_MASTER_SLOTS
+        } else {
+            ADAM_SLOTS
         }
     } else if master && counted {
         ADAM_COUNTED_MASTER_SLOTS
@@ -110,7 +110,7 @@ scale[0] = s
 /// zero keeps the small corrections of early steps exact to f32 rounding.
 fn bias_correction(k: &str, t: &str) -> String {
     format!(
-        "let bias_x{k} = ({t}) * p.ln_b{k}
+        "let bias_x{k} = ({t}) * ln_b{k}
 let bias_s{k} = bias_x{k} * (1.0 + bias_x{k} * (0.5 + bias_x{k} * (0.16666667 + bias_x{k} * (0.041666668 + bias_x{k} * (0.008333334 + bias_x{k} * (0.0013888889 + bias_x{k} * (0.0001984127 + bias_x{k} * 0.0000248015873)))))))
 let bias{k} = 0.0 - select(bias_x{k} > -0.5, bias_s{k}, exp(bias_x{k}) - 1.0)
 "
@@ -127,15 +127,14 @@ fn adam_source(
 ) -> String {
     let slots = adam_slots(master, skip, counted, clocked);
     let mut s = String::from(if clocked {
-        "push P { lr_scale: f32, b1: f32, b2: f32, eps: f32, l2: f32, decay: f32, ln_b1: f32, ln_b2: f32"
+        "push P { "
     } else if counted {
-        "push P { lr: f32, b1: f32, b2: f32, eps: f32, l2: f32, keep: f32, t: f32, ln_b1: f32, ln_b2: f32"
+        "push P { lr: f32, b1: f32, b2: f32, eps: f32, l2: f32, keep: f32, t: f32, ln_b1: f32, ln_b2: f32, "
     } else {
-        "push P { step: f32, b1: f32, b2: f32, eps: f32, l2: f32, keep: f32, inv_bias2: f32"
+        "push P { step: f32, b1: f32, b2: f32, eps: f32, l2: f32, keep: f32, inv_bias2: f32, "
     });
-    for i in 0..slots {
-        let _ = write!(s, ", n{i}: u32");
-    }
+    let lengths: Vec<String> = (0..slots).map(|i| format!("n{i}: u32")).collect();
+    s.push_str(&lengths.join(", "));
     s.push_str(" }\n@workgroup_size(256)\nkernel adam(");
     for i in 0..slots {
         let _ = write!(
@@ -153,7 +152,9 @@ fn adam_source(
         s.push_str("skipped: device buffer<f32>, ");
     }
     if clocked {
-        s.push_str("lr_now: device buffer<f32>, step_now: device buffer<f32>, ");
+        s.push_str(
+            "lr_now: device buffer<f32>, step_now: device buffer<f32>, hyper: device buffer<f32>, ",
+        );
     }
     s.push_str("p: P, id: global_id) {\nlet t = group_id().y\nlet i = id.x\n");
     if clocked {
@@ -162,16 +163,24 @@ fn adam_source(
         } else {
             "step_now[0]"
         };
-        s.push_str("let lr = lr_now[0] * p.lr_scale\nlet keep = 1.0 - lr * p.decay\n");
+        s.push_str(
+            "let b1 = hyper[1]\nlet b2 = hyper[2]\nlet eps = hyper[3]\nlet l2 = hyper[4]\n\
+             let ln_b1 = hyper[6]\nlet ln_b2 = hyper[7]\n\
+             let lr = lr_now[0] * hyper[0]\nlet keep = 1.0 - lr * hyper[5]\n",
+        );
         s.push_str(&bias_correction("1", t));
         s.push_str(&bias_correction("2", t));
         s.push_str("let step = lr / bias1\nlet ib2 = 1.0 / bias2\n");
-    } else if counted {
-        s.push_str(&bias_correction("1", "p.t - skipped[0]"));
-        s.push_str(&bias_correction("2", "p.t - skipped[0]"));
-        s.push_str("let keep = p.keep\nlet step = p.lr / bias1\nlet ib2 = 1.0 / bias2\n");
     } else {
-        s.push_str("let keep = p.keep\nlet step = p.step\nlet ib2 = p.inv_bias2\n");
+        s.push_str("let b1 = p.b1\nlet b2 = p.b2\nlet eps = p.eps\nlet l2 = p.l2\n");
+        if counted {
+            s.push_str("let ln_b1 = p.ln_b1\nlet ln_b2 = p.ln_b2\n");
+            s.push_str(&bias_correction("1", "p.t - skipped[0]"));
+            s.push_str(&bias_correction("2", "p.t - skipped[0]"));
+            s.push_str("let keep = p.keep\nlet step = p.lr / bias1\nlet ib2 = 1.0 / bias2\n");
+        } else {
+            s.push_str("let keep = p.keep\nlet step = p.step\nlet ib2 = p.inv_bias2\n");
+        }
     }
     let live = if skip { " && skip[0] == 0.0" } else { "" };
     for k in 0..slots {
@@ -184,12 +193,12 @@ fn adam_source(
             s,
             "if t == {k}u32 && i < p.n{k}{live} {{
 let wv = {read} * keep
-let gv = g{k}[i] + p.l2 * wv
-let mn = p.b1 * m{k}[i] + (1.0 - p.b1) * gv
-let vn = p.b2 * v{k}[i] + (1.0 - p.b2) * gv * gv
+let gv = g{k}[i] + l2 * wv
+let mn = b1 * m{k}[i] + (1.0 - b1) * gv
+let vn = b2 * v{k}[i] + (1.0 - b2) * gv * gv
 m{k}[i] = mn
 v{k}[i] = vn
-let nw = wv - step * mn / (sqrt(vn * ib2) + p.eps)
+let nw = wv - step * mn / (sqrt(vn * ib2) + eps)
 {write}
 }}
 "
@@ -205,14 +214,17 @@ enum Scale<'a> {
 }
 
 /// The learning rate and one-based step count of an Adam launch, read from one-element
-/// `f32` device buffers so a recorded launch replays with new values; the rate is scaled
-/// by `lr_scale` and the weight decays by `decay` times it.
+/// `f32` device buffers so a recorded launch replays with new values, and its constants
+/// `[lr_scale, beta1, beta2, eps, l2, decay, ln beta1, ln beta2]`, read from `hyper`: the
+/// rate is scaled by `lr_scale` and the weight decays by `decay` times it.
 pub(crate) struct AdamClock<'a> {
     pub lr: &'a DeviceBuffer,
     pub step: &'a DeviceBuffer,
-    pub lr_scale: f32,
-    pub decay: f32,
+    pub hyper: &'a DeviceBuffer,
 }
+
+/// Number of constants an [`AdamClock`] reads from its `hyper` buffer.
+pub(crate) const ADAM_HYPER: usize = 8;
 
 /// One tensor of a multi-tensor Adam launch.
 pub(crate) struct AdamSlot<'a> {
@@ -396,16 +408,7 @@ impl Gpu {
         }
         let mut buffers: Vec<&DeviceBuffer> = Vec::new();
         let mut scalars = match &clock {
-            Some(clock) => vec![
-                Scalar::F32(clock.lr_scale),
-                Scalar::F32(s.beta1),
-                Scalar::F32(s.beta2),
-                Scalar::F32(s.eps),
-                Scalar::F32(s.l2),
-                Scalar::F32(clock.decay),
-                Scalar::F32(s.ln_beta1),
-                Scalar::F32(s.ln_beta2),
-            ],
+            Some(_) => Vec::new(),
             None => vec![
                 Scalar::F32(if counted { s.lr } else { s.lr / s.bias1 }),
                 Scalar::F32(s.beta1),
@@ -472,9 +475,9 @@ impl Gpu {
             buffers.push(count);
         }
         if let Some(clock) = &clock {
-            for scalar in [clock.lr, clock.step] {
+            for (scalar, len) in [(clock.lr, 1), (clock.step, 1), (clock.hyper, ADAM_HYPER)] {
                 expect_dtype(op, scalar.dtype(), numina::DType::F32)?;
-                if scalar.len() != 1 {
+                if scalar.len() != len {
                     return Err(DeviceError::InvalidShape { op });
                 }
                 buffers.push(scalar);

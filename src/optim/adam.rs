@@ -204,8 +204,29 @@ impl Adam {
         if let Some(flag) = flag {
             inputs.push(on(flag)?);
         }
-        let head = inputs.len();
         let trained: Vec<usize> = (0..ws.len()).filter(|&i| !state.hyper[i].frozen).collect();
+        let mut hypers: Vec<Hyper> = Vec::new();
+        for &i in &trained {
+            if !hypers.contains(&state.hyper[i]) {
+                hypers.push(state.hyper[i]);
+            }
+        }
+        let c = self.config;
+        let updates: Vec<AdamUpdate> = hypers
+            .iter()
+            .map(|hyper| AdamUpdate {
+                lr: 0.0,
+                beta1: c.beta1,
+                beta2: c.beta2,
+                eps: c.eps,
+                weight_decay: hyper.weight_decay,
+                decoupled: c.decoupled_weight_decay,
+            })
+            .collect();
+        for (update, hyper) in updates.iter().zip(&hypers) {
+            inputs.push(update.constants(hyper.lr_scale, device)?);
+        }
+        let head = inputs.len();
         let mut layout = Vec::with_capacity(trained.len());
         for &i in &trained {
             let (Some(m), Some(v)) = (&state.exp_avg[i], &state.exp_avg_sq[i]) else {
@@ -213,10 +234,14 @@ impl Adam {
             };
             inputs.extend([ws[i].clone(), gs[i].clone(), m.clone(), v.clone()]);
             inputs.extend(state.master[i].clone());
-            layout.push((state.hyper[i], state.master[i].is_some()));
+            let group = hypers
+                .iter()
+                .position(|h| *h == state.hyper[i])
+                .unwrap_or(0);
+            layout.push((group, state.master[i].is_some()));
         }
-        let config = self.config;
         let has_flag = flag.is_some();
+        let constants = 3 + usize::from(has_flag);
         let forward = move |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
             let (lr, step, skipped) = (&v[0], &v[1], &v[2]);
             let flag = has_flag.then(|| &v[3]);
@@ -230,24 +255,17 @@ impl Adam {
                 }
                 None => skipped.clone(),
             };
-            let count = step.sub(&skipped)?;
             let mut at = head;
             let mut leaves = Vec::with_capacity(layout.len());
-            for &(hyper, master) in &layout {
+            for &(group, master) in &layout {
                 let width = if master { 5 } else { 4 };
-                leaves.push((hyper, &v[at..at + width]));
+                leaves.push((group, &v[at..at + width]));
                 at += width;
             }
-            let mut hypers: Vec<Hyper> = Vec::new();
-            for (hyper, _) in &leaves {
-                if !hypers.contains(hyper) {
-                    hypers.push(*hyper);
-                }
-            }
-            for hyper in hypers {
+            for (group, update) in updates.iter().enumerate() {
                 let items: Vec<AdamTensors<'_>> = leaves
                     .iter()
-                    .filter(|(h, _)| *h == hyper)
+                    .filter(|(g, _)| *g == group)
                     .map(|(_, t)| AdamTensors {
                         weight: &t[0],
                         grad: &t[1],
@@ -255,23 +273,15 @@ impl Adam {
                         v: &t[3],
                         master: t.get(4),
                         step: 0,
-                        skipped: None,
+                        skipped: Some(&skipped),
                     })
                     .collect();
-                let update = AdamUpdate {
-                    lr: 0.0,
-                    beta1: config.beta1,
-                    beta2: config.beta2,
-                    eps: config.eps,
-                    weight_decay: hyper.weight_decay,
-                    decoupled: config.decoupled_weight_decay,
-                };
                 let clock = UpdateClock {
                     lr,
-                    step: &count,
-                    lr_scale: hyper.lr_scale,
+                    step: &step,
+                    constants: &v[constants + group],
                 };
-                adam_update_many(&items, &update, flag, Some(&clock))?;
+                adam_update_many(&items, update, flag, Some(&clock))?;
             }
             let mut outs = vec![step, skipped];
             for (_, t) in &leaves {

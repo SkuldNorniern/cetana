@@ -1,9 +1,8 @@
-#[cfg(feature = "gpu")]
 use super::dense::Tensor;
-#[cfg(feature = "gpu")]
 use super::error::TensorResult;
 #[cfg(feature = "gpu")]
 use super::gpu::{buffer, dense};
+use crate::device::Device;
 #[cfg(feature = "gpu")]
 use crate::kernels::{AdamClock, AdamScalars, AdamSlot, RuleStep, SgdScalars, adam_slots};
 #[cfg(feature = "gpu")]
@@ -38,15 +37,39 @@ pub(crate) struct AdamTensors<'a> {
     pub skipped: Option<&'a Tensor>,
 }
 
-/// The learning rate and one-based count of steps taken, skipped ones left out, of an
-/// [`adam_update_many`] call as one-element `f32` tensors on the device, read there rather
-/// than by the host; the rate is multiplied by `lr_scale` and `step` replaces every
-/// item's own count.
+/// The learning rate and one-based step count of an [`adam_update_many`] call as
+/// one-element `f32` tensors on the device, read there rather than by the host, with the
+/// constants of [`AdamUpdate::constants`]; `step` replaces every item's own count, and an
+/// item's `skipped` count is subtracted from it.
 #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) struct UpdateClock<'a> {
     pub lr: &'a Tensor,
     pub step: &'a Tensor,
-    pub lr_scale: f64,
+    pub constants: &'a Tensor,
+}
+
+impl AdamUpdate {
+    /// What an [`UpdateClock`] carries of this update, its rate scaled by `lr_scale`, as
+    /// eight `f32` on `device`.
+    pub(crate) fn constants(&self, lr_scale: f64, device: &Device) -> TensorResult<Tensor> {
+        let (l2, decay) = if self.decoupled {
+            (0.0, self.weight_decay)
+        } else {
+            (self.weight_decay, 0.0)
+        };
+        let values = [
+            lr_scale,
+            self.beta1,
+            self.beta2,
+            self.eps,
+            l2,
+            decay,
+            self.beta1.ln(),
+            self.beta2.ln(),
+        ]
+        .map(|v| v as f32);
+        Tensor::from_vec(values.to_vec(), &[values.len()], device)
+    }
 }
 
 /// One SGD step for [`Tensor::sgd_update_`].
@@ -196,7 +219,7 @@ pub(crate) fn adam_update_many(
 ) -> TensorResult<()> {
     forbid("adam_update_many")?;
     let clock_parts = clock
-        .map(|c| -> TensorResult<_> { Ok((dense(c.lr)?, dense(c.step)?, c.lr_scale)) })
+        .map(|c| -> TensorResult<_> { Ok((dense(c.lr)?, dense(c.step)?, dense(c.constants)?)) })
         .transpose()?;
     let mut dense_parts = Vec::with_capacity(items.len());
     for item in items {
@@ -266,15 +289,10 @@ pub(crate) fn adam_update_many(
             let flag = skip.as_ref().map(buffer).transpose()?;
             let count = counted.as_ref().map(buffer).transpose()?;
             let on_device = match &clock_parts {
-                Some((lr, step, lr_scale)) => Some(AdamClock {
+                Some((lr, step, constants)) => Some(AdamClock {
                     lr: buffer(lr)?,
                     step: buffer(step)?,
-                    lr_scale: *lr_scale as f32,
-                    decay: if update.decoupled {
-                        update.weight_decay as f32
-                    } else {
-                        0.0
-                    },
+                    hyper: buffer(constants)?,
                 }),
                 None => None,
             };
@@ -291,9 +309,7 @@ pub(crate) fn adam_update_many(
 }
 
 #[cfg(not(feature = "gpu"))]
-use super::dense::Tensor;
-#[cfg(not(feature = "gpu"))]
-use super::error::{TensorError, TensorResult};
+use super::error::TensorError;
 
 #[cfg(not(feature = "gpu"))]
 impl Tensor {
