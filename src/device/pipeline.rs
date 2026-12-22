@@ -9,7 +9,7 @@ use zengpu::{
 };
 
 use super::Gpu;
-use super::error::{DeviceError, Result};
+use super::error::{DeviceError, DeviceResult};
 use super::inline::{Inline, MAX_BINDINGS};
 use crate::profiler::{count_launches, launch_start, record_launch, tag_launch};
 
@@ -82,9 +82,9 @@ impl Gpu {
     pub(crate) fn pipeline_text(
         &self,
         key: Kernel,
-        source: impl FnOnce() -> Result<String>,
+        source: impl FnOnce() -> DeviceResult<String>,
         block: [u32; 3],
-    ) -> Result<PipelineHandle> {
+    ) -> DeviceResult<PipelineHandle> {
         if let Some(pipeline) = self.cached_pipeline(key) {
             return Ok(pipeline);
         }
@@ -144,7 +144,7 @@ impl Gpu {
         pipeline: zengpu::PipelineHandle,
         bindings: Bindings<'_>,
         grid: [u32; 3],
-    ) -> Result<()> {
+    ) -> DeviceResult<()> {
         count_launches(1);
         let traced = launch_start();
         let trace = traced.map_or(0, |_| tag_launch(&self.pipeline_name(pipeline)));
@@ -213,7 +213,7 @@ impl Gpu {
     }
 
     /// Block until every launch so far has finished.
-    pub fn synchronize(&self) -> Result<()> {
+    pub fn synchronize(&self) -> DeviceResult<()> {
         Ok(self.wait_pending()?)
     }
 

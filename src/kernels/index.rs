@@ -3,9 +3,9 @@ use zengpu::Scalar;
 
 use super::launch::count;
 use super::walk::{Operand, Walk, float_buffer, walk_source};
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype};
 
-fn word(op: &'static str, value: isize) -> Result<Scalar> {
+fn word(op: &'static str, value: isize) -> DeviceResult<Scalar> {
     let value = i32::try_from(value).map_err(|_| DeviceError::SizeOverflow { op })?;
     Ok(Scalar::U32(value as u32))
 }
@@ -20,7 +20,7 @@ impl Gpu {
         src: Operand<'_>,
         axis_stride: isize,
         len: usize,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let name = "gather";
         let dtype = src.buf.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
@@ -58,7 +58,7 @@ impl Gpu {
         out: Operand<'_>,
         axis_stride: isize,
         len: usize,
-    ) -> Result<()> {
+    ) -> DeviceResult<()> {
         let name = "scatter_add";
         expect_dtype(name, index.buf.dtype(), DType::I32)?;
         expect_dtype(name, values.buf.dtype(), DType::F32)?;
@@ -90,7 +90,7 @@ impl Gpu {
         shape: &[usize],
         values: Operand<'_>,
         out: Operand<'_>,
-    ) -> Result<()> {
+    ) -> DeviceResult<()> {
         let name = "copy_into";
         let dtype = values.buf.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
@@ -125,7 +125,7 @@ impl Gpu {
         index: &DeviceBuffer,
         stride: isize,
         limit: usize,
-    ) -> Result<()> {
+    ) -> DeviceResult<()> {
         let name = "copy_into_at";
         let dtype = values.buf.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;

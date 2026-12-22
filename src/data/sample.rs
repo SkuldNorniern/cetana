@@ -1,6 +1,6 @@
 use numina::{DType, Element, as_bytes};
 
-use super::error::{DataError, Result};
+use super::error::{DataError, DataResult};
 use crate::tensor::Tensor;
 
 /// One array of a sample on the host: little-endian row-major bytes with a dtype and shape.
@@ -16,11 +16,11 @@ fn numel(shape: &[usize]) -> Option<usize> {
 }
 
 impl Field {
-    pub fn new<T: Element>(data: &[T], shape: &[usize]) -> Result<Field> {
+    pub fn new<T: Element>(data: &[T], shape: &[usize]) -> DataResult<Field> {
         Field::from_bytes(T::DTYPE, shape, as_bytes(data).to_vec())
     }
 
-    pub fn from_bytes(dtype: DType, shape: &[usize], bytes: Vec<u8>) -> Result<Field> {
+    pub fn from_bytes(dtype: DType, shape: &[usize], bytes: Vec<u8>) -> DataResult<Field> {
         let expected = numel(shape).and_then(|n| dtype.byte_len(n).ok());
         if expected != Some(bytes.len()) {
             return Err(DataError::FieldBytes {
@@ -60,7 +60,7 @@ pub struct Batch {
 }
 
 impl Batch {
-    pub fn into_array<const N: usize>(self) -> Result<[Tensor; N]> {
+    pub fn into_array<const N: usize>(self) -> DataResult<[Tensor; N]> {
         let got = self.tensors.len();
         self.tensors
             .try_into()
@@ -69,7 +69,7 @@ impl Batch {
 }
 
 /// Stack `samples` field by field; every sample must have the same fields.
-pub(super) fn stack(samples: &[Sample]) -> Result<Vec<Field>> {
+pub(super) fn stack(samples: &[Sample]) -> DataResult<Vec<Field>> {
     let Some(first) = samples.first() else {
         return Err(DataError::EmptyDataset);
     };

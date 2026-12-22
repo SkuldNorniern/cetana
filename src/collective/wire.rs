@@ -5,7 +5,7 @@ use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{AeadInOut, KeyInit, Nonce, Tag};
 use numina::DType;
 
-use super::error::{CollectiveError, IoContext, Result};
+use super::error::{CollectiveError, CollectiveResult, IoContext};
 
 pub(super) const FRAME_MAGIC: [u8; 4] = *b"CTNF";
 pub(super) const HEADER_LEN: usize = 20;
@@ -39,7 +39,7 @@ impl FrameCipher {
         seq: u64,
         header: &[u8],
         payload: &mut [u8],
-    ) -> Result<[u8; TAG_LEN]> {
+    ) -> CollectiveResult<[u8; TAG_LEN]> {
         let len = payload.len();
         let tag = self
             .0
@@ -74,7 +74,7 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    pub(super) fn from_code(code: u8) -> Result<Self> {
+    pub(super) fn from_code(code: u8) -> CollectiveResult<Self> {
         match code {
             1 => Ok(Self::ReduceScatter),
             2 => Ok(Self::AllGather),
@@ -92,7 +92,7 @@ pub(super) struct Header {
     pub(super) len: usize,
 }
 
-pub(super) fn dtype_from_code(code: u8) -> Result<DType> {
+pub(super) fn dtype_from_code(code: u8) -> CollectiveResult<DType> {
     [DType::F32, DType::BF16, DType::I32, DType::I64]
         .into_iter()
         .find(|dtype| *dtype as u8 == code)
@@ -109,7 +109,7 @@ pub(super) fn encode_header(kind: Kind, dtype: DType, seq: u64, len: usize) -> [
     out
 }
 
-pub(super) fn decode_header(raw: &[u8; HEADER_LEN]) -> Result<Header> {
+pub(super) fn decode_header(raw: &[u8; HEADER_LEN]) -> CollectiveResult<Header> {
     let mut magic = [0u8; 4];
     magic.copy_from_slice(&raw[..4]);
     if magic != FRAME_MAGIC {
@@ -150,7 +150,7 @@ pub(super) fn read_exact(
     buf: &mut [u8],
     context: IoContext,
     peer: usize,
-) -> Result<()> {
+) -> CollectiveResult<()> {
     stream
         .read_exact(buf)
         .map_err(|error| map_io(error, context, peer))
@@ -161,7 +161,7 @@ pub(super) fn write_all(
     buf: &[u8],
     context: IoContext,
     peer: usize,
-) -> Result<()> {
+) -> CollectiveResult<()> {
     stream
         .write_all(buf)
         .map_err(|error| map_io(error, context, peer))

@@ -3,7 +3,9 @@ use zengpu::Scalar;
 
 use super::launch::count;
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype, expect_len};
+use crate::device::{
+    DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype, expect_len,
+};
 
 const PARAMS_LANES: usize = 16;
 const PARAMS_BLOCK: usize = 32 * PARAMS_LANES;
@@ -152,7 +154,7 @@ impl Gpu {
         rows: usize,
         n: usize,
         eps: f32,
-    ) -> Result<(DeviceBuffer, DeviceBuffer, DeviceBuffer)> {
+    ) -> DeviceResult<(DeviceBuffer, DeviceBuffer, DeviceBuffer)> {
         let op = "layer_norm";
         let dtype = x.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
@@ -188,7 +190,7 @@ impl Gpu {
         rows: usize,
         n: usize,
         eps: f32,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let op = "rms_norm";
         let dtype = x.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
@@ -220,7 +222,7 @@ impl Gpu {
         mean: &DeviceBuffer,
         rstd: &DeviceBuffer,
         [rows, n]: [usize; 2],
-    ) -> Result<(DeviceBuffer, DeviceBuffer, DeviceBuffer)> {
+    ) -> DeviceResult<(DeviceBuffer, DeviceBuffer, DeviceBuffer)> {
         let op = "layer_norm_backward";
         let dtype = x.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
@@ -259,6 +261,6 @@ impl Gpu {
     }
 }
 
-fn count_u32(op: &'static str, n: usize) -> Result<u32> {
+fn count_u32(op: &'static str, n: usize) -> DeviceResult<u32> {
     u32::try_from(n).map_err(|_| DeviceError::SizeOverflow { op })
 }

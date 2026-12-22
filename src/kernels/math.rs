@@ -3,7 +3,7 @@ use std::slice;
 
 use super::double::{compute_buffer, kernel_text};
 use super::walk::{Operand, Walk, float_buffer, walk_source};
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype};
 use crate::tensor::{FloatClass, MathOp};
 
 const ERFC_ABS: &str = "let z = abs(x)
@@ -61,7 +61,7 @@ impl Gpu {
         op: MathOp,
         shape: &[usize],
         a: Operand<'_>,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let name = "math";
         let dtype = a.buf.dtype();
         let ty = compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
@@ -93,7 +93,7 @@ impl Gpu {
         class: FloatClass,
         shape: &[usize],
         a: Operand<'_>,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let name = "classify";
         let dtype = a.buf.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
@@ -119,7 +119,7 @@ impl Gpu {
         shape: &[usize],
         y: Operand<'_>,
         x: Operand<'_>,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let name = "atan2";
         let dtype = y.buf.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;

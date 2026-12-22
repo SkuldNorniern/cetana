@@ -2,7 +2,7 @@ use std::sync::atomic::AtomicU32;
 use std::time::Duration;
 
 #[cfg(not(unix))]
-use super::error::{CollectiveError, Result};
+use super::error::{CollectiveError, CollectiveResult};
 
 /// Header words a segment's two ends synchronise through, by byte offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +72,7 @@ mod mapped {
         DATA_AT, Layout, MAGIC, MAGIC_AT, META_AT, SLOT_BYTES_AT, SLOTS_AT, VERSION, VERSION_AT,
         Word,
     };
-    use crate::collective::error::{CollectiveError, IoContext, Result, ShmField};
+    use crate::collective::error::{CollectiveError, CollectiveResult, IoContext, ShmField};
 
     fn os(error: Errno) -> CollectiveError {
         CollectiveError::Io {
@@ -99,7 +99,7 @@ mod mapped {
 
     impl Segment {
         /// Create `name` exclusively with mode 0600, size it for `layout` and write the header.
-        pub(in crate::collective) fn create(name: &str, layout: Layout) -> Result<Self> {
+        pub(in crate::collective) fn create(name: &str, layout: Layout) -> CollectiveResult<Self> {
             if !layout.valid() {
                 return Err(CollectiveError::BadShmLayout {
                     slots: layout.slots,
@@ -140,7 +140,7 @@ mod mapped {
 
         /// Map `name`, created by a peer of this user for `layout`, after checking its
         /// owner, mode, size and header.
-        pub(in crate::collective) fn open(name: &str, layout: Layout) -> Result<Self> {
+        pub(in crate::collective) fn open(name: &str, layout: Layout) -> CollectiveResult<Self> {
             if !layout.valid() {
                 return Err(corrupt(ShmField::Layout));
             }
@@ -179,7 +179,7 @@ mod mapped {
         }
 
         /// Remove the name so nothing is left behind once both ends drop their mapping.
-        pub(in crate::collective) fn unlink(&mut self) -> Result<()> {
+        pub(in crate::collective) fn unlink(&mut self) -> CollectiveResult<()> {
             match self.name.take() {
                 Some(name) => shm::unlink(name.as_str()).map_err(os),
                 None => Ok(()),
@@ -202,7 +202,10 @@ mod mapped {
         }
 
         /// Length and tag words describing slot `index`.
-        pub(in crate::collective) fn meta(&self, index: usize) -> Result<(&AtomicU32, &AtomicU32)> {
+        pub(in crate::collective) fn meta(
+            &self,
+            index: usize,
+        ) -> CollectiveResult<(&AtomicU32, &AtomicU32)> {
             if index >= self.layout.slots {
                 return Err(corrupt(ShmField::Counter));
             }
@@ -210,7 +213,7 @@ mod mapped {
             Ok((self.word32(at), self.word32(at + 4)))
         }
 
-        fn slot_ptr(&self, index: usize, len: usize) -> Result<*mut u8> {
+        fn slot_ptr(&self, index: usize, len: usize) -> CollectiveResult<*mut u8> {
             if index >= self.layout.slots {
                 return Err(corrupt(ShmField::Counter));
             }
@@ -227,14 +230,22 @@ mod mapped {
 
         /// The first `len` bytes of slot `index`, which the producer has published and will
         /// not touch until the consumer releases it.
-        pub(in crate::collective) fn slot(&self, index: usize, len: usize) -> Result<&[u8]> {
+        pub(in crate::collective) fn slot(
+            &self,
+            index: usize,
+            len: usize,
+        ) -> CollectiveResult<&[u8]> {
             let ptr = self.slot_ptr(index, len)?;
             // SAFETY: the range lies inside the mapping, which outlives the borrow of self.
             Ok(unsafe { from_raw_parts(ptr, len) })
         }
 
         /// Copy `data` into slot `index`, which the consumer has released.
-        pub(in crate::collective) fn fill(&mut self, index: usize, data: &[u8]) -> Result<()> {
+        pub(in crate::collective) fn fill(
+            &mut self,
+            index: usize,
+            data: &[u8],
+        ) -> CollectiveResult<()> {
             let ptr = self.slot_ptr(index, data.len())?;
             // SAFETY: the destination lies inside the mapping and cannot overlap `data`, a
             // slice this process owns outside it.
@@ -243,7 +254,7 @@ mod mapped {
         }
     }
 
-    fn map(fd: &OwnedFd, layout: Layout) -> Result<NonNull<u8>> {
+    fn map(fd: &OwnedFd, layout: Layout) -> CollectiveResult<NonNull<u8>> {
         // SAFETY: a fresh shared mapping chosen by the kernel overlaps nothing in this
         // process; the fd is sized to `layout.size()` and the mapping is undone in Drop.
         let ptr = unsafe {
@@ -279,11 +290,11 @@ pub(super) enum Segment {}
 
 #[cfg(not(unix))]
 impl Segment {
-    pub(super) fn create(_: &str, _: Layout) -> Result<Self> {
+    pub(super) fn create(_: &str, _: Layout) -> CollectiveResult<Self> {
         Err(CollectiveError::ShmUnsupported)
     }
 
-    pub(super) fn open(_: &str, _: Layout) -> Result<Self> {
+    pub(super) fn open(_: &str, _: Layout) -> CollectiveResult<Self> {
         Err(CollectiveError::ShmUnsupported)
     }
 
@@ -291,7 +302,7 @@ impl Segment {
         match *self {}
     }
 
-    pub(super) fn unlink(&mut self) -> Result<()> {
+    pub(super) fn unlink(&mut self) -> CollectiveResult<()> {
         match *self {}
     }
 
@@ -299,15 +310,15 @@ impl Segment {
         match *self {}
     }
 
-    pub(super) fn meta(&self, _: usize) -> Result<(&AtomicU32, &AtomicU32)> {
+    pub(super) fn meta(&self, _: usize) -> CollectiveResult<(&AtomicU32, &AtomicU32)> {
         match *self {}
     }
 
-    pub(super) fn slot(&self, _: usize, _: usize) -> Result<&[u8]> {
+    pub(super) fn slot(&self, _: usize, _: usize) -> CollectiveResult<&[u8]> {
         match *self {}
     }
 
-    pub(super) fn fill(&mut self, _: usize, _: &[u8]) -> Result<()> {
+    pub(super) fn fill(&mut self, _: usize, _: &[u8]) -> CollectiveResult<()> {
         match *self {}
     }
 }
@@ -348,7 +359,7 @@ mod tests {
     use rustix::shm::{self, OFlags};
 
     use super::*;
-    use crate::collective::error::{CollectiveError, Result, ShmField};
+    use crate::collective::error::{CollectiveError, CollectiveResult, ShmField};
     use crate::collective::handshake::link_id;
 
     fn fresh_name() -> String {
@@ -360,7 +371,7 @@ mod tests {
         format!("/cetana-test-{id}")
     }
 
-    fn field(result: Result<Segment>) -> Option<ShmField> {
+    fn field(result: CollectiveResult<Segment>) -> Option<ShmField> {
         match result {
             Err(CollectiveError::ShmCorrupt { field }) => Some(field),
             _ => None,

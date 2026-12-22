@@ -1,4 +1,4 @@
-use super::error::{DataError, Result};
+use super::error::{DataError, DataResult};
 
 /// Decides which dataset indices an epoch visits and in what order.
 pub trait Sampler: Send + Sync {
@@ -70,7 +70,7 @@ pub struct DistributedSampler {
 }
 
 impl DistributedSampler {
-    pub fn new(rank: usize, world: usize) -> Result<DistributedSampler> {
+    pub fn new(rank: usize, world: usize) -> DataResult<DistributedSampler> {
         if world == 0 || rank >= world {
             return Err(DataError::BadShard { rank, world });
         }

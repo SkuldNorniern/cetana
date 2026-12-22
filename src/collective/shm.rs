@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use numina::DType;
 
 use super::datagram::control_open;
-use super::error::{CollectiveError, IoContext, Result, ShmField};
+use super::error::{CollectiveError, CollectiveResult, IoContext, ShmField};
 use super::handshake::{SHM_ACK, SHM_OFFER, TcpConfig, arm, env_number, link_id};
 use super::lanes::Staging;
 use super::ring::{RingLink, StagedLink};
@@ -44,7 +44,7 @@ impl Default for ShmConfig {
 
 impl ShmConfig {
     /// Defaults, overridden by `CETANA_SHM_SLOTS` and `CETANA_SHM_SLOT_BYTES`.
-    pub fn from_env() -> Result<Self> {
+    pub fn from_env() -> CollectiveResult<Self> {
         let mut config = Self::default();
         for (name, field) in [
             ("CETANA_SHM_SLOTS", &mut config.slots),
@@ -58,7 +58,7 @@ impl ShmConfig {
         Ok(config)
     }
 
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> CollectiveResult<()> {
         if self.layout().valid() {
             Ok(())
         } else {
@@ -128,7 +128,7 @@ impl Endpoint {
         ready: impl Fn(u32) -> bool,
         abort: &AtomicBool,
         timeout: Duration,
-    ) -> Result<Option<u32>> {
+    ) -> CollectiveResult<Option<u32>> {
         let value = self.segment.word(word);
         for _ in 0..SPINS {
             let seen = value.load(Ordering::Acquire);
@@ -179,7 +179,7 @@ impl Endpoint {
         piece: &[u8],
         abort: &AtomicBool,
         timeout: Duration,
-    ) -> Result<bool> {
+    ) -> CollectiveResult<bool> {
         let slots = self.segment.layout().slots as u32;
         let head = self.count;
         let full = |tail: u32| head.wrapping_sub(tail) == slots;
@@ -209,8 +209,8 @@ impl Endpoint {
         expect: usize,
         abort: &AtomicBool,
         timeout: Duration,
-        f: &mut dyn FnMut(&[u8]) -> Result<()>,
-    ) -> Result<bool> {
+        f: &mut dyn FnMut(&[u8]) -> CollectiveResult<()>,
+    ) -> CollectiveResult<bool> {
         let slots = self.segment.layout().slots as u32;
         let tail = self.count;
         let Some(head) = self.wait(Word::Head, Word::HeadWaiting, |h| h != tail, abort, timeout)?
@@ -261,7 +261,7 @@ impl Endpoint {
         data: &[u8],
         abort: &AtomicBool,
         timeout: Duration,
-    ) -> Result<()> {
+    ) -> CollectiveResult<()> {
         if data.is_empty() {
             self.push(kind, dtype, data, abort, timeout)?;
             return Ok(());
@@ -283,8 +283,8 @@ impl Endpoint {
         len: usize,
         abort: &AtomicBool,
         timeout: Duration,
-        f: &mut dyn FnMut(usize, &[u8]) -> Result<()>,
-    ) -> Result<()> {
+        f: &mut dyn FnMut(usize, &[u8]) -> CollectiveResult<()>,
+    ) -> CollectiveResult<()> {
         let size = self.segment.layout().slot_bytes;
         let mut offset = 0;
         loop {
@@ -324,7 +324,7 @@ impl RingLink for ShmLink {
         self.world_size
     }
 
-    fn send_bytes(&mut self, kind: Kind, dtype: DType, data: &[u8]) -> Result<()> {
+    fn send_bytes(&mut self, kind: Kind, dtype: DType, data: &[u8]) -> CollectiveResult<()> {
         let never = AtomicBool::new(false);
         self.out.send_chunk(kind, dtype, data, &never, self.timeout)
     }
@@ -334,14 +334,14 @@ impl RingLink for ShmLink {
         kind: Kind,
         dtype: DType,
         len: usize,
-        f: &mut dyn FnMut(usize, &[u8]) -> Result<()>,
-    ) -> Result<()> {
+        f: &mut dyn FnMut(usize, &[u8]) -> CollectiveResult<()>,
+    ) -> CollectiveResult<()> {
         let never = AtomicBool::new(false);
         self.inc
             .recv_chunk(kind, dtype, len, &never, self.timeout, f)
     }
 
-    fn flush_sent(&mut self) -> Result<()> {
+    fn flush_sent(&mut self) -> CollectiveResult<()> {
         Ok(())
     }
 
@@ -353,8 +353,8 @@ impl RingLink for ShmLink {
         dtype: DType,
         data: &[u8],
         len: usize,
-        f: &mut dyn FnMut(usize, &[u8]) -> Result<()>,
-    ) -> Result<()> {
+        f: &mut dyn FnMut(usize, &[u8]) -> CollectiveResult<()>,
+    ) -> CollectiveResult<()> {
         let Self {
             out,
             inc,
@@ -394,7 +394,7 @@ impl RingLink for ShmLink {
         dtype: DType,
         buf: &mut [u8],
         forward: bool,
-    ) -> Result<()> {
+    ) -> CollectiveResult<()> {
         let Self {
             out, inc, timeout, ..
         } = self;
@@ -423,7 +423,7 @@ fn host_id() -> [u8; HOST_LEN] {
     hmac_sha256(b"cetana host", &[&machine, &boot])
 }
 
-fn segment_name() -> Result<String> {
+fn segment_name() -> CollectiveResult<String> {
     let mut name = String::with_capacity(NAME_LEN);
     name.push_str(NAME_PREFIX);
     for byte in link_id()? {
@@ -443,7 +443,7 @@ fn encode_offer(host: &[u8; HOST_LEN], name: &str, layout: Layout) -> Vec<u8> {
     out
 }
 
-fn decode_offer(raw: &[u8]) -> Result<([u8; HOST_LEN], String, Layout)> {
+fn decode_offer(raw: &[u8]) -> CollectiveResult<([u8; HOST_LEN], String, Layout)> {
     let bad = |field| CollectiveError::ShmCorrupt { field };
     let (host, rest) = raw.split_at_checked(HOST_LEN).ok_or(bad(ShmField::Name))?;
     let (name, rest) = rest.split_at_checked(NAME_LEN).ok_or(bad(ShmField::Name))?;
@@ -475,7 +475,7 @@ fn send_sealed(
     cipher: &FrameCipher,
     mut message: Vec<u8>,
     peer: usize,
-) -> Result<()> {
+) -> CollectiveResult<()> {
     let tag = cipher.seal(0, SEALED_AAD, &mut message)?;
     message.extend_from_slice(&tag);
     write_all(stream, &message, IoContext::Handshake, peer)
@@ -486,7 +486,7 @@ fn read_sealed(
     cipher: &FrameCipher,
     len: usize,
     peer: usize,
-) -> Result<Vec<u8>> {
+) -> CollectiveResult<Vec<u8>> {
     let mut message = vec![0u8; len + TAG_LEN];
     read_exact(stream, &mut message, IoContext::Handshake, peer)?;
     let (body, tag) = message.split_at_mut(len);
@@ -501,7 +501,7 @@ fn read_sealed(
 /// with each neighbour over the authenticated connection: every rank offers the segment it
 /// created to the next rank, maps the one the previous rank offers and acknowledges it,
 /// and unlinks its own once acknowledged.
-pub(super) fn connect(config: &TcpConfig, shm: ShmConfig) -> Result<ShmLink> {
+pub(super) fn connect(config: &TcpConfig, shm: ShmConfig) -> CollectiveResult<ShmLink> {
     shm.validate()?;
     let world = config.world_size;
     let rank = config.rank;

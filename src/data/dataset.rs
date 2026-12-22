@@ -1,4 +1,4 @@
-use super::error::{DataError, Result};
+use super::error::{DataError, DataResult};
 use super::sample::{Field, Sample};
 use crate::tensor::Tensor;
 
@@ -6,7 +6,7 @@ use crate::tensor::Tensor;
 pub trait Dataset: Send + Sync {
     fn len(&self) -> usize;
 
-    fn get(&self, index: usize) -> Result<Sample>;
+    fn get(&self, index: usize) -> DataResult<Sample>;
 
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -20,7 +20,7 @@ pub struct TensorDataset {
 }
 
 impl TensorDataset {
-    pub fn new(tensors: &[Tensor]) -> Result<TensorDataset> {
+    pub fn new(tensors: &[Tensor]) -> DataResult<TensorDataset> {
         let mut fields = Vec::with_capacity(tensors.len());
         let mut rows = None;
         for (i, tensor) in tensors.iter().enumerate() {
@@ -49,7 +49,7 @@ impl Dataset for TensorDataset {
         self.rows
     }
 
-    fn get(&self, index: usize) -> Result<Sample> {
+    fn get(&self, index: usize) -> DataResult<Sample> {
         if index >= self.rows {
             return Err(DataError::IndexOutOfRange {
                 index,

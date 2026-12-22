@@ -3,7 +3,7 @@ use zengpu::Scalar;
 
 use super::launch::count;
 use super::walk::float_buffer;
-use crate::device::{CaptureFault, DeviceBuffer, DeviceError, Gpu, Kernel, Result};
+use crate::device::{CaptureFault, DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 
 /// How [`Gpu::sample_rows_dev`] draws a token from each row of logits.
 #[derive(Debug, Clone, Copy)]
@@ -174,7 +174,7 @@ impl Gpu {
         rows: usize,
         vocab: usize,
         settings: SampleSettings,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         self.note_fault(CaptureFault::HostRandom);
         let op = "sample_rows";
         let dtype = logits.dtype();

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use log::warn;
 use numina::DType;
 
-use super::error::{CollectiveError, IoContext, Result};
+use super::error::{CollectiveError, CollectiveResult, IoContext};
 use super::lanes::{Command, ErrorSlot, record};
 use super::udp::UdpConfig;
 use super::wire::{FrameCipher, Kind, TAG_LEN, dtype_from_code, map_io};
@@ -422,7 +422,7 @@ impl Outgoing {
         }
     }
 
-    fn transmit(&mut self, packet: u64, now: Instant) -> Result<()> {
+    fn transmit(&mut self, packet: u64, now: Instant) -> CollectiveResult<()> {
         let index = self.message_index(packet);
         let Some(message) = self.queue.get(index) else {
             return Ok(());
@@ -462,7 +462,7 @@ impl Outgoing {
             .map_err(|error| map_io(error, IoContext::WriteFrame, self.peer))
     }
 
-    fn send_new(&mut self, now: Instant) -> Result<()> {
+    fn send_new(&mut self, now: Instant) -> CollectiveResult<()> {
         if self.una == self.nxt {
             self.armed = now;
             self.last_progress = now;
@@ -519,7 +519,7 @@ impl Outgoing {
         true
     }
 
-    fn on_ack(&mut self, len: usize, now: Instant) -> Result<()> {
+    fn on_ack(&mut self, len: usize, now: Instant) -> CollectiveResult<()> {
         let inbox = &mut self.inbox[..len];
         if len != ACK_LEN || inbox[..4] != MAGIC || inbox[4] != ACK {
             self.rejected += 1;
@@ -581,7 +581,7 @@ impl Outgoing {
         Ok(())
     }
 
-    fn timers(&mut self, now: Instant) -> Result<()> {
+    fn timers(&mut self, now: Instant) -> CollectiveResult<()> {
         if self.una < self.nxt && now >= self.armed + self.rto {
             self.transmit(self.una, now)?;
             self.rto = (self.rto * 2).min(MAX_RTO);
@@ -612,7 +612,7 @@ impl Outgoing {
         }
     }
 
-    fn step(&mut self, spare: &Sender<Vec<u8>>) -> Result<()> {
+    fn step(&mut self, spare: &Sender<Vec<u8>>) -> CollectiveResult<()> {
         self.send_new(Instant::now())?;
         match self.lane.socket.recv(&mut self.inbox) {
             Ok(len) => self.on_ack(len, Instant::now())?,
@@ -762,7 +762,7 @@ impl Incoming {
         }
     }
 
-    fn send_ack(&mut self) -> Result<()> {
+    fn send_ack(&mut self) -> CollectiveResult<()> {
         let limit = self.returned + SLOTS;
         let seq = self.seq;
         self.seq += 1;
@@ -792,7 +792,7 @@ impl Incoming {
 
     /// Check and store the datagram of `len` bytes in `inbox`. Anything that fails
     /// authentication is counted and dropped without a reply.
-    fn on_datagram(&mut self, len: usize, arrivals: &Sender<Arrival>) -> Result<Verdict> {
+    fn on_datagram(&mut self, len: usize, arrivals: &Sender<Arrival>) -> CollectiveResult<Verdict> {
         if !(DATA_HEADER + TAG_LEN..=DATAGRAM_CAP).contains(&len)
             || self.inbox[..4] != MAGIC
             || self.inbox[4] != DATA

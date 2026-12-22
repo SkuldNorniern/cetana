@@ -3,7 +3,7 @@ use zengpu::{Bindings, Scalar};
 
 use super::double::{compute_buffer, kernel_text};
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 
 const BLOCK: usize = 256;
 const OUTER_LANES: usize = 16;
@@ -200,7 +200,7 @@ impl Gpu {
         base: usize,
         rows: usize,
         n: usize,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let dtype = x.dtype();
         let ty = compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         let needed = rows.checked_mul(n).and_then(|e| e.checked_add(base));
@@ -235,12 +235,12 @@ impl Gpu {
     fn run_rows(
         &self,
         key: Kernel,
-        source: impl FnOnce() -> Result<String>,
+        source: impl FnOnce() -> DeviceResult<String>,
         buffers: [&DeviceBuffer; 2],
         grid: usize,
         scalars: [Scalar; 6],
         small: bool,
-    ) -> Result<()> {
+    ) -> DeviceResult<()> {
         let pipeline = self.pipeline_text(key, source, [BLOCK as u32, 1, 1])?;
         let indices = [buffers[0].buf.index(), buffers[1].buf.index()];
         let bindings = Bindings {
@@ -263,7 +263,7 @@ impl Gpu {
         base: usize,
         rows: usize,
         n: usize,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let dtype = x.dtype();
         let ty = compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         let too_big = |_| DeviceError::SizeOverflow { op: "reduce" };
@@ -283,7 +283,7 @@ impl Gpu {
                       n: usize,
                       base: usize,
                       rows: usize|
-         -> Result<[Scalar; 6]> {
+         -> DeviceResult<[Scalar; 6]> {
             let u = |v: usize| u32::try_from(v).map(Scalar::U32).map_err(too_big);
             Ok([
                 u(rows)?,
@@ -346,7 +346,7 @@ impl Gpu {
         base: usize,
         rows: usize,
         n: usize,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let dtype = x.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         let needed = rows.checked_mul(n).and_then(|e| e.checked_add(base));

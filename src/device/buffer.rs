@@ -6,7 +6,7 @@ use numina::{DType, as_bytes};
 use zengpu::{BackendPreference, SubmissionStatus};
 
 use super::Gpu;
-use super::error::{DeviceError, Result};
+use super::error::{DeviceError, DeviceResult};
 use super::recording::CaptureFault;
 use crate::profiler::count_download;
 
@@ -22,7 +22,7 @@ pub(crate) fn write_epoch() -> u64 {
     WRITE_EPOCH.load(Ordering::Acquire)
 }
 
-pub(crate) fn elem_bytes(dtype: DType) -> Result<usize> {
+pub(crate) fn elem_bytes(dtype: DType) -> DeviceResult<usize> {
     match dtype {
         DType::F32 | DType::I32 => Ok(4),
         DType::BF16 | DType::F16 => Ok(2),
@@ -94,7 +94,11 @@ impl Gpu {
         Ok(())
     }
 
-    pub(crate) fn upload_dev_bytes(&self, dtype: DType, bytes: &[u8]) -> Result<DeviceBuffer> {
+    pub(crate) fn upload_dev_bytes(
+        &self,
+        dtype: DType,
+        bytes: &[u8],
+    ) -> DeviceResult<DeviceBuffer> {
         let width = elem_bytes(dtype)?;
         match dtype {
             DType::F16 => self.require_half()?,
@@ -115,7 +119,7 @@ impl Gpu {
         Ok(tensor)
     }
 
-    pub(crate) fn download_dev_bytes(&self, t: &DeviceBuffer) -> Result<Vec<u8>> {
+    pub(crate) fn download_dev_bytes(&self, t: &DeviceBuffer) -> DeviceResult<Vec<u8>> {
         let used = t.len * elem_bytes(t.dtype)?;
         count_download();
         self.note_fault(CaptureFault::HostRead);
@@ -128,7 +132,7 @@ impl Gpu {
         t: &DeviceBuffer,
         byte_offset: usize,
         dst: &mut [u8],
-    ) -> Result<()> {
+    ) -> DeviceResult<()> {
         let end = byte_offset.checked_add(dst.len());
         if end.is_none_or(|end| end > t.byte_size) {
             return Err(DeviceError::LengthMismatch {
@@ -147,7 +151,7 @@ impl Gpu {
     pub(crate) fn meta_buffer(
         &self,
         values: &[i32],
-    ) -> Result<(zengpu::BufferHandle, Option<DeviceBuffer>)> {
+    ) -> DeviceResult<(zengpu::BufferHandle, Option<DeviceBuffer>)> {
         let mut metas = self.metas.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(&buf) = metas.get(values) {
             return Ok((buf, None));
@@ -169,11 +173,11 @@ impl Gpu {
         Ok((buf, None))
     }
 
-    pub(crate) fn alloc_dev(&self, len: usize) -> Result<DeviceBuffer> {
+    pub(crate) fn alloc_dev(&self, len: usize) -> DeviceResult<DeviceBuffer> {
         self.alloc_dev_dtype(len, DType::F32)
     }
 
-    pub(crate) fn alloc_dev_dtype(&self, len: usize, dtype: DType) -> Result<DeviceBuffer> {
+    pub(crate) fn alloc_dev_dtype(&self, len: usize, dtype: DType) -> DeviceResult<DeviceBuffer> {
         let byte_size = len
             .checked_mul(elem_bytes(dtype)?)
             .and_then(|bytes| bytes.max(1).checked_next_multiple_of(4))

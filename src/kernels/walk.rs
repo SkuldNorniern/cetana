@@ -4,7 +4,7 @@ use numina::DType;
 use zengpu::{Bindings, Scalar};
 
 use super::launch::{count, groups_for};
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Inline, Kernel, MAX_BINDINGS, Result};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Inline, Kernel, MAX_BINDINGS};
 
 pub(crate) const MAX_RANK: usize = 8;
 const BLOCK: u32 = 256;
@@ -67,7 +67,11 @@ fn reach(shape: &[usize], strides: &[isize], offset: isize) -> Option<(isize, is
 impl Walk {
     /// Validate every operand against its buffer, then drop unit dimensions and merge
     /// dimensions that all operands walk contiguously.
-    pub(crate) fn new(op: &'static str, shape: &[usize], operands: &[Operand<'_>]) -> Result<Walk> {
+    pub(crate) fn new(
+        op: &'static str,
+        shape: &[usize],
+        operands: &[Operand<'_>],
+    ) -> DeviceResult<Walk> {
         let numel = shape
             .iter()
             .try_fold(1usize, |acc, &d| acc.checked_mul(d))
@@ -159,7 +163,7 @@ impl Walk {
         })
     }
 
-    fn meta(&self, op: &'static str) -> Result<Inline<i32, META_LEN>> {
+    fn meta(&self, op: &'static str) -> DeviceResult<Inline<i32, META_LEN>> {
         let fit = |v: isize| i32::try_from(v).map_err(|_| DeviceError::SizeOverflow { op });
         let mut meta = Inline::new(0);
         for &extent in &self.shape {
@@ -207,11 +211,11 @@ impl Gpu {
         &self,
         op: &'static str,
         key: Kernel,
-        source: impl FnOnce() -> Result<String>,
+        source: impl FnOnce() -> DeviceResult<String>,
         walk: &Walk,
         buffers: &[&DeviceBuffer],
         scalars: &[Scalar],
-    ) -> Result<()> {
+    ) -> DeviceResult<()> {
         let meta = walk.meta(op)?;
         let (meta, _keep) = self.meta_buffer(meta.as_slice())?;
         let mut indices = Inline::<u32, MAX_BINDINGS>::new(0);

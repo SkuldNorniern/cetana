@@ -2,7 +2,7 @@ use zengpu::Scalar;
 
 use super::launch::count;
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 
 pub(crate) const KDA_MAX_DIM: usize = 128;
 pub(crate) const KDA_CHUNK: usize = 64;
@@ -333,7 +333,7 @@ s[i] = work[at + {slot}]
     }
 }
 
-fn index_bound(op: &'static str, lens: &[usize]) -> Result<()> {
+fn index_bound(op: &'static str, lens: &[usize]) -> DeviceResult<()> {
     if lens.iter().all(|&n| u32::try_from(n).is_ok()) {
         Ok(())
     } else {
@@ -341,7 +341,7 @@ fn index_bound(op: &'static str, lens: &[usize]) -> Result<()> {
     }
 }
 
-fn grid(op: &'static str, split: &Split, shape: &KdaShape) -> Result<[u32; 3]> {
+fn grid(op: &'static str, split: &Split, shape: &KdaShape) -> DeviceResult<[u32; 3]> {
     let too_big = || DeviceError::SizeOverflow { op };
     let dim = |n: usize| {
         u32::try_from(n)
@@ -362,7 +362,7 @@ impl Gpu {
         h0: Option<&DeviceBuffer>,
         meta: &DeviceBuffer,
         shape: &KdaShape,
-    ) -> Result<(DeviceBuffer, DeviceBuffer)> {
+    ) -> DeviceResult<(DeviceBuffer, DeviceBuffer)> {
         let op = "kda";
         let dtype = x[0].dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
@@ -405,7 +405,7 @@ impl Gpu {
         meta: &DeviceBuffer,
         (dout, dht): (&DeviceBuffer, Option<&DeviceBuffer>),
         shape: &KdaShape,
-    ) -> Result<(DeviceBuffer, DeviceBuffer, DeviceBuffer, usize)> {
+    ) -> DeviceResult<(DeviceBuffer, DeviceBuffer, DeviceBuffer, usize)> {
         let op = "kda_backward";
         let dtype = x[0].dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;

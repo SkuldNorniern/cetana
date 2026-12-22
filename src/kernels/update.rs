@@ -3,7 +3,9 @@ use zengpu::Scalar;
 
 use super::launch::{count, groups_for};
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype, expect_len};
+use crate::device::{
+    DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype, expect_len,
+};
 
 /// Scalars of one [`Gpu::adam_update_dev`] step; `keep` multiplies the weight before the
 /// update and `l2` is the penalty added to the gradient.
@@ -209,7 +211,7 @@ pub(super) fn expect_same_len<const N: usize>(
     op: &'static str,
     weight: &DeviceBuffer,
     others: [&DeviceBuffer; N],
-) -> Result<()> {
+) -> DeviceResult<()> {
     for buf in others {
         expect_len(op, buf.len(), weight.len())?;
     }
@@ -221,7 +223,7 @@ fn check(
     weight: &DeviceBuffer,
     grad: &DeviceBuffer,
     state: &[&DeviceBuffer],
-) -> Result<(&'static str, &'static str)> {
+) -> DeviceResult<(&'static str, &'static str)> {
     let wt = float_buffer(weight.dtype()).ok_or(DeviceError::UnsupportedDType {
         dtype: weight.dtype(),
     })?;
@@ -246,7 +248,7 @@ impl Gpu {
         grad: &DeviceBuffer,
         state: &[&DeviceBuffer],
         step: RuleStep,
-    ) -> Result<()> {
+    ) -> DeviceResult<()> {
         let op = "rule_update";
         let (wt, gt) = check(op, weight, grad, state)?;
         if state.len() != step.state_slots() {
@@ -279,7 +281,7 @@ impl Gpu {
         grad: &DeviceBuffer,
         buf: &DeviceBuffer,
         s: SgdScalars,
-    ) -> Result<()> {
+    ) -> DeviceResult<()> {
         let op = "sgd_update";
         let (wt, gt) = check(op, weight, grad, &[buf])?;
         if weight.is_empty() {

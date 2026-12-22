@@ -20,7 +20,7 @@ mod work;
 mod zero;
 
 pub use ddp::{DEFAULT_BUCKET_BYTES, Ddp, DdpError, NoSync};
-pub use error::{CollectiveError, IoContext, LinkFault, Result, ShmField};
+pub use error::{CollectiveError, CollectiveResult, IoContext, LinkFault, ShmField};
 pub use fsdp::{Fsdp, FsdpUnit, UnitFn};
 pub use group::ProcessGroup;
 pub use handshake::TcpConfig;

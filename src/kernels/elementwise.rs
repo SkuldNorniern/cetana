@@ -2,7 +2,7 @@ use zengpu::Scalar;
 
 use super::double::{compute_buffer, kernel_text};
 use super::launch::{count, groups_for};
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 use numina::DType;
 
 fn fill_source(ty: &str) -> String {
@@ -53,7 +53,7 @@ impl Gpu {
         dst: &DeviceBuffer,
         at: usize,
         src: &DeviceBuffer,
-    ) -> Result<()> {
+    ) -> DeviceResult<()> {
         let ty =
             compute_buffer(dst.dtype).ok_or(DeviceError::UnsupportedDType { dtype: dst.dtype })?;
         if src.dtype != dst.dtype || at.checked_add(src.len).is_none_or(|end| end > dst.len) {
@@ -78,7 +78,12 @@ impl Gpu {
 
     /// A buffer of `len` elements of `dtype` holding `value`, written by a kernel so the
     /// host never touches the device.
-    pub(crate) fn fill_dev(&self, len: usize, value: f32, dtype: DType) -> Result<DeviceBuffer> {
+    pub(crate) fn fill_dev(
+        &self,
+        len: usize,
+        value: f32,
+        dtype: DType,
+    ) -> DeviceResult<DeviceBuffer> {
         self.fill_value_dev(len, f64::from(value), dtype)
     }
 
@@ -88,14 +93,14 @@ impl Gpu {
         len: usize,
         value: f64,
         dtype: DType,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         let out = self.alloc_dev_dtype(len, dtype)?;
         self.fill_into(&out, value)?;
         Ok(out)
     }
 
-    fn fill_into(&self, out: &DeviceBuffer, value: f64) -> Result<()> {
+    fn fill_into(&self, out: &DeviceBuffer, value: f64) -> DeviceResult<()> {
         let dtype = out.dtype;
         let ty = compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         if out.len == 0 {
@@ -121,11 +126,11 @@ impl Gpu {
         )
     }
 
-    pub(crate) fn zero_dev(&self, out: &DeviceBuffer) -> Result<()> {
+    pub(crate) fn zero_dev(&self, out: &DeviceBuffer) -> DeviceResult<()> {
         self.fill_into(out, 0.0)
     }
 
-    pub(crate) fn zeros_dev(&self, len: usize) -> Result<DeviceBuffer> {
+    pub(crate) fn zeros_dev(&self, len: usize) -> DeviceResult<DeviceBuffer> {
         let out = self.alloc_dev(len)?;
         if let Err(error) = self.zero_dev(&out) {
             drop(out);

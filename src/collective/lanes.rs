@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use numina::DType;
 
-use super::error::{CollectiveError, Result};
+use super::error::{CollectiveError, CollectiveResult};
 use super::wire::{Kind, TAG_LEN};
 
 /// Work for the sender thread of one lane.
@@ -67,7 +67,7 @@ impl Writers {
         (writers, spare_tx)
     }
 
-    fn take_failure(&self) -> Result<()> {
+    fn take_failure(&self) -> CollectiveResult<()> {
         match self
             .failure
             .lock()
@@ -79,7 +79,7 @@ impl Writers {
         }
     }
 
-    fn command(&self, lane: usize, command: Command) -> Result<()> {
+    fn command(&self, lane: usize, command: Command) -> CollectiveResult<()> {
         self.take_failure()?;
         self.commands
             .get(lane)
@@ -94,7 +94,7 @@ impl Writers {
         kind: Kind,
         dtype: DType,
         payload: Vec<u8>,
-    ) -> Result<()> {
+    ) -> CollectiveResult<()> {
         self.command(
             lane,
             Command::Frame {
@@ -105,7 +105,13 @@ impl Writers {
         )
     }
 
-    fn send_stripe(&self, lane: usize, kind: Kind, dtype: DType, data: &[u8]) -> Result<()> {
+    fn send_stripe(
+        &self,
+        lane: usize,
+        kind: Kind,
+        dtype: DType,
+        data: &[u8],
+    ) -> CollectiveResult<()> {
         if data.is_empty() {
             return self.send_frame(lane, kind, dtype, Vec::new());
         }
@@ -116,7 +122,7 @@ impl Writers {
     }
 
     /// Queue `data` striped over the lanes; never blocks on the network.
-    pub(super) fn send_chunk(&self, kind: Kind, dtype: DType, data: &[u8]) -> Result<()> {
+    pub(super) fn send_chunk(&self, kind: Kind, dtype: DType, data: &[u8]) -> CollectiveResult<()> {
         let count = self.commands.len();
         for lane in 0..count {
             let (start, end) = stripe(data.len(), count, lane);
@@ -137,7 +143,7 @@ impl Writers {
     }
 
     /// Block until every queued frame was handed over, reporting a send failure.
-    pub(super) fn flush(&self) -> Result<()> {
+    pub(super) fn flush(&self) -> CollectiveResult<()> {
         let (tx, rx) = channel();
         for lane in 0..self.commands.len() {
             self.command(lane, Command::Flush(tx.clone()))?;

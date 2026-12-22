@@ -1,6 +1,6 @@
 use std::hash::{BuildHasherDefault, Hasher};
 
-use super::error::{DeviceError, Result};
+use super::error::{DeviceError, DeviceResult};
 
 /// Most buffers or scalars one launch can bind: a kernel gets at most 32 parameters.
 pub(crate) const MAX_BINDINGS: usize = 32;
@@ -21,13 +21,13 @@ impl<T: Copy, const N: usize> Inline<T, N> {
         }
     }
 
-    pub(crate) fn from_slice(fill: T, items: &[T]) -> Result<Self> {
+    pub(crate) fn from_slice(fill: T, items: &[T]) -> DeviceResult<Self> {
         let mut out = Inline::new(fill);
         out.extend("launch", items.iter().copied())?;
         Ok(out)
     }
 
-    pub(crate) fn push(&mut self, op: &'static str, item: T) -> Result<()> {
+    pub(crate) fn push(&mut self, op: &'static str, item: T) -> DeviceResult<()> {
         let slot = self
             .items
             .get_mut(self.len)
@@ -41,7 +41,7 @@ impl<T: Copy, const N: usize> Inline<T, N> {
         &mut self,
         op: &'static str,
         items: impl IntoIterator<Item = T>,
-    ) -> Result<()> {
+    ) -> DeviceResult<()> {
         items.into_iter().try_for_each(|item| self.push(op, item))
     }
 

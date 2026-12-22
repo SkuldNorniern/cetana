@@ -3,9 +3,9 @@ use std::slice;
 
 use super::double::{compute_buffer, kernel_text};
 use super::walk::{Operand, Walk, walk_source};
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 
-pub(super) fn expression(op: UnaryOp) -> Result<&'static str> {
+pub(super) fn expression(op: UnaryOp) -> DeviceResult<&'static str> {
     Ok(match op {
         UnaryOp::Neg => "-x",
         UnaryOp::Abs => "abs(x)",
@@ -30,7 +30,7 @@ impl Gpu {
         op: UnaryOp,
         shape: &[usize],
         a: Operand<'_>,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let name = "unary";
         let dtype = a.buf.dtype();
         let ty = compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;

@@ -11,7 +11,7 @@ use zengpu::{
 
 use super::buffer::elem_bytes;
 use super::recording::CaptureFault;
-use super::{Device, DeviceBuffer, DeviceError, Gpu, Result};
+use super::{Device, DeviceBuffer, DeviceError, DeviceResult, Gpu};
 
 const STAGE_CHUNK: usize = 4 << 20;
 
@@ -37,7 +37,7 @@ impl Gpu {
     /// Copy `src`, which lives on another device, into a new buffer here. A direct peer link
     /// is used when the backend has one; otherwise the bytes move through reused host slots,
     /// reading chunk `k + 1` from `src` while chunk `k` is written here.
-    pub fn copy_from_peer(&self, src: &DeviceBuffer) -> Result<DeviceBuffer> {
+    pub fn copy_from_peer(&self, src: &DeviceBuffer) -> DeviceResult<DeviceBuffer> {
         self.note_fault(CaptureFault::OtherDevice);
         src.gpu().note_fault(CaptureFault::OtherDevice);
         let dst = self.alloc_dev_dtype(src.len(), src.dtype())?;
@@ -71,7 +71,7 @@ impl Gpu {
             && source.backend == BackendPreference::Hip
     }
 
-    fn queue_peer_copy(&self, dst: &DeviceBuffer, src: &DeviceBuffer) -> Result<()> {
+    fn queue_peer_copy(&self, dst: &DeviceBuffer, src: &DeviceBuffer) -> DeviceResult<()> {
         let bytes = src.byte_size.min(dst.byte_size) as u64;
         let source = src.gpu();
         let (submission, _) = source.host_exclusive(|| {
@@ -106,7 +106,7 @@ impl Gpu {
         &self,
         parts: &[&DeviceBuffer],
         dtype: DType,
-    ) -> Result<Option<DeviceBuffer>> {
+    ) -> DeviceResult<Option<DeviceBuffer>> {
         if self.backend != BackendPreference::Hip
             || parts
                 .iter()
@@ -156,7 +156,7 @@ impl Gpu {
         Ok(Some(out))
     }
 
-    fn staged_copy(&self, dst: &DeviceBuffer, src: &DeviceBuffer) -> Result<()> {
+    fn staged_copy(&self, dst: &DeviceBuffer, src: &DeviceBuffer) -> DeviceResult<()> {
         let total = src.byte_size.min(dst.byte_size);
         let (full_tx, full_rx) = channel::<(usize, Vec<u8>)>();
         let (free_tx, free_rx) = channel::<Vec<u8>>();
@@ -171,7 +171,7 @@ impl Gpu {
         }
         let source = src.gpu();
         let outcome = thread::scope(|scope| {
-            let writer = scope.spawn(move || -> Result<()> {
+            let writer = scope.spawn(move || -> DeviceResult<()> {
                 for (offset, chunk) in full_rx {
                     let written = self.device.write_buffer(dst.buf, offset as u64, &chunk);
                     let _ = free_tx.send(chunk);

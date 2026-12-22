@@ -1,10 +1,10 @@
 use numina::DType;
 
-use super::error::{CollectiveError, Result};
+use super::error::{CollectiveError, CollectiveResult};
 pub use crate::trace::ReduceOp;
 
 /// Element width in bytes for the dtypes collectives carry.
-pub(super) fn width(dtype: DType) -> Result<usize> {
+pub(super) fn width(dtype: DType) -> CollectiveResult<usize> {
     match dtype {
         DType::F32 | DType::I32 => Ok(4),
         DType::BF16 => Ok(2),
@@ -13,7 +13,7 @@ pub(super) fn width(dtype: DType) -> Result<usize> {
     }
 }
 
-pub(super) fn check_reduce(op: ReduceOp, dtype: DType) -> Result<()> {
+pub(super) fn check_reduce(op: ReduceOp, dtype: DType) -> CollectiveResult<()> {
     width(dtype)?;
     match (op, dtype) {
         (ReduceOp::Mean, DType::I32 | DType::I64) | (ReduceOp::Prod, _) => {
@@ -96,7 +96,12 @@ fn fold_bf16_with(dst: &mut [u8], src: &[u8], combine: impl Fn(f32, f32) -> f32)
 
 /// `dst = dst op src` over equal-length little-endian buffers of a wire dtype. A bf16 wire
 /// only exists between two ranks.
-pub(super) fn combine_bytes(dst: &mut [u8], src: &[u8], dtype: DType, op: ReduceOp) -> Result<()> {
+pub(super) fn combine_bytes(
+    dst: &mut [u8],
+    src: &[u8],
+    dtype: DType,
+    op: ReduceOp,
+) -> CollectiveResult<()> {
     if dst.len() != src.len() {
         return Err(CollectiveError::LengthMismatch {
             expected: dst.len(),

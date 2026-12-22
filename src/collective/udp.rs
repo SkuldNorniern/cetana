@@ -15,7 +15,7 @@ use super::datagram::{
     Arrival, Incoming, Lane, MAX_PAYLOAD, MAX_WINDOW, MESSAGE, MIN_PAYLOAD, MIN_WINDOW, Outgoing,
     PORT_AAD, Piece, Shaper, TICK,
 };
-use super::error::{CollectiveError, IoContext, Result};
+use super::error::{CollectiveError, CollectiveResult, IoContext};
 use super::handshake::{MAX_STREAMS, TcpConfig, UDP_ACKS, UDP_DATA, arm, env_number};
 use super::lanes::{ErrorSlot, Staging, Writers, stripe};
 use super::ring::{RingLink, StagedLink};
@@ -54,7 +54,7 @@ impl Default for UdpConfig {
 
 impl UdpConfig {
     /// Defaults, overridden by `CETANA_UDP_SOCKETS`, `CETANA_UDP_PAYLOAD` and `CETANA_UDP_WINDOW`.
-    pub fn from_env() -> Result<Self> {
+    pub fn from_env() -> CollectiveResult<Self> {
         let mut config = Self::default();
         for (name, field) in [
             ("CETANA_UDP_SOCKETS", &mut config.sockets),
@@ -69,7 +69,7 @@ impl UdpConfig {
         Ok(config)
     }
 
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> CollectiveResult<()> {
         if self.sockets == 0 || self.sockets > MAX_STREAMS {
             return Err(CollectiveError::BadStreamCount {
                 streams: self.sockets,
@@ -129,7 +129,7 @@ impl UdpLink {
         from_prev: Vec<Lane>,
         udp: UdpConfig,
         timeout: Duration,
-    ) -> Result<Self> {
+    ) -> CollectiveResult<Self> {
         let prev = (rank + world_size - 1) % world_size;
         let next = (rank + 1) % world_size;
         let io = |error| map_io(error, IoContext::Configure, next);
@@ -190,8 +190,8 @@ impl UdpLink {
         kind: Kind,
         dtype: DType,
         len: usize,
-        mut f: impl FnMut(&Writers, usize, usize, &[u8]) -> Result<()>,
-    ) -> Result<()> {
+        mut f: impl FnMut(&Writers, usize, usize, &[u8]) -> CollectiveResult<()>,
+    ) -> CollectiveResult<()> {
         let Self {
             writers,
             returns,
@@ -244,7 +244,7 @@ struct Tally {
     left: [usize; MAX_STREAMS],
     done: [usize; MAX_STREAMS],
     remaining: usize,
-    outcome: Result<()>,
+    outcome: CollectiveResult<()>,
 }
 
 impl Tally {
@@ -271,7 +271,7 @@ impl Tally {
         lane: usize,
         piece: &Piece,
         writers: &Writers,
-        f: &mut impl FnMut(&Writers, usize, usize, &[u8]) -> Result<()>,
+        f: &mut impl FnMut(&Writers, usize, usize, &[u8]) -> CollectiveResult<()>,
     ) {
         let (start, end) = stripe(self.len, self.lanes, lane);
         let expect = MESSAGE.min(end - start - self.done[lane]);
@@ -312,7 +312,7 @@ impl RingLink for UdpLink {
         self.world_size
     }
 
-    fn send_bytes(&mut self, kind: Kind, dtype: DType, data: &[u8]) -> Result<()> {
+    fn send_bytes(&mut self, kind: Kind, dtype: DType, data: &[u8]) -> CollectiveResult<()> {
         self.writers.send_chunk(kind, dtype, data)
     }
 
@@ -321,12 +321,12 @@ impl RingLink for UdpLink {
         kind: Kind,
         dtype: DType,
         len: usize,
-        f: &mut dyn FnMut(usize, &[u8]) -> Result<()>,
-    ) -> Result<()> {
+        f: &mut dyn FnMut(usize, &[u8]) -> CollectiveResult<()>,
+    ) -> CollectiveResult<()> {
         self.receive(kind, dtype, len, |_, _, offset, piece| f(offset, piece))
     }
 
-    fn flush_sent(&mut self) -> Result<()> {
+    fn flush_sent(&mut self) -> CollectiveResult<()> {
         self.writers.flush()
     }
 
@@ -336,7 +336,7 @@ impl RingLink for UdpLink {
         dtype: DType,
         buf: &mut [u8],
         forward: bool,
-    ) -> Result<()> {
+    ) -> CollectiveResult<()> {
         self.receive(kind, dtype, buf.len(), |writers, lane, offset, piece| {
             buf[offset..offset + piece.len()].copy_from_slice(piece);
             if forward {
@@ -353,14 +353,19 @@ impl StagedLink for UdpLink {
     }
 }
 
-fn send_port(stream: &mut TcpStream, cipher: &FrameCipher, port: u16, peer: usize) -> Result<()> {
+fn send_port(
+    stream: &mut TcpStream,
+    cipher: &FrameCipher,
+    port: u16,
+    peer: usize,
+) -> CollectiveResult<()> {
     let mut message = port.to_le_bytes().to_vec();
     let tag = cipher.seal(0, PORT_AAD, &mut message)?;
     message.extend_from_slice(&tag);
     write_all(stream, &message, IoContext::Handshake, peer)
 }
 
-fn read_port(stream: &mut TcpStream, cipher: &FrameCipher, peer: usize) -> Result<u16> {
+fn read_port(stream: &mut TcpStream, cipher: &FrameCipher, peer: usize) -> CollectiveResult<u16> {
     let mut message = [0u8; 2 + TAG_LEN];
     read_exact(stream, &mut message, IoContext::Handshake, peer)?;
     let (port, tag) = message.split_at_mut(2);
@@ -371,13 +376,13 @@ fn read_port(stream: &mut TcpStream, cipher: &FrameCipher, peer: usize) -> Resul
 }
 
 /// A UDP socket on the interface `stream` runs over.
-fn bind_beside(stream: &TcpStream, peer: usize) -> Result<UdpSocket> {
+fn bind_beside(stream: &TcpStream, peer: usize) -> CollectiveResult<UdpSocket> {
     let io = |error| map_io(error, IoContext::Bind, peer);
     let local = stream.local_addr().map_err(io)?;
     UdpSocket::bind(SocketAddr::new(local.ip(), 0)).map_err(io)
 }
 
-fn local_port(socket: &UdpSocket, peer: usize) -> Result<u16> {
+fn local_port(socket: &UdpSocket, peer: usize) -> CollectiveResult<u16> {
     socket
         .local_addr()
         .map(|addr| addr.port())
@@ -392,7 +397,7 @@ fn open_lanes(
     to_next: Vec<RingStream>,
     from_prev: Vec<RingStream>,
     shaper: &dyn Fn() -> Shaper,
-) -> Result<(Vec<Lane>, Vec<Lane>)> {
+) -> CollectiveResult<(Vec<Lane>, Vec<Lane>)> {
     let world = config.world_size;
     let next = (config.rank + 1) % world;
     let prev = (config.rank + world - 1) % world;
@@ -431,7 +436,7 @@ fn lane(
     port: u16,
     peer: usize,
     shaper: Shaper,
-) -> Result<Lane> {
+) -> CollectiveResult<Lane> {
     let io = |error| map_io(error, IoContext::Connect, peer);
     let remote = control.peer_addr().map_err(io)?;
     socket
@@ -447,7 +452,11 @@ fn lane(
     })
 }
 
-fn open(config: &TcpConfig, udp: UdpConfig, shaper: &dyn Fn() -> Shaper) -> Result<UdpLink> {
+fn open(
+    config: &TcpConfig,
+    udp: UdpConfig,
+    shaper: &dyn Fn() -> Shaper,
+) -> CollectiveResult<UdpLink> {
     let (to_next, from_prev) = ring_streams(config)?;
     let (to_next, from_prev) = open_lanes(config, to_next, from_prev, shaper)?;
     UdpLink::new(
@@ -461,12 +470,16 @@ fn open(config: &TcpConfig, udp: UdpConfig, shaper: &dyn Fn() -> Shaper) -> Resu
 }
 
 /// Join the group described by `config` and build this rank's ring links over UDP.
-pub(super) fn connect(config: &TcpConfig, udp: UdpConfig) -> Result<UdpLink> {
+pub(super) fn connect(config: &TcpConfig, udp: UdpConfig) -> CollectiveResult<UdpLink> {
     open(config, udp, &Shaper::default)
 }
 
 /// [`connect`] with every datagram this rank sends passed through `chaos`.
 #[cfg(test)]
-pub(super) fn connect_lossy(config: &TcpConfig, udp: UdpConfig, chaos: Chaos) -> Result<UdpLink> {
+pub(super) fn connect_lossy(
+    config: &TcpConfig,
+    udp: UdpConfig,
+    chaos: Chaos,
+) -> CollectiveResult<UdpLink> {
     open(config, udp, &|| Shaper::lossy(chaos))
 }

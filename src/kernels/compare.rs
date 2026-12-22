@@ -3,9 +3,9 @@ use numina::cpu::CompareOp;
 
 use super::double::{compute_buffer, kernel_text};
 use super::walk::{Operand, Walk, walk_source};
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype};
 
-pub(super) fn symbol(op: CompareOp) -> Result<&'static str> {
+pub(super) fn symbol(op: CompareOp) -> DeviceResult<&'static str> {
     Ok(match op {
         CompareOp::Eq => "==",
         CompareOp::Ne => "!=",
@@ -25,7 +25,7 @@ impl Gpu {
         shape: &[usize],
         a: Operand<'_>,
         b: Operand<'_>,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let name = "compare";
         let dtype = a.buf.dtype();
         let ty = compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
@@ -56,7 +56,7 @@ impl Gpu {
         mask: Operand<'_>,
         on_true: Operand<'_>,
         on_false: Operand<'_>,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let name = "where";
         let dtype = on_true.buf.dtype();
         let ty = compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;

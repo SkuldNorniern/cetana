@@ -316,4 +316,4 @@ impl From<numina::NuminaError> for CollectiveError {
 }
 
 /// Result alias for [`CollectiveError`].
-pub type Result<T> = StdResult<T, CollectiveError>;
+pub type CollectiveResult<T> = StdResult<T, CollectiveError>;

@@ -5,7 +5,7 @@ use numina::DType;
 use zengpu::{HostBuffer, HostTransfer};
 
 use super::buffer::elem_bytes;
-use super::error::{DeviceError, Result};
+use super::error::{DeviceError, DeviceResult};
 use super::recording::CaptureFault;
 use super::{DeviceBuffer, Gpu};
 
@@ -49,7 +49,7 @@ pub struct PendingDownload {
 
 impl PendingDownload {
     /// Block until the bytes arrived and take them.
-    pub fn wait(self) -> Result<HostBytes> {
+    pub fn wait(self) -> DeviceResult<HostBytes> {
         let Self { transfer, gpu } = self;
         let buf = transfer.into_host()?;
         Ok(HostBytes {
@@ -68,7 +68,7 @@ pub struct PendingUpload {
 
 impl PendingUpload {
     /// Block until the copy finished and take the filled device buffer.
-    pub fn wait(self) -> Result<DeviceBuffer> {
+    pub fn wait(self) -> DeviceResult<DeviceBuffer> {
         let Self {
             transfer,
             gpu,
@@ -82,7 +82,7 @@ impl PendingUpload {
 
 impl Gpu {
     /// Lease `len` bytes of pinned host memory, reusing a returned allocation of that size.
-    pub fn host_bytes(&self, len: usize) -> Result<HostBytes> {
+    pub fn host_bytes(&self, len: usize) -> DeviceResult<HostBytes> {
         let reused = self
             .host_pinned
             .lock()
@@ -118,7 +118,7 @@ impl Gpu {
         t: &DeviceBuffer,
         byte_offset: usize,
         len: usize,
-    ) -> Result<PendingDownload> {
+    ) -> DeviceResult<PendingDownload> {
         let end = byte_offset.checked_add(len);
         if end.is_none_or(|end| end > t.byte_size) {
             return Err(DeviceError::LengthMismatch {
@@ -140,7 +140,7 @@ impl Gpu {
 
     /// Start copying `bytes` into a new device buffer of `dtype`. Launches recorded later that
     /// read the buffer wait for the copy.
-    pub fn start_upload(&self, dtype: DType, bytes: HostBytes) -> Result<PendingUpload> {
+    pub fn start_upload(&self, dtype: DType, bytes: HostBytes) -> DeviceResult<PendingUpload> {
         let width = elem_bytes(dtype)?;
         if bytes.len() % width != 0 {
             return Err(DeviceError::LengthMismatch {

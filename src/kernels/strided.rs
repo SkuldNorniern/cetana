@@ -4,7 +4,7 @@ use zengpu::{Bindings, Scalar};
 
 use super::launch::count;
 use super::walk::{Operand, Tiled, Walk, walk_source};
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 
 fn copy_layout(dtype: DType) -> Option<(&'static str, usize)> {
     match dtype {
@@ -39,7 +39,7 @@ fn tiled_source(ty: &str, shared: &str) -> String {
 }
 
 impl Gpu {
-    fn tiled_copy(&self, x: &DeviceBuffer, tiled: &Tiled) -> Result<Option<DeviceBuffer>> {
+    fn tiled_copy(&self, x: &DeviceBuffer, tiled: &Tiled) -> DeviceResult<Option<DeviceBuffer>> {
         let (ty, shared) = match x.dtype {
             DType::F32 | DType::I32 => ("u32", "u32"),
             DType::BF16 => ("bf16", "f32"),
@@ -90,7 +90,7 @@ impl Gpu {
         shape: &[usize],
         strides: &[isize],
         offset: isize,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let op = "strided_copy";
         let dtype = x.dtype;
         let (ty, words) = copy_layout(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;

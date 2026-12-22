@@ -7,7 +7,7 @@ use std::time::Instant;
 use log::warn;
 use numina::DType;
 
-use super::error::{CollectiveError, IoContext, Result};
+use super::error::{CollectiveError, CollectiveResult, IoContext};
 use super::handshake::{
     Intro, Purpose, Session, TcpConfig, arm, connect_handshake, encode_table, link_id, read_table,
     serve_handshakes,
@@ -132,7 +132,7 @@ impl Inbound {
         dtype: DType,
         expect_len: usize,
         payload: &mut Vec<u8>,
-    ) -> Result<()> {
+    ) -> CollectiveResult<()> {
         let mut raw = [0u8; HEADER_LEN];
         read_exact(&mut self.stream, &mut raw, IoContext::ReadFrame, self.peer)?;
         let header = decode_header(&raw)?;
@@ -177,7 +177,7 @@ impl Inbound {
         request: &Request,
         returns: &Receiver<Vec<u8>>,
         arrivals: &SyncSender<Arrival>,
-    ) -> Result<()> {
+    ) -> CollectiveResult<()> {
         let mut offset = 0;
         loop {
             let take = PIECE.min(request.len - offset);
@@ -224,7 +224,7 @@ impl TcpLink {
         world_size: usize,
         to_next: Vec<Authed>,
         from_prev: Vec<Authed>,
-    ) -> Result<Self> {
+    ) -> CollectiveResult<Self> {
         let prev = (rank + world_size - 1) % world_size;
         let next = (rank + 1) % world_size;
         let io = |error| map_io(error, IoContext::Configure, next);
@@ -293,8 +293,8 @@ impl TcpLink {
         kind: Kind,
         dtype: DType,
         len: usize,
-        mut f: impl FnMut(&Writers, usize, usize, &[u8]) -> Result<()>,
-    ) -> Result<()> {
+        mut f: impl FnMut(&Writers, usize, usize, &[u8]) -> CollectiveResult<()>,
+    ) -> CollectiveResult<()> {
         let Self {
             readers, writers, ..
         } = self;
@@ -349,7 +349,7 @@ impl RingLink for TcpLink {
         self.world_size
     }
 
-    fn send_bytes(&mut self, kind: Kind, dtype: DType, data: &[u8]) -> Result<()> {
+    fn send_bytes(&mut self, kind: Kind, dtype: DType, data: &[u8]) -> CollectiveResult<()> {
         self.writers.send_chunk(kind, dtype, data)
     }
 
@@ -358,12 +358,12 @@ impl RingLink for TcpLink {
         kind: Kind,
         dtype: DType,
         len: usize,
-        f: &mut dyn FnMut(usize, &[u8]) -> Result<()>,
-    ) -> Result<()> {
+        f: &mut dyn FnMut(usize, &[u8]) -> CollectiveResult<()>,
+    ) -> CollectiveResult<()> {
         self.receive(kind, dtype, len, |_, _, offset, piece| f(offset, piece))
     }
 
-    fn flush_sent(&mut self) -> Result<()> {
+    fn flush_sent(&mut self) -> CollectiveResult<()> {
         self.writers.flush()
     }
 
@@ -373,7 +373,7 @@ impl RingLink for TcpLink {
         dtype: DType,
         buf: &mut [u8],
         forward: bool,
-    ) -> Result<()> {
+    ) -> CollectiveResult<()> {
         self.receive(kind, dtype, buf.len(), |writers, stream, offset, piece| {
             buf[offset..offset + piece.len()].copy_from_slice(piece);
             if forward {
@@ -394,9 +394,9 @@ impl StagedLink for TcpLink {
 pub(super) type RingStream = (TcpStream, Session);
 
 /// Join the group described by `config` and build this rank's ring links.
-pub(super) fn connect(config: &TcpConfig) -> Result<TcpLink> {
+pub(super) fn connect(config: &TcpConfig) -> CollectiveResult<TcpLink> {
     let (to_next, from_prev) = ring_streams(config)?;
-    let sealed = |streams: Vec<RingStream>| -> Result<Vec<Authed>> {
+    let sealed = |streams: Vec<RingStream>| -> CollectiveResult<Vec<Authed>> {
         streams
             .into_iter()
             .map(|(stream, session)| {
@@ -412,7 +412,9 @@ pub(super) fn connect(config: &TcpConfig) -> Result<TcpLink> {
 
 /// Join the group described by `config` and open the authenticated connections of this
 /// rank's two ring links: to the next rank, then from the previous one.
-pub(super) fn ring_streams(config: &TcpConfig) -> Result<(Vec<RingStream>, Vec<RingStream>)> {
+pub(super) fn ring_streams(
+    config: &TcpConfig,
+) -> CollectiveResult<(Vec<RingStream>, Vec<RingStream>)> {
     config.validate()?;
     let world = config.world_size;
     let rank = config.rank;
@@ -462,7 +464,7 @@ fn rendezvous_master(
     listener: &TcpListener,
     config: &TcpConfig,
     deadline: Instant,
-) -> Result<Vec<SocketAddr>> {
+) -> CollectiveResult<Vec<SocketAddr>> {
     let world = config.world_size;
     let table = RefCell::new(vec![None::<SocketAddr>; world]);
     let mut streams: Vec<Option<TcpStream>> = (0..world).map(|_| None).collect();
@@ -511,7 +513,7 @@ fn connect_ring(
     config: &TcpConfig,
     next: usize,
     deadline: Instant,
-) -> Result<Vec<RingStream>> {
+) -> CollectiveResult<Vec<RingStream>> {
     let link = link_id()?;
     (0..config.lanes())
         .map(|index| {
@@ -533,7 +535,7 @@ fn accept_ring(
     config: &TcpConfig,
     prev: usize,
     deadline: Instant,
-) -> Result<Vec<RingStream>> {
+) -> CollectiveResult<Vec<RingStream>> {
     let lanes = config.lanes();
     let mut slots: Vec<Option<RingStream>> = (0..lanes).map(|_| None).collect();
     let mut link = None;
@@ -575,7 +577,12 @@ mod tests {
         (client, server)
     }
 
-    fn recv_frame(link: &mut TcpLink, kind: Kind, dtype: DType, len: usize) -> Result<Vec<u8>> {
+    fn recv_frame(
+        link: &mut TcpLink,
+        kind: Kind,
+        dtype: DType,
+        len: usize,
+    ) -> CollectiveResult<Vec<u8>> {
         let mut out = vec![0u8; len];
         link.recv_bytes(kind, dtype, len, &mut |offset, piece| {
             out[offset..offset + piece.len()].copy_from_slice(piece);

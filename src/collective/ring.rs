@@ -1,6 +1,6 @@
 use numina::DType;
 
-use super::error::Result;
+use super::error::CollectiveResult;
 use super::lanes::Staging;
 use super::reduce::{ReduceOp, combine_bytes};
 use super::wire::Kind;
@@ -11,17 +11,17 @@ pub(super) trait RingLink {
     fn rank(&self) -> usize;
     fn world_size(&self) -> usize;
     /// Queue `data` for the next rank without waiting for it to be received.
-    fn send_bytes(&mut self, kind: Kind, dtype: DType, data: &[u8]) -> Result<()>;
+    fn send_bytes(&mut self, kind: Kind, dtype: DType, data: &[u8]) -> CollectiveResult<()>;
     /// Receive `len` bytes from the previous rank, handing them to `f` as `(offset, piece)`.
     fn recv_bytes(
         &mut self,
         kind: Kind,
         dtype: DType,
         len: usize,
-        f: &mut dyn FnMut(usize, &[u8]) -> Result<()>,
-    ) -> Result<()>;
+        f: &mut dyn FnMut(usize, &[u8]) -> CollectiveResult<()>,
+    ) -> CollectiveResult<()>;
     /// Block until everything queued by `send_bytes` was handed over.
-    fn flush_sent(&mut self) -> Result<()>;
+    fn flush_sent(&mut self) -> CollectiveResult<()>;
     /// Send `data` to the next rank while receiving `len` bytes from the previous one,
     /// handing them to `f` as in [`recv_bytes`](Self::recv_bytes).
     fn exchange(
@@ -30,8 +30,8 @@ pub(super) trait RingLink {
         dtype: DType,
         data: &[u8],
         len: usize,
-        f: &mut dyn FnMut(usize, &[u8]) -> Result<()>,
-    ) -> Result<()> {
+        f: &mut dyn FnMut(usize, &[u8]) -> CollectiveResult<()>,
+    ) -> CollectiveResult<()> {
         self.send_bytes(kind, dtype, data)?;
         self.recv_bytes(kind, dtype, len, f)
     }
@@ -44,7 +44,7 @@ pub(super) trait RingLink {
         dtype: DType,
         buf: &mut [u8],
         forward: bool,
-    ) -> Result<()> {
+    ) -> CollectiveResult<()> {
         self.recv_bytes(kind, dtype, buf.len(), &mut |offset, piece| {
             buf[offset..offset + piece.len()].copy_from_slice(piece);
             Ok(())
@@ -82,7 +82,7 @@ pub(super) fn reduce_scatter(
     dtype: DType,
     op: ReduceOp,
     bounds: Bounds<'_>,
-) -> Result<()> {
+) -> CollectiveResult<()> {
     let world = link.world_size();
     for step in 0..world - 1 {
         let send = (link.rank() + 2 * world - 1 - step) % world;
@@ -107,7 +107,7 @@ pub(super) fn all_gather(
     buf: &mut [u8],
     dtype: DType,
     bounds: Bounds<'_>,
-) -> Result<()> {
+) -> CollectiveResult<()> {
     let world = link.world_size();
     for step in 0..world - 1 {
         let send = (link.rank() + world - step) % world;
@@ -128,7 +128,7 @@ pub(super) fn broadcast(
     buf: &mut [u8],
     dtype: DType,
     root: usize,
-) -> Result<()> {
+) -> CollectiveResult<()> {
     if link.rank() == root {
         link.send_bytes(Kind::Broadcast, dtype, buf)?;
     } else {
@@ -139,7 +139,7 @@ pub(super) fn broadcast(
 }
 
 /// Two token laps around the ring: all arrived, then all released.
-pub(super) fn barrier(link: &mut impl RingLink) -> Result<()> {
+pub(super) fn barrier(link: &mut impl RingLink) -> CollectiveResult<()> {
     let dtype = DType::F32;
     if link.rank() == 0 {
         for _ in 0..2 {

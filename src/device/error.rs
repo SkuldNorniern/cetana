@@ -101,9 +101,9 @@ impl From<GpuError> for DeviceError {
     }
 }
 
-pub type Result<T> = result::Result<T, DeviceError>;
+pub type DeviceResult<T> = result::Result<T, DeviceError>;
 
-pub(crate) fn expect_len(op: &'static str, got: usize, expected: usize) -> Result<()> {
+pub(crate) fn expect_len(op: &'static str, got: usize, expected: usize) -> DeviceResult<()> {
     if got == expected {
         Ok(())
     } else {
@@ -111,7 +111,7 @@ pub(crate) fn expect_len(op: &'static str, got: usize, expected: usize) -> Resul
     }
 }
 
-pub(crate) fn expect_dtype(op: &'static str, got: DType, expected: DType) -> Result<()> {
+pub(crate) fn expect_dtype(op: &'static str, got: DType, expected: DType) -> DeviceResult<()> {
     if got == expected {
         Ok(())
     } else {

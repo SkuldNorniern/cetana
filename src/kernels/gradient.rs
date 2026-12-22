@@ -1,7 +1,9 @@
 use super::SUM_SQ_SLOTS;
 use super::launch::{count, groups_for};
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype, expect_len};
+use crate::device::{
+    DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype, expect_len,
+};
 
 fn softmax_source(ty: &str, log: bool) -> String {
     let (term, write) = if log {
@@ -58,7 +60,10 @@ const SUM_SQ_GROUPS: usize = 64;
 
 impl Gpu {
     /// Sum of squares of every element of `tensors` as a one-element `f32` buffer.
-    pub(crate) fn sum_squares_many_dev(&self, tensors: &[&DeviceBuffer]) -> Result<DeviceBuffer> {
+    pub(crate) fn sum_squares_many_dev(
+        &self,
+        tensors: &[&DeviceBuffer],
+    ) -> DeviceResult<DeviceBuffer> {
         let live: Vec<&DeviceBuffer> = tensors.iter().copied().filter(|x| !x.is_empty()).collect();
         if live.is_empty() {
             return self.zeros_dev(1);
@@ -98,7 +103,7 @@ impl Gpu {
         rows: usize,
         n: usize,
         log: bool,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let op = "softmax_backward";
         let dtype = y.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
@@ -124,7 +129,7 @@ impl Gpu {
         &self,
         x: &DeviceBuffer,
         dy: &DeviceBuffer,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let op = "gelu_backward";
         let dtype = x.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;

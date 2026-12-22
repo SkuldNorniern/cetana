@@ -1,6 +1,8 @@
 use super::launch::{count, groups_for};
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype, expect_len};
+use crate::device::{
+    DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype, expect_len,
+};
 
 fn source(ty: &str) -> String {
     format!(
@@ -35,7 +37,7 @@ impl Gpu {
         sin: &DeviceBuffer,
         heads: usize,
         dim: usize,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let op = "rope";
         let dtype = x.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;

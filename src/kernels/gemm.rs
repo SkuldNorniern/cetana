@@ -3,7 +3,7 @@ use zengpu::{BackendPreference, Bindings, Scalar};
 
 use super::double::{compute_buffer, kernel_text};
 use super::launch::groups_for;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype};
 
 /// One operand of a [`Gemm`]: where it starts, how far apart its batch entries are along
 /// each of the two batch axes, and the stride between the rows of the matrix as stored.
@@ -591,7 +591,7 @@ impl Gpu {
         b: &DeviceBuffer,
         shape: Gemm,
         bias: Option<&DeviceBuffer>,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let op = "gemm";
         let Gemm { m, n, k, .. } = shape;
         let dtype = a.dtype();
@@ -749,7 +749,7 @@ mod tests {
     use numina::{BFloat16, DType, as_bytes};
 
     use super::{Gemm, GemmOperand};
-    use crate::device::{DeviceBuffer, Gpu, Result};
+    use crate::device::{DeviceBuffer, DeviceResult, Gpu};
 
     fn bf16_round(x: f32) -> f32 {
         BFloat16::from_f32(x).to_f32()
@@ -761,7 +761,7 @@ mod tests {
             .collect()
     }
 
-    fn upload(gpu: &Gpu, dtype: DType, data: &[f32]) -> Result<DeviceBuffer> {
+    fn upload(gpu: &Gpu, dtype: DType, data: &[f32]) -> DeviceResult<DeviceBuffer> {
         match dtype {
             DType::BF16 => {
                 let half: Vec<BFloat16> = data.iter().map(|&x| BFloat16::from_f32(x)).collect();
@@ -771,7 +771,7 @@ mod tests {
         }
     }
 
-    fn download(gpu: &Gpu, buf: &DeviceBuffer) -> Result<Vec<f32>> {
+    fn download(gpu: &Gpu, buf: &DeviceBuffer) -> DeviceResult<Vec<f32>> {
         let raw = gpu.download_dev_bytes(buf)?;
         Ok(match buf.dtype() {
             DType::BF16 => raw
@@ -786,7 +786,7 @@ mod tests {
     }
 
     #[test]
-    fn gemm_matches_cpu_reference() -> Result<()> {
+    fn gemm_matches_cpu_reference() -> DeviceResult<()> {
         let gpu = match Gpu::new() {
             Ok(gpu) => gpu,
             Err(error) => {
@@ -867,7 +867,7 @@ mod tests {
     }
 
     #[test]
-    fn gemm_reads_strided_batches() -> Result<()> {
+    fn gemm_reads_strided_batches() -> DeviceResult<()> {
         let gpu = match Gpu::new() {
             Ok(gpu) => gpu,
             Err(error) => {
@@ -921,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn cast_matches_numina_rounding() -> Result<()> {
+    fn cast_matches_numina_rounding() -> DeviceResult<()> {
         let gpu = match Gpu::new() {
             Ok(gpu) => gpu,
             Err(error) => {

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::dataset::Dataset;
-use super::error::{DataError, Result};
+use super::error::{DataError, DataResult};
 use super::sample::{Field, Sample};
 
 /// Bytes per token in a token file; values are little-endian.
@@ -33,7 +33,7 @@ pub struct TokenBuffer {
 }
 
 impl TokenBuffer {
-    pub fn from_tokens(tokens: Vec<i32>) -> Result<TokenBuffer> {
+    pub fn from_tokens(tokens: Vec<i32>) -> DataResult<TokenBuffer> {
         if let Some((index, &value)) = tokens.iter().enumerate().find(|(_, t)| **t < 0) {
             return Err(DataError::TokenOutOfRange {
                 index,
@@ -48,7 +48,7 @@ impl TokenBuffer {
         })
     }
 
-    pub fn from_bytes(bytes: &[u8], width: TokenWidth) -> Result<TokenBuffer> {
+    pub fn from_bytes(bytes: &[u8], width: TokenWidth) -> DataResult<TokenBuffer> {
         let step = width.bytes();
         let mut tokens = Vec::with_capacity(bytes.len() / step);
         for (index, chunk) in bytes.chunks_exact(step).enumerate() {
@@ -66,7 +66,7 @@ impl TokenBuffer {
         TokenBuffer::from_tokens(tokens)
     }
 
-    pub fn from_file(path: impl AsRef<Path>, width: TokenWidth) -> Result<TokenBuffer> {
+    pub fn from_file(path: impl AsRef<Path>, width: TokenWidth) -> DataResult<TokenBuffer> {
         let path = path.as_ref();
         let bytes = fs::read(path).map_err(|source| DataError::Io {
             path: path.to_path_buf(),
@@ -95,7 +95,7 @@ impl TokenBuffer {
     }
 
     /// Fail on any token id at or above `vocab`.
-    pub fn check_vocab(&self, vocab: usize) -> Result<()> {
+    pub fn check_vocab(&self, vocab: usize) -> DataResult<()> {
         match self
             .tokens()
             .iter()
@@ -112,7 +112,7 @@ impl TokenBuffer {
     }
 
     /// Split into `[0, at)` and `[at, len)`.
-    pub fn split(&self, at: usize) -> Result<(TokenBuffer, TokenBuffer)> {
+    pub fn split(&self, at: usize) -> DataResult<(TokenBuffer, TokenBuffer)> {
         if at > self.len() {
             return Err(DataError::SplitOutOfRange {
                 at,
@@ -160,7 +160,7 @@ fn mix(seed: u64, index: u64) -> u64 {
 }
 
 impl TokenDataset {
-    fn check(buffer: &TokenBuffer, block: usize) -> Result<usize> {
+    fn check(buffer: &TokenBuffer, block: usize) -> DataResult<usize> {
         if block == 0 {
             return Err(DataError::ZeroBlock);
         }
@@ -175,7 +175,7 @@ impl TokenDataset {
     }
 
     /// Back-to-back windows starting at multiples of `block`.
-    pub fn sequential(buffer: TokenBuffer, block: usize) -> Result<TokenDataset> {
+    pub fn sequential(buffer: TokenBuffer, block: usize) -> DataResult<TokenDataset> {
         Self::check(&buffer, block)?;
         let count = (buffer.len() - 1) / block;
         Ok(TokenDataset {
@@ -192,7 +192,7 @@ impl TokenDataset {
         block: usize,
         count: usize,
         seed: u64,
-    ) -> Result<TokenDataset> {
+    ) -> DataResult<TokenDataset> {
         let starts = Self::check(&buffer, block)?;
         Ok(TokenDataset {
             buffer,
@@ -213,7 +213,7 @@ impl Dataset for TokenDataset {
         }
     }
 
-    fn get(&self, index: usize) -> Result<Sample> {
+    fn get(&self, index: usize) -> DataResult<Sample> {
         if index >= self.len() {
             return Err(DataError::IndexOutOfRange {
                 index,

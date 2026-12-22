@@ -1,6 +1,6 @@
 use numina::DType;
 
-use crate::device::{DeviceBuffer, Gpu, Result, expect_dtype, expect_len};
+use crate::device::{DeviceBuffer, DeviceResult, Gpu, expect_dtype, expect_len};
 use crate::tensor::Geom;
 
 impl Geom {
@@ -216,7 +216,7 @@ impl Gpu {
         &self,
         x: &DeviceBuffer,
         win: &Geom,
-    ) -> Result<(DeviceBuffer, DeviceBuffer)> {
+    ) -> DeviceResult<(DeviceBuffer, DeviceBuffer)> {
         let op = "max_pool";
         let ty = Self::window_type(x)?;
         expect_len(op, x.len(), win.pixels())?;
@@ -234,7 +234,7 @@ impl Gpu {
         g: &DeviceBuffer,
         arg: &DeviceBuffer,
         win: &Geom,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let op = "max_pool_backward";
         let ty = Self::window_type(g)?;
         expect_dtype(op, arg.dtype(), DType::I32)?;
@@ -255,7 +255,7 @@ impl Gpu {
     }
 
     /// Window means with zero padding counted in the divisor.
-    pub(crate) fn avg_pool_dev(&self, x: &DeviceBuffer, win: &Geom) -> Result<DeviceBuffer> {
+    pub(crate) fn avg_pool_dev(&self, x: &DeviceBuffer, win: &Geom) -> DeviceResult<DeviceBuffer> {
         let op = "avg_pool";
         let ty = Self::window_type(x)?;
         expect_len(op, x.len(), win.pixels())?;
@@ -271,7 +271,7 @@ impl Gpu {
         &self,
         g: &DeviceBuffer,
         win: &Geom,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let op = "avg_pool_backward";
         let ty = Self::window_type(g)?;
         expect_len(op, g.len(), win.outputs())?;
@@ -283,7 +283,11 @@ impl Gpu {
     }
 
     /// Mean over the `ceil`/`floor` partition of each plane into `oh * ow` regions.
-    pub(crate) fn adaptive_pool_dev(&self, x: &DeviceBuffer, win: &Geom) -> Result<DeviceBuffer> {
+    pub(crate) fn adaptive_pool_dev(
+        &self,
+        x: &DeviceBuffer,
+        win: &Geom,
+    ) -> DeviceResult<DeviceBuffer> {
         let op = "adaptive_pool";
         let ty = Self::window_type(x)?;
         expect_len(op, x.len(), win.pixels())?;
@@ -299,7 +303,7 @@ impl Gpu {
         &self,
         g: &DeviceBuffer,
         win: &Geom,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let op = "adaptive_pool_backward";
         let ty = Self::window_type(g)?;
         expect_len(op, g.len(), win.outputs())?;

@@ -5,11 +5,11 @@ use zengpu::Scalar;
 
 use super::double::{compute_buffer, kernel_text};
 use super::walk::{Operand, Walk, walk_source};
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 
 const NAN_BITS: &str = "bitcast_f32(2143289344u32)";
 
-pub(super) fn expression(op: BinaryOp) -> Result<String> {
+pub(super) fn expression(op: BinaryOp) -> DeviceResult<String> {
     Ok(match op {
         BinaryOp::Add => "x + y".into(),
         BinaryOp::Sub => "x - y".into(),
@@ -26,7 +26,7 @@ pub(super) fn expression(op: BinaryOp) -> Result<String> {
     })
 }
 
-fn source(op: BinaryOp, ty: &str, scalar: bool) -> Result<String> {
+fn source(op: BinaryOp, ty: &str, scalar: bool) -> DeviceResult<String> {
     let (extra, rhs, buffers, walk) = if scalar {
         (", s: f32", "p.s", "", walk_source(1))
     } else {
@@ -50,7 +50,7 @@ impl Gpu {
         shape: &[usize],
         a: Operand<'_>,
         b: Operand<'_>,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let name = "binary";
         let ty = compute_buffer(a.buf.dtype()).ok_or(DeviceError::UnsupportedDType {
             dtype: a.buf.dtype(),
@@ -77,7 +77,7 @@ impl Gpu {
         shape: &[usize],
         a: Operand<'_>,
         scalar: f32,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let name = "binary_scalar";
         let dtype: DType = a.buf.dtype();
         let ty = compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;

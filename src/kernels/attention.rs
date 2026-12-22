@@ -3,7 +3,7 @@ use zengpu::{Bindings, Scalar};
 use super::flash;
 use super::launch::{count, groups_for};
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype};
 
 pub(crate) const MAX_HEAD_DIM: usize = 128;
 const MAX_GROUPS_Y: usize = 65535;
@@ -435,7 +435,7 @@ fn fits(view: &AttentionView<'_>, [batch, heads, time]: [usize; 3], dim: usize) 
     reach().is_some_and(|last| last < view.buf.len() && u32::try_from(last).is_ok())
 }
 
-fn words(op: &'static str, view: &AttentionView<'_>) -> Result<[Scalar; 4]> {
+fn words(op: &'static str, view: &AttentionView<'_>) -> DeviceResult<[Scalar; 4]> {
     let word = |v: usize| count(op, v);
     Ok([
         word(view.offset)?,
@@ -480,7 +480,7 @@ impl Gpu {
         shape: &AttentionShape,
         [q, k, v]: [&AttentionView<'_>; 3],
         mask: Option<&DeviceBuffer>,
-    ) -> Result<Plan> {
+    ) -> DeviceResult<Plan> {
         let dtype = q.buf.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         expect_dtype(op, k.buf.dtype(), dtype)?;
@@ -565,7 +565,7 @@ impl Gpu {
         views: [&AttentionView<'_>; 3],
         mask: Option<&DeviceBuffer>,
         shape: &AttentionShape,
-    ) -> Result<(DeviceBuffer, DeviceBuffer)> {
+    ) -> DeviceResult<(DeviceBuffer, DeviceBuffer)> {
         let op = "attention";
         let plan = self.attention_plan(op, shape, views, mask)?;
         let AttentionShape {
@@ -641,7 +641,7 @@ impl Gpu {
         shape: &AttentionShape,
         plan: Plan,
         (out, lse): (DeviceBuffer, DeviceBuffer),
-    ) -> Result<(DeviceBuffer, DeviceBuffer)> {
+    ) -> DeviceResult<(DeviceBuffer, DeviceBuffer)> {
         let op = "attention";
         let (dim, rows) = (shape.dim, shape.batch * shape.heads);
         let chunks = shape.tk.div_ceil(SPLIT);
@@ -709,7 +709,7 @@ impl Gpu {
         mask: Option<&DeviceBuffer>,
         saved: [&DeviceBuffer; 3],
         shape: &AttentionShape,
-    ) -> Result<(DeviceBuffer, DeviceBuffer, DeviceBuffer)> {
+    ) -> DeviceResult<(DeviceBuffer, DeviceBuffer, DeviceBuffer)> {
         let op = "attention_backward";
         let [out, lse, dout] = saved;
         let plan = self.attention_plan(op, shape, views, mask)?;

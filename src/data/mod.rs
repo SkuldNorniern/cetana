@@ -6,7 +6,7 @@ mod sampler;
 mod tokens;
 
 pub use dataset::{Dataset, TensorDataset};
-pub use error::{DataError, Result};
+pub use error::{DataError, DataResult};
 pub use loader::{BatchIter, DataLoader};
 pub use sample::{Batch, Field, Sample};
 pub use sampler::{DistributedSampler, Sampler, SequentialSampler, ShuffledSampler};

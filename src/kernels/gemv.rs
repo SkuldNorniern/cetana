@@ -2,7 +2,7 @@ use numina::DType;
 use zengpu::{Bindings, Scalar};
 
 use super::gemm::Gemm;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 
 const MAX_ROWS: usize = 8;
 const WAVES: usize = 8;
@@ -82,7 +82,7 @@ impl Gpu {
         c: &DeviceBuffer,
         shape: &Gemm,
         bias: Option<&DeviceBuffer>,
-    ) -> Result<bool> {
+    ) -> DeviceResult<bool> {
         let dtype = a.dtype();
         if dtype == DType::F16 {
             return Ok(false);

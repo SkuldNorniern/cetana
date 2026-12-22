@@ -6,7 +6,9 @@ use zengpu::Scalar;
 use super::launch::{count, groups_for};
 use super::random::philox_rounds;
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype, expect_len};
+use crate::device::{
+    DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype, expect_len,
+};
 
 const BLOCK: u32 = 128;
 const MAX_GROUPS_X: usize = 65535;
@@ -154,7 +156,7 @@ impl Gpu {
         order: &DeviceBuffer,
         values: &DeviceBuffer,
         dim: usize,
-    ) -> Result<(DeviceBuffer, DeviceBuffer)> {
+    ) -> DeviceResult<(DeviceBuffer, DeviceBuffer)> {
         let op = "row_coalesce";
         expect_dtype(op, keys.dtype(), DType::I32)?;
         expect_dtype(op, order.dtype(), DType::I32)?;
@@ -194,7 +196,7 @@ impl Gpu {
         values: &DeviceBuffer,
         dim: usize,
         s: RowAdagradScalars,
-    ) -> Result<()> {
+    ) -> DeviceResult<()> {
         let op = "row_adagrad";
         let ty = float_buffer(weight.dtype()).ok_or(DeviceError::UnsupportedDType {
             dtype: weight.dtype(),

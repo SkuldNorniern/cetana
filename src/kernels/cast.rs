@@ -2,7 +2,7 @@ use numina::DType;
 
 use super::double::compute_buffer;
 use super::launch::{count, groups_for};
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, elem_bytes};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, elem_bytes};
 
 fn convert_source(from: &str, to: &str) -> String {
     let load = match (from, to) {
@@ -47,7 +47,7 @@ x[i] = x[i] + 1.0f64
 impl Gpu {
     /// `Ok` when kernels on this device can read and write `f64` buffers; a device without
     /// `shaderFloat64` refuses the probe at pipeline creation.
-    pub(crate) fn require_double(&self) -> Result<()> {
+    pub(crate) fn require_double(&self) -> DeviceResult<()> {
         self.pipeline_text(
             Kernel::new("double_probe", "f64"),
             || Ok(DOUBLE_PROBE.to_owned()),
@@ -59,7 +59,7 @@ impl Gpu {
 
     /// `Ok` when kernels on this device can read and write `f16` buffers; Vulkan needs
     /// 16-bit storage and `shaderFloat16`, so building a small kernel decides.
-    pub(crate) fn require_half(&self) -> Result<()> {
+    pub(crate) fn require_half(&self) -> DeviceResult<()> {
         self.pipeline_text(
             Kernel::new("half_probe", "f16"),
             || Ok(HALF_PROBE.to_owned()),
@@ -69,7 +69,7 @@ impl Gpu {
         .map_err(|_| DeviceError::UnsupportedDType { dtype: DType::F16 })
     }
 
-    pub(crate) fn cast_dev(&self, x: &DeviceBuffer, to: DType) -> Result<DeviceBuffer> {
+    pub(crate) fn cast_dev(&self, x: &DeviceBuffer, to: DType) -> DeviceResult<DeviceBuffer> {
         elem_bytes(to)?;
         if to == DType::F16 {
             self.require_half()?;

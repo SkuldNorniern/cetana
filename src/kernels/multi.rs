@@ -5,7 +5,7 @@ use zengpu::Scalar;
 use super::launch::count;
 use super::update::AdamScalars;
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype};
 
 /// Tensors one multi-tensor launch can take: a kernel gets at most 32 parameters.
 pub(crate) const SUM_SQ_SLOTS: usize = 15;
@@ -195,7 +195,7 @@ impl Gpu {
         xs: &[&DeviceBuffer],
         parts: &DeviceBuffer,
         slot: usize,
-    ) -> Result<()> {
+    ) -> DeviceResult<()> {
         let op = "sum_squares";
         let Some(first) = xs.first() else {
             return Ok(());
@@ -236,7 +236,7 @@ impl Gpu {
         &self,
         xs: &[&DeviceBuffer],
         scale: f32,
-    ) -> Result<Vec<DeviceBuffer>> {
+    ) -> DeviceResult<Vec<DeviceBuffer>> {
         self.scale_group_with(xs, Scale::Value(scale))
     }
 
@@ -246,7 +246,7 @@ impl Gpu {
         &self,
         xs: &[&DeviceBuffer],
         scale: &DeviceBuffer,
-    ) -> Result<Vec<DeviceBuffer>> {
+    ) -> DeviceResult<Vec<DeviceBuffer>> {
         expect_dtype("scale", scale.dtype(), numina::DType::F32)?;
         if scale.len() != 1 {
             return Err(DeviceError::InvalidShape { op: "scale" });
@@ -262,7 +262,7 @@ impl Gpu {
         sumsq: &DeviceBuffer,
         max_norm: f32,
         eps: f32,
-    ) -> Result<(DeviceBuffer, DeviceBuffer)> {
+    ) -> DeviceResult<(DeviceBuffer, DeviceBuffer)> {
         let op = "clip_scale";
         expect_dtype(op, sumsq.dtype(), numina::DType::F32)?;
         if sumsq.len() != 1 {
@@ -284,7 +284,7 @@ impl Gpu {
         &self,
         xs: &[&DeviceBuffer],
         scale: Scale<'_>,
-    ) -> Result<Vec<DeviceBuffer>> {
+    ) -> DeviceResult<Vec<DeviceBuffer>> {
         let op = "scale";
         let Some(first) = xs.first() else {
             return Ok(Vec::new());
@@ -341,7 +341,7 @@ impl Gpu {
         s: AdamScalars,
         skip: Option<&DeviceBuffer>,
         skipped: Option<&DeviceBuffer>,
-    ) -> Result<()> {
+    ) -> DeviceResult<()> {
         let op = "adam_update";
         let counted = skipped.is_some();
         let Some(first) = slots.first() else {

@@ -1,7 +1,7 @@
 use zengpu::Scalar;
 
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 use crate::tensor::ScanOp;
 
 const BLOCK: usize = 256;
@@ -56,7 +56,7 @@ impl Gpu {
         rows: usize,
         n: usize,
         scan: bool,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let op = "scan";
         let dtype = x.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;

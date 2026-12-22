@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use log::warn;
 
-use super::error::{CollectiveError, IoContext, Result};
+use super::error::{CollectiveError, CollectiveResult, IoContext};
 use super::sha256::{ct_eq, hmac_sha256};
 use super::shm::ShmConfig;
 use super::udp::UdpConfig;
@@ -103,7 +103,7 @@ impl TcpConfig {
     /// encryption off; `CETANA_TCP_STREAMS` sets [`streams`](Self::streams).
     /// `CETANA_TRANSPORT=udp` sets [`udp`](Self::udp) from [`UdpConfig::from_env`], and
     /// `CETANA_TRANSPORT=shm` sets [`shm`](Self::shm) from [`ShmConfig::from_env`].
-    pub fn from_env() -> Result<Self> {
+    pub fn from_env() -> CollectiveResult<Self> {
         let master = env_value("CETANA_MASTER_ADDR")?
             .parse::<SocketAddr>()
             .or_else(|_| resolve(&env_value("CETANA_MASTER_ADDR")?))?;
@@ -150,7 +150,7 @@ impl TcpConfig {
         Ok(config)
     }
 
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> CollectiveResult<()> {
         if self.world_size == 0 || self.world_size > MAX_WORLD {
             return Err(CollectiveError::BadWorldSize {
                 world_size: self.world_size,
@@ -187,7 +187,7 @@ impl TcpConfig {
     }
 }
 
-fn resolve(text: &str) -> Result<SocketAddr> {
+fn resolve(text: &str) -> CollectiveResult<SocketAddr> {
     use std::net::ToSocketAddrs;
     text.to_socket_addrs()
         .ok()
@@ -197,18 +197,18 @@ fn resolve(text: &str) -> Result<SocketAddr> {
         })
 }
 
-fn env_value(name: &'static str) -> Result<String> {
+fn env_value(name: &'static str) -> CollectiveResult<String> {
     var(name).map_err(|_| CollectiveError::MissingEnv { name })
 }
 
-pub(super) fn env_number(name: &'static str) -> Result<usize> {
+pub(super) fn env_number(name: &'static str) -> CollectiveResult<usize> {
     env_value(name)?
         .trim()
         .parse()
         .map_err(|_| CollectiveError::BadEnv { name })
 }
 
-fn env_optional_secs(name: &'static str) -> Result<Option<Duration>> {
+fn env_optional_secs(name: &'static str) -> CollectiveResult<Option<Duration>> {
     match var(name) {
         Err(_) => Ok(None),
         Ok(text) => match text.trim().parse::<u64>() {
@@ -291,7 +291,7 @@ impl Session {
     }
 }
 
-fn nonce() -> Result<[u8; NONCE_LEN]> {
+fn nonce() -> CollectiveResult<[u8; NONCE_LEN]> {
     let mut out = [0u8; NONCE_LEN];
     File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut out))
@@ -302,7 +302,7 @@ fn nonce() -> Result<[u8; NONCE_LEN]> {
     Ok(out)
 }
 
-pub(super) fn link_id() -> Result<[u8; LINK_ID_LEN]> {
+pub(super) fn link_id() -> CollectiveResult<[u8; LINK_ID_LEN]> {
     nonce()
 }
 
@@ -377,7 +377,7 @@ fn fields(config: &TcpConfig, intro: Intro) -> [u8; FIELDS_LEN] {
     out
 }
 
-pub(super) fn arm(stream: &TcpStream, timeout: Duration) -> Result<()> {
+pub(super) fn arm(stream: &TcpStream, timeout: Duration) -> CollectiveResult<()> {
     let io = |error| map_io(error, IoContext::Configure, 0);
     stream.set_nonblocking(false).map_err(io)?;
     stream.set_nodelay(true).map_err(io)?;
@@ -393,7 +393,7 @@ pub(super) fn connect_handshake(
     server_rank: usize,
     intro: Intro,
     deadline: Instant,
-) -> Result<(TcpStream, Session)> {
+) -> CollectiveResult<(TcpStream, Session)> {
     let mut stream = loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -479,7 +479,7 @@ pub(super) fn accept_handshake(
     mut stream: TcpStream,
     config: &TcpConfig,
     timeout: Duration,
-) -> Result<Joined> {
+) -> CollectiveResult<Joined> {
     arm(&stream, timeout)?;
     let server_nonce = nonce()?;
     let mut hello = Vec::with_capacity(4 + 2 + NONCE_LEN);
@@ -581,7 +581,7 @@ pub(super) fn serve_handshakes(
     deadline: Instant,
     waiting_for: &dyn Fn() -> usize,
     on_peer: &mut dyn FnMut(Joined, Option<IpAddr>) -> bool,
-) -> Result<()> {
+) -> CollectiveResult<()> {
     listener
         .set_nonblocking(true)
         .map_err(|error| map_io(error, IoContext::Configure, waiting_for()))?;
@@ -664,7 +664,7 @@ pub(super) fn read_table(
     stream: &mut TcpStream,
     world_size: usize,
     peer: usize,
-) -> Result<Vec<SocketAddr>> {
+) -> CollectiveResult<Vec<SocketAddr>> {
     let mut head = [0u8; 8];
     read_exact(stream, &mut head, IoContext::Handshake, peer)?;
     if head[..4] != TABLE_MAGIC {
@@ -707,7 +707,7 @@ mod tests {
         }
     }
 
-    fn serve(token: [u8; 32]) -> (SocketAddr, thread::JoinHandle<Result<Joined>>) {
+    fn serve(token: [u8; 32]) -> (SocketAddr, thread::JoinHandle<CollectiveResult<Joined>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {

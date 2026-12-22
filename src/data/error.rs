@@ -174,4 +174,4 @@ impl From<TensorError> for DataError {
     }
 }
 
-pub type Result<T> = StdResult<T, DataError>;
+pub type DataResult<T> = StdResult<T, DataError>;

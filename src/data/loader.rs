@@ -4,7 +4,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use super::dataset::Dataset;
-use super::error::{DataError, Result};
+use super::error::{DataError, DataResult};
 use super::sample::{Batch, Field, Sample, stack};
 use super::sampler::{Sampler, SequentialSampler};
 use crate::device::Device;
@@ -29,7 +29,7 @@ impl DataLoader {
         dataset: impl Dataset + 'static,
         batch_size: usize,
         device: &Device,
-    ) -> Result<DataLoader> {
+    ) -> DataResult<DataLoader> {
         if batch_size == 0 {
             return Err(DataError::ZeroBatchSize);
         }
@@ -136,18 +136,18 @@ impl DataLoader {
     }
 }
 
-fn collate(dataset: &dyn Dataset, indices: &[usize]) -> Result<Vec<Field>> {
+fn collate(dataset: &dyn Dataset, indices: &[usize]) -> DataResult<Vec<Field>> {
     let samples: Vec<Sample> = indices
         .iter()
         .map(|&i| dataset.get(i))
-        .collect::<Result<_>>()?;
+        .collect::<DataResult<_>>()?;
     stack(&samples)
 }
 
 struct PoolState {
     claimed: usize,
     consumed: usize,
-    ready: BTreeMap<usize, Result<Vec<Field>>>,
+    ready: BTreeMap<usize, DataResult<Vec<Field>>>,
     closed: bool,
 }
 
@@ -203,7 +203,7 @@ impl Pool {
         Pool { shared, handles }
     }
 
-    fn pull(&self, id: usize) -> Result<Vec<Field>> {
+    fn pull(&self, id: usize) -> DataResult<Vec<Field>> {
         let mut state = self.shared.lock();
         loop {
             if let Some(batch) = state.ready.remove(&id) {
@@ -258,7 +258,7 @@ enum Source {
 }
 
 impl Source {
-    fn pull(&mut self, pulled: &mut usize) -> Option<Result<Vec<Field>>> {
+    fn pull(&mut self, pulled: &mut usize) -> Option<DataResult<Vec<Field>>> {
         match self {
             Source::Inline { dataset, batches } => {
                 let indices = batches.pop_front()?;
@@ -286,14 +286,14 @@ pub struct BatchIter {
     source: Source,
     device: Device,
     pinned: bool,
-    ahead: VecDeque<Result<Vec<PendingTensor>>>,
+    ahead: VecDeque<DataResult<Vec<PendingTensor>>>,
     depth: usize,
     pulled: usize,
     failed: bool,
 }
 
 impl BatchIter {
-    fn stage(&self, fields: Vec<Field>) -> Result<Vec<PendingTensor>> {
+    fn stage(&self, fields: Vec<Field>) -> DataResult<Vec<PendingTensor>> {
         fields
             .into_iter()
             .map(|field| {
@@ -309,7 +309,7 @@ impl BatchIter {
     }
 
     #[cfg(feature = "gpu")]
-    fn staged_bytes(&self, bytes: &[u8]) -> Result<StagedBytes> {
+    fn staged_bytes(&self, bytes: &[u8]) -> DataResult<StagedBytes> {
         if let (true, Device::Gpu(gpu)) = (self.pinned, &self.device) {
             if bytes.len() >= PINNED_MIN_BYTES {
                 let mut host = gpu.host_bytes(bytes.len())?;
@@ -321,14 +321,14 @@ impl BatchIter {
     }
 
     #[cfg(not(feature = "gpu"))]
-    fn staged_bytes(&self, bytes: &[u8]) -> Result<StagedBytes> {
+    fn staged_bytes(&self, bytes: &[u8]) -> DataResult<StagedBytes> {
         let _ = self.pinned;
         Ok(StagedBytes::Host(bytes.to_vec()))
     }
 }
 
 impl Iterator for BatchIter {
-    type Item = Result<Batch>;
+    type Item = DataResult<Batch>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.failed {
@@ -346,7 +346,7 @@ impl Iterator for BatchIter {
             let tensors = pending
                 .into_iter()
                 .map(|tensor| tensor.wait().map_err(DataError::from))
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<DataResult<Vec<_>>>()?;
             Ok(Batch { tensors })
         });
         if batch.is_err() {
@@ -369,7 +369,7 @@ mod tests {
             self.0
         }
 
-        fn get(&self, index: usize) -> Result<Sample> {
+        fn get(&self, index: usize) -> DataResult<Sample> {
             Ok(Sample(vec![Field::new(
                 &[index as i32, -(index as i32)],
                 &[2],
@@ -386,7 +386,7 @@ mod tests {
             self.0
         }
 
-        fn get(&self, index: usize) -> Result<Sample> {
+        fn get(&self, index: usize) -> DataResult<Sample> {
             let row: Vec<i32> = (0..1 << 18).map(|i| i ^ index as i32).collect();
             Ok(Sample(vec![Field::new(&row, &[row.len()])?]))
         }
@@ -439,7 +439,7 @@ mod tests {
             fn len(&self) -> usize {
                 3
             }
-            fn get(&self, index: usize) -> Result<Sample> {
+            fn get(&self, index: usize) -> DataResult<Sample> {
                 Err(DataError::IndexOutOfRange { index, len: 0 })
             }
         }

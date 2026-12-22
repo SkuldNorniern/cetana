@@ -1,7 +1,7 @@
 use zengpu::{Bindings, Scalar};
 
 use super::double::{compute_buffer, kernel_text};
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 
 const NAN_BITS: &str = "bitcast_f32(2143289344u32)";
 
@@ -25,7 +25,7 @@ impl Gpu {
         rows: usize,
         n: usize,
         log: bool,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let op = "softmax_rows";
         let dtype = x.dtype();
         let ty = compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;

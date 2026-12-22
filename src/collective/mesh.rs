@@ -1,4 +1,4 @@
-use super::error::{CollectiveError, Result};
+use super::error::{CollectiveError, CollectiveResult};
 use super::group::ProcessGroup;
 
 /// One rank's place in a data × pipeline × tensor grid of in-process ranks, with a group for
@@ -16,7 +16,7 @@ pub struct Mesh {
 impl Mesh {
     /// One mesh per rank of a `dp * pp * tp` world inside this process, to be driven from
     /// separate threads, in rank order.
-    pub fn local(dp: usize, pp: usize, tp: usize) -> Result<Vec<Mesh>> {
+    pub fn local(dp: usize, pp: usize, tp: usize) -> CollectiveResult<Vec<Mesh>> {
         let sizes = [dp, pp, tp];
         if sizes.contains(&0) {
             return Err(CollectiveError::BadWorldSize {

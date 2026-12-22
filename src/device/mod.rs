@@ -25,7 +25,7 @@ mod transfer;
 #[cfg(feature = "gpu")]
 pub use buffer::DeviceBuffer;
 #[cfg(feature = "gpu")]
-pub use error::{DeviceError, Result};
+pub use error::{DeviceError, DeviceResult};
 #[cfg(feature = "gpu")]
 pub use gpu::Gpu;
 #[cfg(feature = "gpu")]

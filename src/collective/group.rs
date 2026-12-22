@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use numina::DType;
 
-use super::error::{CollectiveError, IoContext, LinkFault, Result};
+use super::error::{CollectiveError, CollectiveResult, IoContext, LinkFault};
 use super::handshake::TcpConfig;
 use super::lanes::Staging;
 use super::local::{self, LocalLink};
@@ -59,7 +59,7 @@ pub struct ProcessGroup {
 }
 
 impl ProcessGroup {
-    fn start(rank: usize, world_size: usize, transport: Transport) -> Result<Self> {
+    fn start(rank: usize, world_size: usize, transport: Transport) -> CollectiveResult<Self> {
         let staged = !matches!(transport, Transport::Solo);
         let peer = matches!(transport, Transport::Local(_));
         let mut link = Link {
@@ -99,19 +99,19 @@ impl ProcessGroup {
     }
 
     /// A group of one rank; every collective is the identity.
-    pub fn solo() -> Result<Self> {
+    pub fn solo() -> CollectiveResult<Self> {
         Self::start(0, 1, Transport::Solo)
     }
 
     /// `world_size` ranks inside this process, one handle per rank, to be driven from separate threads.
     /// Tensors may live on different devices; moves between GPUs use a direct peer copy when
     /// available and are otherwise staged through host memory.
-    pub fn local(world_size: usize) -> Result<Vec<Self>> {
+    pub fn local(world_size: usize) -> CollectiveResult<Vec<Self>> {
         Self::local_with_timeout(world_size, LOCAL_TIMEOUT)
     }
 
     /// [`local`](Self::local) with an explicit bound on waiting for a neighbour.
-    pub fn local_with_timeout(world_size: usize, timeout: Duration) -> Result<Vec<Self>> {
+    pub fn local_with_timeout(world_size: usize, timeout: Duration) -> CollectiveResult<Vec<Self>> {
         if world_size == 0 {
             return Err(CollectiveError::BadWorldSize { world_size });
         }
@@ -135,7 +135,7 @@ impl ProcessGroup {
     /// With `config.udp` set, ranks still join over TCP but collective data travels in
     /// sealed UDP datagrams, retransmitted until acknowledged. With `config.shm` set, every
     /// rank must be on this machine and data moves through shared-memory rings.
-    pub fn tcp(config: &TcpConfig) -> Result<Self> {
+    pub fn tcp(config: &TcpConfig) -> CollectiveResult<Self> {
         config.validate()?;
         if config.world_size == 1 {
             return Self::solo();
@@ -158,7 +158,7 @@ impl ProcessGroup {
 
     fn submit<T: Send + 'static>(
         &self,
-        run: impl FnOnce(&mut Link) -> Result<T> + Send + 'static,
+        run: impl FnOnce(&mut Link) -> CollectiveResult<T> + Send + 'static,
     ) -> Work<T> {
         let (tx, rx) = channel();
         let job: Job = Box::new(move |link| {
@@ -187,7 +187,7 @@ impl ProcessGroup {
 
     fn submit_staged(
         &self,
-        run: impl FnOnce(&mut Link) -> Result<(PendingTensor, DType)> + Send + 'static,
+        run: impl FnOnce(&mut Link) -> CollectiveResult<(PendingTensor, DType)> + Send + 'static,
     ) -> Work<Tensor> {
         let (tx, rx) = channel();
         let completions = self.completions.clone();
@@ -207,7 +207,7 @@ impl ProcessGroup {
     }
 
     /// Blocking [`all_reduce_async`](Self::all_reduce_async).
-    pub fn all_reduce(&self, t: &Tensor, op: ReduceOp) -> Result<Tensor> {
+    pub fn all_reduce(&self, t: &Tensor, op: ReduceOp) -> CollectiveResult<Tensor> {
         self.all_reduce_async(t, op).wait()
     }
 
@@ -226,7 +226,7 @@ impl ProcessGroup {
         })
     }
 
-    pub fn broadcast(&self, t: &Tensor, root: usize) -> Result<Tensor> {
+    pub fn broadcast(&self, t: &Tensor, root: usize) -> CollectiveResult<Tensor> {
         self.broadcast_async(t, root).wait()
     }
 
@@ -237,7 +237,7 @@ impl ProcessGroup {
         self.submit_staged(move |link| link.all_gather(&t, read))
     }
 
-    pub fn all_gather(&self, t: &Tensor) -> Result<Tensor> {
+    pub fn all_gather(&self, t: &Tensor) -> CollectiveResult<Tensor> {
         self.all_gather_async(t).wait()
     }
 
@@ -252,7 +252,7 @@ impl ProcessGroup {
         self.submit_staged(move |link| link.reduce_scatter(&t, read, op))
     }
 
-    pub fn reduce_scatter(&self, t: &Tensor, op: ReduceOp) -> Result<Tensor> {
+    pub fn reduce_scatter(&self, t: &Tensor, op: ReduceOp) -> CollectiveResult<Tensor> {
         self.reduce_scatter_async(t, op).wait()
     }
 
@@ -264,7 +264,7 @@ impl ProcessGroup {
         self.submit(move |link| link.send(t, dst))
     }
 
-    pub fn send(&self, t: &Tensor, dst: usize) -> Result<()> {
+    pub fn send(&self, t: &Tensor, dst: usize) -> CollectiveResult<()> {
         self.send_async(t, dst).wait()
     }
 
@@ -275,7 +275,7 @@ impl ProcessGroup {
         self.submit(move |link| link.recv(src, &device))
     }
 
-    pub fn recv(&self, src: usize, device: &Device) -> Result<Tensor> {
+    pub fn recv(&self, src: usize, device: &Device) -> CollectiveResult<Tensor> {
         self.recv_async(src, device).wait()
     }
 
@@ -284,7 +284,7 @@ impl ProcessGroup {
         self.submit(|link| link.barrier())
     }
 
-    pub fn barrier(&self) -> Result<()> {
+    pub fn barrier(&self) -> CollectiveResult<()> {
         self.barrier_async().wait()
     }
 }
@@ -300,8 +300,8 @@ fn host_dims_first(dims: &[usize], world_size: usize) -> Vec<usize> {
 
 fn with_staging<L: StagedLink, T>(
     link: &mut L,
-    run: impl FnOnce(&mut L, &mut Staging) -> Result<T>,
-) -> Result<T> {
+    run: impl FnOnce(&mut L, &mut Staging) -> CollectiveResult<T>,
+) -> CollectiveResult<T> {
     let mut staging = take(link.staging());
     let result = run(link, &mut staging);
     *link.staging() = staging;
@@ -317,7 +317,7 @@ fn reduce_staged(
     t: &Tensor,
     read: PendingRead,
     op: ReduceOp,
-) -> Result<PendingTensor> {
+) -> CollectiveResult<PendingTensor> {
     let mut bytes = read.wait()?;
     let world = link.world_size();
     let pair = t.dtype() == DType::BF16 && world == 2;
@@ -361,7 +361,7 @@ fn staged_all_reduce(
     t: &Tensor,
     read: PendingRead,
     op: ReduceOp,
-) -> Result<PendingTensor> {
+) -> CollectiveResult<PendingTensor> {
     let mut wire = take(&mut link.staging().wire);
     let result = reduce_staged(link, &mut wire, t, read, op);
     link.staging().wire = wire;
@@ -373,7 +373,7 @@ fn staged_reduce_scatter(
     t: &Tensor,
     read: PendingRead,
     op: ReduceOp,
-) -> Result<(PendingTensor, DType)> {
+) -> CollectiveResult<(PendingTensor, DType)> {
     with_staging(link, |link, staging| {
         let mut bytes = read.wait()?;
         let widened = t.dtype() == DType::BF16;
@@ -410,7 +410,7 @@ fn staged_all_gather(
     link: &mut impl StagedLink,
     t: &Tensor,
     read: PendingRead,
-) -> Result<(PendingTensor, DType)> {
+) -> CollectiveResult<(PendingTensor, DType)> {
     width(t.dtype())?;
     let per = t.dtype().byte_len(t.numel())?;
     let world = link.world_size();
@@ -427,7 +427,11 @@ fn staged_all_gather(
     Ok((pending, t.dtype()))
 }
 
-fn staged_broadcast(link: &mut impl StagedLink, t: &Tensor, root: usize) -> Result<Tensor> {
+fn staged_broadcast(
+    link: &mut impl StagedLink,
+    t: &Tensor,
+    root: usize,
+) -> CollectiveResult<Tensor> {
     with_staging(link, |link, staging| {
         staging.raw.resize(t.dtype().byte_len(t.numel())?, 0);
         if link.rank() == root {
@@ -449,7 +453,7 @@ impl Transport {
         t: &Tensor,
         read: Option<TensorResult<PendingRead>>,
         op: ReduceOp,
-    ) -> Result<(PendingTensor, DType)> {
+    ) -> CollectiveResult<(PendingTensor, DType)> {
         check_reduce(op, t.dtype())?;
         if matches!(self, Transport::Solo) {
             return Ok((PendingTensor::Ready(t.clone()), t.dtype()));
@@ -473,7 +477,7 @@ impl Transport {
         t: &Tensor,
         read: Option<TensorResult<PendingRead>>,
         op: ReduceOp,
-    ) -> Result<(PendingTensor, DType)> {
+    ) -> CollectiveResult<(PendingTensor, DType)> {
         check_reduce(op, t.dtype())?;
         let read = || read.unwrap_or_else(|| t.begin_read());
         match self {
@@ -494,7 +498,7 @@ impl Transport {
         &mut self,
         t: &Tensor,
         read: Option<TensorResult<PendingRead>>,
-    ) -> Result<(PendingTensor, DType)> {
+    ) -> CollectiveResult<(PendingTensor, DType)> {
         width(wire_dtype(t.dtype()))?;
         let read = || read.unwrap_or_else(|| t.begin_read());
         match self {
@@ -506,7 +510,7 @@ impl Transport {
         }
     }
 
-    fn broadcast(&mut self, t: &Tensor, root: usize) -> Result<Tensor> {
+    fn broadcast(&mut self, t: &Tensor, root: usize) -> CollectiveResult<Tensor> {
         width(t.dtype())?;
         match self {
             Transport::Solo => Ok(t.clone()),
@@ -517,7 +521,7 @@ impl Transport {
         }
     }
 
-    fn barrier(&mut self) -> Result<()> {
+    fn barrier(&mut self) -> CollectiveResult<()> {
         match self {
             Transport::Solo => Ok(()),
             Transport::Local(link) => link.barrier(),
@@ -529,7 +533,10 @@ impl Transport {
 }
 
 impl Link {
-    fn run<T>(&mut self, op: impl FnOnce(&mut Transport) -> Result<T>) -> Result<T> {
+    fn run<T>(
+        &mut self,
+        op: impl FnOnce(&mut Transport) -> CollectiveResult<T>,
+    ) -> CollectiveResult<T> {
         if let Some(cause) = self.broken {
             return Err(CollectiveError::GroupBroken { cause });
         }
@@ -545,7 +552,7 @@ impl Link {
         t: &Tensor,
         read: Option<TensorResult<PendingRead>>,
         op: ReduceOp,
-    ) -> Result<(PendingTensor, DType)> {
+    ) -> CollectiveResult<(PendingTensor, DType)> {
         self.run(|transport| transport.all_reduce(t, read, op))
     }
 
@@ -554,7 +561,7 @@ impl Link {
         t: &Tensor,
         read: Option<TensorResult<PendingRead>>,
         op: ReduceOp,
-    ) -> Result<(PendingTensor, DType)> {
+    ) -> CollectiveResult<(PendingTensor, DType)> {
         self.run(|transport| transport.reduce_scatter(t, read, op))
     }
 
@@ -562,26 +569,26 @@ impl Link {
         &mut self,
         t: &Tensor,
         read: Option<TensorResult<PendingRead>>,
-    ) -> Result<(PendingTensor, DType)> {
+    ) -> CollectiveResult<(PendingTensor, DType)> {
         self.run(|transport| transport.all_gather(t, read))
     }
 
-    fn broadcast(&mut self, t: &Tensor, root: usize) -> Result<Tensor> {
+    fn broadcast(&mut self, t: &Tensor, root: usize) -> CollectiveResult<Tensor> {
         self.run(|transport| transport.broadcast(t, root))
     }
 
-    fn barrier(&mut self) -> Result<()> {
+    fn barrier(&mut self) -> CollectiveResult<()> {
         self.run(|transport| transport.barrier())
     }
 
-    fn send(&mut self, t: Tensor, dst: usize) -> Result<()> {
+    fn send(&mut self, t: Tensor, dst: usize) -> CollectiveResult<()> {
         self.run(|transport| match transport {
             Transport::Local(link) => link.send_to(dst, t),
             _ => Err(CollectiveError::PointToPointUnsupported),
         })
     }
 
-    fn recv(&mut self, src: usize, device: &Device) -> Result<Tensor> {
+    fn recv(&mut self, src: usize, device: &Device) -> CollectiveResult<Tensor> {
         self.run(|transport| match transport {
             Transport::Local(link) => link.recv_from(src, device),
             _ => Err(CollectiveError::PointToPointUnsupported),

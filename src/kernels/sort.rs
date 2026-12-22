@@ -3,7 +3,7 @@ use zengpu::Scalar;
 
 use super::launch::groups_for;
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 
 const PUSH: &str = "push P { total: u32, n: u32, padded: u32, base: u32, k: u32, j: u32 }\n";
 
@@ -55,7 +55,7 @@ impl Gpu {
         rows: usize,
         n: usize,
         descending: bool,
-    ) -> Result<(DeviceBuffer, DeviceBuffer)> {
+    ) -> DeviceResult<(DeviceBuffer, DeviceBuffer)> {
         let op = "sort";
         let dtype = x.dtype();
         let (ty, key) = match dtype {

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use numina::DeviceApi;
 use zengpu::{BackendPreference, GpuDevice, Instance};
 
-use super::error::{DeviceError, Result};
+use super::error::{DeviceError, DeviceResult};
 use super::gpu_time::GpuTimes;
 use super::inline::FastBuild;
 use super::pipeline::{CachedPipeline, Kernel, Queued};
@@ -74,7 +74,7 @@ impl Gpu {
         self.ordinal
     }
 
-    pub(crate) fn handle(&self) -> Result<Arc<Gpu>> {
+    pub(crate) fn handle(&self) -> DeviceResult<Arc<Gpu>> {
         self.me.upgrade().ok_or(DeviceError::Released)
     }
 

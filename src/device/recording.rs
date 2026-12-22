@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use zengpu::BufferHandle;
 
 use super::Gpu;
-use super::error::{DeviceError, Result};
+use super::error::{DeviceError, DeviceResult};
 use super::inline::FastBuild;
 use super::pipeline::Queued;
 use crate::profiler::count_launches;
@@ -95,7 +95,7 @@ impl Gpu {
     }
 
     /// Stop recording and keep what was launched since [`Gpu::begin_capture`].
-    pub(crate) fn end_capture(&self) -> Result<Recording> {
+    pub(crate) fn end_capture(&self) -> DeviceResult<Recording> {
         let capture = CAPTURING
             .with(|slot| slot.borrow_mut().take())
             .filter(|capture| capture.gpu == id(self))
@@ -221,7 +221,7 @@ impl Gpu {
         Some(buf)
     }
 
-    fn run_recorded(&self, ops: &[Queued]) -> Result<()> {
+    fn run_recorded(&self, ops: &[Queued]) -> DeviceResult<()> {
         for op in ops {
             self.note_launch(op);
         }
@@ -274,7 +274,7 @@ impl Recording {
     }
 
     /// Run the recorded launches again with `bindings[i]` in place of slot `i`.
-    pub(crate) fn replay(&self, bindings: &[BufferHandle]) -> Result<()> {
+    pub(crate) fn replay(&self, bindings: &[BufferHandle]) -> DeviceResult<()> {
         if bindings.len() != self.sites.len() {
             return Err(DeviceError::LengthMismatch {
                 op: "replay",

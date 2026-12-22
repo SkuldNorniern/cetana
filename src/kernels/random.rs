@@ -5,7 +5,7 @@ use zengpu::Scalar;
 
 use super::launch::{count, groups_for};
 use super::walk::float_buffer;
-use crate::device::{CaptureFault, DeviceBuffer, DeviceError, Gpu, Kernel, Result};
+use crate::device::{CaptureFault, DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 
 /// What a Philox kernel writes per element.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -157,7 +157,7 @@ impl Gpu {
         x: &DeviceBuffer,
         seed: u64,
         offset: u64,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let op = "stochastic_round";
         if x.dtype() != DType::F32 {
             return Err(DeviceError::UnsupportedDType { dtype: x.dtype() });
@@ -192,7 +192,7 @@ impl Gpu {
         len: usize,
         dtype: DType,
         key: RandomKey<'_>,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let op = "random";
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         let out = self.alloc_dev_dtype(len, dtype)?;

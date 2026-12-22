@@ -9,10 +9,10 @@ use super::broadcast::expression as binary_expression;
 use super::compare::symbol;
 use super::unary::expression as unary_expression;
 use super::walk::{Operand, Walk, float_buffer, walk_source};
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 use crate::trace::{Fused, Step};
 
-fn buffer_type(dtype: DType) -> Result<&'static str> {
+fn buffer_type(dtype: DType) -> DeviceResult<&'static str> {
     match dtype {
         DType::Bool => Ok("u8"),
         other => float_buffer(other).ok_or(DeviceError::UnsupportedDType { dtype: other }),
@@ -45,7 +45,7 @@ fn substitute(expr: &str, a: &str, b: &str) -> String {
 
 const ROUND_BF16: &str = "let u{k} = bitcast_u32(t{k})\nlet r{k} = bitcast_f32((u{k} + 32767u32 + ((u{k} >> 16u32) & 1u32)) & 4294901760u32)\nlet v{k} = select(isnan(t{k}), t{k}, r{k})\n";
 
-fn source(kernel: &Fused) -> Result<String> {
+fn source(kernel: &Fused) -> DeviceResult<String> {
     let ty = buffer_type(kernel.dtype)?;
     let bf16 = kernel.dtype == DType::BF16;
     let scalars = kernel
@@ -165,7 +165,7 @@ impl Gpu {
         kernel: &Fused,
         shape: &[usize],
         inputs: &[Operand<'_>],
-    ) -> Result<Vec<DeviceBuffer>> {
+    ) -> DeviceResult<Vec<DeviceBuffer>> {
         let name = "fused";
         let walk = Walk::new(name, shape, inputs)?;
         let mut outs = Vec::with_capacity(kernel.outputs.len());

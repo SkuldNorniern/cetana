@@ -2,7 +2,7 @@ use zengpu::Scalar;
 
 use super::launch::groups_for;
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_len};
+use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_len};
 use crate::tensor::Geom;
 
 impl Geom {
@@ -18,7 +18,7 @@ impl Geom {
         self.planes() * self.taps() * self.out[0] * self.out[1]
     }
 
-    fn scalars(&self, op: &'static str, total: usize) -> Result<Vec<Scalar>> {
+    fn scalars(&self, op: &'static str, total: usize) -> DeviceResult<Vec<Scalar>> {
         [
             total,
             self.size[0],
@@ -107,7 +107,7 @@ impl Gpu {
         win: &Geom,
         total: usize,
         ty: &'static str,
-    ) -> Result<()> {
+    ) -> DeviceResult<()> {
         let scalars = win.scalars(op, total)?;
         let groups = groups_for(op, total)?;
         self.launch_groups(
@@ -119,13 +119,13 @@ impl Gpu {
         )
     }
 
-    pub(super) fn window_type(buf: &DeviceBuffer) -> Result<&'static str> {
+    pub(super) fn window_type(buf: &DeviceBuffer) -> DeviceResult<&'static str> {
         let dtype = buf.dtype();
         float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })
     }
 
     /// Unfold `x`, shaped `[planes, h, w]`, into `[planes * kh * kw, oh * ow]` columns.
-    pub(crate) fn im2col_dev(&self, x: &DeviceBuffer, win: &Geom) -> Result<DeviceBuffer> {
+    pub(crate) fn im2col_dev(&self, x: &DeviceBuffer, win: &Geom) -> DeviceResult<DeviceBuffer> {
         let op = "im2col";
         let ty = Self::window_type(x)?;
         expect_len(op, x.len(), win.pixels())?;
@@ -138,7 +138,7 @@ impl Gpu {
 
     /// Fold columns back into `[planes, h, w]`, summing overlapping taps: the adjoint of
     /// [`Gpu::im2col_dev`].
-    pub(crate) fn col2im_dev(&self, cols: &DeviceBuffer, win: &Geom) -> Result<DeviceBuffer> {
+    pub(crate) fn col2im_dev(&self, cols: &DeviceBuffer, win: &Geom) -> DeviceResult<DeviceBuffer> {
         let op = "col2im";
         let ty = Self::window_type(cols)?;
         expect_len(op, cols.len(), win.columns())?;

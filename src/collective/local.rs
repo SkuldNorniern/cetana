@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use numina::DType;
 
-use super::error::{CollectiveError, Result};
+use super::error::{CollectiveError, CollectiveResult};
 use super::lanes::Staging;
 use super::reduce::{ReduceOp, check_reduce, chunk_bounds, wire_dtype};
 use super::ring::{RingLink, StagedLink};
@@ -74,7 +74,7 @@ pub(super) fn ring(world_size: usize, timeout: Duration) -> Vec<LocalLink> {
         .collect()
 }
 
-fn transfer(t: &Tensor, device: &Device) -> Result<Tensor> {
+fn transfer(t: &Tensor, device: &Device) -> CollectiveResult<Tensor> {
     #[cfg(feature = "gpu")]
     {
         Ok(t.to_peer(device)?)
@@ -85,7 +85,7 @@ fn transfer(t: &Tensor, device: &Device) -> Result<Tensor> {
     }
 }
 
-fn join_by_copies(chunks: &[Tensor], device: &Device) -> Result<Option<Tensor>> {
+fn join_by_copies(chunks: &[Tensor], device: &Device) -> CollectiveResult<Option<Tensor>> {
     #[cfg(feature = "gpu")]
     {
         if copy_lane_enabled() {
@@ -106,7 +106,7 @@ impl LocalLink {
         (self.rank + self.world_size - 1) % self.world_size
     }
 
-    fn send(&self, t: Tensor) -> Result<()> {
+    fn send(&self, t: Tensor) -> CollectiveResult<()> {
         self.to_next
             .send(t)
             .map_err(|_| CollectiveError::PeerClosed {
@@ -114,11 +114,11 @@ impl LocalLink {
             })
     }
 
-    fn recv(&self, device: &Device) -> Result<Tensor> {
+    fn recv(&self, device: &Device) -> CollectiveResult<Tensor> {
         transfer(&self.recv_handle()?, device)
     }
 
-    fn recv_handle(&self) -> Result<Tensor> {
+    fn recv_handle(&self) -> CollectiveResult<Tensor> {
         match self.from_prev.recv_timeout(self.timeout) {
             Ok(t) => Ok(t),
             Err(RecvTimeoutError::Timeout) => Err(CollectiveError::Timeout { peer: self.prev() }),
@@ -128,14 +128,14 @@ impl LocalLink {
         }
     }
 
-    pub(super) fn send_to(&self, dst: usize, t: Tensor) -> Result<()> {
+    pub(super) fn send_to(&self, dst: usize, t: Tensor) -> CollectiveResult<()> {
         let sender = self.peer_sender(dst)?;
         sender
             .send(t)
             .map_err(|_| CollectiveError::PeerClosed { peer: dst })
     }
 
-    pub(super) fn recv_from(&self, src: usize, device: &Device) -> Result<Tensor> {
+    pub(super) fn recv_from(&self, src: usize, device: &Device) -> CollectiveResult<Tensor> {
         let receiver = self
             .from_peer
             .get(src)
@@ -148,7 +148,7 @@ impl LocalLink {
         }
     }
 
-    fn peer_sender(&self, dst: usize) -> Result<&Sender<Tensor>> {
+    fn peer_sender(&self, dst: usize) -> CollectiveResult<&Sender<Tensor>> {
         self.to_peer
             .get(dst)
             .filter(|_| dst != self.rank)
@@ -166,7 +166,7 @@ impl LocalLink {
         }
     }
 
-    fn chunks(&self, flat: &Tensor, parts: usize) -> Result<Vec<Tensor>> {
+    fn chunks(&self, flat: &Tensor, parts: usize) -> CollectiveResult<Vec<Tensor>> {
         let n = flat.numel();
         (0..parts)
             .map(|i| {
@@ -181,7 +181,7 @@ impl LocalLink {
         chunks: &mut [Tensor],
         op: ReduceOp,
         device: &Device,
-    ) -> Result<()> {
+    ) -> CollectiveResult<()> {
         let world = self.world_size;
         for step in 0..world - 1 {
             let send = (self.rank + 2 * world - 1 - step) % world;
@@ -213,7 +213,7 @@ impl LocalLink {
     }
 
     /// Pass every rank's tensor around the ring by handle, leaving the data where it is.
-    fn all_gather_handles(&self, chunks: &mut [Tensor]) -> Result<()> {
+    fn all_gather_handles(&self, chunks: &mut [Tensor]) -> CollectiveResult<()> {
         let world = self.world_size;
         for step in 0..world - 1 {
             let send = (self.rank + world - step) % world;
@@ -231,24 +231,24 @@ impl LocalLink {
         Ok(())
     }
 
-    fn prepare(&self, t: &Tensor, op: ReduceOp) -> Result<(Tensor, DType)> {
+    fn prepare(&self, t: &Tensor, op: ReduceOp) -> CollectiveResult<(Tensor, DType)> {
         check_reduce(op, t.dtype())?;
         let work = t.to_dtype(wire_dtype(t.dtype()))?;
         Ok((work.contiguous()?.reshape(&[t.numel()])?, t.dtype()))
     }
 
-    fn scale_own(&self, chunks: &mut [Tensor], op: ReduceOp) -> Result<()> {
+    fn scale_own(&self, chunks: &mut [Tensor], op: ReduceOp) -> CollectiveResult<()> {
         if op == ReduceOp::Mean && chunks[self.rank].numel() > 0 {
             chunks[self.rank] = chunks[self.rank].div_scalar(self.world_size as f64)?;
         }
         Ok(())
     }
 
-    fn finish(&self, flat: Tensor, dtype: DType, dims: &[usize]) -> Result<Tensor> {
+    fn finish(&self, flat: Tensor, dtype: DType, dims: &[usize]) -> CollectiveResult<Tensor> {
         Ok(flat.to_dtype(dtype)?.reshape(dims)?)
     }
 
-    pub(super) fn reduce_scatter(&self, t: &Tensor, op: ReduceOp) -> Result<Tensor> {
+    pub(super) fn reduce_scatter(&self, t: &Tensor, op: ReduceOp) -> CollectiveResult<Tensor> {
         let (flat, dtype) = self.prepare(t, op)?;
         let device = t.device();
         let mut chunks = self.chunks(&flat, self.world_size)?;
@@ -259,7 +259,7 @@ impl LocalLink {
         self.finish(mine, dtype, &[len])
     }
 
-    pub(super) fn all_gather(&self, t: &Tensor) -> Result<Tensor> {
+    pub(super) fn all_gather(&self, t: &Tensor) -> CollectiveResult<Tensor> {
         check_reduce(ReduceOp::Sum, t.dtype())?;
         let device = t.device();
         let per = t.numel();
@@ -284,7 +284,7 @@ impl LocalLink {
         Ok(joined.reshape(&dims)?)
     }
 
-    pub(super) fn broadcast(&self, t: &Tensor, root: usize) -> Result<Tensor> {
+    pub(super) fn broadcast(&self, t: &Tensor, root: usize) -> CollectiveResult<Tensor> {
         check_reduce(ReduceOp::Sum, t.dtype())?;
         let device = t.device();
         if self.rank == root {
@@ -310,7 +310,7 @@ impl LocalLink {
         Ok(got)
     }
 
-    pub(super) fn barrier(&self) -> Result<()> {
+    pub(super) fn barrier(&self) -> CollectiveResult<()> {
         let token = Tensor::zeros(&[0], DType::F32, &Device::cpu())?;
         let cpu = Device::cpu();
         if self.rank == 0 {
@@ -343,7 +343,7 @@ impl RingLink for LocalLink {
         self.world_size
     }
 
-    fn send_bytes(&mut self, _: Kind, _: DType, data: &[u8]) -> Result<()> {
+    fn send_bytes(&mut self, _: Kind, _: DType, data: &[u8]) -> CollectiveResult<()> {
         let pieces: &mut dyn Iterator<Item = &[u8]> = if data.is_empty() {
             &mut once(data)
         } else {
@@ -367,8 +367,8 @@ impl RingLink for LocalLink {
         _: Kind,
         _: DType,
         len: usize,
-        f: &mut dyn FnMut(usize, &[u8]) -> Result<()>,
-    ) -> Result<()> {
+        f: &mut dyn FnMut(usize, &[u8]) -> CollectiveResult<()>,
+    ) -> CollectiveResult<()> {
         let mut offset = 0;
         loop {
             let piece = match self.bytes_from_prev.recv_timeout(self.timeout) {
@@ -397,12 +397,12 @@ impl RingLink for LocalLink {
         }
     }
 
-    fn flush_sent(&mut self) -> Result<()> {
+    fn flush_sent(&mut self) -> CollectiveResult<()> {
         Ok(())
     }
 }
 
-fn join(chunks: &[Tensor], device: &Device) -> Result<Tensor> {
+fn join(chunks: &[Tensor], device: &Device) -> CollectiveResult<Tensor> {
     if chunks.iter().all(|chunk| chunk.numel() == 0) {
         let dtype = chunks.first().map_or(DType::F32, Tensor::dtype);
         return Ok(Tensor::zeros(&[0], dtype, device)?);

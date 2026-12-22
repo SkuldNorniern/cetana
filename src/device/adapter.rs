@@ -8,7 +8,7 @@ use zengpu::{BackendPreference, Instance};
 
 use super::DeviceInfo;
 use super::Gpu;
-use super::error::{DeviceError, Result};
+use super::error::{DeviceError, DeviceResult};
 use super::gpu_time::GpuTimes;
 use super::pool::PoolStats;
 
@@ -16,13 +16,13 @@ impl Gpu {
     /// A private context on the first adapter, apart from the one [`Device`](super::Device)
     /// shares, so a test sees only its own allocations.
     #[cfg(test)]
-    pub(crate) fn new() -> Result<Arc<Self>> {
+    pub(crate) fn new() -> DeviceResult<Arc<Self>> {
         Self::with_adapter(0)
     }
 
     /// Open the `index`-th GPU adapter. Only the [`Device`](super::Device) registry calls
     /// this, so each adapter has one context.
-    pub(super) fn with_adapter(index: usize) -> Result<Arc<Self>> {
+    pub(super) fn with_adapter(index: usize) -> DeviceResult<Arc<Self>> {
         let (instance, backend) = build_instance()?;
         let adapters = instance.enumerate_adapters();
         if adapters.is_empty() {
@@ -69,7 +69,7 @@ impl Gpu {
     }
 }
 
-fn api_of(backend: BackendPreference) -> Result<DeviceApi> {
+fn api_of(backend: BackendPreference) -> DeviceResult<DeviceApi> {
     match backend {
         BackendPreference::Hip => Ok(DeviceApi::Hip),
         BackendPreference::Cuda => Ok(DeviceApi::Cuda),

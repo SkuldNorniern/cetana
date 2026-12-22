@@ -3,7 +3,9 @@ use zengpu::Scalar;
 
 use super::launch::{count, groups_for};
 use super::walk::float_buffer;
-use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype, expect_len};
+use crate::device::{
+    DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype, expect_len,
+};
 
 const NEG_INF: &str = "bitcast_f32(4286578688u32)";
 const NAN: &str = "bitcast_f32(2143289344u32)";
@@ -115,7 +117,7 @@ impl Gpu {
         targets: &DeviceBuffer,
         start: usize,
         n: usize,
-    ) -> Result<(DeviceBuffer, DeviceBuffer)> {
+    ) -> DeviceResult<(DeviceBuffer, DeviceBuffer)> {
         let op = "shard_ids";
         expect_dtype(op, targets.dtype(), DType::I32)?;
         let rows = targets.len();
@@ -144,7 +146,7 @@ impl Gpu {
         n: usize,
         ignore: Option<i32>,
         use_weight: bool,
-    ) -> Result<(DeviceBuffer, DeviceBuffer)> {
+    ) -> DeviceResult<(DeviceBuffer, DeviceBuffer)> {
         let op = "target_weights";
         expect_dtype(op, targets.dtype(), DType::I32)?;
         expect_dtype(op, weight.dtype(), DType::F32)?;
@@ -180,7 +182,7 @@ impl Gpu {
         targets: &DeviceBuffer,
         rows: usize,
         n: usize,
-    ) -> Result<(DeviceBuffer, DeviceBuffer)> {
+    ) -> DeviceResult<(DeviceBuffer, DeviceBuffer)> {
         let op = "cross_entropy";
         let dtype = x.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
@@ -211,7 +213,7 @@ impl Gpu {
         lse: &DeviceBuffer,
         g: &DeviceBuffer,
         n: usize,
-    ) -> Result<DeviceBuffer> {
+    ) -> DeviceResult<DeviceBuffer> {
         let op = "cross_entropy_backward";
         let dtype = x.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
