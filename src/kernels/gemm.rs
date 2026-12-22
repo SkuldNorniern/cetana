@@ -500,9 +500,10 @@ if row < p.m && col < p.n {{
     } else {
         ""
     };
+    let cu_mode = if ta { "@cu_mode\n" } else { "" };
     format!(
         "push P {{ m: u32, n: u32, k: u32, n1: u32, a_off: u32, a_s0: u32, a_s1: u32, a_ld: u32, b_off: u32, b_s0: u32, b_s1: u32, b_ld: u32, splits: u32, ks: u32 }}
-@workgroup_size({threads})
+{cu_mode}@workgroup_size({threads})
 kernel gemm(a: device buffer<bf16>, b: device buffer<bf16>, c: device mut buffer<{out}>, {bias_param}a4: device buffer<u32x4>, b4: device buffer<u32x4>, p: P) {{
 shared a_s: array<bf16, {}>
 shared b_s: array<bf16, {}>
