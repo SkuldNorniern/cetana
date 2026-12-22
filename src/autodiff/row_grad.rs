@@ -74,7 +74,7 @@ impl RowGrad {
     }
 
     /// Entries of both lists, `self` first.
-    pub fn concat(&self, other: &RowGrad) -> AutodiffResult<RowGrad> {
+    pub(crate) fn concat(&self, other: &RowGrad) -> AutodiffResult<RowGrad> {
         if self.values.dims()[1] != other.values.dims()[1] {
             return Err(AutodiffError::ShapeMismatch {
                 expected: self.values.dims().to_vec(),
@@ -107,7 +107,7 @@ impl Var {
 
     /// Append `grad` to this leaf's row-list gradient. A leaf holds either a dense or a
     /// row-list gradient, never both.
-    pub fn accumulate_row_grad(&self, grad: RowGrad) -> AutodiffResult<()> {
+    pub(crate) fn accumulate_row_grad(&self, grad: RowGrad) -> AutodiffResult<()> {
         let dense = self.0.grad.lock().unwrap_or_else(PoisonError::into_inner);
         if dense.is_some() {
             return Err(AutodiffError::MixedGrad);
