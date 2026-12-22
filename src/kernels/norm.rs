@@ -20,6 +20,7 @@ if j < p.n {
 fn forward_source(ty: &str) -> String {
     format!(
         "push P {{ n: u32, inv_n: f32, eps: f32 }}
+@cu_mode
 @workgroup_size({ROW_BLOCK})
 kernel layer_norm(x: device buffer<{ty}>, g: device buffer<{ty}>, b: device buffer<{ty}>, out: device mut buffer<{ty}>, mean_out: device mut buffer<f32>, rstd_out: device mut buffer<f32>, p: P, id: global_id) {{
 let r = group_id().x
