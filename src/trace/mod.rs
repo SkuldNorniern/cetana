@@ -39,7 +39,6 @@ pub use jit::{Jit, JitStatic, jit, jit_static};
 pub use remat::checkpoint;
 pub use vmap::vmap;
 
-#[cfg(feature = "gpu")]
 pub(crate) use record::forbid;
 pub(crate) use record::{
     Tag, forbid_read, pair, record, record_many, recording, triple, unrecorded,

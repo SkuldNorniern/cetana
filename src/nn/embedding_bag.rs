@@ -2,7 +2,7 @@ use numina::DType;
 
 use super::embedding::Embedding;
 use super::error::{NnError, NnResult};
-use super::module::{Module, moved};
+use super::module::Module;
 use crate::autodiff::Var;
 use crate::device::Device;
 use crate::tensor::Tensor;
@@ -53,6 +53,19 @@ impl EmbeddingBag {
     pub fn with_padding_idx(mut self, id: i32) -> EmbeddingBag {
         self.padding_idx = Some(id);
         self
+    }
+
+    /// Look rows up sparsely; see [`Embedding::sparse`]. Padding entries give their row no
+    /// gradient.
+    pub fn sparse(mut self, on: bool) -> EmbeddingBag {
+        self.table = self.table.sparse(on);
+        self
+    }
+
+    /// Keep the table in host memory; see [`Embedding::host_resident`].
+    pub fn host_resident(mut self, on: bool) -> NnResult<EmbeddingBag> {
+        self.table = self.table.host_resident(on)?;
+        Ok(self)
     }
 
     /// Per-entry factors: zero for padding ids and `per_sample` where given.
@@ -112,7 +125,7 @@ impl EmbeddingBag {
                 dims: offsets.to_vec(),
             });
         }
-        let mut rows = self.table.lookup(ids)?;
+        let mut rows = self.table.lookup_skipping(ids, self.padding_idx)?;
         let weight = self.table.weight();
         let scale = self.entry_scale(ids, per_sample_weights, weight.dtype())?;
         if let Some(scale) = &scale {
@@ -126,7 +139,7 @@ impl EmbeddingBag {
         for (i, &start) in offsets.iter().enumerate() {
             let end = offsets.get(i + 1).copied().unwrap_or(n);
             if start == end {
-                let zeros = Tensor::zeros(&[weight.dims()[1]], weight.dtype(), &weight.device())?;
+                let zeros = Tensor::zeros(&[weight.dims()[1]], weight.dtype(), &rows.device())?;
                 bags.push(Var::new(zeros));
                 continue;
             }
@@ -160,7 +173,7 @@ impl EmbeddingBag {
                 dims: ids.dims().to_vec(),
             });
         }
-        let mut rows = self.table.lookup(ids)?;
+        let mut rows = self.table.lookup_skipping(ids, self.padding_idx)?;
         let scale = self.entry_scale(ids, per_sample_weights, self.table.weight().dtype())?;
         if let Some(scale) = &scale {
             rows = rows.mul(&scale.unsqueeze(2)?)?;
@@ -187,9 +200,7 @@ impl Module for EmbeddingBag {
     }
 
     fn to(&mut self, device: &Device) -> NnResult<()> {
-        let weight = moved(self.table.weight(), device)?;
-        self.table = Embedding::from_weight(weight);
-        Ok(())
+        self.table.to(device)
     }
 }
 
@@ -248,5 +259,15 @@ mod tests {
         let y = sum.lookup_bags_weighted(&ids, &[0, 2], Some(&w)).unwrap();
         assert_eq!(y.value().to_vec::<f32>().unwrap(), [3.5, 5.0, 13.0, 16.0]);
         assert!(mean.lookup_bags_weighted(&ids, &[0], Some(&w)).is_err());
+
+        let table = Var::parameter(Tensor::from_vec(vec![1.0f32; 6], &[3, 2], &cpu).unwrap());
+        let bag = EmbeddingBag::from_weight(table.clone(), BagMode::Sum)
+            .with_padding_idx(2)
+            .sparse(true);
+        let y = bag.lookup_bags(&ids, &[0, 3]).unwrap();
+        y.sum_all().unwrap().backward().unwrap();
+        let grad = table.row_grad().unwrap();
+        assert_eq!(grad.rows().to_vec::<i32>().unwrap(), [0, -1, -1, 1]);
+        assert!(table.grad().is_none());
     }
 }

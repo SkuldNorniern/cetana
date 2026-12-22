@@ -1,10 +1,17 @@
-use super::error::{AutodiffError, AutodiffResult};
+use std::sync::Arc;
+
+use numina::DType;
+
+use super::anomaly::check;
+use super::error::{AnomalyPhase, AutodiffError, AutodiffResult};
 pub use super::loss::{
     NllOptions, Reduction, bce, bce_with_logits, check_targets, cross_entropy_smoothed,
     cross_entropy_with, huber, kl_div, l1, mse_loss, nll, nll_with, smooth_l1,
 };
+use super::row_grad::RowGrad;
 use super::var::{Var, with_no_grad};
-use crate::tensor::{Conv2dSpec, RandomKind, Tensor};
+use crate::device::Device;
+use crate::tensor::{Conv2dSpec, RandomKind, Tensor, TensorError};
 use crate::trace::{Op, TraceError, record_node, recording, trace_closed};
 
 /// `f(inputs)` with its intermediates recomputed during backward instead of kept, for
@@ -199,6 +206,74 @@ pub fn embedding(weight: &Var, ids: &Tensor) -> AutodiffResult<Var> {
     weight.gather(0, &index)?.reshape(&shape)
 }
 
+/// [`embedding`] whose backward leaves the weight a [`RowGrad`] of the looked-up rows
+/// instead of a dense `[num_rows, dim]` gradient, like `torch.nn.Embedding(sparse=True)`.
+/// The result is on the device of `ids`. A table in host memory serves ids on a device:
+/// the ids are read back to the host, only the selected rows are uploaded, and the row
+/// gradient comes back to the host. Eager only; grad-ready hooks do not fire for the row
+/// gradient.
+pub fn embedding_sparse(weight: &Var, ids: &Tensor) -> AutodiffResult<Var> {
+    embedding_rows(weight, ids, None)
+}
+
+/// [`embedding_sparse`] where entries equal to `skip` give their row no gradient.
+pub(crate) fn embedding_rows(weight: &Var, ids: &Tensor, skip: Option<i32>) -> AutodiffResult<Var> {
+    if ids.dtype() != DType::I32 {
+        return Err(TensorError::IndexDType {
+            op: "embedding_sparse",
+            dtype: ids.dtype(),
+        }
+        .into());
+    }
+    let table = weight.value();
+    let &[_, dim] = table.dims() else {
+        return Err(AutodiffError::ShapeMismatch {
+            expected: vec![0, 0],
+            got: table.dims().to_vec(),
+        });
+    };
+    let n = ids.numel();
+    let out_device = ids.device();
+    let mut shape = ids.dims().to_vec();
+    shape.push(dim);
+    let (rows, value) = if table.device() == Device::cpu() {
+        let mut host = ids.to_vec::<i32>()?;
+        let value = table.host_rows(&host, &out_device)?;
+        if let Some(skip) = skip {
+            host.iter_mut()
+                .filter(|id| **id == skip)
+                .for_each(|id| *id = -1);
+        }
+        (Tensor::from_vec(host, &[n], &Device::cpu())?, value)
+    } else {
+        let flat = ids.to(&table.device())?.reshape(&[n])?;
+        let value = table.index_select(0, &flat)?.to(&out_device)?;
+        let rows = match skip {
+            Some(skip) => {
+                let pad = Tensor::full(&[1], f64::from(skip), DType::I32, &flat.device())?;
+                let none = Tensor::full(&[n], -1.0, DType::I32, &flat.device())?;
+                flat.ne(&pad)?.where_(&flat, &none)?
+            }
+            None => flat,
+        };
+        (rows, value)
+    };
+    let value = value.reshape(&shape)?;
+    let target = weight.clone();
+    let rule = Arc::new(
+        move |grad: &Tensor| -> AutodiffResult<Vec<Option<Tensor>>> {
+            let values = grad
+                .reshape(&[n, dim])?
+                .to_dtype(DType::F32)?
+                .to(&target.device())?;
+            check("embedding_sparse", AnomalyPhase::Backward, &values)?;
+            target.accumulate_row_grad(RowGrad::new(rows.clone(), values)?)?;
+            Ok(vec![None])
+        },
+    );
+    Ok(Var::custom(&[weight], value, rule))
+}
+
 /// Mean negative log-likelihood of integer `targets` under the softmax of `logits`
 /// over its last axis.
 pub fn cross_entropy(logits: &Var, targets: &Tensor) -> AutodiffResult<Var> {
@@ -259,6 +334,62 @@ mod tests {
 
     fn ids(data: &[i32], dims: &[usize], device: &Device) -> Tensor {
         Tensor::from_slice(data, dims, device).unwrap()
+    }
+
+    #[test]
+    fn sparse_embedding_rows_sum_to_the_dense_gradient() {
+        let cpu = Device::cpu();
+        let table = Tensor::from_vec(values(15, 80, -1.0, 1.0), &[5, 3], &cpu)
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap();
+        let tokens = [1, 3, 1, 0, 3, 1];
+        let coef = Tensor::from_vec(values(18, 81, -1.0, 1.0), &[2, 3, 3], &cpu)
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap();
+        let dense = Var::parameter(table.clone());
+        embedding(&dense, &ids(&tokens, &[2, 3], &cpu))
+            .unwrap()
+            .mul(&Var::new(coef.clone()))
+            .unwrap()
+            .sum_all()
+            .unwrap()
+            .backward()
+            .unwrap();
+        let want = dense.grad().unwrap().to_vec::<f32>().unwrap();
+        let mut pairs = vec![(cpu.clone(), cpu.clone())];
+        if let Some(gpu) = gpu() {
+            pairs.extend([(cpu.clone(), gpu.clone()), (gpu.clone(), gpu)]);
+        }
+        for (home, device) in pairs {
+            let sparse = Var::parameter(table.to(&home).unwrap());
+            let out = embedding_sparse(&sparse, &ids(&tokens, &[2, 3], &device)).unwrap();
+            assert_eq!(out.device(), device);
+            let coef = Var::new(coef.to(&device).unwrap());
+            out.mul(&coef)
+                .unwrap()
+                .sum_all()
+                .unwrap()
+                .backward()
+                .unwrap();
+            assert!(sparse.grad().is_none());
+            let grad = sparse.row_grad().unwrap();
+            assert_eq!(grad.values().device(), home);
+            assert_eq!(grad.rows().to_vec::<i32>().unwrap(), tokens);
+            let rows = grad.values().to_vec::<f32>().unwrap();
+            let mut got = vec![0.0f32; 15];
+            for (i, &r) in tokens.iter().enumerate() {
+                for c in 0..3 {
+                    got[r as usize * 3 + c] += rows[i * 3 + c];
+                }
+            }
+            for (a, b) in got.iter().zip(&want) {
+                assert!((a - b).abs() < 1e-6, "{got:?} vs {want:?}");
+            }
+            let wrong = Tensor::from_slice(&[1.0f32], &[1], &device).unwrap();
+            assert!(embedding_sparse(&sparse, &wrong).is_err());
+        }
     }
 
     #[test]

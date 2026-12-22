@@ -11,6 +11,8 @@ use crate::tensor::Tensor;
 #[derive(Debug)]
 pub struct Embedding {
     weight: Var,
+    sparse: bool,
+    host: bool,
 }
 
 impl Embedding {
@@ -32,7 +34,32 @@ impl Embedding {
 
     /// Build from an existing `[num_embeddings, dim]` weight.
     pub fn from_weight(weight: Var) -> Embedding {
-        Embedding { weight }
+        Embedding {
+            weight,
+            sparse: false,
+            host: false,
+        }
+    }
+
+    /// Give the weight a row-list gradient of the looked-up rows instead of a dense one;
+    /// see [`functional::embedding_sparse`].
+    pub fn sparse(mut self, on: bool) -> Embedding {
+        self.sparse = on;
+        self
+    }
+
+    /// Keep the table in host memory, where [`Module::to`] leaves it, and look rows up
+    /// sparsely: ids on a device are read back to the host and only the selected rows go to
+    /// the device. Moves the table to the host when it is elsewhere.
+    pub fn host_resident(mut self, on: bool) -> NnResult<Embedding> {
+        self.host = on;
+        if on {
+            self.sparse = true;
+            if self.weight.device() != Device::cpu() {
+                self.weight = moved(&self.weight, &Device::cpu())?;
+            }
+        }
+        Ok(self)
     }
 
     /// The embedding table.
@@ -40,8 +67,18 @@ impl Embedding {
         &self.weight
     }
 
-    /// Rows selected by an `I32` id tensor on the weight's device.
+    /// Rows selected by an `I32` id tensor, on the weight's device unless the lookup is
+    /// sparse, which serves ids on any device.
     pub fn lookup(&self, ids: &Tensor) -> NnResult<Var> {
+        self.lookup_skipping(ids, None)
+    }
+
+    /// [`lookup`](Self::lookup) where a sparse lookup gives entries equal to `skip` no
+    /// gradient.
+    pub(super) fn lookup_skipping(&self, ids: &Tensor, skip: Option<i32>) -> NnResult<Var> {
+        if self.sparse {
+            return Ok(functional::embedding_rows(&self.weight, ids, skip)?);
+        }
         Ok(functional::embedding(&self.weight, ids)?)
     }
 }
@@ -57,7 +94,9 @@ impl Module for Embedding {
     }
 
     fn to(&mut self, device: &Device) -> NnResult<()> {
-        self.weight = moved(&self.weight, device)?;
+        if !self.host {
+            self.weight = moved(&self.weight, device)?;
+        }
         Ok(())
     }
 }

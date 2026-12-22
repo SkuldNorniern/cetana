@@ -63,7 +63,6 @@ pub(crate) fn tracing() -> bool {
 
 /// Fail when called from user code during tracing: `op` reads or writes tensor data
 /// that a graph cannot replay.
-#[cfg(feature = "gpu")]
 pub(crate) fn forbid(op: &'static str) -> TensorResult<()> {
     if recording() {
         Err(TensorError::NotTraceable { op })

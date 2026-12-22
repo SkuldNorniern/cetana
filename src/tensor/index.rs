@@ -1,16 +1,15 @@
 use std::mem::take;
 
-use numina::{Array, DType, Layout, NuminaError, Shape, cpu};
+use numina::{Array, DType, Layout, NdArray, NuminaError, Shape, cpu};
 
 use super::dense::Tensor;
 #[cfg(feature = "gpu")]
 use super::deterministic::is_deterministic;
 use super::error::{TensorError, TensorResult};
-#[cfg(feature = "gpu")]
 use crate::device::Device;
 #[cfg(feature = "gpu")]
 use crate::trace::unrecorded;
-use crate::trace::{Op, record};
+use crate::trace::{Op, forbid, record};
 
 fn check_index(op: &'static str, dims: &[usize], axis: usize, index: &Tensor) -> TensorResult<()> {
     let rank = dims.len();
@@ -98,6 +97,43 @@ fn resolve(
         }
         .into()
     })
+}
+
+impl Tensor {
+    /// Rows `rows` of this `[count, dim]` host tensor as one `[rows.len(), dim]` tensor on
+    /// `device`, copying only those rows. Eager only.
+    pub(crate) fn host_rows(&self, rows: &[i32], device: &Device) -> TensorResult<Tensor> {
+        forbid("host_rows")?;
+        let &[count, dim] = self.dims() else {
+            return Err(NuminaError::RankMismatch {
+                expected: 2,
+                got: self.rank(),
+            }
+            .into());
+        };
+        if !self.is_contiguous() {
+            return self.contiguous()?.host_rows(rows, device);
+        }
+        let width = self.dtype.byte_len(dim)?;
+        let start = self.layout.offset() * self.dtype.byte_len(1)?;
+        let bytes = self
+            .storage
+            .host_bytes()
+            .and_then(|bytes| bytes.get(start..start + width * count))
+            .ok_or(TensorError::NotHostAccessible)?;
+        let mut out = Vec::with_capacity(width * rows.len());
+        for (at, &row) in rows.iter().enumerate() {
+            let row = usize::try_from(row)
+                .ok()
+                .filter(|&row| row < count)
+                .ok_or_else(|| NuminaError::IndexOutOfRange {
+                    index: vec![at],
+                    shape: vec![rows.len()],
+                })?;
+            out.extend_from_slice(&bytes[row * width..(row + 1) * width]);
+        }
+        Tensor::from_bytes(self.dtype, &[rows.len(), dim], &out, device)
+    }
 }
 
 impl Tensor {
