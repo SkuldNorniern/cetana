@@ -7,8 +7,11 @@ use zengpu::{BufferDesc, BufferUsage, MemoryUsage};
 use super::Gpu;
 use super::profile::{ALLOC_NS, prof};
 
-/// Max recycled buffers kept per size bucket.
+/// Recycled buffers kept per size bucket: at least this many...
 const POOL_BUCKET_CAP: usize = 32;
+/// ...and more while the bucket holds at most this many idle bytes. A transformer step has more
+/// live activations of one shape than the count cap, and each overflow frees and reallocates.
+const POOL_BUCKET_BYTES: usize = 64 << 20;
 
 #[derive(Default)]
 pub(super) struct PoolStats {
@@ -135,7 +138,7 @@ impl Gpu {
             return;
         }
         let bucket = pool.entry(byte_size).or_default();
-        if bucket.len() < POOL_BUCKET_CAP {
+        if bucket.len() < POOL_BUCKET_CAP || (bucket.len() + 1) * byte_size <= POOL_BUCKET_BYTES {
             bucket.push(buf);
         } else {
             drop(pool);
