@@ -31,6 +31,10 @@ pub enum DdpError {
         index: usize,
     },
     NotPrepared,
+    /// Parameter `index` holds a row-list gradient, which the reduction does not carry.
+    RowGrad {
+        index: usize,
+    },
 }
 
 impl Display for DdpError {
@@ -45,6 +49,12 @@ impl Display for DdpError {
                 "parameter {index} finished two backward passes in one reduction window"
             ),
             Self::NotPrepared => write!(f, "finish called without prepare"),
+            Self::RowGrad { index } => {
+                write!(
+                    f,
+                    "parameter {index} has a row-list gradient ddp cannot reduce"
+                )
+            }
         }
     }
 }
@@ -322,7 +332,8 @@ impl Ddp {
 
     /// Wait for every bucket's reduction; `None` when the window was a `no_sync` one. For a
     /// scattering reducer each result is this rank's shard of the bucket, otherwise the whole
-    /// bucket.
+    /// bucket. A row-list gradient on any parameter fails with [`DdpError::RowGrad`] once the
+    /// collectives have finished, so no rank is left waiting.
     pub(super) fn reduce(&self) -> Result<Option<Vec<Tensor>>> {
         let (works, error) = {
             let mut window = self.shared.lock();
@@ -349,6 +360,9 @@ impl Ddp {
         }
         if let Some(error) = first_error {
             return Err(error);
+        }
+        if let Some(index) = self.params.iter().position(|p| p.row_grad().is_some()) {
+            return Err(DdpError::RowGrad { index });
         }
         Ok(Some(reduced))
     }
@@ -462,7 +476,7 @@ mod tests {
 
     use super::super::TcpConfig;
     use super::*;
-    use crate::autodiff::functional;
+    use crate::autodiff::{RowGrad, functional};
     use crate::nn::{Activation, Linear, Sequential};
     use crate::optim::{Optimizer, Sgd, SgdConfig};
 
@@ -695,6 +709,17 @@ mod tests {
             let grad = var.grad().unwrap();
             assert!(grad.to_vec::<f32>().unwrap().iter().all(|v| *v == 0.0));
         }
+        let cpu = Device::cpu();
+        let stray = RowGrad::new(
+            Tensor::from_slice(&[0i32], &[1], &cpu).unwrap(),
+            Tensor::zeros(&[1, 1], DType::F32, &cpu).unwrap(),
+        )
+        .unwrap();
+        let held = net.parameter_vars()[1].clone();
+        held.zero_grad();
+        held.set_row_grad(Some(stray));
+        ddp.prepare();
+        assert!(matches!(ddp.finish(), Err(DdpError::RowGrad { index: 1 })));
     }
 
     #[cfg(feature = "gpu")]
