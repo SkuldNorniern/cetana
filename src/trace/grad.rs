@@ -4,7 +4,7 @@ use numina::DType;
 
 use super::apply::apply;
 use super::error::{TraceError, TraceResult};
-use super::graph::{Node, Op, ValueId, ValueInfo};
+use super::graph::{Node, Op, ValueId};
 use super::record::{Pin, Recording, pin, pin_remat, recording, unrecorded, with_session};
 use super::remat::{record_node, trace_closed};
 use super::vjp::{sum_to_dims, vjp_rule};
@@ -25,9 +25,8 @@ pub(crate) struct Tape {
     /// cheap one go to be computed again.
     pub(crate) ins: Vec<Vec<Option<Tensor>>>,
     pub(crate) outs: Vec<Vec<Option<Tensor>>>,
-    /// Shape and dtype of each input and output of each node.
-    pub(crate) in_info: Vec<Vec<ValueInfo>>,
-    pub(crate) out_info: Vec<Vec<ValueInfo>>,
+    /// The dtype of each output of each node.
+    pub(crate) out_dtypes: Vec<Vec<DType>>,
 }
 
 pub(crate) fn released() -> TraceError {
@@ -42,16 +41,11 @@ pub(crate) fn capture(start: usize) -> Tape {
     with_session(|session| {
         let nodes: Vec<Node> = session.graph.nodes[start..].to_vec();
         let values = |ids: &[ValueId]| ids.iter().map(|&id| session.tensor(id)).collect();
-        let infos = |ids: &[ValueId]| {
-            ids.iter()
-                .map(|&id| session.graph.info(id).clone())
-                .collect()
-        };
+        let dtypes = |ids: &[ValueId]| ids.iter().map(|&id| session.graph.info(id).dtype).collect();
         Tape {
             ins: nodes.iter().map(|n| values(&n.inputs)).collect(),
             outs: nodes.iter().map(|n| values(&n.outputs)).collect(),
-            in_info: nodes.iter().map(|n| infos(&n.inputs)).collect(),
-            out_info: nodes.iter().map(|n| infos(&n.outputs)).collect(),
+            out_dtypes: nodes.iter().map(|n| dtypes(&n.outputs)).collect(),
             nodes,
         }
     })
@@ -207,10 +201,10 @@ fn backward(
     }
 
     let mut requires: HashSet<ValueId> = wrt_ids.iter().flatten().copied().collect();
-    for (node, outs) in tape.nodes.iter().zip(&tape.out_info) {
+    for (node, outs) in tape.nodes.iter().zip(&tape.out_dtypes) {
         if node.inputs.iter().any(|id| requires.contains(id)) {
-            for (id, out) in node.outputs.iter().zip(outs) {
-                if is_float(out.dtype) {
+            for (id, dtype) in node.outputs.iter().zip(outs) {
+                if is_float(*dtype) {
                     requires.insert(*id);
                 }
             }
@@ -251,11 +245,12 @@ fn backward(
         ) = (
             &node.op,
             node.inputs.as_slice(),
-            tape.in_info[at].as_slice(),
+            tape.ins[at].as_slice(),
             gs.as_slice(),
         ) {
             if requires.contains(id) {
-                grads.add_slice(*id, &input.dims, *axis, (*start, *end), g.clone())?;
+                let input = value(&tape, &producer, *id, input.as_ref())?;
+                grads.add_slice(*id, input.dims(), *axis, (*start, *end), g.clone())?;
             }
             continue;
         }
@@ -275,11 +270,11 @@ fn backward(
         tape.outs[at] = Vec::new();
         let need: Vec<bool> = node.inputs.iter().map(|id| requires.contains(id)).collect();
         let input_grads = vjp_rule(&node.op, &ins, &outs, &gs, &need)?;
-        for ((id, input), grad) in node.inputs.iter().zip(&tape.in_info[at]).zip(input_grads) {
+        for ((id, input), grad) in node.inputs.iter().zip(&ins).zip(input_grads) {
             let Some(grad) = grad.filter(|_| requires.contains(id)) else {
                 continue;
             };
-            grads.add(*id, sum_to_dims(&grad, &input.dims)?)?;
+            grads.add(*id, sum_to_dims(&grad, input.dims())?)?;
         }
     }
     let mut done: HashMap<ValueId, Option<Tensor>> = HashMap::new();
