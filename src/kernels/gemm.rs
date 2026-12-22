@@ -322,7 +322,51 @@ v = v + ws[base + s * p.mn]
 
 /// `split`: block `z` sums k tiles `[split * ks, split * ks + ks)` of batch `z / splits` and
 /// writes f32 partials to `c[z]`, for [`split_sum_source`] to add up. No bias then.
-fn wmma_source(ta: bool, tb: bool, tile: &WmmaTile, bias: bool, split: bool) -> String {
+/// Stores accumulator `acc` covering rows `row` and columns `col` of the wave's output through
+/// the wave's 16 by 16 tile of `cs`, never touching a fragment element: lane `lo` writes eight
+/// columns of row `lo`.
+fn staged_store(acc: &str, row: &str, col: &str, bias_add: &str) -> String {
+    let mut out = format!(
+        "barrier()
+frag_store(cs, wave * {CS}u32, {CP}u32, {acc})
+barrier()
+let row_{acc} = {row} + lo
+let col_{acc} = {col} + 8u32 * hi
+let lw_{acc} = cs4[(wave * {CS}u32 + lo * {CP}u32 + 8u32 * hi) / 4u32]
+let hw_{acc} = cs4[(wave * {CS}u32 + lo * {CP}u32 + 8u32 * hi) / 4u32 + 1u32]
+if row_{acc} < p.m {{
+"
+    );
+    for e in 0..8 {
+        let word = ["lw", "hw"][e / 4];
+        let comp = ["x", "y", "z", "w"][e % 4];
+        out.push_str(&format!(
+            "if col_{acc} + {e}u32 < p.n {{
+let col = col_{acc} + {e}u32
+let v = bitcast_f32({word}_{acc}.{comp})
+{bias_add}c[z * p.m * p.n + row_{acc} * p.n + col] = v
+}}
+"
+        ));
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Row pitch and per-wave length of the `f32` tile [`staged_store`] goes through: a pitch of 20
+/// keeps each eight-lane quarter of a wave on distinct banks for 16-byte reads.
+const CP: usize = 20;
+const CS: usize = 16 * CP;
+
+/// `staged`: the store reads no fragment element (see [`staged_store`]).
+fn wmma_source(
+    ta: bool,
+    tb: bool,
+    tile: &WmmaTile,
+    bias: bool,
+    split: bool,
+    staged: bool,
+) -> String {
     let bias = bias && !split;
     let out = if split { "f32" } else { "bf16" };
     let (bm, bn) = (tile.bm, tile.bn);
@@ -406,6 +450,15 @@ fn wmma_source(ta: bool, tb: bool, tile: &WmmaTile, bias: bool, split: bool) -> 
     let mut store = String::new();
     for i in 0..mi {
         for j in 0..ni {
+            if staged {
+                store.push_str(&staged_store(
+                    &format!("acc{i}_{j}"),
+                    &format!("block_row + wave_row + {}u32", i * 16),
+                    &format!("block_col + wave_col + {}u32", j * 16),
+                    bias_add,
+                ));
+                continue;
+            }
             store.push_str(&format!(
                 "for e in 0..8 {{
 let row = block_row + wave_row + {}u32 + frag_row(acc{i}_{j}, e)
@@ -421,6 +474,17 @@ if row < p.m && col < p.n {{
             ));
         }
     }
+    let (staged_decl, lanes) = if staged {
+        (
+            format!(
+                "shared cs: array<f32, {}>\nview cs4: array<u32x4> = cs\n",
+                tile.waves_m * tile.waves_n * CS
+            ),
+            "let lane = tid % 32u32\nlet lo = lane % 16u32\nlet hi = lane / 16u32\n",
+        )
+    } else {
+        (String::new(), "")
+    };
     format!(
         "push P {{ m: u32, n: u32, k: u32, n1: u32, a_off: u32, a_s0: u32, a_s1: u32, a_ld: u32, b_off: u32, b_s0: u32, b_s1: u32, b_ld: u32, splits: u32, ks: u32 }}
 @workgroup_size({threads})
@@ -429,7 +493,7 @@ shared a_s: array<bf16, {}>
 shared b_s: array<bf16, {}>
 view a_s4: array<u32x4> = a_s
 view b_s4: array<u32x4> = b_s
-let tid = local_id().x
+{staged_decl}let tid = local_id().x
 let block_row = group_id().y * {bm}u32
 let block_col = group_id().x * {bn}u32
 let z = group_id().z
@@ -442,7 +506,7 @@ let b_base = p.b_off + z0 * p.b_s0 + z1 * p.b_s1
 let a_vec = (p.a_off | p.a_s0 | p.a_s1 | p.a_ld) & 7u32
 let b_vec = (p.b_off | p.b_s0 | p.b_s1 | p.b_ld) & 7u32
 let wave = tid / 32u32
-let wave_row = (wave / {}u32) * {}u32
+{lanes}let wave_row = (wave / {}u32) * {}u32
 let wave_col = (wave % {}u32) * {}u32
 {zero}let tiles = (p.k + {WMMA_BK}u32 - 1u32) / {WMMA_BK}u32
 let t0 = split * p.ks
@@ -640,21 +704,25 @@ impl Gpu {
         let (ta, tb) = (shape.a.transposed, shape.b.transposed);
         let big = dtype != DType::F64
             && shape.batch[0] * shape.batch[1] * m.div_ceil(128) * n.div_ceil(128) >= 96;
+        let staged = !self.fragment_layout_known();
         let name_bits = u64::from(ta)
             | u64::from(tb) << 1
             | u64::from(big) << 2
-            | u64::from(bias.is_some()) << 3;
+            | u64::from(bias.is_some()) << 3
+            | u64::from(self.kernel_backend() == BackendPreference::Cuda) << 5
+            | u64::from(staged) << 6;
         let name = Kernel::new("gemm", tag).with(name_bits);
         let tile = if big { 128 } else { 64 };
         let wmma = dtype == DType::BF16 && self.bf16_wmma();
-        let layout = WmmaTile::new(big, self.backend);
+        let backend = self.kernel_backend();
+        let layout = WmmaTile::new(big, backend);
         let (tile_m, tile_n) = if wmma {
             (layout.bm, layout.bn)
         } else {
             (tile, tile)
         };
         let k_tiles = k.div_ceil(WMMA_BK);
-        let splits = if wmma && !big && self.backend == BackendPreference::Cuda {
+        let splits = if wmma && !big && backend == BackendPreference::Cuda {
             let blocks = entries * m.div_ceil(tile_m) * n.div_ceil(tile_n);
             split_count(blocks, k_tiles, self.compute_units as usize)
         } else {
@@ -672,7 +740,7 @@ impl Gpu {
             Some(pipeline) => pipeline,
             None if wmma => self.pipeline_text(
                 name,
-                || Ok(wmma_source(ta, tb, &layout, bias.is_some(), split)),
+                || Ok(wmma_source(ta, tb, &layout, bias.is_some(), split, staged)),
                 [layout.threads() as u32, 1, 1],
             )?,
             None => self.pipeline_text(
@@ -749,7 +817,7 @@ mod tests {
     use numina::{BFloat16, DType, as_bytes};
 
     use super::{Gemm, GemmOperand};
-    use crate::device::{DeviceBuffer, DeviceResult, Gpu};
+    use crate::device::{DeviceBuffer, DeviceResult, Gpu, with_cuda_kernels};
 
     fn bf16_round(x: f32) -> f32 {
         BFloat16::from_f32(x).to_f32()
@@ -794,6 +862,11 @@ mod tests {
                 return Ok(());
             }
         };
+        check_gemm(&gpu)?;
+        with_cuda_kernels(|| check_gemm(&gpu))
+    }
+
+    fn check_gemm(gpu: &Gpu) -> DeviceResult<()> {
         for (batch, m, n, k) in [
             (3, 37, 29, 41),
             (2, 64, 72, 80),
@@ -820,13 +893,13 @@ mod tests {
                     let a: Vec<f32> = values(batch * m * k, 1).iter().map(quant).collect();
                     let b: Vec<f32> = values(batch * k * n, 2).iter().map(quant).collect();
                     let bias: Vec<f32> = values(n, 3).iter().map(quant).collect();
-                    let da = upload(&gpu, dtype, &a)?;
-                    let db = upload(&gpu, dtype, &b)?;
-                    let dbias = upload(&gpu, dtype, &bias)?;
+                    let da = upload(gpu, dtype, &a)?;
+                    let db = upload(gpu, dtype, &b)?;
+                    let dbias = upload(gpu, dtype, &bias)?;
                     let shape = Gemm::dense(batch, [m, n, k], ta, tb);
                     let out = gpu.gemm_bias_dev(&da, &db, shape, with_bias.then_some(&dbias))?;
                     assert_eq!(out.dtype(), dtype);
-                    let got = download(&gpu, &out)?;
+                    let got = download(gpu, &out)?;
                     for z in 0..batch {
                         for r in 0..m {
                             for c in 0..n {

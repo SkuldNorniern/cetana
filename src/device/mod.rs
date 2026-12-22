@@ -48,5 +48,7 @@ pub(crate) use inline::{Inline, MAX_BINDINGS};
 pub(crate) use peer::copy_lane_enabled;
 #[cfg(feature = "gpu")]
 pub(crate) use pipeline::Kernel;
+#[cfg(all(test, feature = "gpu"))]
+pub(crate) use pipeline::with_cuda_kernels;
 #[cfg(feature = "gpu")]
 pub(crate) use recording::Recording;

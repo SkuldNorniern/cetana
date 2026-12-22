@@ -390,7 +390,7 @@ mod tests {
     #[cfg(feature = "gpu")]
     use crate::device::Device;
     #[cfg(feature = "gpu")]
-    use crate::kernels::with_staged_attention;
+    use crate::device::with_cuda_kernels;
 
     #[cfg(feature = "gpu")]
     fn random(dims: &[usize], seed: u64, device: &Device) -> Tensor {
@@ -530,7 +530,7 @@ mod tests {
     #[cfg(feature = "gpu")]
     #[test]
     fn staged_fragment_attention_matches_the_composed_reference() {
-        with_staged_attention(|| {
+        with_cuda_kernels(|| {
             for dim in [16, 32, 48, 64, 80, 96, 112, 128] {
                 compare(case(dim, 70, 70, true, false, DType::BF16));
             }

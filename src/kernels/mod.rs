@@ -34,8 +34,6 @@ mod unary;
 mod update;
 mod walk;
 
-#[cfg(test)]
-pub(crate) use attention::with_staged_attention;
 pub(crate) use attention::{AttentionShape, AttentionView, MAX_HEAD_DIM};
 pub(crate) use attention_variant::{AttentionVariant, VariantInputs};
 pub(crate) use gemm::{Gemm, GemmOperand};

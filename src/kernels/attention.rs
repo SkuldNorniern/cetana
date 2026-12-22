@@ -1,6 +1,3 @@
-#[cfg(test)]
-use std::cell::Cell;
-
 use zengpu::{Bindings, Scalar};
 
 use super::launch::{count, groups_for};
@@ -464,28 +461,6 @@ fn wmma_vectors(
     all
 }
 
-#[cfg(test)]
-thread_local! {
-    static FORCE_STAGED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Runs `f` with attention on this thread taking the staged fragment kernels wherever
-/// fragment kernels run.
-#[cfg(test)]
-pub(crate) fn with_staged_attention<R>(f: impl FnOnce() -> R) -> R {
-    FORCE_STAGED.with(|c| c.set(true));
-    let r = f();
-    FORCE_STAGED.with(|c| c.set(false));
-    r
-}
-
-fn staged_forced() -> bool {
-    #[cfg(test)]
-    return FORCE_STAGED.with(Cell::get);
-    #[cfg(not(test))]
-    false
-}
-
 struct Plan {
     ty: &'static str,
     scalars: Vec<Scalar>,
@@ -580,7 +555,7 @@ impl Gpu {
                 32
             },
             wmma,
-            staged: wmma && (!self.fragment_layout_known() || staged_forced()),
+            staged: wmma && !self.fragment_layout_known(),
         })
     }
 

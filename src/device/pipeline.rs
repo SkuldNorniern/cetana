@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::cell::Cell;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::sync::PoisonError;
 use std::time::Duration;
@@ -131,10 +133,19 @@ impl Gpu {
         ) && self.bf16_wmma()
     }
 
-    /// Whether fragment elements sit where HIP's wave32 layout puts them, as the flash kernels
-    /// that keep probabilities in registers assume. CUDA's layout is opaque.
+    /// Backend whose kernel variants this device's launches take.
+    pub(crate) fn kernel_backend(&self) -> BackendPreference {
+        #[cfg(test)]
+        if AS_CUDA.with(Cell::get) {
+            return BackendPreference::Cuda;
+        }
+        self.backend
+    }
+
+    /// Whether fragment elements sit where HIP's wave32 layout puts them, as kernels that
+    /// read or write single fragment elements assume. CUDA's layout is opaque.
     pub(crate) fn fragment_layout_known(&self) -> bool {
-        self.backend == BackendPreference::Hip
+        self.kernel_backend() == BackendPreference::Hip
     }
 
     pub(super) fn pipeline_name(&self, pipeline: PipelineHandle) -> String {
@@ -283,6 +294,21 @@ impl Gpu {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         writes.and(wait_all(&mut pending))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static AS_CUDA: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with launches on this thread taking the kernel variants CUDA takes, so tests on
+/// another backend cover them.
+#[cfg(test)]
+pub(crate) fn with_cuda_kernels<R>(f: impl FnOnce() -> R) -> R {
+    AS_CUDA.with(|c| c.set(true));
+    let r = f();
+    AS_CUDA.with(|c| c.set(false));
+    r
 }
 
 /// A launch waiting in the queue or kept by a recording.
