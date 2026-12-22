@@ -78,7 +78,7 @@ impl Gpu {
         self.me.upgrade().ok_or(DeviceError::Released)
     }
 
-    pub fn device_ref(&self) -> &dyn zengpu::GpuDevice {
+    pub(crate) fn device_ref(&self) -> &dyn zengpu::GpuDevice {
         self.device.as_dyn()
     }
 }

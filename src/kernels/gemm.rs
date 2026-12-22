@@ -746,7 +746,7 @@ impl Gpu {
 
 #[cfg(test)]
 mod tests {
-    use numina::{BFloat16, DType};
+    use numina::{BFloat16, DType, as_bytes};
 
     use super::{Gemm, GemmOperand};
     use crate::device::{DeviceBuffer, Gpu, Result};
@@ -763,9 +763,26 @@ mod tests {
 
     fn upload(gpu: &Gpu, dtype: DType, data: &[f32]) -> Result<DeviceBuffer> {
         match dtype {
-            DType::BF16 => gpu.upload_dev_bf16(data),
-            _ => gpu.upload_dev(data),
+            DType::BF16 => {
+                let half: Vec<BFloat16> = data.iter().map(|&x| BFloat16::from_f32(x)).collect();
+                gpu.upload_dev_bytes(dtype, as_bytes(&half))
+            }
+            _ => gpu.upload_dev_bytes(DType::F32, as_bytes(data)),
         }
+    }
+
+    fn download(gpu: &Gpu, buf: &DeviceBuffer) -> Result<Vec<f32>> {
+        let raw = gpu.download_dev_bytes(buf)?;
+        Ok(match buf.dtype() {
+            DType::BF16 => raw
+                .chunks_exact(2)
+                .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
+                .collect(),
+            _ => raw
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect(),
+        })
     }
 
     #[test]
@@ -809,7 +826,7 @@ mod tests {
                     let shape = Gemm::dense(batch, [m, n, k], ta, tb);
                     let out = gpu.gemm_bias_dev(&da, &db, shape, with_bias.then_some(&dbias))?;
                     assert_eq!(out.dtype(), dtype);
-                    let got = gpu.download_dev_f32(&out)?;
+                    let got = download(&gpu, &out)?;
                     for z in 0..batch {
                         for r in 0..m {
                             for c in 0..n {
@@ -879,8 +896,13 @@ mod tests {
                 transposed: false,
             },
         };
-        let out = gpu.gemm_bias_dev(&gpu.upload_dev(&a)?, &gpu.upload_dev(&b)?, shape, None)?;
-        let got = gpu.download_dev(&out)?;
+        let out = gpu.gemm_bias_dev(
+            &upload(&gpu, DType::F32, &a)?,
+            &upload(&gpu, DType::F32, &b)?,
+            shape,
+            None,
+        )?;
+        let got = download(&gpu, &out)?;
         for z in 0..6 {
             for r in 0..m {
                 for c in 0..n {
@@ -922,11 +944,11 @@ mod tests {
             f32::from_bits(0x7f7f_ffff),
             f32::from_bits(1),
         ]);
-        let src = gpu.upload_dev(&input)?;
+        let src = upload(&gpu, DType::F32, &input)?;
         let narrow = gpu.cast_dev(&src, DType::BF16)?;
         let copy = gpu.cast_dev(&narrow, DType::BF16)?;
         let wide = gpu.cast_dev(&copy, DType::F32)?;
-        let got = gpu.download_dev_f32(&wide)?;
+        let got = download(&gpu, &wide)?;
         for (at, (&x, &y)) in input.iter().zip(&got).enumerate() {
             let want = BFloat16::from_f32(x).to_f32();
             assert!(
@@ -936,7 +958,7 @@ mod tests {
         }
         let zeroed = gpu.fill_dev(5, 1.0, DType::BF16)?;
         gpu.zero_dev(&zeroed)?;
-        assert!(gpu.download_dev_f32(&zeroed)?.iter().all(|&v| v == 0.0));
+        assert!(download(&gpu, &zeroed)?.iter().all(|&v| v == 0.0));
         Ok(())
     }
 }

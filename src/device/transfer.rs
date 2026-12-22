@@ -174,7 +174,9 @@ mod tests {
             return;
         };
         let data: Vec<f32> = (0..1000).map(|i| i as f32 * 0.5).collect();
-        let src = gpu.upload_dev(&data).unwrap();
+        let src = gpu
+            .upload_dev_bytes(DType::F32, numina::as_bytes(&data))
+            .unwrap();
         let bytes = gpu.start_download(&src, 400, 1200).unwrap().wait().unwrap();
         let want: Vec<u8> = data[100..400]
             .iter()
@@ -182,7 +184,7 @@ mod tests {
             .collect();
         assert_eq!(&*bytes, want.as_slice());
         let dst = gpu.start_upload(DType::F32, bytes).unwrap().wait().unwrap();
-        assert_eq!(gpu.download_dev(&dst).unwrap(), data[100..400]);
+        assert_eq!(gpu.download_dev_bytes(&dst).unwrap(), want);
         assert!(gpu.start_download(&src, 3000, 2000).is_err());
     }
 }

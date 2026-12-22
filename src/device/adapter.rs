@@ -13,13 +13,16 @@ use super::gpu_time::GpuTimes;
 use super::pool::PoolStats;
 
 impl Gpu {
-    pub fn new() -> Result<Arc<Self>> {
+    /// A private context on the first adapter, apart from the one [`Device`](super::Device)
+    /// shares, so a test sees only its own allocations.
+    #[cfg(test)]
+    pub(crate) fn new() -> Result<Arc<Self>> {
         Self::with_adapter(0)
     }
 
-    /// Open the `index`-th GPU adapter. Each Gpu owns one device; for multi-GPU,
-    /// create one Gpu per adapter and drive them from separate threads.
-    pub fn with_adapter(index: usize) -> Result<Arc<Self>> {
+    /// Open the `index`-th GPU adapter. Only the [`Device`](super::Device) registry calls
+    /// this, so each adapter has one context.
+    pub(super) fn with_adapter(index: usize) -> Result<Arc<Self>> {
         let (instance, backend) = build_instance()?;
         let adapters = instance.enumerate_adapters();
         if adapters.is_empty() {
