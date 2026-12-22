@@ -36,11 +36,11 @@ A model is a plain struct whose tensors form a `Tree`; gradients come back as th
 struct, and optimizer state is a tree too. `jit(step)` compiles a whole training step,
 update included.
 
-`examples/` has xor, mlp_classify, cnn_classify, gpt2 and llama.
+`examples/` has xor, mlp_classify, cnn_classify, moe, gpt2 and llama.
 
 ## What's in it
 
-- `nn`: linear, conv, norms, attention, KDA, LSTM/GRU, LoRA, KV cache, and sparse or host-resident embeddings.
+- `nn`: linear, conv, norms, attention (grouped KV, sliding window, softcap, ALiBi, packed sequences), KDA, LSTM/GRU, LoRA, KV cache, sparse or host-resident embeddings, and mixture-of-experts routing over a grouped matmul.
 - `optim`: pure updates over trees: SGD, Adam(W), RMSprop, Adagrad, row-wise Adagrad with sparse row steps, Lion, Adafactor, Muon, schedules, EMA, gradient scaling.
 - `trace`: `grad`, `vmap`, `jit`, `jvp`, remat, `scan`/`cond`/`while_loop`.
 - `checkpoint`: safetensors of any tree, and full training state.
