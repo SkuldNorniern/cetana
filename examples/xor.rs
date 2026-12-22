@@ -78,7 +78,7 @@ fn run() -> Result<(), Failure> {
 
     for step in 0..=steps {
         optimizer.zero_grad();
-        let loss = functional::mse(&net.forward(&x)?, &y)?;
+        let loss = functional::mse(&net.forward(&x)?, &y, functional::Reduction::Mean)?;
         if step % (steps / 10).max(1) == 0 {
             println!("step {step:4}  loss {:.5}", loss.value().item::<f32>()?);
         }

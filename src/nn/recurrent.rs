@@ -233,7 +233,8 @@ impl Stack {
                 let seed = self
                     .seed
                     .wrapping_add(self.calls.fetch_add(1, Ordering::Relaxed));
-                current = functional::dropout(&current, self.dropout, seed, true)?;
+                let key = Tensor::random_key(seed, 0, &current.device())?;
+                current = functional::dropout(&current, self.dropout, &key, true)?;
             }
         }
         Ok((current, (h, c)))

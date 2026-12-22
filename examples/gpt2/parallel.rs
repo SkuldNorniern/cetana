@@ -178,7 +178,11 @@ impl StageGpt {
         let logits = head.forward(&ln_f.forward(&x)?)?.to_dtype(DType::F32)?;
         match &self.tp {
             Some(tp) => vocab_parallel_cross_entropy(tp, &logits, targets),
-            None => Ok(functional::cross_entropy(&logits, targets)?),
+            None => Ok(functional::cross_entropy(
+                &logits,
+                targets,
+                &functional::NllConfig::default(),
+            )?),
         }
     }
 

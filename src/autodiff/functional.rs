@@ -5,8 +5,8 @@ use numina::DType;
 use super::anomaly::check;
 use super::error::{AnomalyPhase, AutodiffError, AutodiffResult};
 pub use super::loss::{
-    NllOptions, Reduction, bce, bce_with_logits, check_targets, cross_entropy_smoothed,
-    cross_entropy_with, huber, kl_div, l1, mse_loss, nll, nll_with, smooth_l1,
+    NllConfig, Reduction, bce, bce_with_logits, check_targets, cross_entropy, huber, kl_div, l1,
+    mse, nll, smooth_l1,
 };
 use super::row_grad::RowGrad;
 use super::var::{Var, with_no_grad};
@@ -354,45 +354,11 @@ pub(crate) fn embedding_rows(weight: &Var, ids: &Tensor, skip: Option<i32>) -> A
     Ok(Var::custom(&[weight], value, rule))
 }
 
-/// Mean negative log-likelihood of integer `targets` under the softmax of `logits`
-/// over its last axis.
-pub fn cross_entropy(logits: &Var, targets: &Tensor) -> AutodiffResult<Var> {
-    cross_entropy_with(logits, targets, &NllOptions::default())
-}
-
-/// Mean of squared differences.
-pub fn mse(prediction: &Var, target: &Var) -> AutodiffResult<Var> {
-    let diff = prediction.sub(target)?;
-    diff.mul(&diff)?.mean_all()
-}
-
 /// Zero each element with probability `p` and scale the rest by `1 / (1 - p)`, using a
-/// mask drawn from `seed` on the device of `x`. Returns `x` unchanged when not `training`.
-///
-/// Inside a trace the seed is captured as a constant; to draw a new mask per call of a
-/// traced function, take a [`Tensor::random_key`] as an argument and use [`dropout_keyed`].
-pub fn dropout(x: &Var, p: f64, seed: u64, training: bool) -> AutodiffResult<Var> {
-    if !(0.0..1.0).contains(&p) {
-        return Err(AutodiffError::InvalidProbability { p });
-    }
-    if !training || p == 0.0 {
-        return Ok(x.clone());
-    }
-    let mask = Tensor::random_seeded(
-        RandomKind::Mask { p: p as f32 },
-        &x.dims(),
-        x.dtype(),
-        seed,
-        0,
-        &x.device(),
-    )?;
-    x.mul(&Var::new(mask))
-}
-
-/// Like [`dropout`] with the mask stream named by `key`, an `I32` tensor from
-/// [`Tensor::random_key`] on the device of `x`. A traced function that takes `key` as an
-/// argument draws a new mask for each key.
-pub fn dropout_keyed(x: &Var, p: f64, key: &Tensor, training: bool) -> AutodiffResult<Var> {
+/// mask from the stream named by `key`, an `I32` tensor from [`Tensor::random_key`] on the
+/// device of `x`. Returns `x` unchanged when not `training`. A traced function that takes
+/// `key` as an argument draws a new mask for each key.
+pub fn dropout(x: &Var, p: f64, key: &Tensor, training: bool) -> AutodiffResult<Var> {
     if !(0.0..1.0).contains(&p) {
         return Err(AutodiffError::InvalidProbability { p });
     }
@@ -492,9 +458,13 @@ mod tests {
         check_numeric(&|v| embedding(&v[0], &tokens), &[table], 1e-6);
         let logits = input(&[2, 3, 4], 68, -2.0, 2.0);
         let targets = ids(&[1, 0, 3, 3, 2, 1], &[2, 3], &cpu);
-        check_numeric(&|v| cross_entropy(&v[0], &targets), &[logits], 1e-6);
+        check_numeric(
+            &|v| cross_entropy(&v[0], &targets, &NllConfig::default()),
+            &[logits],
+            1e-6,
+        );
         let (p, t) = (input(&[3, 2], 69, -1.0, 1.0), input(&[3, 2], 70, -1.0, 1.0));
-        check_numeric(&|v| mse(&v[0], &v[1]), &[p, t], 1e-6);
+        check_numeric(&|v| mse(&v[0], &v[1], Reduction::Mean), &[p, t], 1e-6);
     }
 
     #[test]
@@ -640,19 +610,20 @@ mod tests {
         let logits = input(&[4, 6], 75, -2.0, 2.0);
         let loss = |v: &[Var]| {
             let targets = ids(&[5, 0, 2, 2], &[4], &v[0].device());
-            cross_entropy(&v[0], &targets)
+            cross_entropy(&v[0], &targets, &NllConfig::default())
         };
         check_device(&loss, &[input(&[4, 6], 75, -2.0, 2.0)], DType::F32, 1e-4);
         check_device(&loss, &[logits], DType::BF16, 5e-2);
     }
 
     #[test]
-    fn dropout_is_seeded_and_scales() {
+    fn dropout_follows_key_and_scales() {
         let cpu = Device::cpu();
         let x = Var::parameter(Tensor::ones(&[1000], DType::F32, &cpu).unwrap());
-        let a = dropout(&x, 0.25, 7, true).unwrap();
-        let b = dropout(&x, 0.25, 7, true).unwrap();
-        let c = dropout(&x, 0.25, 8, true).unwrap();
+        let key = |seed| Tensor::random_key(seed, 0, &cpu).unwrap();
+        let a = dropout(&x, 0.25, &key(7), true).unwrap();
+        let b = dropout(&x, 0.25, &key(7), true).unwrap();
+        let c = dropout(&x, 0.25, &key(8), true).unwrap();
         let (va, vb, vc) = (
             a.value().to_vec::<f32>().unwrap(),
             b.value().to_vec::<f32>().unwrap(),
@@ -665,8 +636,8 @@ mod tests {
         assert!((650..850).contains(&kept));
         a.sum_all().unwrap().backward().unwrap();
         assert_eq!(x.grad().unwrap().to_vec::<f32>().unwrap(), va);
-        assert!(dropout(&x, 0.5, 1, false).unwrap().ptr_eq(&x));
-        assert!(dropout(&x, 1.0, 1, true).is_err());
+        assert!(dropout(&x, 0.5, &key(1), false).unwrap().ptr_eq(&x));
+        assert!(dropout(&x, 1.0, &key(1), true).is_err());
     }
 
     struct Mlp {
@@ -694,7 +665,7 @@ mod tests {
             let p = &self.params;
             let hidden = linear(x, &p[0], Some(&p[1])).unwrap().gelu().unwrap();
             let logits = linear(&hidden, &p[2], Some(&p[3])).unwrap();
-            cross_entropy(&logits, targets).unwrap()
+            cross_entropy(&logits, targets, &NllConfig::default()).unwrap()
         }
 
         fn sgd(&self, lr: f64) {

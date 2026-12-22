@@ -147,7 +147,7 @@ fn finetune(model: &mut Llama, tokenizer: &Tokenizer, path: &str) -> Result<(), 
         let targets = Tensor::from_slice(&window[1..], &[1, seq], &device)?;
         optimizer.zero_grad();
         let logits = model.logits(&ids)?.to_dtype(DType::F32)?;
-        let loss = functional::cross_entropy(&logits, &targets)?;
+        let loss = functional::cross_entropy(&logits, &targets, &functional::NllConfig::default())?;
         loss.backward()?;
         clip_grad_norm(&params, 1.0)?;
         optimizer.step()?;

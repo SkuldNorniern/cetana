@@ -476,7 +476,7 @@ pub(super) mod tests {
         for step in 0..STEPS {
             let (x, y) = batch(step, 0..BATCH, device);
             adam.zero_grad();
-            functional::mse(&net.forward(&x).unwrap(), &y)
+            functional::mse(&net.forward(&x).unwrap(), &y, functional::Reduction::Mean)
                 .unwrap()
                 .backward()
                 .unwrap();
@@ -513,7 +513,7 @@ pub(super) mod tests {
             let (x, y) = batch(step, rows.clone(), device);
             zero.zero_grad();
             zero.prepare();
-            functional::mse(&net.forward(&x).unwrap(), &y)
+            functional::mse(&net.forward(&x).unwrap(), &y, functional::Reduction::Mean)
                 .unwrap()
                 .backward()
                 .unwrap();
@@ -601,7 +601,7 @@ pub(super) mod tests {
             let (x, y) = batch(step, rows.clone(), &device);
             zero.zero_grad();
             zero.prepare();
-            functional::mse(&net.forward(&x).unwrap(), &y)
+            functional::mse(&net.forward(&x).unwrap(), &y, functional::Reduction::Mean)
                 .unwrap()
                 .backward()
                 .unwrap();

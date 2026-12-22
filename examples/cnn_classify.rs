@@ -192,7 +192,7 @@ fn run() -> Result<(), Failure> {
             let [x, y] = b?.into_array()?;
             optimizer.zero_grad();
             let logits = net.forward(&Var::new(x))?;
-            let loss = functional::cross_entropy(&logits, &y)?;
+            let loss = functional::cross_entropy(&logits, &y, &functional::NllConfig::default())?;
             loss.backward()?;
             optimizer.step()?;
             results.push((loss.value(), logits.value(), y));

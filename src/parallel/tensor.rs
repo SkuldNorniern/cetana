@@ -415,7 +415,9 @@ mod tests {
         fn run(&self, ids: &Tensor, targets: &Tensor) -> (Tensor, Vec<(String, Var)>) {
             let x = self.embed.lookup(ids).unwrap();
             let logits = self.head.forward(&self.block.forward(&x).unwrap()).unwrap();
-            let loss = functional::cross_entropy(&logits, targets).unwrap();
+            let loss =
+                functional::cross_entropy(&logits, targets, &functional::NllConfig::default())
+                    .unwrap();
             loss.backward().unwrap();
             (loss.value(), named(&self.embed, &self.block, &self.head))
         }

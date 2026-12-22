@@ -51,9 +51,9 @@ pub fn bce_with_logits(x: &Var, t: &Var, reduction: Reduction) -> AutodiffResult
     reduction.apply(losses)
 }
 
-/// Options of [`nll_with`] and [`cross_entropy_with`].
+/// Settings of [`nll`] and [`cross_entropy`].
 #[derive(Debug, Clone)]
-pub struct NllOptions {
+pub struct NllConfig {
     /// How the per-target losses combine; `Mean` divides by the summed weights of the
     /// targets that are not ignored.
     pub reduction: Reduction,
@@ -63,15 +63,29 @@ pub struct NllOptions {
     /// Rescaling weight of each class, a float tensor of `[classes]` on the device of the
     /// inputs.
     pub weight: Option<Tensor>,
+    /// Share `epsilon` in `[0, 1]` of each target's weight spread evenly over the
+    /// classes; class weights scale both parts and ignored targets contribute neither.
+    pub label_smoothing: f64,
 }
 
-impl Default for NllOptions {
+impl Default for NllConfig {
     fn default() -> Self {
-        NllOptions {
+        NllConfig {
             reduction: Reduction::Mean,
             ignore_index: None,
             weight: None,
+            label_smoothing: 0.0,
         }
+    }
+}
+
+impl NllConfig {
+    fn smoothing(&self) -> AutodiffResult<Option<f64>> {
+        let epsilon = self.label_smoothing;
+        if !(0.0..=1.0).contains(&epsilon) {
+            return Err(AutodiffError::InvalidLabelSmoothing { epsilon });
+        }
+        Ok((epsilon > 0.0).then_some(epsilon))
     }
 }
 
@@ -85,12 +99,12 @@ impl Default for NllOptions {
 fn target_weights(
     targets: &Tensor,
     classes: usize,
-    options: &NllOptions,
+    config: &NllConfig,
 ) -> AutodiffResult<(Tensor, Tensor)> {
     if matches!(targets.device(), Device::Cpu) && !recording() {
-        check_targets(targets, classes, options.ignore_index)?;
+        check_targets(targets, classes, config.ignore_index)?;
     }
-    let weight = match &options.weight {
+    let weight = match &config.weight {
         Some(weight) if weight.dims() != [classes] || !weight.is_float() => {
             return Err(AutodiffError::ShapeMismatch {
                 expected: vec![classes],
@@ -100,7 +114,7 @@ fn target_weights(
         Some(weight) => Some(weight.to_dtype(DType::F32)?),
         None => None,
     };
-    Ok(targets.target_weights(classes, options.ignore_index, weight.as_ref())?)
+    Ok(targets.target_weights(classes, config.ignore_index, weight.as_ref())?)
 }
 
 /// Error for the first target outside `0..classes` that is not `ignore_index`, reading
@@ -139,46 +153,40 @@ fn weighted(rows: Var, weights: Tensor, reduction: Reduction) -> AutodiffResult<
 /// Negative log-likelihood of integer `targets`, shaped `[n, ..]`, under `log_probs`,
 /// shaped `[n, classes, ..]`. Targets are `I32` on the device of `log_probs`; a target
 /// outside the classes is an error on the host and a NaN loss on a device.
-pub fn nll(log_probs: &Var, targets: &Tensor, reduction: Reduction) -> AutodiffResult<Var> {
-    let options = NllOptions {
-        reduction,
-        ..NllOptions::default()
-    };
-    nll_with(log_probs, targets, &options)
-}
-
-/// [`nll`] with ignored targets and class weights.
-pub fn nll_with(log_probs: &Var, targets: &Tensor, options: &NllOptions) -> AutodiffResult<Var> {
+pub fn nll(log_probs: &Var, targets: &Tensor, config: &NllConfig) -> AutodiffResult<Var> {
+    if let Some(epsilon) = config.smoothing()? {
+        return smoothed(log_probs, targets, config, epsilon, targets.dims());
+    }
     let classes = log_probs.dims().get(1).copied().unwrap_or(1);
-    let (safe, weights) = target_weights(targets, classes, options)?;
+    let (safe, weights) = target_weights(targets, classes, config)?;
     let index = safe.unsqueeze(1)?;
     let picked = log_probs.gather(1, &index)?.squeeze(1)?;
-    weighted(picked.neg()?, weights, options.reduction)
+    weighted(picked.neg()?, weights, config.reduction)
 }
 
-/// Negative log-likelihood of integer `targets` under the softmax of `logits` over its
-/// last axis, computed in one pass over each row, with the options of [`nll_with`]. A
-/// target outside the classes is an error on the host and a NaN loss on a device.
-pub fn cross_entropy_with(
-    logits: &Var,
-    targets: &Tensor,
-    options: &NllOptions,
-) -> AutodiffResult<Var> {
+/// [`nll`] under the softmax of `logits` over its last axis, computed in one pass over
+/// each row.
+pub fn cross_entropy(logits: &Var, targets: &Tensor, config: &NllConfig) -> AutodiffResult<Var> {
+    let epsilon = config.smoothing()?;
     let dims = logits.dims();
     let classes = dims.last().copied().unwrap_or(1);
     let rows = targets.numel();
     let flat_targets = targets.reshape(&[rows])?;
-    let plain = options.ignore_index.is_none() && options.weight.is_none();
+    let flat = logits.reshape(&[rows, classes])?;
+    if let Some(epsilon) = epsilon {
+        let log_probs = flat.log_softmax(1)?;
+        return smoothed(&log_probs, &flat_targets, config, epsilon, targets.dims());
+    }
+    let plain = config.ignore_index.is_none() && config.weight.is_none();
     let (safe, weights) = if plain {
         if matches!(targets.device(), Device::Cpu) && !recording() {
             check_targets(targets, classes, None)?;
         }
         (flat_targets, None)
     } else {
-        let (safe, weights) = target_weights(&flat_targets, classes, options)?;
+        let (safe, weights) = target_weights(&flat_targets, classes, config)?;
         (safe, Some(weights.reshape(targets.dims())?))
     };
-    let flat = logits.reshape(&[rows, classes])?;
     let input = flat.value();
     let (loss, lse) = input.cross_entropy_rows(&safe)?;
     let targets_var = Var::new(safe.clone());
@@ -191,8 +199,53 @@ pub fn cross_entropy_with(
     )?;
     let per_target = per_row.reshape(targets.dims())?;
     match weights {
-        Some(weights) => weighted(per_target, weights, options.reduction),
-        None => options.reduction.apply(per_target),
+        Some(weights) => weighted(per_target, weights, config.reduction),
+        None => config.reduction.apply(per_target),
+    }
+}
+
+/// Label-smoothed [`nll`] of `log_probs`, shaped `[n, classes, ..]`, with the per-target
+/// losses shaped `dims` before the reduction. `Mean` divides by the summed weights of the
+/// targets that are kept.
+fn smoothed(
+    log_probs: &Var,
+    targets: &Tensor,
+    config: &NllConfig,
+    epsilon: f64,
+    dims: &[usize],
+) -> AutodiffResult<Var> {
+    let classes = log_probs.dims().get(1).copied().unwrap_or(1);
+    let (safe, weights) = target_weights(targets, classes, config)?;
+    let kept = NllConfig {
+        weight: None,
+        ..config.clone()
+    };
+    let (_, mask) = target_weights(targets, classes, &kept)?;
+    let dtype = log_probs.dtype();
+    let picked = log_probs
+        .gather(1, &safe.unsqueeze(1)?)?
+        .squeeze(1)?
+        .neg()?;
+    let spread = match &config.weight {
+        Some(weight) => {
+            let mut shape = vec![1; log_probs.dims().len()];
+            shape[1] = classes;
+            log_probs.mul(&Var::new(weight.to_dtype(dtype)?.reshape(&shape)?))?
+        }
+        None => log_probs.clone(),
+    }
+    .sum(&[1], false)?
+    .neg()?;
+    let weights = Var::new(weights.to_dtype(dtype)?);
+    let mask = Var::new(mask.to_dtype(dtype)?);
+    let losses = picked
+        .mul(&weights)?
+        .mul_scalar(1.0 - epsilon)?
+        .add(&spread.mul(&mask)?.mul_scalar(epsilon / classes as f64)?)?
+        .reshape(dims)?;
+    match config.reduction {
+        Reduction::Mean => losses.sum_all()?.div(&weights.sum_all()?),
+        other => other.apply(losses),
     }
 }
 
@@ -226,7 +279,7 @@ pub fn smooth_l1(
 }
 
 /// Squared differences.
-pub fn mse_loss(prediction: &Var, target: &Var, reduction: Reduction) -> AutodiffResult<Var> {
+pub fn mse(prediction: &Var, target: &Var, reduction: Reduction) -> AutodiffResult<Var> {
     let diff = prediction.sub(target)?;
     reduction.apply(diff.mul(&diff)?)
 }
@@ -271,62 +324,6 @@ pub fn kl_div(
     reduction.apply(losses)
 }
 
-/// [`cross_entropy_with`] against targets mixed with the uniform distribution over the
-/// classes: `(1 - epsilon)` of the weight stays on the target class and `epsilon` is
-/// spread evenly. Class weights scale the target term and the spread term, ignored
-/// targets contribute neither, and `Mean` divides by the summed weights of the targets
-/// that are kept.
-pub fn cross_entropy_smoothed(
-    logits: &Var,
-    targets: &Tensor,
-    options: &NllOptions,
-    epsilon: f64,
-) -> AutodiffResult<Var> {
-    if !(0.0..=1.0).contains(&epsilon) {
-        return Err(AutodiffError::InvalidLabelSmoothing { epsilon });
-    }
-    let dims = logits.dims();
-    let classes = dims.last().copied().unwrap_or(1);
-    let rows = targets.numel();
-    let flat_targets = targets.reshape(&[rows])?;
-    let (safe, weights) = target_weights(&flat_targets, classes, options)?;
-    let kept = NllOptions {
-        weight: None,
-        ..options.clone()
-    };
-    let (_, mask) = target_weights(&flat_targets, classes, &kept)?;
-    let flat = logits.reshape(&[rows, classes])?;
-    let log_probs = flat.log_softmax(1)?;
-    let dtype = log_probs.dtype();
-    let picked = log_probs
-        .gather(1, &safe.unsqueeze(1)?)?
-        .squeeze(1)?
-        .neg()?;
-    let spread = match &options.weight {
-        Some(weight) => {
-            let weight = weight.to_dtype(dtype)?.reshape(&[1, classes])?;
-            log_probs.mul(&Var::new(weight))?
-        }
-        None => log_probs,
-    }
-    .sum(&[1], false)?
-    .neg()?;
-    let weights = Var::new(weights.to_dtype(dtype)?);
-    let mask = Var::new(mask.to_dtype(dtype)?);
-    let rows_loss = picked
-        .mul(&weights)?
-        .mul_scalar(1.0 - epsilon)?
-        .add(&spread.mul(&mask)?.mul_scalar(epsilon / classes as f64)?)?;
-    let rows_loss = rows_loss.reshape(targets.dims())?;
-    match options.reduction {
-        Reduction::Mean => {
-            let total = weights.sum_all()?;
-            rows_loss.sum_all()?.div(&total)
-        }
-        other => other.apply(rows_loss),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::slice::from_ref;
@@ -338,6 +335,13 @@ mod tests {
     use crate::device::Device;
 
     const REDUCTIONS: [Reduction; 3] = [Reduction::Mean, Reduction::Sum, Reduction::None];
+
+    fn by(reduction: Reduction) -> NllConfig {
+        NllConfig {
+            reduction,
+            ..NllConfig::default()
+        }
+    }
 
     fn classes(device: &Device) -> Tensor {
         Tensor::from_slice(&[2i32, 0, 1, 1, 2, 0], &[2, 3], device).unwrap()
@@ -364,7 +368,7 @@ mod tests {
                 &[x.clone(), y.clone()],
                 1e-6,
             );
-            check_numeric(&|v| nll(&v[0], &targets, r), from_ref(&lp), 1e-6);
+            check_numeric(&|v| nll(&v[0], &targets, &by(r)), from_ref(&lp), 1e-6);
             check_numeric(&|v| l1(&v[0], &v[1], r), &[a.clone(), b.clone()], 1e-6);
             check_numeric(
                 &|v| smooth_l1(&v[0], &v[1], 0.7, r),
@@ -431,7 +435,7 @@ mod tests {
                             .unwrap()
                             .to(&v[0].device())
                             .unwrap();
-                    nll(&v[0], &ids, r)
+                    nll(&v[0], &ids, &by(r))
                 };
                 check_device(&pick, from_ref(&lp), dtype, tol);
             }
@@ -456,12 +460,13 @@ mod tests {
         let targets = Tensor::from_slice(&[2i32, 1, 0], &[3], &cpu).unwrap();
         let weight = Tensor::from_slice(&[1.0f32, 2.0, 3.0], &[3], &cpu).unwrap();
         let run = |reduction, ignore_index, weight: Option<&Tensor>| {
-            let options = NllOptions {
+            let options = NllConfig {
                 reduction,
                 ignore_index,
                 weight: weight.cloned(),
+                ..NllConfig::default()
             };
-            nll_with(&lp, &targets, &options).unwrap()
+            nll(&lp, &targets, &options).unwrap()
         };
         assert!((scalar(&run(Reduction::Mean, None, None)) - 2.35 / 3.0).abs() < 1e-6);
         assert!((scalar(&run(Reduction::Mean, Some(1), None)) - 1.05).abs() < 1e-6);
@@ -472,21 +477,21 @@ mod tests {
         let rows = rows.value().to_vec::<f32>().unwrap();
         assert!((rows[0] - 6.0).abs() < 1e-6 && rows[1] == 0.0 && (rows[2] - 0.1).abs() < 1e-6);
         let none_left = Tensor::from_slice(&[7i32, 7, 7], &[3], &cpu).unwrap();
-        let options = NllOptions {
+        let options = NllConfig {
             ignore_index: Some(7),
-            ..NllOptions::default()
+            ..NllConfig::default()
         };
-        assert!(scalar(&nll_with(&lp, &none_left, &options).unwrap()).is_nan());
+        assert!(scalar(&nll(&lp, &none_left, &options).unwrap()).is_nan());
         let logits = Var::new(
             Tensor::from_slice(&[1.0f32, 2.0, 0.5, 0.0, 1.0, 3.0], &[2, 3], &cpu).unwrap(),
         );
         let ids = Tensor::from_slice(&[2i32, -100], &[2], &cpu).unwrap();
-        let options = NllOptions {
+        let options = NllConfig {
             ignore_index: Some(-100),
             weight: Some(weight.clone()),
-            ..NllOptions::default()
+            ..NllConfig::default()
         };
-        let one = cross_entropy_with(&logits, &ids, &options).unwrap();
+        let one = cross_entropy(&logits, &ids, &options).unwrap();
         let log_sum = (1.0f32.exp() + 2.0f32.exp() + 0.5f32.exp()).ln();
         assert!((scalar(&one) - (log_sum - 0.5)).abs() < 1e-5);
     }
@@ -498,45 +503,45 @@ mod tests {
         for id in [3i32, -1] {
             let bad = Tensor::from_slice(&[0i32, id], &[2], &cpu).unwrap();
             assert!(matches!(
-                nll(&lp, &bad, Reduction::Mean),
+                nll(&lp, &bad, &NllConfig::default()),
                 Err(AutodiffError::TargetOutOfRange { at: 1, .. })
             ));
             assert!(matches!(
-                cross_entropy_with(&lp, &bad, &NllOptions::default()),
+                cross_entropy(&lp, &bad, &NllConfig::default()),
                 Err(AutodiffError::TargetOutOfRange { at: 1, .. })
             ));
         }
         let skipped = Tensor::from_slice(&[0i32, -1], &[2], &cpu).unwrap();
-        let options = NllOptions {
+        let options = NllConfig {
             ignore_index: Some(-1),
-            ..NllOptions::default()
+            ..NllConfig::default()
         };
-        assert!(nll_with(&lp, &skipped, &options).is_ok());
+        assert!(nll(&lp, &skipped, &options).is_ok());
         let weight = Tensor::from_slice(&[1.0f32, 2.0], &[2], &cpu).unwrap();
-        let options = NllOptions {
+        let options = NllConfig {
             weight: Some(weight),
-            ..NllOptions::default()
+            ..NllConfig::default()
         };
-        assert!(nll_with(&lp, &skipped, &options).is_err());
+        assert!(nll(&lp, &skipped, &options).is_err());
         #[cfg(feature = "gpu")]
         if let Ok(gpu) = Device::default_gpu() {
             let bad = Tensor::from_slice(&[0i32, 5], &[2], &cpu).unwrap();
             let lp = Var::new(lp.value().to(&gpu).unwrap());
             let bad = bad.to(&gpu).unwrap();
             assert!(check_targets(&bad, 3, None).is_err());
-            let rows = nll(&lp, &bad, Reduction::None).unwrap();
+            let rows = nll(&lp, &bad, &by(Reduction::None)).unwrap();
             assert!(rows.value().to(&cpu).unwrap().to_vec::<f32>().unwrap()[1].is_nan());
             let skipped = Tensor::from_slice(&[0i32, -100], &[2], &cpu)
                 .unwrap()
                 .to(&gpu)
                 .unwrap();
-            let options = NllOptions {
+            let options = NllConfig {
                 ignore_index: Some(-100),
-                ..NllOptions::default()
+                ..NllConfig::default()
             };
-            let kept = nll_with(&lp, &skipped, &options).unwrap();
+            let kept = nll(&lp, &skipped, &options).unwrap();
             assert!(scalar(&kept).is_finite());
-            let rows = cross_entropy_with(&lp, &bad, &NllOptions::default()).unwrap();
+            let rows = cross_entropy(&lp, &bad, &NllConfig::default()).unwrap();
             assert!(scalar(&rows).is_nan());
         }
     }
@@ -550,15 +555,16 @@ mod tests {
         let rows = Tensor::from_slice(&[3i32, 0, 1, 3, 2, 3], &[6], &cpu).unwrap();
         let weight = Tensor::from_slice(&[0.5f32, 2.0, 1.0, 1.5], &[4], &cpu).unwrap();
         for r in REDUCTIONS {
-            let options = |weight: &Tensor| NllOptions {
+            let options = |weight: &Tensor| NllConfig {
                 reduction: r,
                 ignore_index: Some(1),
                 weight: Some(weight.clone()),
+                ..NllConfig::default()
             };
             let (o3, o4) = (options(&weight), options(&weight));
-            check_numeric(&|v| nll_with(&v[0], &targets, &o3), from_ref(&lp), 1e-6);
+            check_numeric(&|v| nll(&v[0], &targets, &o3), from_ref(&lp), 1e-6);
             check_numeric(
-                &|v| cross_entropy_with(&v[0], &rows, &o4),
+                &|v| cross_entropy(&v[0], &rows, &o4),
                 from_ref(&logits),
                 1e-6,
             );
@@ -566,20 +572,20 @@ mod tests {
                 let tol = if dtype == DType::F32 { 1e-3 } else { 1e-1 };
                 let pick = |v: &[Var]| {
                     let dev = v[0].device();
-                    let o = NllOptions {
+                    let o = NllConfig {
                         weight: Some(weight.to(&dev).unwrap()),
                         ..o3.clone()
                     };
-                    nll_with(&v[0], &targets.to(&dev).unwrap(), &o)
+                    nll(&v[0], &targets.to(&dev).unwrap(), &o)
                 };
                 check_device(&pick, from_ref(&lp), dtype, tol);
                 let entropy = |v: &[Var]| {
                     let dev = v[0].device();
-                    let o = NllOptions {
+                    let o = NllConfig {
                         weight: Some(weight.to(&dev).unwrap()),
                         ..o4.clone()
                     };
-                    cross_entropy_with(&v[0], &rows.to(&dev).unwrap(), &o)
+                    cross_entropy(&v[0], &rows.to(&dev).unwrap(), &o)
                 };
                 check_device(&entropy, from_ref(&logits), dtype, tol);
             }
@@ -601,11 +607,7 @@ mod tests {
         let targets = Tensor::from_slice(&[0i32, 3, 1, -1, 2], &[5], &cpu).unwrap();
         let weight = Tensor::from_slice(&[1.0f32, 2.0, 0.5, 1.5], &[4], &cpu).unwrap();
         for r in REDUCTIONS {
-            check_numeric(
-                &|v| mse_loss(&v[0], &v[1], r),
-                &[a.clone(), b.clone()],
-                1e-6,
-            );
+            check_numeric(&|v| mse(&v[0], &v[1], r), &[a.clone(), b.clone()], 1e-6);
             check_numeric(
                 &|v| huber(&v[0], &v[1], 0.8, r),
                 &[a.clone(), b.clone()],
@@ -623,34 +625,44 @@ mod tests {
                     1e-6,
                 );
             }
-            let options = NllOptions {
+            let options = NllConfig {
                 reduction: r,
                 ignore_index: Some(-1),
                 weight: Some(weight.clone()),
+                label_smoothing: 0.1,
+            };
+            let on = |dev: &Device| NllConfig {
+                weight: options.weight.as_ref().map(|w| w.to(dev).unwrap()),
+                ..options.clone()
             };
             let op = |v: &[Var]| {
                 let dev = v[0].device();
-                let o = NllOptions {
-                    weight: options.weight.as_ref().map(|w| w.to(&dev).unwrap()),
-                    ..options.clone()
-                };
-                cross_entropy_smoothed(&v[0], &targets.to(&dev).unwrap(), &o, 0.1)
+                cross_entropy(&v[0], &targets.to(&dev).unwrap(), &on(&dev))
             };
             check_numeric(&op, from_ref(&logits), 1e-6);
             check_device(&op, from_ref(&logits), DType::F32, 2e-3);
+            let lse_first = |v: &[Var]| {
+                let dev = v[0].device();
+                nll(&v[0].log_softmax(1)?, &targets.to(&dev).unwrap(), &on(&dev))
+            };
+            let x = [Var::new(tensor(&logits, DType::F32, &cpu))];
+            let a = op(&x).unwrap().value().to_vec::<f32>().unwrap();
+            let b = lse_first(&x).unwrap().value().to_vec::<f32>().unwrap();
+            assert!(a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-5));
         }
         let x = Var::new(Tensor::from_slice(&[1.0f32, 2.0, 0.5], &[1, 3], &cpu).unwrap());
         let target = Tensor::from_slice(&[1i32], &[1], &cpu).unwrap();
-        let smooth = cross_entropy_smoothed(&x, &target, &NllOptions::default(), 0.3).unwrap();
-        let hard = cross_entropy_with(&x, &target, &NllOptions::default()).unwrap();
+        let smoothing = |label_smoothing| NllConfig {
+            label_smoothing,
+            ..NllConfig::default()
+        };
+        let smooth = cross_entropy(&x, &target, &smoothing(0.3)).unwrap();
         let lse = (1.0f64.exp() + 2.0f64.exp() + 0.5f64.exp()).ln();
         let uniform = lse - (1.0 + 2.0 + 0.5) / 3.0;
         let want = 0.7 * (lse - 2.0) + 0.3 * uniform;
         assert!((scalar(&smooth) as f64 - want).abs() < 1e-5);
-        let plain = cross_entropy_smoothed(&x, &target, &NllOptions::default(), 0.0).unwrap();
-        assert!((scalar(&plain) - scalar(&hard)).abs() < 1e-6);
         assert!(matches!(
-            cross_entropy_smoothed(&x, &target, &NllOptions::default(), 1.5),
+            cross_entropy(&x, &target, &smoothing(1.5)),
             Err(AutodiffError::InvalidLabelSmoothing { .. })
         ));
         let zero = Var::new(Tensor::from_slice(&[0.0f32, 1.0], &[2], &cpu).unwrap());

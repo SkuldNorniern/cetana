@@ -119,7 +119,7 @@ mod tests {
         };
         let loss_of = |net: &Sequential| {
             let out = net.forward(&x).unwrap();
-            functional::mse(&out, &y).unwrap()
+            functional::mse(&out, &y, functional::Reduction::Mean).unwrap()
         };
         let first = loss_of(&net).value().item::<f32>().unwrap();
         for step in 0..300 {

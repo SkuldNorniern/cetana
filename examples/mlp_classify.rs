@@ -117,7 +117,7 @@ fn run() -> Result<(), Failure> {
     for step in 0..=steps {
         optimizer.zero_grad();
         let logits = net.forward(&x)?;
-        let loss = functional::cross_entropy(&logits, &y)?;
+        let loss = functional::cross_entropy(&logits, &y, &functional::NllConfig::default())?;
         if step % (steps / 10).max(1) == 0 {
             println!(
                 "step {step:4}  loss {:.4}  train acc {:.3}",

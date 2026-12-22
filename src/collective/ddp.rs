@@ -529,7 +529,7 @@ mod tests {
         for step in 0..STEPS {
             let (x, y) = batch(step, 0..BATCH, &Device::cpu());
             sgd.zero_grad();
-            functional::mse(&net.forward(&x).unwrap(), &y)
+            functional::mse(&net.forward(&x).unwrap(), &y, functional::Reduction::Mean)
                 .unwrap()
                 .backward()
                 .unwrap();
@@ -562,7 +562,7 @@ mod tests {
             let (x, y) = batch(step, rows.clone(), device);
             sgd.zero_grad();
             ddp.prepare();
-            functional::mse(&net.forward(&x).unwrap(), &y)
+            functional::mse(&net.forward(&x).unwrap(), &y, functional::Reduction::Mean)
                 .unwrap()
                 .backward()
                 .unwrap();
@@ -650,7 +650,9 @@ mod tests {
                 let (x, y) = batch(step, start..start + per, &Device::cpu());
                 let _skip = (micro + 1 < MICRO).then(|| ddp.no_sync());
                 ddp.prepare();
-                let loss = functional::mse(&net.forward(&x).unwrap(), &y).unwrap();
+                let loss =
+                    functional::mse(&net.forward(&x).unwrap(), &y, functional::Reduction::Mean)
+                        .unwrap();
                 loss.mul_scalar(1.0 / MICRO as f64)
                     .unwrap()
                     .backward()

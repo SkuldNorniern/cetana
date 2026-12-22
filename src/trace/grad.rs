@@ -474,6 +474,7 @@ mod tests {
                                 .broadcast_to(&[2, 2, 4])?
                                 .reshape(&[2, 2, 4])?,
                             &y.narrow(1, 0, 2)?.contiguous()?,
+                            &functional::NllConfig::default(),
                         )
                     })
                 },

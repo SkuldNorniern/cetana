@@ -4,6 +4,7 @@ use super::error::NnResult;
 use super::module::Module;
 use crate::autodiff::{AutodiffError, Var, functional};
 use crate::device::Device;
+use crate::tensor::Tensor;
 
 /// Zeroes elements with probability `p` while training; each call draws a fresh mask
 /// from `seed` plus a call counter.
@@ -35,7 +36,11 @@ impl Module for Dropout {
         let seed = self
             .seed
             .wrapping_add(self.calls.fetch_add(1, Ordering::Relaxed));
-        Ok(functional::dropout(x, self.p, seed, self.training)?)
+        if !self.training || self.p == 0.0 {
+            return Ok(x.clone());
+        }
+        let key = Tensor::random_key(seed, 0, &x.device())?;
+        Ok(functional::dropout(x, self.p, &key, true)?)
     }
 
     fn parameters(&self) -> Vec<(String, Var)> {

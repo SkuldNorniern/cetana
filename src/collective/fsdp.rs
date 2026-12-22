@@ -561,7 +561,7 @@ mod tests {
             fsdp.zero_grad();
             let hidden = fsdp.unit(0).run(&[x], up.clone()).unwrap();
             let out = fsdp.unit(1).run(&[hidden], down.clone()).unwrap();
-            let loss = functional::mse(&out, &y).unwrap();
+            let loss = functional::mse(&out, &y, functional::Reduction::Mean).unwrap();
             fsdp.backward(&loss).unwrap();
             fsdp.clip_grad_norm(CLIP).unwrap();
             fsdp.step().unwrap();

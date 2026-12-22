@@ -124,7 +124,11 @@ impl Gpt {
                 .head
                 .forward(&model.ln_f.forward(&xs[0])?)?
                 .to_dtype(DType::F32)?;
-            Ok(functional::cross_entropy(&logits, &targets)?)
+            Ok(functional::cross_entropy(
+                &logits,
+                &targets,
+                &functional::NllConfig::default(),
+            )?)
         });
         units[self.config.layers + 1].run(&[x], head)
     }
@@ -142,7 +146,11 @@ impl Gpt {
 
     pub fn loss(&self, ids: &Tensor, targets: &Tensor) -> NnResult<Var> {
         let logits = self.logits(ids)?.to_dtype(DType::F32)?;
-        Ok(functional::cross_entropy(&logits, targets)?)
+        Ok(functional::cross_entropy(
+            &logits,
+            targets,
+            &functional::NllConfig::default(),
+        )?)
     }
 
     /// Loss of `ids` against `targets` with `params`, in the order of

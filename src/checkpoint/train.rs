@@ -288,10 +288,9 @@ mod tests {
                         &self.device,
                     )
                     .unwrap();
-                    let out =
-                        functional::dropout_keyed(&self.net.forward(&x).unwrap(), 0.2, &key, true)
-                            .unwrap();
-                    let loss = functional::mse(&out, &y).unwrap();
+                    let out = functional::dropout(&self.net.forward(&x).unwrap(), 0.2, &key, true)
+                        .unwrap();
+                    let loss = functional::mse(&out, &y, functional::Reduction::Mean).unwrap();
                     losses.push(
                         loss.value()
                             .to(&Device::cpu())
