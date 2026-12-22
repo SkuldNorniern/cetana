@@ -188,6 +188,44 @@ impl Tensor {
     }
 }
 
+/// `x` with the low 16 bits of its pattern raised by the low 16 bits of `word` and cleared.
+fn dither_bf16(x: f32, word: u32) -> f32 {
+    f32::from_bits(x.to_bits().wrapping_add(word & 0xFFFF) & 0xFFFF_0000)
+}
+
+impl Tensor {
+    /// This `f32` tensor rounded to `bf16` stochastically: each value rounds away from zero
+    /// with probability equal to the fraction of a `bf16` step it drops, from the Philox
+    /// stream of `seed` and `offset`, so the rounding is unbiased on average. CPU and GPU give
+    /// the same bits. Eager only.
+    pub fn stochastic_round_bf16(&self, seed: u64, offset: u64) -> TensorResult<Tensor> {
+        let op = "stochastic_round_bf16";
+        if recording() {
+            return Err(TensorError::NotTraceable { op });
+        }
+        if self.dtype() != DType::F32 {
+            return Err(TensorError::UnsupportedOnDevice {
+                op,
+                dtype: self.dtype(),
+            });
+        }
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            return super::gpu::stochastic_round_bf16(self, seed, offset)?.to_dtype(DType::BF16);
+        }
+        let key = [seed as u32, (seed >> 32) as u32];
+        let values = self.to_vec::<f32>()?;
+        let mut out = Vec::with_capacity(values.len());
+        for (block, chunk) in values.chunks(4).enumerate() {
+            let words = philox4x32_10([block as u32, 0, offset as u32, (offset >> 32) as u32], key);
+            out.extend(chunk.iter().zip(words).map(|(&x, w)| dither_bf16(x, w)));
+        }
+        let shape = Shape::try_from(self.dims())?;
+        let array = Array::from_vec(shape, out)?.to_dtype(DType::BF16)?;
+        Tensor::from_array(array).to(&self.device())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +264,50 @@ mod tests {
             Tensor::random_seeded(RandomKind::Mask { p: 0.5 }, &[64], DType::F32, 1, 0, &cpu);
         assert_eq!(a, eager.unwrap().to_vec::<f32>().unwrap());
         assert_eq!(masked.compiles(), 1);
+    }
+
+    #[test]
+    fn stochastic_bf16_rounding_is_unbiased() {
+        let cpu = Device::cpu();
+        let below = f32::from_bits(0x3F80_0000);
+        let step = f32::from_bits(0x3F81_0000) - below;
+        let x = below + 0.3 * step;
+        let n = 1 << 14;
+        let input = Tensor::full(&[n], f64::from(x), DType::F32, &cpu).unwrap();
+        let rounded = input.stochastic_round_bf16(3, 0).unwrap();
+        assert_eq!(rounded.dtype(), DType::BF16);
+        let values = rounded
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        assert!(values.iter().all(|&v| v == below || v == below + step));
+        let mean = values.iter().map(|&v| f64::from(v)).sum::<f64>() / n as f64;
+        assert!(
+            (mean - f64::from(x)).abs() < 0.02 * f64::from(step),
+            "{mean} vs {x}"
+        );
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_stochastic_bf16_rounding_matches_the_cpu() {
+        let Some(device) = gpu() else { return };
+        let cpu = Device::cpu();
+        let x =
+            Tensor::random_seeded(RandomKind::Normal, &[3, 1027], DType::F32, 5, 0, &cpu).unwrap();
+        let want = x.stochastic_round_bf16(11, 1 << 33).unwrap();
+        let got = x
+            .to(&device)
+            .unwrap()
+            .stochastic_round_bf16(11, 1 << 33)
+            .unwrap();
+        assert_eq!(got.dtype(), DType::BF16);
+        let bits = |t: Tensor| -> Vec<u32> {
+            let wide = t.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+            wide.into_iter().map(f32::to_bits).collect()
+        };
+        assert_eq!(bits(want), bits(got));
     }
 
     #[cfg(feature = "gpu")]

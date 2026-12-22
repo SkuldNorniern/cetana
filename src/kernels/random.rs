@@ -43,6 +43,45 @@ fn mul_hi(out: &mut String, name: &str, a: &str, m: u32) {
     );
 }
 
+/// Philox4x32-10 of counter `[t, 0, c2, c3]` and key `[k0, k1]` into `w0..w3`.
+fn philox_rounds(s: &mut String) {
+    s.push_str("let c0: u32 = t\nlet c1: u32 = 0u32\nfor r in 0..10 {\n");
+    mul_hi(s, "h0", "c0", M0);
+    mul_hi(s, "h1", "c2", M1);
+    let _ = write!(s, "let l0 = c0 * {M0}u32\nlet l1 = c2 * {M1}u32\n");
+    s.push_str(
+        "let n0 = h1 ^ c1 ^ k0\nlet n2 = h0 ^ c3 ^ k1\nc0 = n0\nc1 = l1\nc2 = n2\nc3 = l0\nk0 = k0 + 2654435769u32\nk1 = k1 + 3144134277u32\n}\n",
+    );
+    s.push_str("let w0: u32 = c0\nlet w1: u32 = c1\nlet w2: u32 = c2\nlet w3: u32 = c3\n");
+}
+
+/// Adds the low 16 bits of one Philox word to each `f32` bit pattern and clears them, so
+/// the result is a `bf16` value rounded away from zero with probability equal to the
+/// dropped fraction.
+fn dither_source() -> String {
+    let mut s = String::from(
+        "push P { n: u32, s0: u32, s1: u32, o0: u32, o1: u32 }
+@workgroup_size(256)
+kernel dither_bf16(x: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {
+let t = id.x
+if t * 4u32 < p.n {
+let k0: u32 = p.s0
+let k1: u32 = p.s1
+let c2: u32 = p.o0
+let c3: u32 = p.o1
+",
+    );
+    philox_rounds(&mut s);
+    for lane in 0..4 {
+        let _ = writeln!(
+            s,
+            "let i{lane} = t * 4u32 + {lane}u32\nif i{lane} < p.n {{\nout[i{lane}] = bitcast_f32((bitcast_u32(x[i{lane}]) + (w{lane} & 65535u32)) & 4294901760u32)\n}}"
+        );
+    }
+    s.push_str("}\n}\n");
+    s
+}
+
 fn random_source(ty: &str, mode: RandomMode, keyed: bool) -> String {
     let mut s = String::from(if keyed {
         "push P { n: u32, p: f32, scale: f32 }\n"
@@ -66,14 +105,7 @@ fn random_source(ty: &str, mode: RandomMode, keyed: bool) -> String {
             "let k0: u32 = p.s0\nlet k1: u32 = p.s1\nlet c2: u32 = p.o0\nlet c3: u32 = p.o1\n",
         );
     }
-    s.push_str("let c0: u32 = t\nlet c1: u32 = 0u32\nfor r in 0..10 {\n");
-    mul_hi(&mut s, "h0", "c0", M0);
-    mul_hi(&mut s, "h1", "c2", M1);
-    let _ = write!(s, "let l0 = c0 * {M0}u32\nlet l1 = c2 * {M1}u32\n");
-    s.push_str(
-        "let n0 = h1 ^ c1 ^ k0\nlet n2 = h0 ^ c3 ^ k1\nc0 = n0\nc1 = l1\nc2 = n2\nc3 = l0\nk0 = k0 + 2654435769u32\nk1 = k1 + 3144134277u32\n}\n",
-    );
-    s.push_str("let w0: u32 = c0\nlet w1: u32 = c1\nlet w2: u32 = c2\nlet w3: u32 = c3\n");
+    philox_rounds(&mut s);
     match mode {
         RandomMode::Uniform | RandomMode::Mask { .. } => {
             for lane in 0..4 {
@@ -118,6 +150,41 @@ fn mode_name(mode: RandomMode) -> &'static str {
 }
 
 impl Gpu {
+    /// `f32` values of `x` stochastically rounded to `bf16` precision, still stored as
+    /// `f32`, with noise from the Philox stream of `seed` and `offset`.
+    pub(crate) fn dither_bf16_dev(
+        &self,
+        x: &DeviceBuffer,
+        seed: u64,
+        offset: u64,
+    ) -> Result<DeviceBuffer> {
+        let op = "stochastic_round";
+        if x.dtype() != DType::F32 {
+            return Err(DeviceError::UnsupportedDType { dtype: x.dtype() });
+        }
+        let len = x.len();
+        let out = self.alloc_dev_dtype(len, DType::F32)?;
+        if len == 0 {
+            return Ok(out);
+        }
+        self.note_fault(CaptureFault::HostRandom);
+        let scalars = [
+            count(op, len)?,
+            Scalar::U32(seed as u32),
+            Scalar::U32((seed >> 32) as u32),
+            Scalar::U32(offset as u32),
+            Scalar::U32((offset >> 32) as u32),
+        ];
+        self.launch_groups(
+            Kernel::new("dither_bf16", "f32"),
+            || Ok(dither_source()),
+            &[x, &out],
+            &scalars,
+            groups_for(op, len.div_ceil(4))?,
+        )?;
+        Ok(out)
+    }
+
     /// `len` Philox4x32-10 draws of `mode` as `dtype`, generated on the device.
     pub(crate) fn random_dev(
         &self,

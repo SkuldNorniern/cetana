@@ -1,6 +1,6 @@
 use numina::DType;
 
-use super::{buffer, wrap};
+use super::{buffer, dense, wrap};
 use crate::device::Gpu;
 use crate::kernels::{RandomKey, RandomMode};
 use crate::tensor::random::mask_scale;
@@ -43,4 +43,15 @@ pub(in crate::tensor) fn random_seeded(
     let len = dims.iter().product();
     let out = gpu.random_dev(mode(kind), len, dtype, RandomKey::Scalars { seed, offset })?;
     wrap(out, dims)
+}
+
+pub(in crate::tensor) fn stochastic_round_bf16(
+    x: &Tensor,
+    seed: u64,
+    offset: u64,
+) -> TensorResult<Tensor> {
+    let x = dense(x)?;
+    let buf = buffer(&x)?;
+    let out = buf.gpu().dither_bf16_dev(buf, seed, offset)?;
+    wrap(out, x.dims())
 }
