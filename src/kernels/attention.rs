@@ -230,6 +230,18 @@ dq[(bh * p.tq + row) * {d}u32 + d] = acc[d] * p.scale
     )
 }
 
+/// Queries `attn_dkv` stages per step: 32 for heads up to 64 wide, else 16, halved until its
+/// shared arrays fit `limit` bytes (48 KiB of static shared memory on CUDA) while every lane
+/// still loads the same number of query values.
+fn dkv_queries(d: usize, rows: usize, limit: u32) -> usize {
+    let bytes = |queries: usize| 4 * (2 * rows * (d + 1) + 2 * queries * d + 2 * queries);
+    let mut queries = if d <= 64 { 32 } else { 16 };
+    while queries > 1 && bytes(queries) > limit as usize && (queries / 2 * d) % rows == 0 {
+        queries /= 2;
+    }
+    queries
+}
+
 fn dkv_source(ty: &str, d: usize, rows: usize, queries: usize) -> String {
     let pitch = d + 1;
     let loads = queries * d / rows;
@@ -781,7 +793,7 @@ impl Gpu {
             1,
         ];
         self.dispatch_profiled(pipeline, bindings, grid)?;
-        let queries = if dim <= 64 { 32 } else { 16 };
+        let queries = dkv_queries(dim, plan.rows, self.device.compute_caps().shared_bytes);
         let pipeline = if plan.wmma {
             self.pipeline_text(
                 Kernel::new("attn_dkv_wmma", "bf16").with(dim as u64),
@@ -790,7 +802,7 @@ impl Gpu {
             )?
         } else {
             self.pipeline_text(
-                Kernel::new("attn_dkv", plan.ty).with(dim as u64),
+                Kernel::new("attn_dkv", plan.ty).with(dim as u64 | (queries as u64) << 32),
                 || Ok(dkv_source(plan.ty, dim, plan.rows, queries)),
                 [plan.rows as u32, 1, 1],
             )?
@@ -824,5 +836,21 @@ impl Gpu {
         ];
         self.dispatch_profiled(pipeline, bindings, grid)?;
         Ok((dq, dk, dv))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dkv_queries;
+
+    #[test]
+    fn dkv_shared_arrays_fit_cuda_static_limit() {
+        for (d, rows) in [(64, 64), (128, 32)] {
+            let queries = dkv_queries(d, rows, 48 << 10);
+            let bytes = 4 * (2 * rows * (d + 1) + 2 * queries * d + 2 * queries);
+            assert!(bytes <= 48 << 10, "d {d}: {bytes} bytes");
+            assert_eq!(queries * d % rows, 0);
+        }
+        assert_eq!(dkv_queries(64, 64, 64 << 10), 32);
     }
 }
