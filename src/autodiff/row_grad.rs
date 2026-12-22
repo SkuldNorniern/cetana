@@ -4,7 +4,7 @@ use numina::{DType, NdArray};
 
 use super::error::{AutodiffError, AutodiffResult};
 use super::var::Var;
-use crate::tensor::{Tensor, TensorError};
+use crate::tensor::{Tensor, TensorError, coalesce_rows};
 
 /// Gradient of a table as a list of rows: row `rows[i]` receives `values[i]`. Rows may
 /// repeat and are summed by whoever applies the gradient; a negative row stands for an
@@ -58,6 +58,14 @@ impl RowGrad {
     /// `F32 [n, dim]` values, one per entry of [`rows`](Self::rows).
     pub fn values(&self) -> &Tensor {
         &self.values
+    }
+
+    /// The same gradient with each row's entries summed into one, still as many entries
+    /// long: rows ascend, and the entries a row's sum replaced become row `-1` with zeros.
+    /// Runs on the device without reading back.
+    pub fn coalesce(&self) -> AutodiffResult<RowGrad> {
+        let (rows, values) = coalesce_rows(&self.rows, &self.values)?;
+        Ok(RowGrad { rows, values })
     }
 
     /// Entries of both lists, `self` first.

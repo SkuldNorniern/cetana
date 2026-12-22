@@ -7,6 +7,7 @@ use numina::{BFloat16, DType, Element, Float16, NdArray, NuminaError};
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
 use super::random::philox4x32_10;
+use crate::device::Device;
 use crate::storage::Storage;
 use crate::trace::forbid;
 
@@ -97,6 +98,59 @@ impl Tensor {
         }
         host_row_adagrad(self, acc, rows, values, dim, step)
     }
+}
+
+/// The `I32 [n]` row list `rows` with its `F32 [n, dim]` `values` merged per row, still `n`
+/// entries long so the size never has to be read back: rows ascend, the first entry of
+/// each run of equal non-negative rows holds the run's sum, summed in the original order,
+/// and every other entry is row `-1` with zeros. Eager only.
+pub(crate) fn coalesce_rows(rows: &Tensor, values: &Tensor) -> TensorResult<(Tensor, Tensor)> {
+    forbid("coalesce_rows")?;
+    let n = rows.numel();
+    let dim = values.dims().get(1).copied().unwrap_or(0);
+    if rows.dtype() != DType::I32 {
+        return Err(TensorError::IndexDType {
+            op: "coalesce_rows",
+            dtype: rows.dtype(),
+        });
+    }
+    if values.dtype() != DType::F32 || values.dims() != [n, dim] {
+        return Err(NuminaError::ShapeMismatch {
+            expected: vec![n, dim],
+            got: values.dims().to_vec(),
+        }
+        .into());
+    }
+    rows.same_device(values)?;
+    #[cfg(feature = "gpu")]
+    if rows.on_gpu() && n > 0 {
+        return super::gpu::coalesce_rows(rows, values, dim);
+    }
+    let ids = rows.to_vec::<i32>()?;
+    let src = values.to_vec::<f32>()?;
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| ids[i]);
+    let mut merged = vec![-1i32; n];
+    let mut sums = vec![0.0f32; n * dim];
+    let mut at = 0;
+    while at < n {
+        let row = ids[order[at]];
+        let end = at + order[at..].iter().take_while(|&&i| ids[i] == row).count();
+        if row >= 0 {
+            merged[at] = row;
+            let out = &mut sums[at * dim..(at + 1) * dim];
+            for &entry in &order[at..end] {
+                let part = &src[entry * dim..(entry + 1) * dim];
+                out.iter_mut().zip(part).for_each(|(a, &b)| *a += b);
+            }
+        }
+        at = end;
+    }
+    let device = rows.device();
+    Ok((
+        Tensor::from_vec(merged, &[n], &Device::cpu())?.to(&device)?,
+        Tensor::from_vec(sums, &[n, dim], &Device::cpu())?.to(&device)?,
+    ))
 }
 
 /// One run of equal rows: the row and the range of the sorted order it covers.
@@ -283,7 +337,6 @@ fn spread<T: Copy + Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::Device;
     use crate::nn::gpu_device;
 
     fn table(device: &Device, dtype: DType) -> (Tensor, Tensor, Tensor, Tensor) {
@@ -312,6 +365,19 @@ mod tests {
 
     fn read(t: &Tensor) -> Vec<f32> {
         t.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap()
+    }
+
+    #[test]
+    fn device_coalescing_matches_the_host_reference() {
+        let Some(gpu) = gpu_device() else {
+            return;
+        };
+        let (_, _, rows, values) = table(&Device::cpu(), DType::F32);
+        let (hr, hv) = coalesce_rows(&rows, &values).unwrap();
+        assert_eq!(hr.to_vec::<i32>().unwrap(), [-1, 0, 1, -1, 4, -1, -1, 6, 9]);
+        let (dr, dv) = coalesce_rows(&rows.to(&gpu).unwrap(), &values.to(&gpu).unwrap()).unwrap();
+        assert_eq!(dr.to_vec::<i32>().unwrap(), hr.to_vec::<i32>().unwrap());
+        assert_eq!(dv.to_vec::<f32>().unwrap(), hv.to_vec::<f32>().unwrap());
     }
 
     #[test]

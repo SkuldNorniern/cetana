@@ -50,7 +50,7 @@ pub(crate) use index::{along_axis_dims, select_index};
 pub use math::{FloatClass, MathOp};
 pub use pool::Pool2dSpec;
 pub use random::RandomKind;
-pub(crate) use row_update::RowAdagradStep;
+pub(crate) use row_update::{RowAdagradStep, coalesce_rows};
 pub use sample::SampleParams;
 pub use scan::ScanOp;
 pub(crate) use statistics::{finite_max, reduced_count, reduced_dims, variance_divisor};

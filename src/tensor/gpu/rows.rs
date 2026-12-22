@@ -1,4 +1,4 @@
-use super::{buffer, dense, is_dense};
+use super::{buffer, dense, is_dense, wrap};
 use crate::kernels::RowAdagradScalars;
 use crate::tensor::row_update::RowAdagradStep;
 use crate::tensor::{Tensor, TensorResult};
@@ -43,4 +43,20 @@ pub(in crate::tensor) fn row_adagrad(
         scalars,
     )?;
     Ok(())
+}
+
+/// [`coalesce_rows`](crate::tensor::coalesce_rows) on the device, without reading anything
+/// back.
+pub(in crate::tensor) fn coalesce_rows(
+    rows: &Tensor,
+    values: &Tensor,
+    dim: usize,
+) -> TensorResult<(Tensor, Tensor)> {
+    let (rows, values) = (dense(rows)?, dense(values)?);
+    let rows_buf = buffer(&rows)?;
+    let n = rows.numel();
+    let gpu = rows_buf.gpu();
+    let (keys, order) = gpu.sort_rows_dev(rows_buf, 0, 1, n, false)?;
+    let (merged, sums) = gpu.row_coalesce_dev(&keys, &order, buffer(&values)?, dim)?;
+    Ok((wrap(merged, &[n])?, wrap(sums, &[n, dim])?))
 }

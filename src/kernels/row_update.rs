@@ -3,7 +3,7 @@ use std::fmt::Write;
 use numina::DType;
 use zengpu::Scalar;
 
-use super::launch::count;
+use super::launch::{count, groups_for};
 use super::random::philox_rounds;
 use super::walk::float_buffer;
 use crate::device::{DeviceBuffer, DeviceError, Gpu, Kernel, Result, expect_dtype, expect_len};
@@ -107,7 +107,77 @@ acc[u32(row)] = total
     s
 }
 
+const COALESCE: &str = "push P { total: u32, n: u32, dim: u32 }
+@workgroup_size(256)
+kernel row_coalesce(keys: device buffer<i32>, order: device buffer<i32>, g: device buffer<f32>, rows: device mut buffer<i32>, out: device mut buffer<f32>, p: P, id: global_id) {
+let e = id.x
+if e < p.total {
+let at = e / p.dim
+let j = e - at * p.dim
+let row = keys[at]
+let prev = keys[select(at > 0u32, at - 1u32, 0u32)]
+let head = (at == 0u32 || prev != row) && row >= 0
+let s: f32 = 0.0
+if head {
+let lo: u32 = at + 1u32
+let hi: u32 = p.n
+for probe in 0..32 {
+if lo < hi {
+let mid = (lo + hi) / 2u32
+if keys[mid] == row {
+lo = mid + 1u32
+} else {
+hi = mid
+}
+}
+}
+for k in at..lo {
+s = s + g[u32(order[k]) * p.dim + j]
+}
+}
+out[e] = s
+if j == 0u32 {
+rows[at] = select(head, row, row - row - 1)
+}
+}
+}
+";
+
 impl Gpu {
+    /// Rows `keys`, sorted ascending with the position each came from in `order`, and their
+    /// `f32` `values` rows summed per run: entry `i` of the result holds row `keys[i]` and
+    /// the run's sum where a run of equal non-negative rows starts, and row `-1` with zeros
+    /// elsewhere. Sums run in sorted order.
+    pub(crate) fn row_coalesce_dev(
+        &self,
+        keys: &DeviceBuffer,
+        order: &DeviceBuffer,
+        values: &DeviceBuffer,
+        dim: usize,
+    ) -> Result<(DeviceBuffer, DeviceBuffer)> {
+        let op = "row_coalesce";
+        expect_dtype(op, keys.dtype(), DType::I32)?;
+        expect_dtype(op, order.dtype(), DType::I32)?;
+        expect_dtype(op, values.dtype(), DType::F32)?;
+        let n = keys.len();
+        expect_len(op, order.len(), n)?;
+        let total = n.checked_mul(dim).ok_or(DeviceError::SizeOverflow { op })?;
+        expect_len(op, values.len(), total)?;
+        let rows = self.alloc_dev_dtype(n, DType::I32)?;
+        let out = self.alloc_dev_dtype(total, DType::F32)?;
+        if total == 0 {
+            return Ok((rows, out));
+        }
+        self.launch_groups(
+            Kernel::new("row_coalesce", "f32"),
+            || Ok(COALESCE.to_owned()),
+            &[keys, order, values, &rows, &out],
+            &[count(op, total)?, count(op, n)?, count(op, dim)?],
+            groups_for(op, total)?,
+        )?;
+        Ok((rows, out))
+    }
+
     /// One row-wise Adagrad step on the rows named in `keys`, sorted ascending with the
     /// position each came from in `order`: the first entry of each run of equal rows sums
     /// the run's `f32` `values` rows, adds the L2 term, raises `acc[row]` by the mean square
