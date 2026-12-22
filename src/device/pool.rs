@@ -23,7 +23,7 @@ pub(super) struct PoolStats {
 /// Device memory counters, like `torch.cuda.memory_stats` reduced to what training needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MemoryStats {
-    /// Bytes held by buffers handed out and not yet dropped.
+    /// Bytes held by buffers handed out and not yet dropped, or bound by a live recording.
     pub allocated_bytes: u64,
     /// Highest `allocated_bytes` since creation or the last peak reset.
     pub peak_allocated_bytes: u64,
@@ -72,9 +72,12 @@ impl Gpu {
     pub(crate) fn alloc(&self, byte_size: usize) -> zengpu::Result<zengpu::BufferHandle> {
         let buf = match self.reuse_held(byte_size) {
             Some(buf) => buf,
-            None => self.take_or_create(byte_size)?,
+            None => {
+                let buf = self.take_or_create(byte_size)?;
+                self.stats.take(byte_size);
+                buf
+            }
         };
-        self.stats.take(byte_size);
         self.note_alloc(buf);
         Ok(buf)
     }
@@ -108,15 +111,17 @@ impl Gpu {
         result
     }
 
+    /// Return `buf` to the pool, or keep it aside, still counted as allocated, while a
+    /// recording binds it.
     pub(crate) fn recycle(&self, buf: zengpu::BufferHandle, byte_size: usize) {
-        self.stats.give(byte_size);
+        if self.keep_held(buf, byte_size) {
+            return;
+        }
         self.pool_buffer(buf, byte_size);
     }
 
     pub(super) fn pool_buffer(&self, buf: zengpu::BufferHandle, byte_size: usize) {
-        if self.keep_held(buf, byte_size) {
-            return;
-        }
+        self.stats.give(byte_size);
         let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
         let already_pooled = pool.values().any(|bucket| bucket.contains(&buf));
         debug_assert!(
