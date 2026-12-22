@@ -140,7 +140,7 @@ impl Adam {
             state.master.clone(),
         );
         for i in 0..n {
-            if fused[i] || state.hyper[i].frozen {
+            if fused[i] || state.hyper[i].frozen || ws[i].numel() == 0 {
                 continue;
             }
             let (w, m, v, master) = self.composed(state, i, &ws[i], &gs[i], &clock)?;
@@ -170,7 +170,7 @@ impl Adam {
             return None;
         }
         let mut device = None;
-        for i in (0..ws.len()).filter(|&i| !state.hyper[i].frozen) {
+        for i in (0..ws.len()).filter(|&i| !state.hyper[i].frozen && ws[i].numel() > 0) {
             let slots = [&state.exp_avg[i], &state.exp_avg_sq[i], &state.master[i]];
             if !fusable(&ws[i], &gs[i], slots.into_iter().flatten()) {
                 return None;
@@ -204,7 +204,9 @@ impl Adam {
         if let Some(flag) = flag {
             inputs.push(on(flag)?);
         }
-        let trained: Vec<usize> = (0..ws.len()).filter(|&i| !state.hyper[i].frozen).collect();
+        let trained: Vec<usize> = (0..ws.len())
+            .filter(|&i| !state.hyper[i].frozen && ws[i].numel() > 0)
+            .collect();
         let mut hypers: Vec<Hyper> = Vec::new();
         for &i in &trained {
             if !hypers.contains(&state.hyper[i]) {
