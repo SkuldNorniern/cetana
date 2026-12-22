@@ -3,28 +3,28 @@
 //! holding one query and eight keys, so the softmax statistics are lane-local and the
 //! probabilities feed the next product from registers.
 
-const WAVES: usize = 4;
+pub(super) const WAVES: usize = 4;
 pub(super) const THREADS: usize = 32 * WAVES;
 pub(super) const ROWS: usize = 16 * WAVES;
-const BLOCK: usize = ROWS;
-const NEG: &str = "-1.0e30";
+pub(super) const BLOCK: usize = ROWS;
+pub(super) const NEG: &str = "-1.0e30";
 
 pub(super) fn supported_dim(d: usize) -> bool {
     d % 16 == 0 && (16..=128).contains(&d)
 }
 
-struct Text(String);
+pub(super) struct Text(pub(super) String);
 
 impl Text {
-    fn line(&mut self, s: impl AsRef<str>) {
+    pub(super) fn line(&mut self, s: impl AsRef<str>) {
         self.0.push_str(s.as_ref());
         self.0.push('\n');
     }
 }
 
-const PUSH: &str = "push P { heads: u32, tq: u32, tk: u32, scale: f32, causal: u32, has_mask: u32, q_off: u32, q_sb: u32, q_sh: u32, q_st: u32, k_off: u32, k_sb: u32, k_sh: u32, k_st: u32, v_off: u32, v_sb: u32, v_sh: u32, v_st: u32, group: u32, m_sb: u32 }";
+pub(super) const PUSH: &str = "push P { heads: u32, tq: u32, tk: u32, scale: f32, causal: u32, has_mask: u32, q_off: u32, q_sb: u32, q_sh: u32, q_st: u32, k_off: u32, k_sb: u32, k_sh: u32, k_st: u32, v_off: u32, v_sb: u32, v_sh: u32, v_st: u32, group: u32, m_sb: u32 }";
 
-fn prologue(t: &mut Text) {
+pub(super) fn prologue(t: &mut Text) {
     t.line(
         "let tid = local_id().x
 let wave = tid / 32u32
@@ -49,17 +49,17 @@ let gv = 0u32",
 
 /// Rows `BLOCK` of a `[rows, d]` operand staged into `dst`, row-major with `pitch`, and
 /// optionally transposed into `dst_t` with `pitch_t`; rows at or past `limit` are zero.
-struct Stage<'a> {
-    rows: usize,
-    src: &'a str,
-    base: &'a str,
-    stride: &'a str,
-    first: &'a str,
-    limit: &'a str,
-    dst: Option<(&'a str, usize)>,
-    dst_t: Option<(&'a str, usize)>,
-    d: usize,
-    vec: &'a str,
+pub(super) struct Stage<'a> {
+    pub(super) rows: usize,
+    pub(super) src: &'a str,
+    pub(super) base: &'a str,
+    pub(super) stride: &'a str,
+    pub(super) first: &'a str,
+    pub(super) limit: &'a str,
+    pub(super) dst: Option<(&'a str, usize)>,
+    pub(super) dst_t: Option<(&'a str, usize)>,
+    pub(super) d: usize,
+    pub(super) vec: &'a str,
 }
 
 fn unpack(word: &str, e: usize) -> String {
@@ -71,7 +71,7 @@ fn unpack(word: &str, e: usize) -> String {
     }
 }
 
-fn stage(t: &mut Text, s: &Stage<'_>) {
+pub(super) fn stage(t: &mut Text, s: &Stage<'_>) {
     let d = s.d;
     let per = d / 8;
     let total = s.rows * per;
@@ -146,7 +146,7 @@ x{e} = {src}[{base} + row * {stride} + c0 + {e}u32]
     t.line("}");
 }
 
-fn shared_array(t: &mut Text, name: &str, len: usize) {
+pub(super) fn shared_array(t: &mut Text, name: &str, len: usize) {
     t.line(format!(
         "shared {name}: array<bf16, {len}>\nview {name}4: array<u32x4> = {name}"
     ));
@@ -158,7 +158,7 @@ fn frag_set_all(t: &mut Text, frag: &str, vals: &[String]) {
     }
 }
 
-fn mask_term(t: &mut Text, var: &str, mask_at: &str, guard: &str) {
+pub(super) fn mask_term(t: &mut Text, var: &str, mask_at: &str, guard: &str) {
     t.line(format!(
         "if p.has_mask == 1u32 {{
 if {guard} {{

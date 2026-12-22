@@ -389,6 +389,8 @@ mod tests {
     use crate::autodiff::check::values;
     #[cfg(feature = "gpu")]
     use crate::device::Device;
+    #[cfg(feature = "gpu")]
+    use crate::kernels::with_staged_attention;
 
     #[cfg(feature = "gpu")]
     fn random(dims: &[usize], seed: u64, device: &Device) -> Tensor {
@@ -523,6 +525,25 @@ mod tests {
                 ..case(128, 33, 33, false, true, dtype)
             });
         }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn staged_fragment_attention_matches_the_composed_reference() {
+        with_staged_attention(|| {
+            for dim in [16, 32, 48, 64, 80, 96, 112, 128] {
+                compare(case(dim, 70, 70, true, false, DType::BF16));
+            }
+            compare(case(64, 150, 150, true, false, DType::BF16));
+            compare(case(64, 33, 101, false, true, DType::BF16));
+            compare(case(64, 7, 77, true, false, DType::BF16));
+            compare(case(128, 70, 70, true, true, DType::BF16));
+            compare(Case {
+                kv_heads: 2,
+                mask: 1,
+                ..case(64, 9, 40, true, false, DType::BF16)
+            });
+        });
     }
 
     #[cfg(feature = "gpu")]

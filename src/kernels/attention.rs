@@ -1,8 +1,11 @@
+#[cfg(test)]
+use std::cell::Cell;
+
 use zengpu::{Bindings, Scalar};
 
-use super::flash;
 use super::launch::{count, groups_for};
 use super::walk::float_buffer;
+use super::{flash, flash_staged};
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype};
 
 pub(crate) const MAX_HEAD_DIM: usize = 128;
@@ -461,11 +464,34 @@ fn wmma_vectors(
     all
 }
 
+#[cfg(test)]
+thread_local! {
+    static FORCE_STAGED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with attention on this thread taking the staged fragment kernels wherever
+/// fragment kernels run.
+#[cfg(test)]
+pub(crate) fn with_staged_attention<R>(f: impl FnOnce() -> R) -> R {
+    FORCE_STAGED.with(|c| c.set(true));
+    let r = f();
+    FORCE_STAGED.with(|c| c.set(false));
+    r
+}
+
+fn staged_forced() -> bool {
+    #[cfg(test)]
+    return FORCE_STAGED.with(Cell::get);
+    #[cfg(not(test))]
+    false
+}
+
 struct Plan {
     ty: &'static str,
     scalars: Vec<Scalar>,
     rows: usize,
     wmma: bool,
+    staged: bool,
 }
 
 impl Gpu {
@@ -554,6 +580,7 @@ impl Gpu {
                 32
             },
             wmma,
+            staged: wmma && (!self.fragment_layout_known() || staged_forced()),
         })
     }
 
@@ -589,7 +616,13 @@ impl Gpu {
             return self.attention_split(views, mask, shape, plan, (out, lse));
         }
         let keys = if dim <= 64 { 32 } else { 16 };
-        let pipeline = if plan.wmma {
+        let pipeline = if plan.staged {
+            self.pipeline_text(
+                Kernel::new("attn_fwd_staged", "bf16").with(dim as u64),
+                || Ok(flash_staged::forward_source(dim)),
+                [flash::THREADS as u32, 1, 1],
+            )?
+        } else if plan.wmma {
             self.pipeline_text(
                 Kernel::new("attn_fwd_wmma", "bf16").with(dim as u64),
                 || Ok(flash::forward_source(dim)),
@@ -750,7 +783,13 @@ impl Gpu {
         let too_big = || DeviceError::SizeOverflow { op };
         let grid_y = (batch * heads) as u32;
         let keys = if dim <= 64 { 32 } else { 16 };
-        let pipeline = if plan.wmma {
+        let pipeline = if plan.staged {
+            self.pipeline_text(
+                Kernel::new("attn_dq_staged", "bf16").with(dim as u64),
+                || Ok(flash_staged::dq_source(dim)),
+                [flash::THREADS as u32, 1, 1],
+            )?
+        } else if plan.wmma {
             self.pipeline_text(
                 Kernel::new("attn_dq_wmma", "bf16").with(dim as u64),
                 || Ok(flash::dq_source(dim)),
@@ -791,7 +830,13 @@ impl Gpu {
         ];
         self.dispatch_profiled(pipeline, bindings, grid)?;
         let queries = dkv_queries(dim, plan.rows, self.device.compute_caps().shared_bytes);
-        let pipeline = if plan.wmma {
+        let pipeline = if plan.staged {
+            self.pipeline_text(
+                Kernel::new("attn_dkv_staged", "bf16").with(dim as u64),
+                || Ok(flash_staged::dkv_source(dim)),
+                [flash::THREADS as u32, 1, 1],
+            )?
+        } else if plan.wmma {
             self.pipeline_text(
                 Kernel::new("attn_dkv_wmma", "bf16").with(dim as u64),
                 || Ok(flash::dkv_source(dim)),

@@ -131,6 +131,12 @@ impl Gpu {
         ) && self.bf16_wmma()
     }
 
+    /// Whether fragment elements sit where HIP's wave32 layout puts them, as the flash kernels
+    /// that keep probabilities in registers assume. CUDA's layout is opaque.
+    pub(crate) fn fragment_layout_known(&self) -> bool {
+        self.backend == BackendPreference::Hip
+    }
+
     pub(super) fn pipeline_name(&self, pipeline: PipelineHandle) -> String {
         self.pipeline_keys
             .lock()
