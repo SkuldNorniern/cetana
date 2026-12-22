@@ -274,6 +274,17 @@ fn primary_vjp(
             grads.resize(ins.len(), None);
             Ok(grads)
         }
+        Op::GroupedMatmul => {
+            let (x, w, offsets) = (arg(ins, 0)?, arg(ins, 1)?, arg(ins, 2)?);
+            let [want_x, want_w] = need2(0);
+            let dx = want_x
+                .then(|| g.grouped_matmul(&w.transpose(1, 2)?, offsets))
+                .transpose()?;
+            let dw = want_w
+                .then(|| x.grouped_matmul_weight(g, offsets))
+                .transpose()?;
+            Ok(vec![dx, dw, None])
+        }
         Op::CrossEntropyRows => {
             let dx = arg(ins, 0)?.cross_entropy_backward(arg(ins, 1)?, arg(outs, 1)?, g)?;
             Ok(vec![Some(dx), None])
@@ -313,6 +324,7 @@ fn primary_vjp(
         Op::LayerNormBackward
         | Op::AttentionBackward { .. }
         | Op::AttentionWithBackward(_)
+        | Op::GroupedMatmulWeight
         | Op::GeluBackward
         | Op::SoftmaxBackward { .. }
         | Op::CrossEntropyBackward

@@ -153,6 +153,10 @@ pub enum Op {
     /// values and the tensors the spec names; gives the output and each row's log-sum-exp.
     AttentionWith(AttentionSpec),
     AttentionWithBackward(AttentionSpec),
+    /// [`grouped_matmul`](crate::tensor::Tensor::grouped_matmul) of rows, weights and
+    /// group offsets.
+    GroupedMatmul,
+    GroupedMatmulWeight,
     GeluBackward,
     SoftmaxBackward {
         axis: usize,
@@ -304,6 +308,8 @@ impl Op {
             Op::AttentionBackward { .. } => "attention_backward",
             Op::AttentionWith(_) => "attention_with",
             Op::AttentionWithBackward(_) => "attention_with_backward",
+            Op::GroupedMatmul => "grouped_matmul",
+            Op::GroupedMatmulWeight => "grouped_matmul_weight",
             Op::GeluBackward => "gelu_backward",
             Op::SoftmaxBackward { .. } => "softmax_backward",
             Op::CrossEntropyRows => "cross_entropy_rows",

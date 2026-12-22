@@ -258,6 +258,8 @@ pub(crate) fn jvp_rule(
         Op::ScanLoop { .. } => return scan_loop_jvp(op, ins, ts),
         Op::Cond { .. } => return cond_jvp(op, ins, ts),
         Op::CustomVjp { .. } | Op::CustomJvp { .. } => return custom_jvp_rule(op, ins, outs, ts),
-        Op::While { .. } => return Err(TensorError::NotDifferentiable { op: op.name() }.into()),
+        Op::While { .. } | Op::GroupedMatmul | Op::GroupedMatmulWeight => {
+            return Err(TensorError::NotDifferentiable { op: op.name() }.into());
+        }
     })
 }

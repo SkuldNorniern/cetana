@@ -156,6 +156,8 @@ fn primitive(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
                 x?.attention_with_backward(at(inputs, 1)?, at(inputs, 2)?, saved, &config)?;
             Ok(vec![dq, dk, dv])
         }
+        Op::GroupedMatmul => one(x?.grouped_matmul(at(inputs, 1)?, at(inputs, 2)?)),
+        Op::GroupedMatmulWeight => one(x?.grouped_matmul_weight(at(inputs, 1)?, at(inputs, 2)?)),
         Op::GeluBackward => one(x?.gelu_backward(at(inputs, 1)?)),
         Op::SoftmaxBackward { axis, log } => one(x?.softmax_backward(at(inputs, 1)?, *axis, *log)),
         Op::CrossEntropyRows => {

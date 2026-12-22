@@ -12,6 +12,7 @@ mod error;
 mod fused;
 #[cfg(feature = "gpu")]
 mod gpu;
+mod grouped;
 mod index;
 mod kda;
 mod linalg;
