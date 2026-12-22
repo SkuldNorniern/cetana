@@ -73,7 +73,7 @@ use cetana::data::{DataLoader, DistributedSampler, TokenBuffer, TokenDataset, To
 use cetana::device::Device;
 #[cfg(feature = "gpu")]
 use cetana::device::prof_report;
-use cetana::nn::{Module, generate};
+use cetana::nn::Module;
 use cetana::optim::{
     AdamConfig, AdamW, Cosine, GradScaler, LrSchedule, OptimResult, Optimizer, ParamGroup,
     ScalerConfig, clip_grad_norm,
@@ -752,16 +752,33 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
 }
 
 fn sample_text(model: &Gpt, options: &Options) -> Result<(), Failure> {
+    let _guard = no_grad();
     let prompt: Vec<i32> = options.prompt.bytes().map(i32::from).collect();
-    let run = generate(model, &prompt, options.generate, &options.sampling)?;
-    let bytes: Vec<u8> = run.tokens.iter().map(|&t| t as u8).collect();
+    if prompt.is_empty() {
+        return Err(Failure("--prompt is empty".into()));
+    }
+    let mut cache = model.new_cache(1)?;
+    let mut ids = Tensor::from_slice(&prompt, &[1, prompt.len()], &model.device())?;
+    let mut bytes = Vec::with_capacity(options.generate);
+    let started = Instant::now();
+    for step in 0..options.generate {
+        let logits = model.forward_cached(&ids, &mut cache, true)?.value();
+        let params = SampleParams {
+            step: step as u64,
+            ..options.sampling
+        };
+        let vocab = logits.dims()[2];
+        ids = logits.reshape(&[1, vocab])?.sample_logits(&params)?;
+        bytes.push(ids.to(&Device::cpu())?.to_vec::<i32>()?[0] as u8);
+        ids = ids.reshape(&[1, 1])?;
+    }
+    let secs = started.elapsed().as_secs_f64();
     println!("{}{}", options.prompt, String::from_utf8_lossy(&bytes));
-    let decoded = run.tokens.len().saturating_sub(1);
     println!(
-        "prefill {} tokens in {:.1} ms; decode {decoded} tokens at {:.0} tokens/s",
+        "{} tokens after a {}-token prompt at {:.0} tokens/s",
+        bytes.len(),
         prompt.len(),
-        run.prefill.as_secs_f64() * 1e3,
-        decoded as f64 / run.decode.as_secs_f64()
+        bytes.len() as f64 / secs
     );
     Ok(())
 }

@@ -5,8 +5,8 @@ use cetana::autodiff::{AutodiffError, Var, functional, with_no_grad};
 use cetana::collective::{FsdpUnit, UnitFn, ZeroError};
 use cetana::device::Device;
 use cetana::nn::{
-    BlockNorm, CausalLm, Embedding, KvCache, LayerNorm, Linear, Module, ModuleList, NnError,
-    NnResult, TransformerBlock,
+    BlockNorm, Embedding, KvCache, LayerNorm, Linear, Module, ModuleList, NnError, NnResult,
+    TransformerBlock,
 };
 use cetana::tensor::{Tensor, TensorError};
 use cetana::trace::TraceError;
@@ -178,8 +178,8 @@ fn trace_error(error: AutodiffError) -> TraceError {
     }
 }
 
-impl CausalLm for Gpt {
-    fn new_cache(&self, batch: usize) -> NnResult<KvCache> {
+impl Gpt {
+    pub fn new_cache(&self, batch: usize) -> NnResult<KvCache> {
         let config = self.config;
         KvCache::new(
             config.layers,
@@ -192,7 +192,12 @@ impl CausalLm for Gpt {
         )
     }
 
-    fn forward_cached(&self, ids: &Tensor, cache: &mut KvCache, last_only: bool) -> NnResult<Var> {
+    pub fn forward_cached(
+        &self,
+        ids: &Tensor,
+        cache: &mut KvCache,
+        last_only: bool,
+    ) -> NnResult<Var> {
         let t = ids.dims()[1];
         let positions = self.positions_index.narrow(1, cache.len(), t)?;
         let mut x = self
@@ -211,19 +216,7 @@ impl CausalLm for Gpt {
         self.head.forward(&self.ln_f.forward(&x)?)
     }
 
-    fn forward_at(&self, ids: &Tensor, pos: &Tensor, cache: &KvCache) -> NnResult<Var> {
-        let bias = cache.bias_at(pos)?;
-        let mut x = self
-            .tokens
-            .lookup(ids)?
-            .add(&self.positions.lookup(&pos.reshape(&[1, 1])?)?)?;
-        for (layer, block) in self.blocks.iter().enumerate() {
-            x = block.forward_at(&x, cache, layer, pos, &bias)?;
-        }
-        self.head.forward(&self.ln_f.forward(&x)?)
-    }
-
-    fn device(&self) -> Device {
+    pub fn device(&self) -> Device {
         self.device.clone()
     }
 }
