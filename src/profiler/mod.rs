@@ -463,8 +463,11 @@ mod tests {
         enable();
         {
             let _step = range("work");
-            let y = x.matmul(&x).unwrap().add(&x).unwrap();
-            y.to_vec::<f32>().unwrap();
+            let mut y = x.clone();
+            for _ in 0..8 {
+                y = y.matmul(&x).unwrap().mul_scalar(1.0 / 1024.0).unwrap();
+            }
+            y.add(&x).unwrap().to_vec::<f32>().unwrap();
         }
         disable();
         let doc = Json::parse(&trace_json()).unwrap();
