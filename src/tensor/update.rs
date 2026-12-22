@@ -11,7 +11,7 @@ use crate::trace::forbid;
 
 /// Hyperparameters of one Adam or AdamW step for [`adam_update_many`].
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AdamUpdate {
+pub(crate) struct AdamUpdate {
     pub lr: f64,
     pub beta1: f64,
     pub beta2: f64,
@@ -25,7 +25,8 @@ pub struct AdamUpdate {
 /// correction. With a `master` copy in `f32` the update reads and writes that and the
 /// weight takes its rounded value.
 #[derive(Debug, Clone, Copy)]
-pub struct AdamTensors<'a> {
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+pub(crate) struct AdamTensors<'a> {
     pub weight: &'a Tensor,
     pub grad: &'a Tensor,
     pub m: &'a Tensor,
@@ -39,7 +40,7 @@ pub struct AdamTensors<'a> {
 
 /// One SGD step for [`Tensor::sgd_update_`].
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SgdUpdate {
+pub(crate) struct SgdUpdate {
     pub lr: f64,
     pub momentum: f64,
     pub nesterov: bool,
@@ -51,7 +52,7 @@ pub struct SgdUpdate {
 /// One step of RMSprop, Adagrad or Lion for [`Tensor::rule_update_`]. `l2` is added to the
 /// gradient before the update; Lion decays the weight by `keep` instead.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum RuleUpdate {
+pub(crate) enum RuleUpdate {
     RmsProp {
         lr: f64,
         alpha: f64,
@@ -116,7 +117,7 @@ impl RuleUpdate {
 impl Tensor {
     /// Update this tensor in place from `grad` and the `f32` `state` tensors of the rule,
     /// which are updated too.
-    pub fn rule_update_(
+    pub(crate) fn rule_update_(
         &self,
         grad: &Tensor,
         state: &[&Tensor],
@@ -137,7 +138,7 @@ impl Tensor {
     }
 
     /// True when [`adam_update_many`] and [`sgd_update_`](Tensor::sgd_update_) can run on this tensor: dense device storage.
-    pub fn updates_in_place(&self) -> bool {
+    pub(crate) fn updates_in_place(&self) -> bool {
         match buffer(self) {
             Ok(buf) => {
                 self.is_contiguous() && self.layout.offset() == 0 && self.numel() == buf.len()
@@ -148,7 +149,12 @@ impl Tensor {
 
     /// Update this tensor in place from `grad` and the `f32` momentum buffer `buf`, which
     /// is updated too.
-    pub fn sgd_update_(&self, grad: &Tensor, buf: &Tensor, update: &SgdUpdate) -> TensorResult<()> {
+    pub(crate) fn sgd_update_(
+        &self,
+        grad: &Tensor,
+        buf: &Tensor,
+        update: &SgdUpdate,
+    ) -> TensorResult<()> {
         forbid("sgd_update_")?;
         let (grad, buf) = (dense(grad)?, dense(buf)?);
         let scalars = SgdScalars {
@@ -171,7 +177,7 @@ impl Tensor {
 /// clones and views. A device `skip` tensor of one `f32` makes the kernels leave everything
 /// untouched when it is not zero, without the host reading it.
 #[cfg(feature = "gpu")]
-pub fn adam_update_many(
+pub(crate) fn adam_update_many(
     items: &[AdamTensors<'_>],
     update: &AdamUpdate,
     skip: Option<&Tensor>,
@@ -263,12 +269,12 @@ use super::error::{TensorError, TensorResult};
 #[cfg(not(feature = "gpu"))]
 impl Tensor {
     /// True when in-place updates can run on this tensor; never without the `gpu` feature.
-    pub fn updates_in_place(&self) -> bool {
+    pub(crate) fn updates_in_place(&self) -> bool {
         false
     }
 
     /// Needs the `gpu` feature.
-    pub fn rule_update_(
+    pub(crate) fn rule_update_(
         &self,
         _grad: &Tensor,
         _state: &[&Tensor],
@@ -278,7 +284,7 @@ impl Tensor {
     }
 
     /// Needs the `gpu` feature.
-    pub fn sgd_update_(
+    pub(crate) fn sgd_update_(
         &self,
         _grad: &Tensor,
         _buf: &Tensor,
@@ -290,7 +296,7 @@ impl Tensor {
 
 /// Needs the `gpu` feature.
 #[cfg(not(feature = "gpu"))]
-pub fn adam_update_many(
+pub(crate) fn adam_update_many(
     _items: &[AdamTensors<'_>],
     _update: &AdamUpdate,
     _skip: Option<&Tensor>,
