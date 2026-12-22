@@ -189,12 +189,13 @@ pub(crate) fn kda(
         let shape = device_shape(&e, dtype, scale)?;
         let (x, meta) = (dense_all(x)?, meta(&e, &q.device())?);
         let h0 = state.map(dense).transpose()?;
-        let (o, ht) = buffer(&x[0])?.gpu().kda_dev(
-            buffers(&x)?,
-            h0.as_ref().map(buffer).transpose()?,
-            buffer(&meta)?,
-            &shape,
-        )?;
+        let gpu = buffer(&x[0])?.gpu();
+        let args = (buffers(&x)?, h0.as_ref().map(buffer).transpose()?);
+        let (o, ht) = if e.chunked() {
+            gpu.kda_chunked_dev(args.0, args.1, buffer(&meta)?, &shape)?
+        } else {
+            gpu.kda_dev(args.0, args.1, buffer(&meta)?, &shape)?
+        };
         return Ok((wrap(o, v.dims())?, wrap(ht, &e.state_dims())?));
     }
     let inputs = Host::read(x)?;
@@ -282,16 +283,23 @@ fn device_shape(e: &Extent, dtype: DType, scale: f64) -> TensorResult<KdaShape> 
     })
 }
 
-/// The sequence offsets, then the index of each sequence's first chunk, as `I32` on
-/// `device`.
+/// The sequence offsets, the index of each sequence's first chunk, then each chunk's first
+/// token and each chunk's length, as `I32` on `device`.
 #[cfg(feature = "gpu")]
 fn meta(e: &Extent, device: &Device) -> TensorResult<Tensor> {
     let mut words = e.spans.clone();
-    let mut first = 0;
+    let mut chunks = Vec::new();
     for n in 0..e.seqs() {
-        words.push(first);
-        first += (e.spans[n + 1] - e.spans[n]).div_ceil(CHUNK);
+        words.push(chunks.len());
+        let end = e.spans[n + 1];
+        chunks.extend(
+            (e.spans[n]..end)
+                .step_by(CHUNK)
+                .map(|t| (t, CHUNK.min(end - t))),
+        );
     }
+    words.extend(chunks.iter().map(|c| c.0));
+    words.extend(chunks.iter().map(|c| c.1));
     let words = words
         .into_iter()
         .map(i32::try_from)
@@ -328,6 +336,30 @@ fn device_backward(
     let h0 = state.map(dense).transpose()?;
     let dout = dense(dout)?;
     let dht = dstate.map(dense).transpose()?;
+    if e.chunked() {
+        let (grads, dh0) = buffer(&x[0])?.gpu().kda_chunked_backward_dev(
+            buffers(&x)?,
+            h0.as_ref().map(buffer).transpose()?,
+            buffer(&meta)?,
+            (buffer(&dout)?, dht.as_ref().map(buffer).transpose()?),
+            &shape,
+        )?;
+        let [dq, dk, dv, dg, db] = grads;
+        let dh0 = match state {
+            Some(_) => Some(wrap(dh0, &e.state_dims())?),
+            None => None,
+        };
+        return Ok((
+            [
+                wrap(dq, q.dims())?,
+                wrap(dk, q.dims())?,
+                wrap(dv, v.dims())?,
+                wrap(dg, q.dims())?,
+                wrap(db, beta.dims())?,
+            ],
+            dh0,
+        ));
+    }
     let (dv, part, dh0, blocks) = buffer(&x[0])?.gpu().kda_backward_dev(
         buffers(&x)?,
         h0.as_ref().map(buffer).transpose()?,

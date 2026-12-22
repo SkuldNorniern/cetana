@@ -75,8 +75,11 @@ pub fn checkpoint<E: From<TraceError>>(
 /// `f64` inputs), and the state and every sum are kept in that precision; `o` has the input
 /// dtype.
 ///
-/// The backward pass recomputes the states, keeping one per 64 tokens plus the 64 of the
-/// chunk in hand. Eager only: tracing it fails with
+/// A call with a sequence of at least 64 tokens runs in chunks of 64 as fla's chunked form
+/// does, the decay inside a chunk taken as differences of its running sums so nothing
+/// overflows; shorter calls, decode among them, run the token-by-token recurrence. Both keep
+/// every sum in the state's precision, and the backward pass recomputes what it needs from
+/// the inputs. Eager only: tracing it fails with
 /// [`NotTraceable`](TensorError::NotTraceable).
 #[allow(clippy::too_many_arguments)]
 pub fn kda(

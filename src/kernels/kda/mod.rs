@@ -4,12 +4,15 @@ use super::launch::count;
 use super::walk::float_buffer;
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 
+mod chunked;
+
 pub(crate) const KDA_MAX_DIM: usize = 128;
 pub(crate) const KDA_CHUNK: usize = 64;
 const THREADS: usize = 64;
 
-/// Extents of one call. `meta` holds the `seqs + 1` token offsets of the sequences and then,
-/// per sequence, the index of its first 64-token chunk among all `chunks`.
+/// Extents of one call. `meta` holds the `seqs + 1` token offsets of the sequences, then,
+/// per sequence, the index of its first 64-token chunk among all `chunks`, then each chunk's
+/// first token and then each chunk's length.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct KdaShape {
     pub tokens: usize,
