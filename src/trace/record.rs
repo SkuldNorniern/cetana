@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::slice::from_ref;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use numina::Layout;
@@ -21,7 +22,11 @@ type ConstKey = (usize, Layout);
 pub(crate) struct Session {
     id: u64,
     pub(crate) graph: Graph,
-    pub(crate) values: Vec<Tensor>,
+    /// The tensor of each value while a sweep may read it back: inputs and constants
+    /// always, the rest only when recorded under a [`Pin`]. Others are dropped as soon as
+    /// the traced code lets go of them, so tracing a step holds no more than running it.
+    values: Vec<Option<Tensor>>,
+    pins: usize,
     consts: HashMap<ConstKey, ValueId>,
     /// Enclosing sessions whose values become extra inputs instead of constants.
     outer: Vec<u64>,
@@ -79,6 +84,54 @@ pub(crate) fn forbid_read(op: &'static str, t: &Tensor) -> TensorResult<()> {
     } else {
         Ok(())
     }
+}
+
+/// Keeps every value the active session records, and the values those read, until
+/// dropped, so a reverse or forward sweep can read them back.
+pub(crate) struct Pin {
+    session: Option<u64>,
+}
+
+/// Pin the active session.
+pub(crate) fn pin() -> Pin {
+    let session = with_session(|s| {
+        s.pins += 1;
+        s.id
+    });
+    Pin { session }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        CURRENT.with(|cell| {
+            let mut sessions = cell.borrow_mut();
+            let Some(s) = sessions.iter_mut().find(|s| Some(s.id) == self.session) else {
+                return;
+            };
+            s.pins -= 1;
+            if s.pins > 0 {
+                return;
+            }
+            for (slot, node) in s.values.iter_mut().zip(value_ops(&s.graph)) {
+                if !node {
+                    *slot = None;
+                }
+            }
+        });
+    }
+}
+
+/// For each value of `graph`, whether an input or constant node made it.
+fn value_ops(graph: &Graph) -> Vec<bool> {
+    let mut fixed = vec![false; graph.values().len()];
+    for node in graph.nodes() {
+        if matches!(node.op, Op::Input(_) | Op::Const(_)) {
+            for id in &node.outputs {
+                fixed[id.index()] = true;
+            }
+        }
+    }
+    fixed
 }
 
 /// Run `f` on the active session.
@@ -141,6 +194,7 @@ impl Session {
             id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             graph: Graph::default(),
             values: Vec::new(),
+            pins: 0,
             consts: HashMap::new(),
             outer: Vec::new(),
             lifted: HashMap::new(),
@@ -148,17 +202,19 @@ impl Session {
         }
     }
 
-    fn tagged(&self, id: ValueId) -> Tensor {
-        self.values[id.index()].clone().with_tag(Tag {
+    fn tagged(&self, id: ValueId, t: &Tensor) -> Tensor {
+        t.clone().with_tag(Tag {
             session: self.id,
             value: id,
         })
     }
 
-    fn add(&mut self, op: Op, inputs: Vec<ValueId>, outs: Vec<Tensor>) -> Vec<ValueId> {
+    fn add(&mut self, op: Op, inputs: Vec<ValueId>, outs: &[Tensor]) -> Vec<ValueId> {
+        let keep = self.pins > 0 || matches!(op, Op::Input(_) | Op::Const(_));
         let infos = outs.iter().map(ValueInfo::of).collect();
         let ids = self.graph.push(op, inputs, infos);
-        self.values.extend(outs);
+        self.values
+            .extend(outs.iter().map(|t| keep.then(|| t.detached())));
         ids
     }
 
@@ -175,7 +231,7 @@ impl Session {
                     return id;
                 }
                 let index = self.graph.inputs.len();
-                let id = self.add(Op::Input(index), Vec::new(), vec![t.clone()])[0];
+                let id = self.add(Op::Input(index), Vec::new(), from_ref(t))[0];
                 self.graph.inputs.push(id);
                 self.captures.push(t.clone());
                 self.lifted.insert(tag, id);
@@ -186,7 +242,7 @@ impl Session {
         if let Some(&id) = self.consts.get(&key) {
             return id;
         }
-        let ids = self.add(Op::Const(t.clone()), Vec::new(), vec![t.clone()]);
+        let ids = self.add(Op::Const(t.clone()), Vec::new(), from_ref(t));
         let id = ids[0];
         self.consts.insert(key, id);
         id
@@ -201,12 +257,11 @@ impl Session {
             .map(|t| {
                 let id = self.bind(t);
                 if seen.insert(id) {
-                    return self.tagged(id);
+                    return self.tagged(id, t);
                 }
-                let value = self.values[id.index()].clone();
-                let alias = self.add(Op::Reshape(t.dims().to_vec()), vec![id], vec![value]);
+                let alias = self.add(Op::Reshape(t.dims().to_vec()), vec![id], from_ref(t));
                 seen.insert(alias[0]);
-                self.tagged(alias[0])
+                self.tagged(alias[0], t)
             })
             .collect()
     }
@@ -218,23 +273,34 @@ impl Session {
             .map(|tag| tag.value)
     }
 
-    /// Example tensor of `id`, tagged.
-    pub(crate) fn tensor(&self, id: ValueId) -> Tensor {
-        self.tagged(id)
+    /// Example tensor of `id`, tagged, if the session kept it.
+    pub(crate) fn tensor(&self, id: ValueId) -> Option<Tensor> {
+        let t = self.values.get(id.index())?.as_ref()?;
+        Some(self.tagged(id, t))
     }
 
     fn record(&mut self, op: Op, inputs: &[&Tensor], outs: Vec<Tensor>) -> Vec<Tensor> {
         let ids: Vec<ValueId> = inputs.iter().map(|t| self.bind(t)).collect();
+        if self.pins > 0 {
+            for (id, t) in ids.iter().zip(inputs) {
+                if let Some(slot @ None) = self.values.get_mut(id.index()) {
+                    *slot = Some(t.detached());
+                }
+            }
+        }
         if let ([out], Some(&first)) = (outs.as_slice(), inputs.first())
             && !op.runs_body()
             && out.shares_storage(first)
             && out.layout() == first.layout()
             && out.dtype() == first.dtype()
         {
-            return vec![self.tagged(ids[0])];
+            return vec![self.tagged(ids[0], first)];
         }
-        let outs = self.add(op, ids, outs);
-        outs.into_iter().map(|id| self.tagged(id)).collect()
+        let ids = self.add(op, ids, &outs);
+        ids.into_iter()
+            .zip(&outs)
+            .map(|(id, t)| self.tagged(id, t))
+            .collect()
     }
 }
 
@@ -247,9 +313,13 @@ fn begin(examples: &[Tensor], closed: bool) -> Vec<Tensor> {
     }
     let mut ids = Vec::with_capacity(examples.len());
     for (index, example) in examples.iter().enumerate() {
-        ids.extend(session.add(Op::Input(index), Vec::new(), vec![example.clone()]));
+        ids.extend(session.add(Op::Input(index), Vec::new(), from_ref(example)));
     }
-    let inputs = ids.iter().map(|&id| session.tagged(id)).collect();
+    let inputs = ids
+        .iter()
+        .zip(examples)
+        .map(|(&id, t)| session.tagged(id, t))
+        .collect();
     session.graph.inputs = ids;
     CURRENT.with(|cell| cell.borrow_mut().push(session));
     ACTIVE.with(|depth| depth.set(depth.get() + 1));

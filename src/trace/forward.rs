@@ -5,7 +5,7 @@ use super::grad::{capture, ids_of, is_float};
 use super::graph::{Graph, ValueId};
 use super::interpret::trace;
 use super::jvp::jvp_rule;
-use super::record::{Recording, recording, unrecorded, with_session};
+use super::record::{Pin, Recording, pin, recording, unrecorded, with_session};
 use crate::tensor::Tensor;
 
 /// Outputs of a function together with their tangents.
@@ -18,8 +18,10 @@ fn forward(
     inputs: &[Tensor],
     tangents: &[Option<Tensor>],
     outs: &[Tensor],
+    pinned: Pin,
 ) -> TraceResult<Vec<Option<Tensor>>> {
-    let tape = capture(start);
+    let tape = capture(start)?;
+    drop(pinned);
     let mut known: HashMap<ValueId, Tensor> = HashMap::new();
     for (id, t) in ids_of(inputs).into_iter().zip(tangents) {
         if let (Some(id), Some(t)) = (id, t) {
@@ -76,8 +78,9 @@ pub(crate) fn push<E: From<TraceError>>(
         (None, placeholders)
     };
     let start = with_session(|s| s.graph.nodes.len()).unwrap_or(0);
+    let pinned = pin();
     let outs = f(&placeholders)?;
-    let sweep = || forward(start, &placeholders, tangents, &outs);
+    let sweep = || forward(start, &placeholders, tangents, &outs, pinned);
     let found = if own { unrecorded(sweep)? } else { sweep()? };
     let Some(session) = session else {
         return Ok((outs, found));

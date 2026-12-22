@@ -4,9 +4,9 @@ use numina::DType;
 
 use super::error::{TraceError, TraceResult};
 use super::graph::{Node, Op, ValueId};
-use super::record::{Recording, recording, unrecorded, with_session};
+use super::record::{Pin, Recording, pin, recording, unrecorded, with_session};
 use super::vjp::{sum_to_dims, vjp_rule};
-use crate::tensor::Tensor;
+use crate::tensor::{Tensor, TensorError};
 use crate::tree::{self, Tree, from_leaves};
 
 /// Outputs of a function together with gradients of its inputs.
@@ -23,21 +23,33 @@ pub(crate) struct Tape {
     pub(crate) outs: Vec<Vec<Tensor>>,
 }
 
-/// The nodes the active session recorded from `start` on, with their values.
-pub(crate) fn capture(start: usize) -> Tape {
+/// The nodes the active session recorded from `start` on, under a [`Pin`] taken before,
+/// with their values.
+pub(crate) fn capture(start: usize) -> TraceResult<Tape> {
     with_session(|session| {
         let nodes: Vec<Node> = session.graph.nodes[start..].to_vec();
+        let values = |ids: &[ValueId]| -> TraceResult<Vec<Tensor>> {
+            ids.iter()
+                .map(|&id| {
+                    session
+                        .tensor(id)
+                        .ok_or(TraceError::Tensor(TensorError::NotTraceable {
+                            op: "released value",
+                        }))
+                })
+                .collect()
+        };
         let ins = nodes
             .iter()
-            .map(|n| n.inputs.iter().map(|&id| session.tensor(id)).collect())
-            .collect();
+            .map(|n| values(&n.inputs))
+            .collect::<TraceResult<_>>()?;
         let outs = nodes
             .iter()
-            .map(|n| n.outputs.iter().map(|&id| session.tensor(id)).collect())
-            .collect();
-        Tape { nodes, ins, outs }
+            .map(|n| values(&n.outputs))
+            .collect::<TraceResult<_>>()?;
+        Ok(Tape { nodes, ins, outs })
     })
-    .unwrap_or_default()
+    .unwrap_or_else(|| Ok(Tape::default()))
 }
 
 /// Session value of each tensor, `None` for tensors the active session never saw.
@@ -133,8 +145,10 @@ fn backward(
     roots: &[Tensor],
     seeds: &[Option<Tensor>],
     wrt: &[Tensor],
+    pinned: Pin,
 ) -> TraceResult<Vec<Option<Tensor>>> {
-    let tape = capture(start);
+    let tape = capture(start)?;
+    drop(pinned);
     let wrt_ids = ids_of(wrt);
     let root_ids = ids_of(roots);
 
@@ -157,7 +171,7 @@ fn backward(
             grads.add(*id, seed.clone())?;
         }
     }
-    for ((node, ins), outs) in tape.nodes.iter().zip(&tape.ins).zip(&tape.outs).rev() {
+    for ((node, ins), outs) in tape.nodes.iter().zip(tape.ins).zip(tape.outs).rev() {
         if grads.is_empty() {
             break;
         }
@@ -191,8 +205,8 @@ fn backward(
             continue;
         }
         let need: Vec<bool> = node.inputs.iter().map(|id| requires.contains(id)).collect();
-        let input_grads = vjp_rule(&node.op, ins, outs, &gs, &need)?;
-        for ((id, input), grad) in node.inputs.iter().zip(ins).zip(input_grads) {
+        let input_grads = vjp_rule(&node.op, &ins, &outs, &gs, &need)?;
+        for ((id, input), grad) in node.inputs.iter().zip(&ins).zip(input_grads) {
             let Some(grad) = grad.filter(|_| requires.contains(id)) else {
                 continue;
             };
@@ -238,6 +252,7 @@ pub(crate) fn pull<E: From<TraceError>>(
         (None, placeholders)
     };
     let start = with_session(|s| s.graph.nodes.len()).unwrap_or(0);
+    let pinned = pin();
     let outs = f(&placeholders)?;
     let seeds = seeds(&outs)?;
     let targets: Vec<Tensor> = placeholders
@@ -246,7 +261,7 @@ pub(crate) fn pull<E: From<TraceError>>(
         .filter(|(_, wanted)| **wanted)
         .map(|(t, _)| t.clone())
         .collect();
-    let sweep = || backward(start, &outs, &seeds, &targets);
+    let sweep = || backward(start, &outs, &seeds, &targets, pinned);
     let found = if own { unrecorded(sweep)? } else { sweep()? };
     let mut found = found.into_iter();
     let grads: Vec<Option<Tensor>> = wrt
