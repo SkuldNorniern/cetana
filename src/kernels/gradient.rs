@@ -1,6 +1,6 @@
-use super::SUM_SQ_SLOTS;
 use super::launch::{count, groups_for};
 use super::walk::float_buffer;
+use super::{Span, sum_sq_slots};
 use crate::device::{
     DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype, expect_len,
 };
@@ -60,29 +60,26 @@ const SUM_SQ_GROUPS: usize = 64;
 
 impl Gpu {
     /// Sum of squares of every element of `tensors` as a one-element `f32` buffer.
-    pub(crate) fn sum_squares_many_dev(
-        &self,
-        tensors: &[&DeviceBuffer],
-    ) -> DeviceResult<DeviceBuffer> {
-        let live: Vec<&DeviceBuffer> = tensors.iter().copied().filter(|x| !x.is_empty()).collect();
+    pub(crate) fn sum_squares_many_dev(&self, tensors: &[Span<'_>]) -> DeviceResult<DeviceBuffer> {
+        let live: Vec<Span<'_>> = tensors.iter().copied().filter(|x| x.len > 0).collect();
         if live.is_empty() {
             return self.zeros_dev(1);
         }
         let parts = self.alloc_dev_dtype(live.len() * SUM_SQ_GROUPS, numina::DType::F32)?;
         let mut slot = 0;
         for dtype in [numina::DType::F32, numina::DType::BF16] {
-            let same: Vec<&DeviceBuffer> = live
+            let same: Vec<Span<'_>> = live
                 .iter()
                 .copied()
-                .filter(|x| x.dtype() == dtype)
+                .filter(|x| x.buf.dtype() == dtype)
                 .collect();
-            for chunk in same.chunks(SUM_SQ_SLOTS) {
+            for chunk in same.chunks(sum_sq_slots(&same)) {
                 self.sum_squares_group_dev(chunk, &parts, slot)?;
                 slot += chunk.len();
             }
         }
         if slot != live.len() {
-            let dtype = live[0].dtype();
+            let dtype = live[0].buf.dtype();
             return Err(DeviceError::UnsupportedDType { dtype });
         }
         self.reduce_rows_dev(

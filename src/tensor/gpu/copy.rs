@@ -1,7 +1,8 @@
 use numina::DType;
 
-use super::{buffer, dense, unsupported, wrap};
+use super::{buffer, unsupported, wrap};
 use crate::device::Gpu;
+use crate::kernels::{PLACE_SLOTS, Span};
 use crate::tensor::{Tensor, TensorError, TensorResult};
 
 /// A tensor of `dims` filled with `value` on `gpu`, or `None` when the dtype has no fill.
@@ -47,14 +48,27 @@ pub(in crate::tensor) fn cat0(parts: &[Tensor], dims: &[usize]) -> TensorResult<
     let gpu = buffer(first)?.gpu().clone();
     let total: usize = dims.iter().product();
     let out = gpu.alloc_dev_dtype(total, first.dtype)?;
+    let mut held = Vec::new();
+    for part in parts.iter().filter(|part| part.numel() > 0) {
+        held.push(match part.is_contiguous() {
+            true => part.clone(),
+            false => materialize(part)?,
+        });
+    }
     let mut at = 0;
-    for part in parts {
-        if part.numel() == 0 {
-            continue;
-        }
-        let part = dense(part)?;
-        gpu.place_dev(&out, at, buffer(&part)?)?;
-        at += part.numel();
+    for group in held.chunks(PLACE_SLOTS) {
+        let spans = group
+            .iter()
+            .map(|part| {
+                Ok(Span {
+                    buf: buffer(part)?,
+                    at: part.layout.offset(),
+                    len: part.numel(),
+                })
+            })
+            .collect::<TensorResult<Vec<_>>>()?;
+        gpu.place_many_dev(&out, at, &spans)?;
+        at += group.iter().map(Tensor::numel).sum::<usize>();
     }
     wrap(out, dims)
 }

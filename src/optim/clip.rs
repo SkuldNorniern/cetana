@@ -260,10 +260,18 @@ mod tests {
             .collect();
         let make =
             |device: &Device| -> Vec<Tensor> { data.iter().map(|g| vector(g, device)).collect() };
-        for max_norm in [1.0, 1e9] {
+        let packed = Tensor::cat0(&make(&gpu)).unwrap();
+        let mut at = 0;
+        let views: Vec<Tensor> = data
+            .iter()
+            .map(|g| {
+                at += g.len();
+                packed.narrow(0, at - g.len(), g.len()).unwrap()
+            })
+            .collect();
+        for (max_norm, grads) in [(1.0, make(&gpu)), (1e9, make(&gpu)), (1.0, views)] {
             let (cpu, want) = clip_grad_norm(&make(&Device::cpu()), max_norm).unwrap();
             let want = want.item::<f32>().unwrap();
-            let grads = make(&gpu);
             let before = downloads();
             let (dev, norm) = clip_grad_norm(&grads, max_norm).unwrap();
             assert_eq!(downloads(), before);

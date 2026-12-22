@@ -8,7 +8,7 @@ use super::error::{TensorError, TensorResult};
 use super::gpu::{buffer, dense, wrap};
 use crate::device::Device;
 #[cfg(feature = "gpu")]
-use crate::kernels::SCALE_SLOTS;
+use crate::kernels::{Span, scale_slots};
 use crate::trace::{Fused, Op, forbid_read, pair, record, record_many, triple};
 #[cfg(feature = "gpu")]
 #[cfg(feature = "gpu")]
@@ -31,6 +31,27 @@ fn expect_features(op: &'static str, t: &Tensor, n: usize) -> TensorResult<()> {
     }
 }
 
+/// `tensors` with every one that is not contiguous copied, so each is a run of its buffer.
+#[cfg(feature = "gpu")]
+fn contiguous_all(tensors: &[Tensor]) -> TensorResult<Vec<Tensor>> {
+    tensors
+        .iter()
+        .map(|t| match t.is_contiguous() {
+            true => Ok(t.clone()),
+            false => dense(t),
+        })
+        .collect()
+}
+
+#[cfg(feature = "gpu")]
+fn span(t: &Tensor) -> TensorResult<Span<'_>> {
+    Ok(Span {
+        buf: buffer(t)?,
+        at: t.layout.offset(),
+        len: t.numel(),
+    })
+}
+
 /// Sum of squares of every element of `tensors`, computed in `f64` from `f32` partial sums
 /// on a device.
 pub fn sum_of_squares(tensors: &[Tensor]) -> TensorResult<f64> {
@@ -43,9 +64,9 @@ pub fn sum_of_squares(tensors: &[Tensor]) -> TensorResult<f64> {
             .iter()
             .all(|t| t.on_gpu() && t.same_device(first).is_ok());
         if same {
-            let dense: Vec<Tensor> = tensors.iter().map(dense).collect::<TensorResult<_>>()?;
-            let buffers: Vec<_> = dense.iter().map(buffer).collect::<TensorResult<_>>()?;
-            let total = buffer(&dense[0])?.gpu().sum_squares_many_dev(&buffers)?;
+            let flat = contiguous_all(tensors)?;
+            let spans: Vec<Span<'_>> = flat.iter().map(span).collect::<TensorResult<_>>()?;
+            let total = buffer(&flat[0])?.gpu().sum_squares_many_dev(&spans)?;
             return Ok(f64::from(wrap(total, &[1])?.item::<f32>()?));
         }
     }
@@ -70,9 +91,9 @@ pub(crate) fn sum_of_squares_tensor(tensors: &[Tensor]) -> TensorResult<Tensor> 
             for t in tensors {
                 forbid_read("sum_of_squares", t)?;
             }
-            let dense: Vec<Tensor> = tensors.iter().map(dense).collect::<TensorResult<_>>()?;
-            let buffers: Vec<_> = dense.iter().map(buffer).collect::<TensorResult<_>>()?;
-            let total = buffer(&dense[0])?.gpu().sum_squares_many_dev(&buffers)?;
+            let flat = contiguous_all(tensors)?;
+            let spans: Vec<Span<'_>> = flat.iter().map(span).collect::<TensorResult<_>>()?;
+            let total = buffer(&flat[0])?.gpu().sum_squares_many_dev(&spans)?;
             return wrap(total, &[1]);
         }
     }
@@ -135,18 +156,19 @@ pub(crate) fn scale_many_by(tensors: &[Tensor], scale: &Tensor) -> TensorResult<
 fn scale_many_by_device(tensors: &[Tensor], scale: &Tensor) -> TensorResult<Vec<Tensor>> {
     let scale_dense = dense(scale)?;
     let factor = buffer(&scale_dense)?;
-    let dense: Vec<Tensor> = tensors.iter().map(dense).collect::<TensorResult<_>>()?;
+    let dense = contiguous_all(tensors)?;
     let mut out: Vec<Option<Tensor>> = vec![None; tensors.len()];
     for dtype in [DType::F32, DType::BF16] {
         let at: Vec<usize> = (0..dense.len())
             .filter(|&i| dense[i].dtype() == dtype)
             .collect();
-        for chunk in at.chunks(SCALE_SLOTS) {
-            let buffers: Vec<_> = chunk
-                .iter()
-                .map(|&i| buffer(&dense[i]))
-                .collect::<TensorResult<_>>()?;
-            let scaled = buffers[0].gpu().scale_group_by_dev(&buffers, factor)?;
+        let spans: Vec<Span<'_>> = at
+            .iter()
+            .map(|&i| span(&dense[i]))
+            .collect::<TensorResult<_>>()?;
+        let slots = scale_slots(&spans);
+        for (chunk, buffers) in at.chunks(slots).zip(spans.chunks(slots)) {
+            let scaled = buffers[0].buf.gpu().scale_group_by_dev(buffers, factor)?;
             for (&i, buf) in chunk.iter().zip(scaled) {
                 out[i] = Some(wrap(buf, tensors[i].dims())?);
             }
@@ -180,19 +202,20 @@ pub fn scale_many(tensors: &[Tensor], scale: f64) -> TensorResult<Vec<Tensor>> {
 
 #[cfg(feature = "gpu")]
 fn scale_many_on_device(tensors: &[Tensor], scale: f64) -> TensorResult<Vec<Tensor>> {
-    let dense: Vec<Tensor> = tensors.iter().map(dense).collect::<TensorResult<_>>()?;
+    let dense = contiguous_all(tensors)?;
     let mut out: Vec<Option<Tensor>> = vec![None; tensors.len()];
     for dtype in [DType::F32, DType::BF16] {
         let at: Vec<usize> = (0..dense.len())
             .filter(|&i| dense[i].dtype() == dtype)
             .collect();
-        for chunk in at.chunks(SCALE_SLOTS) {
-            let buffers: Vec<_> = chunk
-                .iter()
-                .map(|&i| buffer(&dense[i]))
-                .collect::<TensorResult<_>>()?;
-            let gpu = buffers[0].gpu();
-            let scaled = gpu.scale_group_dev(&buffers, scale as f32)?;
+        let spans: Vec<Span<'_>> = at
+            .iter()
+            .map(|&i| span(&dense[i]))
+            .collect::<TensorResult<_>>()?;
+        let slots = scale_slots(&spans);
+        for (chunk, buffers) in at.chunks(slots).zip(spans.chunks(slots)) {
+            let gpu = buffers[0].buf.gpu();
+            let scaled = gpu.scale_group_dev(buffers, scale as f32)?;
             for (&i, buf) in chunk.iter().zip(scaled) {
                 out[i] = Some(wrap(buf, tensors[i].dims())?);
             }

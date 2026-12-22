@@ -7,9 +7,36 @@ use super::update::AdamScalars;
 use super::walk::float_buffer;
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype};
 
-/// Tensors one multi-tensor launch can take: a kernel gets at most 32 parameters.
-pub(crate) const SUM_SQ_SLOTS: usize = 15;
-pub(crate) const SCALE_SLOTS: usize = 10;
+/// Tensors one sum-of-squares launch can take: a kernel gets at most 32 parameters, and
+/// tensors that start inside their buffer need one more each.
+pub(crate) fn sum_sq_slots(xs: &[Span<'_>]) -> usize {
+    if offset(xs) { 10 } else { 15 }
+}
+
+/// Tensors one scaling launch can take, like [`sum_sq_slots`].
+pub(crate) fn scale_slots(xs: &[Span<'_>]) -> usize {
+    if offset(xs) { 7 } else { 10 }
+}
+
+fn offset(xs: &[Span<'_>]) -> bool {
+    xs.iter().any(|x| x.at != 0)
+}
+
+fn push_counts(s: &mut String, slots: usize, offset: bool) {
+    for i in 0..slots {
+        let _ = write!(s, ", n{i}: u32");
+        if offset {
+            let _ = write!(s, ", f{i}: u32");
+        }
+    }
+}
+
+fn at(i: usize, offset: bool) -> String {
+    match offset {
+        true => format!("p.f{i} + "),
+        false => String::new(),
+    }
+}
 const ADAM_SLOTS: usize = 5;
 const ADAM_MASTER_SLOTS: usize = 4;
 const ADAM_COUNTED_MASTER_SLOTS: usize = 3;
@@ -33,39 +60,55 @@ pub(crate) fn adam_slots(master: bool, skip: bool, counted: bool, clocked: bool)
 }
 const SUM_SQ_GROUPS: usize = 64;
 
-fn sum_sq_source(ty: &str) -> String {
-    let mut s = String::from("push P { slot: u32");
-    for i in 0..SUM_SQ_SLOTS {
-        let _ = write!(s, ", n{i}: u32");
+/// `len` elements of `buf` from element `at` on: a contiguous tensor that may share its
+/// buffer with others.
+#[derive(Clone, Copy)]
+pub(crate) struct Span<'a> {
+    pub buf: &'a DeviceBuffer,
+    pub at: usize,
+    pub len: usize,
+}
+
+fn check_spans(op: &'static str, spans: &[Span<'_>]) -> DeviceResult<()> {
+    let inside = |x: &Span<'_>| {
+        x.at.checked_add(x.len)
+            .is_some_and(|end| end <= x.buf.len())
+    };
+    match spans.iter().all(inside) {
+        true => Ok(()),
+        false => Err(DeviceError::InvalidShape { op }),
     }
+}
+
+fn sum_sq_source(ty: &str, slots: usize, offset: bool) -> String {
+    let mut s = String::from("push P { slot: u32");
+    push_counts(&mut s, slots, offset);
     s.push_str(" }\n@workgroup_size(256)\nkernel sum_squares(");
-    for i in 0..SUM_SQ_SLOTS {
+    for i in 0..slots {
         let _ = write!(s, "x{i}: device buffer<{ty}>, ");
     }
     s.push_str("parts: device mut buffer<f32>, p: P, id: global_id) {\n");
     s.push_str("let t = group_id().x / 64u32\nlet g = group_id().x % 64u32\nlet lane = local_id().x\nlet n: u32 = 0u32\n");
-    for i in 0..SUM_SQ_SLOTS {
+    for i in 0..slots {
         let _ = writeln!(s, "if t == {i}u32 {{\nn = p.n{i}\n}}");
     }
     s.push_str("let acc: f32 = 0.0\nlet stride = 64u32 * 256u32\nlet chunks = (n + stride - 1u32) / stride\nfor c in 0..chunks {\nlet j = g * 256u32 + lane + c * stride\nif j < n {\nlet v: f32 = 0.0\n");
-    for i in 0..SUM_SQ_SLOTS {
-        let _ = writeln!(s, "if t == {i}u32 {{\nv = x{i}[j]\n}}");
+    for i in 0..slots {
+        let _ = writeln!(s, "if t == {i}u32 {{\nv = x{i}[{}j]\n}}", at(i, offset));
     }
     s.push_str("acc = acc + v * v\n}\n}\nlet total = workgroup_reduce_add(acc)\nif lane == 0u32 {\nparts[(p.slot + t) * 64u32 + g] = total\n}\n}\n");
     s
 }
 
-fn scale_source(ty: &str, from_device: bool) -> String {
+fn scale_source(ty: &str, from_device: bool, slots: usize, offset: bool) -> String {
     let mut s = String::from(if from_device {
         "push P { pad: u32"
     } else {
         "push P { scale: f32"
     });
-    for i in 0..SCALE_SLOTS {
-        let _ = write!(s, ", n{i}: u32");
-    }
+    push_counts(&mut s, slots, offset);
     s.push_str(" }\n@workgroup_size(256)\nkernel scale(");
-    for i in 0..SCALE_SLOTS {
+    for i in 0..slots {
         let _ = write!(
             s,
             "x{i}: device buffer<{ty}>, o{i}: device mut buffer<{ty}>, "
@@ -76,10 +119,11 @@ fn scale_source(ty: &str, from_device: bool) -> String {
         s.push_str("s: device buffer<f32>, ");
     }
     s.push_str("p: P, id: global_id) {\nlet t = group_id().y\nlet i = id.x\n");
-    for k in 0..SCALE_SLOTS {
+    for k in 0..slots {
         let _ = writeln!(
             s,
-            "if t == {k}u32 && i < p.n{k} {{\no{k}[i] = x{k}[i] * {factor}\n}}"
+            "if t == {k}u32 && i < p.n{k} {{\no{k}[i] = x{k}[{}i] * {factor}\n}}",
+            at(k, offset)
         );
     }
     s.push_str("}\n");
@@ -239,52 +283,55 @@ pub(crate) struct AdamSlot<'a> {
 
 impl Gpu {
     /// Writes the sum of squares of each of `xs` as 64 partial sums at slot `slot + i` of
-    /// `parts`. `xs` must hold at most [`SUM_SQ_SLOTS`] buffers of one dtype.
+    /// `parts`. `xs` must hold at most [`sum_sq_slots`] tensors of one dtype.
     pub(crate) fn sum_squares_group_dev(
         &self,
-        xs: &[&DeviceBuffer],
+        xs: &[Span<'_>],
         parts: &DeviceBuffer,
         slot: usize,
     ) -> DeviceResult<()> {
         let op = "sum_squares";
-        let Some(first) = xs.first() else {
+        let Some(first) = xs.first().map(|x| x.buf) else {
             return Ok(());
         };
         let dtype = first.dtype();
+        check_spans(op, xs)?;
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         expect_dtype(op, parts.dtype(), numina::DType::F32)?;
-        if xs.len() > SUM_SQ_SLOTS || (slot + xs.len()) * SUM_SQ_GROUPS > parts.len() {
+        let (slots, offset) = (sum_sq_slots(xs), offset(xs));
+        if xs.len() > slots || (slot + xs.len()) * SUM_SQ_GROUPS > parts.len() {
             return Err(DeviceError::InvalidShape { op });
         }
-        let mut buffers: Vec<&DeviceBuffer> = xs.to_vec();
-        buffers.resize(SUM_SQ_SLOTS, first);
+        let mut buffers: Vec<&DeviceBuffer> = xs.iter().map(|x| x.buf).collect();
+        buffers.resize(slots, first);
         buffers.push(parts);
         let mut scalars = vec![count(op, slot)?];
-        for i in 0..SUM_SQ_SLOTS {
-            scalars.push(match xs.get(i) {
-                Some(x) => {
-                    expect_dtype(op, x.dtype(), dtype)?;
-                    count(op, x.len())?
-                }
-                None => Scalar::U32(0),
-            });
+        for i in 0..slots {
+            let (len, at) = xs.get(i).map_or((0, 0), |x| (x.len, x.at));
+            if let Some(x) = xs.get(i) {
+                expect_dtype(op, x.buf.dtype(), dtype)?;
+            }
+            scalars.push(count(op, len)?);
+            if offset {
+                scalars.push(count(op, at)?);
+            }
         }
         let groups = u32::try_from(xs.len() * SUM_SQ_GROUPS)
             .map_err(|_| DeviceError::SizeOverflow { op })?;
         self.launch_groups(
-            Kernel::new("sum_squares_multi", ty),
-            || Ok(sum_sq_source(ty)),
+            Kernel::new("sum_squares_multi", ty).with(u64::from(offset)),
+            || Ok(sum_sq_source(ty, slots, offset)),
             &buffers,
             &scalars,
             groups,
         )
     }
 
-    /// Each of `xs` times `scale`, as new buffers. `xs` must hold at most [`SCALE_SLOTS`]
+    /// Each of `xs` times `scale`, as new buffers. `xs` must hold at most [`scale_slots`]
     /// buffers of one dtype.
     pub(crate) fn scale_group_dev(
         &self,
-        xs: &[&DeviceBuffer],
+        xs: &[Span<'_>],
         scale: f32,
     ) -> DeviceResult<Vec<DeviceBuffer>> {
         self.scale_group_with(xs, Scale::Value(scale))
@@ -294,7 +341,7 @@ impl Gpu {
     /// host read of the factor.
     pub(crate) fn scale_group_by_dev(
         &self,
-        xs: &[&DeviceBuffer],
+        xs: &[Span<'_>],
         scale: &DeviceBuffer,
     ) -> DeviceResult<Vec<DeviceBuffer>> {
         expect_dtype("scale", scale.dtype(), numina::DType::F32)?;
@@ -332,26 +379,28 @@ impl Gpu {
 
     fn scale_group_with(
         &self,
-        xs: &[&DeviceBuffer],
+        xs: &[Span<'_>],
         scale: Scale<'_>,
     ) -> DeviceResult<Vec<DeviceBuffer>> {
         let op = "scale";
-        let Some(first) = xs.first() else {
+        let Some(first) = xs.first().map(|x| x.buf) else {
             return Ok(Vec::new());
         };
         let dtype = first.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
-        if xs.len() > SCALE_SLOTS {
+        let (slots, offset) = (scale_slots(xs), offset(xs));
+        if xs.len() > slots {
             return Err(DeviceError::InvalidShape { op });
         }
+        check_spans(op, xs)?;
         let mut outs = Vec::with_capacity(xs.len());
         for x in xs {
-            expect_dtype(op, x.dtype(), dtype)?;
-            outs.push(self.alloc_dev_dtype(x.len(), dtype)?);
+            expect_dtype(op, x.buf.dtype(), dtype)?;
+            outs.push(self.alloc_dev_dtype(x.len, dtype)?);
         }
         let mut buffers: Vec<&DeviceBuffer> = Vec::new();
-        for i in 0..SCALE_SLOTS {
-            buffers.push(xs.get(i).copied().unwrap_or(first));
+        for i in 0..slots {
+            buffers.push(xs.get(i).map_or(first, |x| x.buf));
             buffers.push(outs.get(i).unwrap_or(&outs[0]));
         }
         let (mut scalars, from_device) = match scale {
@@ -362,10 +411,13 @@ impl Gpu {
             }
         };
         let mut widest = 0;
-        for i in 0..SCALE_SLOTS {
-            let len = xs.get(i).map_or(0, |x| x.len());
+        for i in 0..slots {
+            let (len, at) = xs.get(i).map_or((0, 0), |x| (x.len, x.at));
             widest = widest.max(len);
             scalars.push(count(op, len)?);
+            if offset {
+                scalars.push(count(op, at)?);
+            }
         }
         if widest == 0 {
             return Ok(outs);
@@ -373,11 +425,11 @@ impl Gpu {
         let blocks =
             u32::try_from(widest.div_ceil(256)).map_err(|_| DeviceError::SizeOverflow { op })?;
         self.launch_grid(
-            Kernel::new("scale_multi", ty).with(u64::from(from_device)),
-            || Ok(scale_source(ty, from_device)),
+            Kernel::new("scale_multi", ty).with(u64::from(from_device) | u64::from(offset) << 1),
+            || Ok(scale_source(ty, from_device, slots, offset)),
             &buffers,
             &scalars,
-            [blocks, SCALE_SLOTS as u32, 1],
+            [blocks, slots as u32, 1],
         )?;
         Ok(outs)
     }

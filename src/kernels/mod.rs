@@ -36,11 +36,12 @@ mod walk;
 
 pub(crate) use attention::{AttentionShape, AttentionView, MAX_HEAD_DIM};
 pub(crate) use attention_variant::{AttentionVariant, VariantInputs};
+pub(crate) use elementwise::PLACE_SLOTS;
 pub(crate) use gemm::{Gemm, GemmOperand};
 pub(crate) use grouped::GroupedWeight;
 pub(crate) use kda::{KDA_MAX_DIM, KdaShape};
 pub(crate) use math::has_double_form;
-pub(crate) use multi::{AdamClock, AdamSlot, SCALE_SLOTS, SUM_SQ_SLOTS, adam_slots};
+pub(crate) use multi::{AdamClock, AdamSlot, Span, adam_slots, scale_slots, sum_sq_slots};
 pub(crate) use random::{RandomKey, RandomMode};
 pub(crate) use reduce::ReduceKind;
 pub(crate) use row_update::RowAdagradScalars;
