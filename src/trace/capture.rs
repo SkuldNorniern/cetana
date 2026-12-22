@@ -337,6 +337,8 @@ mod device {
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use super::*;
     use crate::device::Device;
     use crate::trace::TraceResult;
@@ -418,5 +420,32 @@ mod tests {
             assert_close(&mixed.call(&[x, y]).unwrap(), &[want], 1e-6);
         }
         assert_eq!((mixed.recorded(), mixed.replayed()), (0, 0));
+    }
+
+    #[test]
+    fn planned_storage_keeps_intermediates_of_every_size_apart() {
+        let Some(device) = gpu() else { return };
+        let chain = |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
+            let mut h = v[0].mul_scalar(1.5)?;
+            let mut kept = Vec::new();
+            for k in 0..6 {
+                let wide = Tensor::cat(&[h.clone(), h.add_scalar(k as f64)?], 0)?;
+                let half = wide.narrow(0, k, h.dims()[0] / 2 + k)?.mul_scalar(0.5)?;
+                kept.push(half.sum(&[0], true)?);
+                h = Tensor::cat(&[half.clone(), half.neg()?], 0)?.exp()?;
+            }
+            kept.push(h);
+            Ok(kept)
+        };
+        let recorded = capture(chain);
+        for seed in 1..5 {
+            let x = rand(&[64], seed, &device);
+            assert_close(
+                &recorded.call(from_ref(&x)).unwrap(),
+                &chain(&[x]).unwrap(),
+                0.0,
+            );
+        }
+        assert_eq!((recorded.recorded(), recorded.replayed()), (1, 3));
     }
 }

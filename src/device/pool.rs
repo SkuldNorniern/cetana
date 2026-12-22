@@ -78,7 +78,7 @@ impl Gpu {
                 buf
             }
         };
-        self.note_alloc(buf);
+        self.note_alloc(buf, byte_size);
         Ok(buf)
     }
 

@@ -34,6 +34,24 @@ impl Display for CaptureFault {
     }
 }
 
+/// The allocation of buffer `index` that launch `at` binds, when the region both made and
+/// freed it and the host never wrote it, so the planner may move it.
+fn planned_life(
+    lives: &HashMap<u32, Vec<Life>, FastBuild>,
+    host_written: &HashSet<u32, FastBuild>,
+    index: u32,
+    at: usize,
+) -> Option<usize> {
+    if host_written.contains(&index) {
+        return None;
+    }
+    let lives = lives.get(&index)?;
+    let life = lives
+        .iter()
+        .rposition(|life| life.start <= at && life.end.is_none_or(|end| at < end))?;
+    lives[life].end.map(|_| life)
+}
+
 /// Launches the recording thread has made on one device so far.
 struct Capturing {
     gpu: usize,
@@ -44,7 +62,18 @@ struct Capturing {
     /// Bound buffers freed inside the region, handed to its later allocations of the same
     /// size exactly as the pool would hand them out eagerly.
     free: HashMap<usize, Vec<BufferHandle>, FastBuild>,
+    /// Allocations made inside the region, by buffer.
+    lives: HashMap<u32, Vec<Life>, FastBuild>,
     fault: Option<CaptureFault>,
+}
+
+/// One allocation of a buffer inside a recorded region: the launches from `start` on
+/// were queued while it held it, up to `end` when it was freed in the region.
+#[derive(Clone, Copy)]
+struct Life {
+    start: usize,
+    end: Option<usize>,
+    bytes: usize,
 }
 
 thread_local! {
@@ -88,6 +117,7 @@ impl Gpu {
                 allocated: HashSet::default(),
                 host_written: HashSet::default(),
                 free: HashMap::default(),
+                lives: HashMap::default(),
                 fault: None,
             });
             true
@@ -100,19 +130,105 @@ impl Gpu {
             .with(|slot| slot.borrow_mut().take())
             .filter(|capture| capture.gpu == id(self))
             .ok_or(DeviceError::NotCapturing)?;
-        let held: Vec<u32> = capture.held.iter().copied().collect();
+        let mut held: Vec<u32> = capture.held.iter().copied().collect();
         if let Some(fault) = capture.fault {
             self.release(&held);
             return Err(DeviceError::Capture(fault));
         }
+        let mut ops = capture.ops;
+        let (retired, planned) = self.plan(&mut ops, &capture.lives, &capture.host_written)?;
+        held.retain(|index| !retired.contains(index));
+        held.extend(planned);
         Ok(Recording {
             gpu: self.handle()?,
-            ops: Mutex::new(capture.ops),
+            ops: Mutex::new(ops),
             held,
             allocated: capture.allocated,
             host_written: capture.host_written,
             sites: Vec::new(),
         })
+    }
+
+    /// Give the buffers allocated and freed inside a region fresh storage shared by
+    /// allocations whose launches never overlap, a buffer serving any allocation that fits
+    /// and growing to the largest it serves. Releases the buffers no launch binds any more
+    /// and returns them with the ones that took their place.
+    fn plan(
+        &self,
+        ops: &mut [Queued],
+        lives: &HashMap<u32, Vec<Life>, FastBuild>,
+        host_written: &HashSet<u32, FastBuild>,
+    ) -> DeviceResult<(Vec<u32>, Vec<u32>)> {
+        let mut uses: Vec<(u32, usize, usize, usize)> = Vec::new();
+        let mut spans: HashMap<(u32, usize), usize, FastBuild> = HashMap::default();
+        for (at, op) in ops.iter().enumerate() {
+            for &index in op.buffers.as_slice() {
+                let Some(life) = planned_life(lives, host_written, index, at) else {
+                    continue;
+                };
+                let key = (index, life);
+                match spans.get(&key) {
+                    Some(&slot) => uses[slot].2 = at,
+                    None => {
+                        spans.insert(key, uses.len());
+                        uses.push((index, at, at, lives[&index][life].bytes));
+                    }
+                }
+            }
+        }
+        let mut fresh: Vec<(usize, usize)> = Vec::new();
+        let mut placed = Vec::with_capacity(uses.len());
+        for &(_, first, last, bytes) in &uses {
+            let idle = fresh
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, busy))| *busy < first);
+            let fits = idle
+                .clone()
+                .filter(|(_, (size, _))| *size >= bytes)
+                .min_by_key(|(_, (size, _))| *size);
+            let pick = fits
+                .or_else(|| idle.max_by_key(|(_, (size, _))| *size))
+                .map(|(at, _)| at);
+            let at = match pick {
+                Some(at) => at,
+                None => {
+                    fresh.push((0, 0));
+                    fresh.len() - 1
+                }
+            };
+            fresh[at] = (fresh[at].0.max(bytes), last);
+            placed.push(at);
+        }
+        let mut retired: Vec<u32> = uses.iter().map(|u| u.0).collect();
+        retired.sort_unstable();
+        retired.dedup();
+        retired.retain(|index| {
+            !ops.iter().enumerate().any(|(at, op)| {
+                op.buffers.as_slice().contains(index)
+                    && planned_life(lives, host_written, *index, at).is_none()
+            })
+        });
+        self.release(&retired);
+        let mut handles = Vec::with_capacity(fresh.len());
+        for &(bytes, _) in &fresh {
+            let buf = self.alloc(bytes)?;
+            self.hold(buf.index());
+            self.recycle(buf, bytes);
+            handles.push(buf.index());
+        }
+        for (at, op) in ops.iter_mut().enumerate() {
+            for slot in 0..op.buffers.as_slice().len() {
+                let index = op.buffers.as_slice()[slot];
+                let Some(life) = planned_life(lives, host_written, index, at) else {
+                    continue;
+                };
+                if let Some(&u) = spans.get(&(index, life)) {
+                    op.buffers.set(slot, handles[placed[u]]);
+                }
+            }
+        }
+        Ok((retired, handles))
     }
 
     /// Stop recording and drop what was recorded.
@@ -139,9 +255,19 @@ impl Gpu {
         });
     }
 
-    pub(super) fn note_alloc(&self, buf: BufferHandle) {
+    pub(super) fn note_alloc(&self, buf: BufferHandle, bytes: usize) {
         with_capture(self, |capture| {
             capture.allocated.insert(buf.index());
+            let start = capture.ops.len();
+            let lives = capture.lives.entry(buf.index()).or_default();
+            if let Some(open) = lives.last_mut().filter(|life| life.end.is_none()) {
+                open.end = Some(start);
+            }
+            lives.push(Life {
+                start,
+                end: None,
+                bytes,
+            });
         });
     }
 
@@ -190,19 +316,39 @@ impl Gpu {
         }
     }
 
-    /// Keep `buf` aside instead of pooling it when a recording binds it.
+    /// Keep `buf` aside instead of pooling it when a recording binds it. A buffer the
+    /// region being recorded made and alone binds goes back to the pool: the recording
+    /// gives its launches planned storage when it ends.
     pub(super) fn keep_held(&self, buf: BufferHandle, byte_size: usize) -> bool {
         if self.holding.load(Ordering::Acquire) == 0 {
             return false;
         }
+        let index = buf.index();
         let mut holds = self.holds.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(held) = holds.get_mut(&buf.index()) else {
+        let Some(held) = holds.get_mut(&index) else {
             return false;
         };
+        let mut planned = false;
+        with_capture(self, |capture| {
+            if let Some(open) = capture
+                .lives
+                .get_mut(&index)
+                .and_then(|lives| lives.last_mut())
+                .filter(|life| life.end.is_none())
+            {
+                open.end = Some(capture.ops.len());
+                planned = held.count == 1 && !capture.host_written.contains(&index);
+            }
+        });
+        if planned {
+            return false;
+        }
         held.orphan = Some((buf, byte_size));
         drop(holds);
         with_capture(self, |capture| {
-            capture.free.entry(byte_size).or_default().push(buf);
+            if !capture.host_written.contains(&index) {
+                capture.free.entry(byte_size).or_default().push(buf);
+            }
         });
         true
     }
