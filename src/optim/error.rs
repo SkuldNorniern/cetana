@@ -40,6 +40,12 @@ pub enum OptimError {
     },
     EmaApplied,
     EmaNotApplied,
+    /// The optimizer only steps parameters of `rank` dimensions.
+    ParamRank {
+        optimizer: &'static str,
+        rank: usize,
+        dims: Vec<usize>,
+    },
 }
 
 impl Display for OptimError {
@@ -64,6 +70,14 @@ impl Display for OptimError {
             OptimError::EmaApplied => write!(f, "averaged weights are already applied"),
             OptimError::EmaNotApplied => write!(f, "averaged weights are not applied"),
             OptimError::StateStep { key } => write!(f, "{key}: step must be a non-negative i32"),
+            OptimError::ParamRank {
+                optimizer,
+                rank,
+                dims,
+            } => write!(
+                f,
+                "{optimizer} steps {rank}-d parameters, got shape {dims:?}"
+            ),
         }
     }
 }

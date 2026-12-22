@@ -39,6 +39,12 @@ pub trait UpdateRule {
         hyper: &StepHyper,
     ) -> OptimResult<Tensor>;
 
+    /// Weights of `dtype` from the `f32` result of [`update`](Self::update), rounded to
+    /// nearest unless the rule rounds otherwise.
+    fn store(&self, next: &Tensor, dtype: DType, _hyper: &StepHyper) -> OptimResult<Tensor> {
+        Ok(next.to_dtype(dtype)?)
+    }
+
     /// Like [`update`](Self::update) but writes the new weights into `w`, which holds
     /// device storage in its own dtype, and updates `state` in place with one fused kernel.
     /// Returns `false` when the rule has no such kernel.
@@ -73,6 +79,8 @@ pub struct StepHyper {
     pub lr: f64,
     pub weight_decay: f64,
     pub step: i32,
+    /// Position of the parameter in the optimizer.
+    pub param: usize,
 }
 
 const STEP: &str = "step";
@@ -84,7 +92,8 @@ struct ParamState {
 }
 
 /// An optimizer defined by an [`UpdateRule`]: [`RmsProp`](super::RmsProp),
-/// [`Adagrad`](super::Adagrad), [`Lion`](super::Lion) and [`Adafactor`](super::Adafactor).
+/// [`Adagrad`](super::Adagrad), [`RowAdagrad`](super::RowAdagrad), [`Lion`](super::Lion),
+/// [`Muon`](super::Muon) and [`Adafactor`](super::Adafactor).
 /// State is kept in `f32` on each parameter's device and parameters are updated in their own
 /// dtype.
 #[derive(Debug)]
@@ -138,6 +147,7 @@ impl<R: UpdateRule> Optimizer for RuleOptimizer<R> {
                 lr: self.rule.lr() * self.hyper[index].lr_scale,
                 weight_decay: self.hyper[index].decay,
                 step: state.step + 1,
+                param: index,
             };
             if w.updates_in_place() && grad.device() == w.device() && grad.dims() == w.dims() {
                 match self
@@ -166,7 +176,7 @@ impl<R: UpdateRule> Optimizer for RuleOptimizer<R> {
             );
             match result {
                 Ok(next) => {
-                    param.set_value(next.to_dtype(w.dtype())?)?;
+                    param.set_value(self.rule.store(&next, w.dtype(), &hyper)?)?;
                     state.step += 1;
                     self.state[index] = Some(state);
                 }
@@ -285,9 +295,23 @@ mod tests {
     use crate::device::Device;
     use crate::nn::gpu_device;
     use crate::optim::{
-        Adafactor, AdafactorConfig, Adagrad, AdagradConfig, Lion, LionConfig, ParamGroup, RmsProp,
-        RmsPropConfig,
+        Adafactor, AdafactorConfig, Adagrad, AdagradConfig, Lion, LionConfig, Muon, MuonConfig,
+        MuonLr, OptimError, ParamGroup, RmsProp, RmsPropConfig, RowAdagrad, RowAdagradConfig,
     };
+
+    fn matmul(a: &[f64], b: &[f64], m: usize, k: usize, n: usize) -> Vec<f64> {
+        let mut out = vec![0.0; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                out[i * n + j] = (0..k).map(|l| a[i * k + l] * b[l * n + j]).sum();
+            }
+        }
+        out
+    }
+
+    fn transpose(a: &[f64], m: usize, n: usize) -> Vec<f64> {
+        (0..m * n).map(|k| a[(k % m) * n + k / m]).collect()
+    }
 
     fn grad_at(step: usize, n: usize) -> Vec<f32> {
         (0..n)
@@ -436,6 +460,92 @@ mod tests {
             }
         }
         close(&got, &w, 1e-5);
+
+        let row = RowAdagradConfig {
+            lr: 0.1,
+            initial_accumulator: 0.3,
+            ..RowAdagradConfig::default()
+        };
+        let got = run(row, &w0, &[2, 3], 4);
+        let mut w: Vec<f64> = w0.iter().map(|&v| f64::from(v)).collect();
+        let mut sum = [0.3; 2];
+        for t in 0..4 {
+            let g: Vec<f64> = grad_at(t, 6).into_iter().map(f64::from).collect();
+            for r in 0..2 {
+                sum[r] += (0..3).map(|c| g[r * 3 + c].powi(2)).sum::<f64>() / 3.0;
+                for c in 0..3 {
+                    w[r * 3 + c] -= 0.1 * g[r * 3 + c] / (sum[r].sqrt() + 1e-10);
+                }
+            }
+        }
+        close(&got, &w, 1e-5);
+
+        let muon = MuonConfig {
+            lr: 0.02,
+            adjust_lr: MuonLr::MatchRmsAdamW,
+            ..MuonConfig::default()
+        };
+        let w0: Vec<f32> = (0..12).map(|i| (i as f32 * 0.9).cos()).collect();
+        let got = run(muon, &w0, &[4, 3], 3);
+        let mut w: Vec<f64> = w0.iter().map(|&v| f64::from(v)).collect();
+        let mut buf = [0.0; 12];
+        let (a, b, c) = muon.ns_coefficients;
+        for t in 0..3 {
+            let g: Vec<f64> = grad_at(t, 12).into_iter().map(f64::from).collect();
+            for k in 0..12 {
+                buf[k] = 0.95 * buf[k] + 0.05 * g[k];
+            }
+            let u: Vec<f64> = (0..12).map(|k| 0.05 * g[k] + 0.95 * buf[k]).collect();
+            let mut x = transpose(&u, 4, 3);
+            let norm = x.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-7);
+            x.iter_mut().for_each(|v| *v /= norm);
+            for _ in 0..5 {
+                let gram = matmul(&x, &transpose(&x, 3, 4), 3, 4, 3);
+                let sq = matmul(&gram, &gram, 3, 3, 3);
+                let poly: Vec<f64> = (0..9).map(|k| b * gram[k] + c * sq[k]).collect();
+                let px = matmul(&poly, &x, 3, 3, 4);
+                x = (0..12).map(|k| a * x[k] + px[k]).collect();
+            }
+            let o = transpose(&x, 3, 4);
+            let rate = 0.02 * 0.2 * 4f64.sqrt();
+            for k in 0..12 {
+                w[k] -= rate * o[k];
+            }
+        }
+        close(&got, &w, 1e-4);
+    }
+
+    #[test]
+    fn muon_rejects_vectors_and_row_adagrad_rounds_bf16_stochastically() {
+        let cpu = Device::cpu();
+        let var = make(&[1.0, 2.0], &[2], &cpu);
+        let mut muon = Muon::new(vec![var.clone()], MuonConfig::default()).unwrap();
+        feed(&var, 0, &cpu);
+        assert!(matches!(muon.step(), Err(OptimError::ParamRank { .. })));
+
+        let n = 4096;
+        let drift = |stochastic_rounding: bool| {
+            let w = Tensor::ones(&[n, 1], DType::BF16, &cpu).unwrap();
+            let var = Var::parameter(w);
+            let rule = RowAdagradConfig {
+                lr: 1e-3,
+                stochastic_rounding,
+                seed: 9,
+                ..RowAdagradConfig::default()
+            };
+            let mut optimizer = RowAdagrad::new(vec![var.clone()], rule).unwrap();
+            var.set_grad(Some(Tensor::ones(&[n, 1], DType::BF16, &cpu).unwrap()));
+            optimizer.step().unwrap();
+            let after = var
+                .value()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap();
+            1.0 - after.iter().map(|&v| f64::from(v)).sum::<f64>() / n as f64
+        };
+        assert_eq!(drift(false), 0.0);
+        assert!((drift(true) - 1e-3).abs() < 2e-4, "{}", drift(true));
     }
 
     #[test]
@@ -540,5 +650,10 @@ mod tests {
             Box::new(Adagrad::with_groups(decayed(p), rule).unwrap())
         });
         check(&|p| Box::new(Lion::with_groups(decayed(p), LionConfig::default()).unwrap()));
+        check(&|p| {
+            let rule = RowAdagradConfig::default();
+            Box::new(RowAdagrad::with_groups(decayed(p), rule).unwrap())
+        });
+        check(&|p| Box::new(Muon::with_groups(decayed(p), MuonConfig::default()).unwrap()));
     }
 }
