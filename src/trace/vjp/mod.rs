@@ -261,6 +261,19 @@ fn primary_vjp(
             grads.resize(ins.len(), None);
             Ok(grads)
         }
+        Op::AttentionWith(spec) => {
+            let extras: Vec<&Tensor> = ins.get(3..).unwrap_or_default().iter().collect();
+            let config = spec.config(&extras)?;
+            let (dq, dk, dv) = arg(ins, 0)?.attention_with_backward(
+                arg(ins, 1)?,
+                arg(ins, 2)?,
+                [arg(outs, 0)?, arg(outs, 1)?, g],
+                &config,
+            )?;
+            let mut grads = vec![Some(dq), Some(dk), Some(dv)];
+            grads.resize(ins.len(), None);
+            Ok(grads)
+        }
         Op::CrossEntropyRows => {
             let dx = arg(ins, 0)?.cross_entropy_backward(arg(ins, 1)?, arg(outs, 1)?, g)?;
             Ok(vec![Some(dx), None])
@@ -299,6 +312,7 @@ fn primary_vjp(
         }
         Op::LayerNormBackward
         | Op::AttentionBackward { .. }
+        | Op::AttentionWithBackward(_)
         | Op::GeluBackward
         | Op::SoftmaxBackward { .. }
         | Op::CrossEntropyBackward

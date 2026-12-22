@@ -8,7 +8,7 @@ use super::gpu::{buffer, dense, wrap};
 use crate::kernels::{AttentionShape, AttentionView, MAX_HEAD_DIM};
 use crate::trace::{Op, pair, record_many, triple};
 
-const MASKED: f64 = -1e30;
+pub(super) const MASKED: f64 = -1e30;
 #[cfg(feature = "gpu")]
 const LARGE_SCORES: usize = 1 << 25;
 
@@ -20,7 +20,7 @@ fn auto(causal: bool, scale: f64) -> RunOptions {
     }
 }
 
-fn invalid(op: &'static str) -> TensorError {
+pub(super) fn invalid(op: &'static str) -> TensorError {
     TensorError::Numina(NuminaError::InvalidOperand { op })
 }
 
@@ -35,16 +35,16 @@ pub(super) struct RunOptions {
 
 /// Extents of attention over `[batch, heads, time, dim]` operands.
 #[derive(Debug, Clone, Copy)]
-struct Extent {
-    batch: usize,
-    heads: usize,
-    kv_heads: usize,
-    tq: usize,
-    tk: usize,
-    dim: usize,
+pub(super) struct Extent {
+    pub batch: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub tq: usize,
+    pub tk: usize,
+    pub dim: usize,
 }
 
-fn extent(op: &'static str, q: &Tensor, k: &Tensor, v: &Tensor) -> TensorResult<Extent> {
+pub(super) fn extent(op: &'static str, q: &Tensor, k: &Tensor, v: &Tensor) -> TensorResult<Extent> {
     let (qd, kd, vd) = (q.dims(), k.dims(), v.dims());
     if qd.len() != 4
         || kd.len() != 4
@@ -70,7 +70,7 @@ fn extent(op: &'static str, q: &Tensor, k: &Tensor, v: &Tensor) -> TensorResult<
     })
 }
 
-fn check_mask(
+pub(super) fn check_mask(
     op: &'static str,
     q: &Tensor,
     mask: Option<&Tensor>,
@@ -91,7 +91,7 @@ fn check_mask(
 }
 
 /// Keys or values of `[batch, kv_heads, time, dim]` repeated to one per query head.
-fn repeat_kv(x: &Tensor, e: Extent) -> TensorResult<Tensor> {
+pub(super) fn repeat_kv(x: &Tensor, e: Extent) -> TensorResult<Tensor> {
     if e.kv_heads == e.heads {
         return Ok(x.clone());
     }
@@ -100,7 +100,7 @@ fn repeat_kv(x: &Tensor, e: Extent) -> TensorResult<Tensor> {
 
 /// Gradients `[batch, heads, time, dim]` of repeated keys or values summed back to one
 /// per key head.
-fn fold_kv(x: Tensor, e: Extent) -> TensorResult<Tensor> {
+pub(super) fn fold_kv(x: Tensor, e: Extent) -> TensorResult<Tensor> {
     if e.kv_heads == e.heads {
         return Ok(x);
     }
@@ -110,7 +110,7 @@ fn fold_kv(x: Tensor, e: Extent) -> TensorResult<Tensor> {
 }
 
 /// A `[batch, tq, tk]` mask shaped to broadcast over heads.
-fn batch_mask(mask: &Tensor) -> TensorResult<Tensor> {
+pub(super) fn batch_mask(mask: &Tensor) -> TensorResult<Tensor> {
     if mask.dims().len() == 3 {
         mask.unsqueeze(1)
     } else {
@@ -335,7 +335,7 @@ impl Tensor {
 }
 
 #[cfg(feature = "gpu")]
-fn device_supported(dtype: DType, e: Extent) -> bool {
+pub(super) fn device_supported(dtype: DType, e: Extent) -> bool {
     matches!(dtype, DType::F32 | DType::BF16)
         && e.dim <= MAX_HEAD_DIM
         && e.dim % 8 == 0
@@ -343,7 +343,12 @@ fn device_supported(dtype: DType, e: Extent) -> bool {
 }
 
 #[cfg(feature = "gpu")]
-fn shape_of(e: Extent, causal: bool, scale: f64, mask: Option<&Tensor>) -> AttentionShape {
+pub(super) fn shape_of(
+    e: Extent,
+    causal: bool,
+    scale: f64,
+    mask: Option<&Tensor>,
+) -> AttentionShape {
     AttentionShape {
         batch: e.batch,
         heads: e.heads,
@@ -358,7 +363,7 @@ fn shape_of(e: Extent, causal: bool, scale: f64, mask: Option<&Tensor>) -> Atten
 }
 
 #[cfg(feature = "gpu")]
-fn strided(t: &Tensor) -> TensorResult<Tensor> {
+pub(super) fn strided(t: &Tensor) -> TensorResult<Tensor> {
     let strides = t.layout.strides();
     let usable = strides.iter().all(|&s| s >= 0)
         && strides.last().is_none_or(|&s| s == 1 || t.dims()[3] == 1);
@@ -366,7 +371,7 @@ fn strided(t: &Tensor) -> TensorResult<Tensor> {
 }
 
 #[cfg(feature = "gpu")]
-fn view(t: &Tensor) -> TensorResult<AttentionView<'_>> {
+pub(super) fn view(t: &Tensor) -> TensorResult<AttentionView<'_>> {
     let strides = t.layout.strides();
     let at = |i: usize| usize::try_from(strides[i]).map_err(|_| invalid("attention"));
     Ok(AttentionView {

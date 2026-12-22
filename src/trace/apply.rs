@@ -144,6 +144,18 @@ fn primitive(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
             )?;
             Ok(vec![dq, dk, dv])
         }
+        Op::AttentionWith(spec) => {
+            let config = spec.config(inputs.get(3..).unwrap_or_default())?;
+            let (out, lse) = x?.attention_with(at(inputs, 1)?, at(inputs, 2)?, &config)?;
+            Ok(vec![out, lse])
+        }
+        Op::AttentionWithBackward(spec) => {
+            let config = spec.config(inputs.get(6..).unwrap_or_default())?;
+            let saved = [at(inputs, 3)?, at(inputs, 4)?, at(inputs, 5)?];
+            let (dq, dk, dv) =
+                x?.attention_with_backward(at(inputs, 1)?, at(inputs, 2)?, saved, &config)?;
+            Ok(vec![dq, dk, dv])
+        }
         Op::GeluBackward => one(x?.gelu_backward(at(inputs, 1)?)),
         Op::SoftmaxBackward { axis, log } => one(x?.softmax_backward(at(inputs, 1)?, *axis, *log)),
         Op::CrossEntropyRows => {

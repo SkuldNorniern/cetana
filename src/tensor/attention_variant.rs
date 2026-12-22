@@ -1,0 +1,401 @@
+use numina::DType;
+
+use super::attention::{
+    Extent, MASKED, batch_mask, check_mask, extent, fold_kv, invalid, repeat_kv,
+};
+#[cfg(feature = "gpu")]
+use super::attention::{device_supported, shape_of, strided, view};
+use super::dense::Tensor;
+use super::error::TensorResult;
+#[cfg(feature = "gpu")]
+use super::gpu::{buffer, dense, wrap};
+#[cfg(feature = "gpu")]
+use crate::kernels::{AttentionVariant, VariantInputs};
+use crate::trace::{Op, pair, record_many, triple};
+
+/// Attention beyond a causal mask, for [`Tensor::attention_with`].
+///
+/// - `mask`, `[tq, tk]` or `[batch, tq, tk]` in the query dtype, is added to the scores.
+/// - `window` keeps the keys fewer than `window` positions before each query (with
+///   `causal`), or within `window` positions either side of it (without).
+/// - `softcap` maps each scaled score `s` to `softcap * tanh(s / softcap)` before the mask.
+/// - `alibi`, `[heads]` slopes, adds `slope * (key - query)` to the scores, with
+///   positions aligned as for `causal`.
+/// - `cu_seqlens`, an `I32` `[n + 1]` of offsets rising from 0 to `time`, splits the time
+///   axis into `n` packed sequences that see only themselves. It needs `batch == 1` and
+///   as many queries as keys, and stays on the device.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AttentionConfig<'a> {
+    pub causal: bool,
+    pub scale: f64,
+    pub mask: Option<&'a Tensor>,
+    pub window: Option<usize>,
+    pub softcap: Option<f64>,
+    pub alibi: Option<&'a Tensor>,
+    pub cu_seqlens: Option<&'a Tensor>,
+}
+
+/// The recorded form of an [`AttentionConfig`]: its options, and which of its tensors
+/// follow the queries, keys and values as inputs, in the order mask, alibi, cu_seqlens.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AttentionSpec {
+    pub causal: bool,
+    pub scale: f64,
+    pub window: Option<usize>,
+    pub softcap: Option<f64>,
+    pub mask: bool,
+    pub alibi: bool,
+    pub packed: bool,
+}
+
+impl AttentionConfig<'_> {
+    fn spec(&self) -> AttentionSpec {
+        AttentionSpec {
+            causal: self.causal,
+            scale: self.scale,
+            window: self.window,
+            softcap: self.softcap,
+            mask: self.mask.is_some(),
+            alibi: self.alibi.is_some(),
+            packed: self.cu_seqlens.is_some(),
+        }
+    }
+
+    fn extras(&self) -> impl Iterator<Item = &Tensor> {
+        self.mask
+            .into_iter()
+            .chain(self.alibi)
+            .chain(self.cu_seqlens)
+    }
+}
+
+impl AttentionSpec {
+    /// The config this spec was recorded from, given its tensors in input order.
+    pub(crate) fn config<'a>(&self, extras: &[&'a Tensor]) -> TensorResult<AttentionConfig<'a>> {
+        let mut rest = extras.iter().copied();
+        let mut take = |present: bool| -> TensorResult<Option<&'a Tensor>> {
+            if !present {
+                return Ok(None);
+            }
+            rest.next().map(Some).ok_or(invalid("attention_with"))
+        };
+        Ok(AttentionConfig {
+            causal: self.causal,
+            scale: self.scale,
+            window: self.window,
+            softcap: self.softcap,
+            mask: take(self.mask)?,
+            alibi: take(self.alibi)?,
+            cu_seqlens: take(self.packed)?,
+        })
+    }
+}
+
+fn check(op: &'static str, q: &Tensor, c: &AttentionConfig<'_>, e: Extent) -> TensorResult<()> {
+    check_mask(op, q, c.mask, e, c.causal)?;
+    if c.window == Some(0) || c.softcap.is_some_and(|cap| !(cap > 0.0 && cap.is_finite())) {
+        return Err(invalid(op));
+    }
+    if let Some(slopes) = c.alibi {
+        q.same_device(slopes)?;
+        if slopes.dims() != [e.heads] || !slopes.is_float() || e.tk < e.tq {
+            return Err(invalid(op));
+        }
+    }
+    if let Some(cu) = c.cu_seqlens {
+        q.same_device(cu)?;
+        if cu.dtype() != DType::I32 || cu.rank() != 1 || cu.numel() < 2 {
+            return Err(invalid(op));
+        }
+        if e.batch != 1 || e.tq != e.tk {
+            return Err(invalid(op));
+        }
+    }
+    if e.tk < e.tq && c.window.is_some() {
+        return Err(invalid(op));
+    }
+    Ok(())
+}
+
+/// Bool `[tq, tk]` masks, true where a query does not see a key.
+fn hidden(c: &AttentionConfig<'_>, e: Extent, q: &Tensor) -> TensorResult<Vec<Tensor>> {
+    let device = q.device();
+    let shift = e.tk.saturating_sub(e.tq) as f64;
+    let rows = Tensor::arange(shift, shift + e.tq as f64, 1.0, DType::F32, &device)?
+        .reshape(&[e.tq, 1])?;
+    let cols = Tensor::arange(0.0, e.tk as f64, 1.0, DType::F32, &device)?.reshape(&[1, e.tk])?;
+    let ahead = rows.sub(&cols)?;
+    let zero = Tensor::full(&[1], 0.0, DType::F32, &device)?;
+    let mut masks = Vec::new();
+    if c.causal {
+        masks.push(ahead.lt(&zero)?);
+    }
+    if let Some(window) = c.window {
+        let w = Tensor::full(&[1], window as f64, DType::F32, &device)?;
+        masks.push(ahead.ge(&w)?);
+        if !c.causal {
+            masks.push(ahead.le(&w.neg()?)?);
+        }
+    }
+    if let Some(cu) = c.cu_seqlens {
+        let n = cu.numel() - 1;
+        let starts = cu.narrow(0, 1, n)?.to_dtype(DType::F32)?.reshape(&[1, n])?;
+        let pos =
+            Tensor::arange(0.0, e.tk as f64, 1.0, DType::F32, &device)?.reshape(&[e.tk, 1])?;
+        let one = Tensor::full(&[1], 1.0, DType::F32, &device)?;
+        let doc = pos.ge(&starts)?.where_(&one, &zero)?.sum(&[1], false)?;
+        masks.push(doc.reshape(&[e.tq, 1])?.ne(&doc.reshape(&[1, e.tk])?)?);
+    }
+    Ok(masks)
+}
+
+/// Final scores and, with a softcap, the `tanh` it applied.
+fn scores(
+    q: &Tensor,
+    k: &Tensor,
+    c: &AttentionConfig<'_>,
+    e: Extent,
+) -> TensorResult<(Tensor, Option<Tensor>)> {
+    let mut s = q
+        .matmul(&repeat_kv(k, e)?.transpose(2, 3)?)?
+        .mul_scalar(c.scale)?;
+    let mut capped = None;
+    if let Some(cap) = c.softcap {
+        let t = s.div_scalar(cap)?.tanh()?;
+        s = t.mul_scalar(cap)?;
+        capped = Some(t);
+    }
+    if let Some(mask) = c.mask {
+        s = s.add(&batch_mask(mask)?)?;
+    }
+    if let Some(slopes) = c.alibi {
+        let shift = (e.tk - e.tq) as f64;
+        let device = q.device();
+        let rows = Tensor::arange(shift, shift + e.tq as f64, 1.0, DType::F32, &device)?
+            .reshape(&[e.tq, 1])?;
+        let cols =
+            Tensor::arange(0.0, e.tk as f64, 1.0, DType::F32, &device)?.reshape(&[1, e.tk])?;
+        let bias = slopes
+            .to_dtype(DType::F32)?
+            .reshape(&[1, e.heads, 1, 1])?
+            .mul(&cols.sub(&rows)?)?
+            .to_dtype(q.dtype())?;
+        s = s.add(&bias)?;
+    }
+    for mask in hidden(c, e, q)? {
+        s = mask.masked_fill(&s, MASKED)?;
+    }
+    Ok((s, capped))
+}
+
+impl Tensor {
+    /// [`attention`](Tensor::attention) with the masks and score changes of `config`.
+    /// Gives the output and each row's log-sum-exp in `f32`. Keys and values may have
+    /// fewer heads than the queries, a divisor of them; they are read in place.
+    pub fn attention_with(
+        &self,
+        k: &Tensor,
+        v: &Tensor,
+        config: &AttentionConfig<'_>,
+    ) -> TensorResult<(Tensor, Tensor)> {
+        let mut inputs = vec![self, k, v];
+        inputs.extend(config.extras());
+        let outs = record_many(
+            || Op::AttentionWith(config.spec()),
+            &inputs,
+            || {
+                let (out, lse) = self.attention_with_run(k, v, config)?;
+                Ok(vec![out, lse])
+            },
+        )?;
+        pair(outs)
+    }
+
+    fn attention_with_run(
+        &self,
+        k: &Tensor,
+        v: &Tensor,
+        c: &AttentionConfig<'_>,
+    ) -> TensorResult<(Tensor, Tensor)> {
+        let e = extent("attention_with", self, k, v)?;
+        check("attention_with", self, c, e)?;
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() && device_supported(self.dtype(), e) {
+            let (q, k, v) = (strided(self)?, strided(k)?, strided(v)?);
+            let (mask, slopes, cu) = device_extras(c)?;
+            let (qv, kv, vv) = (view(&q)?, view(&k)?, view(&v)?);
+            let shape = shape_of(e, c.causal, c.scale, mask.as_ref());
+            let inputs = VariantInputs {
+                mask: mask.as_ref().map(buffer).transpose()?,
+                slopes: slopes.as_ref().map(buffer).transpose()?,
+                cu_seqlens: cu.as_ref().map(buffer).transpose()?,
+            };
+            let (out, lse) =
+                qv.buf
+                    .gpu()
+                    .attention_variant_dev([&qv, &kv, &vv], inputs, &shape, &variant(c))?;
+            return Ok((
+                wrap(out, &[e.batch, e.heads, e.tq, e.dim])?,
+                wrap(lse, &[e.batch, e.heads, e.tq])?,
+            ));
+        }
+        let (s, _) = scores(self, k, c, e)?;
+        let top = s.max(&[3], true)?;
+        let shifted = s.sub(&top)?.exp()?;
+        let total = shifted.sum(&[3], true)?;
+        let out = shifted.div(&total)?.matmul(&repeat_kv(v, e)?)?;
+        let lse = top.add(&total.log()?)?.to_dtype(DType::F32)?;
+        Ok((out, lse.reshape(&[e.batch, e.heads, e.tq])?))
+    }
+
+    /// Gradients of [`attention_with`](Tensor::attention_with) with respect to the
+    /// queries, keys and values, given its output `out`, log-sum-exp `lse` and the output
+    /// gradient `dout`.
+    pub(crate) fn attention_with_backward(
+        &self,
+        k: &Tensor,
+        v: &Tensor,
+        saved: [&Tensor; 3],
+        config: &AttentionConfig<'_>,
+    ) -> TensorResult<(Tensor, Tensor, Tensor)> {
+        let [out, lse, dout] = saved;
+        let mut inputs = vec![self, k, v, out, lse, dout];
+        inputs.extend(config.extras());
+        let outs = record_many(
+            || Op::AttentionWithBackward(config.spec()),
+            &inputs,
+            || {
+                let (dq, dk, dv) = self.attention_with_backward_run(k, v, saved, config)?;
+                Ok(vec![dq, dk, dv])
+            },
+        )?;
+        triple(outs)
+    }
+
+    fn attention_with_backward_run(
+        &self,
+        k: &Tensor,
+        v: &Tensor,
+        saved: [&Tensor; 3],
+        c: &AttentionConfig<'_>,
+    ) -> TensorResult<(Tensor, Tensor, Tensor)> {
+        let [out, lse, dout] = saved;
+        let e = extent("attention_with_backward", self, k, v)?;
+        check("attention_with_backward", self, c, e)?;
+        if out.dims() != [e.batch, e.heads, e.tq, e.dim]
+            || dout.dims() != out.dims()
+            || lse.dims() != [e.batch, e.heads, e.tq]
+            || lse.dtype() != DType::F32
+        {
+            return Err(invalid("attention_with_backward"));
+        }
+        for t in [out, lse, dout] {
+            self.same_device(t)?;
+        }
+        self.same_dtype("attention_with_backward", out)?;
+        self.same_dtype("attention_with_backward", dout)?;
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() && device_supported(self.dtype(), e) {
+            let (q, k, v) = (strided(self)?, strided(k)?, strided(v)?);
+            let (mask, slopes, cu) = device_extras(c)?;
+            let (out, lse, dout) = (dense(out)?, dense(lse)?, dense(dout)?);
+            let (qv, kv, vv) = (view(&q)?, view(&k)?, view(&v)?);
+            let shape = shape_of(e, c.causal, c.scale, mask.as_ref());
+            let inputs = VariantInputs {
+                mask: mask.as_ref().map(buffer).transpose()?,
+                slopes: slopes.as_ref().map(buffer).transpose()?,
+                cu_seqlens: cu.as_ref().map(buffer).transpose()?,
+            };
+            let (dq, dk, dv) = qv.buf.gpu().attention_variant_backward_dev(
+                [&qv, &kv, &vv],
+                inputs,
+                [buffer(&out)?, buffer(&lse)?, buffer(&dout)?],
+                &shape,
+                &variant(c),
+            )?;
+            let kdims = [e.batch, e.heads, e.tk, e.dim];
+            return Ok((
+                wrap(dq, &[e.batch, e.heads, e.tq, e.dim])?,
+                fold_kv(wrap(dk, &kdims)?, e)?,
+                fold_kv(wrap(dv, &kdims)?, e)?,
+            ));
+        }
+        let (s, capped) = scores(self, k, c, e)?;
+        let lse = lse.to_dtype(self.dtype())?.unsqueeze(3)?;
+        let p = s.sub(&lse)?.exp()?;
+        let dv = p.transpose(2, 3)?.matmul(dout)?;
+        let dp = dout.matmul(&repeat_kv(v, e)?.transpose(2, 3)?)?;
+        let delta = dout.mul(out)?.sum(&[3], true)?;
+        let mut ds = p.mul(&dp.sub(&delta)?)?;
+        if let Some(t) = capped {
+            ds = ds.mul(&t.mul(&t)?.neg()?.add_scalar(1.0)?)?;
+        }
+        let dq = ds.matmul(&repeat_kv(k, e)?)?.mul_scalar(c.scale)?;
+        let dk = ds.transpose(2, 3)?.matmul(self)?.mul_scalar(c.scale)?;
+        Ok((dq, fold_kv(dk, e)?, fold_kv(dv, e)?))
+    }
+}
+
+/// [`attention_with`](Tensor::attention_with) and its backward written out as
+/// differentiable primitives, over the inputs of their recorded nodes.
+pub(crate) fn attention_with_composed(
+    spec: &AttentionSpec,
+    ins: &[Tensor],
+    backward: bool,
+) -> TensorResult<Vec<Tensor>> {
+    let fixed = if backward { 6 } else { 3 };
+    if ins.len() < fixed {
+        return Err(invalid("attention_with"));
+    }
+    let extras: Vec<&Tensor> = ins[fixed..].iter().collect();
+    let c = spec.config(&extras)?;
+    let (q, k, v) = (&ins[0], &ins[1], &ins[2]);
+    let e = extent("attention_with", q, k, v)?;
+    let (s, capped) = scores(q, k, &c, e)?;
+    if !backward {
+        let top = s.max(&[3], true)?;
+        let shifted = s.sub(&top)?.exp()?;
+        let total = shifted.sum(&[3], true)?;
+        let out = shifted.div(&total)?.matmul(&repeat_kv(v, e)?)?;
+        let lse = top.add(&total.log()?)?.squeeze(3)?.to_dtype(DType::F32)?;
+        return Ok(vec![out, lse]);
+    }
+    let (out, lse, dout) = (&ins[3], &ins[4], &ins[5]);
+    let p = s.sub(&lse.to_dtype(q.dtype())?.unsqueeze(3)?)?.exp()?;
+    let dv = p.transpose(2, 3)?.matmul(dout)?;
+    let dp = dout.matmul(&repeat_kv(v, e)?.transpose(2, 3)?)?;
+    let delta = dout.mul(out)?.sum(&[3], true)?;
+    let mut ds = p.mul(&dp.sub(&delta)?)?;
+    if let Some(t) = capped {
+        ds = ds.mul(&t.mul(&t)?.neg()?.add_scalar(1.0)?)?;
+    }
+    let dq = ds.matmul(&repeat_kv(k, e)?)?.mul_scalar(c.scale)?;
+    let dk = ds.transpose(2, 3)?.matmul(q)?.mul_scalar(c.scale)?;
+    Ok(vec![dq, fold_kv(dk, e)?, fold_kv(dv, e)?])
+}
+
+#[cfg(feature = "gpu")]
+type Extras = (Option<Tensor>, Option<Tensor>, Option<Tensor>);
+
+#[cfg(feature = "gpu")]
+fn device_extras(c: &AttentionConfig<'_>) -> TensorResult<Extras> {
+    Ok((
+        c.mask.map(dense).transpose()?,
+        c.alibi
+            .map(|s| dense(&s.to_dtype(DType::F32)?))
+            .transpose()?,
+        c.cu_seqlens.map(dense).transpose()?,
+    ))
+}
+
+#[cfg(feature = "gpu")]
+fn variant(c: &AttentionConfig<'_>) -> AttentionVariant {
+    AttentionVariant {
+        causal: c.causal,
+        mask: c.mask.is_some(),
+        window: c.window.unwrap_or(0),
+        softcap: c.softcap.unwrap_or(0.0) as f32,
+        alibi: c.alibi.is_some(),
+        packed: c.cu_seqlens.is_some(),
+    }
+}

@@ -1,4 +1,5 @@
 mod attention;
+mod attention_variant;
 mod bytes;
 mod class_target;
 mod composite;
@@ -33,6 +34,8 @@ mod update;
 mod view;
 mod window;
 
+pub(crate) use attention_variant::attention_with_composed;
+pub use attention_variant::{AttentionConfig, AttentionSpec};
 pub use bytes::{PendingRead, PendingTensor, StagedBytes};
 pub use composite::PadMode;
 pub(crate) use composite::{

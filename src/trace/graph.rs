@@ -7,7 +7,9 @@ use numina::cpu::{BinaryOp, CompareOp, UnaryOp};
 use super::error::TraceResult;
 use super::fuse::Fused;
 use crate::device::Device;
-use crate::tensor::{Conv2dSpec, FloatClass, MathOp, Pool2dSpec, RandomKind, ScanOp, Tensor};
+use crate::tensor::{
+    AttentionSpec, Conv2dSpec, FloatClass, MathOp, Pool2dSpec, RandomKind, ScanOp, Tensor,
+};
 
 /// Name of one value in a [`Graph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -147,6 +149,10 @@ pub enum Op {
         causal: bool,
         scale: f64,
     },
+    /// [`attention_with`](crate::tensor::Tensor::attention_with) over queries, keys,
+    /// values and the tensors the spec names; gives the output and each row's log-sum-exp.
+    AttentionWith(AttentionSpec),
+    AttentionWithBackward(AttentionSpec),
     GeluBackward,
     SoftmaxBackward {
         axis: usize,
@@ -296,6 +302,8 @@ impl Op {
             Op::LayerNormBackward => "layer_norm_backward",
             Op::Attention { .. } => "attention",
             Op::AttentionBackward { .. } => "attention_backward",
+            Op::AttentionWith(_) => "attention_with",
+            Op::AttentionWithBackward(_) => "attention_with_backward",
             Op::GeluBackward => "gelu_backward",
             Op::SoftmaxBackward { .. } => "softmax_backward",
             Op::CrossEntropyRows => "cross_entropy_rows",

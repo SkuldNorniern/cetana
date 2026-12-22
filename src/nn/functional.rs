@@ -9,6 +9,7 @@ pub use super::loss::{
     mse, nll, smooth_l1,
 };
 use crate::device::Device;
+pub use crate::tensor::AttentionConfig;
 use crate::tensor::{Conv2dSpec, RandomKind, Tensor};
 
 const MASKED: f64 = -1e30;
@@ -60,6 +61,18 @@ pub fn attention(
         return Ok(out);
     }
     Ok(q.attention(k, v, mask, causal, scale)?.0)
+}
+
+/// [`attention`] with the masks and score changes of `config`: an additive mask, a
+/// sliding window, a softcap, ALiBi slopes and packed sequences. Keys and values may have
+/// fewer heads than the queries; they are read in place, not repeated.
+pub fn attention_with(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    config: &AttentionConfig<'_>,
+) -> NnResult<Tensor> {
+    Ok(q.attention_with(k, v, config)?.0)
 }
 
 /// [`attention`] as matrix products and a softmax, or `None` for operands the fused op
@@ -252,7 +265,9 @@ mod tests {
 
     use super::*;
     use crate::device::Device;
-    use crate::nn::check::{check_device, check_numeric, check_numeric_device, gpu, input, values};
+    use crate::nn::check::{
+        check_device, check_numeric, check_numeric_device, gpu, input, tensor, values,
+    };
     use crate::trace::value_and_grad;
 
     fn ids(data: &[i32], dims: &[usize], device: &Device) -> Tensor {
@@ -422,6 +437,94 @@ mod tests {
         };
         check_device(&loss, &[input(&[4, 6], 75, -2.0, 2.0)], DType::F32, 1e-4);
         check_device(&loss, &[logits], DType::BF16, 5e-2);
+    }
+
+    fn variant(
+        v: &[Tensor],
+        window: Option<usize>,
+        cap: Option<f64>,
+        causal: bool,
+    ) -> NnResult<Tensor> {
+        let device = v[0].device();
+        let (tq, tk) = (v[0].dims()[2], v[1].dims()[2]);
+        let mask =
+            (!causal).then(|| tensor(&input(&[tq, tk], 153, -1.0, 0.0), v[0].dtype(), &device));
+        let heads = v[0].dims()[1];
+        let slopes: Vec<f32> = (0..heads).map(|h| 0.5f32.powi(h as i32 + 1)).collect();
+        let slopes = Tensor::from_slice(&slopes, &[heads], &device)?;
+        let config = AttentionConfig {
+            causal,
+            scale: 0.4,
+            window,
+            softcap: cap,
+            alibi: Some(&slopes),
+            mask: mask.as_ref(),
+            ..Default::default()
+        };
+        attention_with(&v[0], &v[1], &v[2], &config)
+    }
+
+    fn packed(v: &[Tensor], window: Option<usize>, cuts: &[i32]) -> NnResult<Tensor> {
+        let cu = ids(cuts, &[cuts.len()], &v[0].device());
+        let config = AttentionConfig {
+            causal: true,
+            scale: 0.3,
+            window,
+            softcap: Some(1.5),
+            cu_seqlens: Some(&cu),
+            ..Default::default()
+        };
+        attention_with(&v[0], &v[1], &v[2], &config)
+    }
+
+    #[test]
+    fn attention_variants_match_differences_and_device() {
+        let grouped = [
+            input(&[2, 4, 5, 8], 150, -1.0, 1.0),
+            input(&[2, 2, 7, 8], 151, -1.0, 1.0),
+            input(&[2, 2, 7, 8], 152, -1.0, 1.0),
+        ];
+        let local = |v: &[Tensor]| variant(v, Some(3), Some(2.0), true);
+        check_numeric(&local, &grouped, 1e-5);
+        check_device(&local, &grouped, DType::F32, 2e-3);
+        let wide = |v: &[Tensor]| variant(v, Some(2), None, false);
+        check_numeric(&wide, &grouped, 1e-5);
+        check_device(&wide, &grouped, DType::F32, 2e-3);
+        let pack = [
+            input(&[1, 4, 7, 8], 154, -1.0, 1.0),
+            input(&[1, 1, 7, 8], 155, -1.0, 1.0),
+            input(&[1, 1, 7, 8], 156, -1.0, 1.0),
+        ];
+        let docs = |v: &[Tensor]| packed(v, None, &[0, 3, 4, 7]);
+        check_numeric(&docs, &pack, 1e-5);
+        check_device(&docs, &pack, DType::F32, 2e-3);
+        let long = [
+            input(&[1, 4, 150, 64], 157, -1.0, 1.0),
+            input(&[1, 2, 150, 64], 158, -1.0, 1.0),
+            input(&[1, 2, 150, 64], 159, -1.0, 1.0),
+        ];
+        let cuts = [0, 40, 41, 117, 150];
+        let both = |v: &[Tensor]| packed(v, Some(19), &cuts);
+        check_device(&both, &long, DType::F32, 2e-3);
+        check_device(&both, &long, DType::BF16, 6e-2);
+        let slid = |v: &[Tensor]| variant(v, Some(37), Some(5.0), true);
+        check_device(&slid, &long, DType::F32, 2e-3);
+        let Some(device) = gpu() else { return };
+        for op in [&both as &dyn Fn(&[Tensor]) -> NnResult<Tensor>, &slid] {
+            let run = |device: &Device| {
+                let ts: Vec<Tensor> = long.iter().map(|i| tensor(i, DType::F32, device)).collect();
+                op(&ts)
+                    .unwrap()
+                    .to(&Device::cpu())
+                    .unwrap()
+                    .to_vec::<f32>()
+                    .unwrap()
+            };
+            let (want, got) = (run(&Device::cpu()), run(&device));
+            for (a, b) in want.iter().zip(&got) {
+                assert!((a - b).abs() < 1e-4, "{a} {b}");
+            }
+        }
     }
 
     #[test]

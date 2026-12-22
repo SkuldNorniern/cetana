@@ -247,6 +247,8 @@ pub(crate) fn jvp_rule(
         | Op::LayerNormBackward
         | Op::Attention { .. }
         | Op::AttentionBackward { .. }
+        | Op::AttentionWith(_)
+        | Op::AttentionWithBackward(_)
         | Op::GeluBackward
         | Op::SoftmaxBackward { .. }
         | Op::CrossEntropyRows

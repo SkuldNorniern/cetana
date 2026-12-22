@@ -6,7 +6,7 @@ use super::walk::float_buffer;
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype};
 
 pub(crate) const MAX_HEAD_DIM: usize = 128;
-const MAX_GROUPS_Y: usize = 65535;
+pub(super) const MAX_GROUPS_Y: usize = 65535;
 
 /// Where one `[batch, heads, time, dim]` operand lives in its buffer: the offset of its
 /// first element and the element strides of its batch, head and time axes. The `dim` axis
@@ -34,9 +34,9 @@ pub(crate) struct AttentionShape {
 
 const PUSH: &str = "push P { heads: u32, tq: u32, tk: u32, scale: f32, causal: u32, has_mask: u32, q_off: u32, q_sb: u32, q_sh: u32, q_st: u32, k_off: u32, k_sb: u32, k_sh: u32, k_st: u32, v_off: u32, v_sb: u32, v_sh: u32, v_st: u32, group: u32, m_sb: u32 }";
 
-const NEG: &str = "-1.0e30";
+pub(super) const NEG: &str = "-1.0e30";
 
-const PROLOGUE: &str = "let tid = local_id().x
+pub(super) const PROLOGUE: &str = "let tid = local_id().x
 let bh = group_id().y
 let b = bh / p.heads
 let h = bh - b * p.heads
@@ -136,7 +136,7 @@ lse[bh * p.tq + row] = m + log(max(denom, 1.0e-30))
     )
 }
 
-fn delta_source(ty: &str, d: usize) -> String {
+pub(super) fn delta_source(ty: &str, d: usize) -> String {
     format!(
         "push P {{ n: u32 }}
 @workgroup_size(256)
@@ -233,7 +233,7 @@ dq[(bh * p.tq + row) * {d}u32 + d] = acc[d] * p.scale
 /// Queries `attn_dkv` stages per step: 32 for heads up to 64 wide, else 16, halved until its
 /// shared arrays fit `limit` bytes (48 KiB of static shared memory on CUDA) while every lane
 /// still loads the same number of query values.
-fn dkv_queries(d: usize, rows: usize, limit: u32) -> usize {
+pub(super) fn dkv_queries(d: usize, rows: usize, limit: u32) -> usize {
     let bytes = |queries: usize| 4 * (2 * rows * (d + 1) + 2 * queries * d + 2 * queries);
     let mut queries = if d <= 64 { 32 } else { 16 };
     while queries > 1 && bytes(queries) > limit as usize && (queries / 2 * d) % rows == 0 {
@@ -421,7 +421,7 @@ lse[bh] = mx + log(safe)
     )
 }
 
-fn fits(view: &AttentionView<'_>, [batch, heads, time]: [usize; 3], dim: usize) -> bool {
+pub(super) fn fits(view: &AttentionView<'_>, [batch, heads, time]: [usize; 3], dim: usize) -> bool {
     if batch == 0 || heads == 0 || time == 0 || dim == 0 {
         return true;
     }
@@ -435,7 +435,7 @@ fn fits(view: &AttentionView<'_>, [batch, heads, time]: [usize; 3], dim: usize) 
     reach().is_some_and(|last| last < view.buf.len() && u32::try_from(last).is_ok())
 }
 
-fn words(op: &'static str, view: &AttentionView<'_>) -> DeviceResult<[Scalar; 4]> {
+pub(super) fn words(op: &'static str, view: &AttentionView<'_>) -> DeviceResult<[Scalar; 4]> {
     let word = |v: usize| count(op, v);
     Ok([
         word(view.offset)?,

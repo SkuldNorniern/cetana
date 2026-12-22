@@ -6,7 +6,7 @@ use numina::DType;
 
 use super::error::{TraceError, TraceResult};
 use super::graph::Op;
-use crate::tensor::{Tensor, TensorError, TensorResult};
+use crate::tensor::{Tensor, TensorError, TensorResult, attention_with_composed};
 
 const GELU_SCALE: f64 = 0.797_884_560_802_865_4;
 const GELU_CUBIC: f64 = 0.044_715;
@@ -163,6 +163,8 @@ pub(crate) fn decompose(op: &Op, ins: &[Tensor]) -> TraceResult<Vec<Tensor>> {
         Op::LayerNormBackward => layer_norm_backward(ins),
         Op::Attention { causal, scale } => attention(ins, *causal, *scale),
         Op::AttentionBackward { causal, scale } => attention_backward(ins, *causal, *scale),
+        Op::AttentionWith(spec) => attention_with_composed(spec, ins, false),
+        Op::AttentionWithBackward(spec) => attention_with_composed(spec, ins, true),
         Op::CrossEntropyRows => cross_entropy_rows(at(ins, 0)?, at(ins, 1)?),
         Op::CrossEntropyBackward => cross_entropy_backward(ins),
         Op::Fused(kernel) => {
