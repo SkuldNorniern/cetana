@@ -17,8 +17,7 @@ unwrap_used = "warn"
 expect_used = "warn"
 
 [features]
-default = ["cpu"]
-cpu = []
+default = []
 gpu = ["dep:zengpu", "zengpu/compute", "zengpu/hip", "zengpu/metal", "zengpu/vulkan", "zengpu/zsl-runtime"]
 cuda = ["gpu", "zengpu/cuda"]
 
