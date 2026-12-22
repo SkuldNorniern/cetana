@@ -37,7 +37,7 @@ let y = trace::jit(f).call(&[t])?;
 
 ## What's in it
 
-- `nn`: linear, conv, norms, attention, LSTM/GRU, LoRA, KV cache, `generate`, and sparse or host-resident embeddings.
+- `nn`: linear, conv, norms, attention, KDA, LSTM/GRU, LoRA, KV cache, `generate`, and sparse or host-resident embeddings.
 - `optim`: SGD, Adam(W), RMSprop, Adagrad, row-wise Adagrad with sparse row steps, Lion, Adafactor, Muon, schedules, EMA.
 - `trace`: `grad`, `vmap`, `jit`, `jvp`, remat, `scan`/`cond`/`while_loop`.
 - `checkpoint`: safetensors and full training state.
