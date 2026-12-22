@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, HashSet};
 
 use numina::DType;
 
-use super::error::{CheckpointError, CheckpointResult, Field, JsonError, JsonErrorKind};
+use super::error::{CheckpointError, CheckpointResult, Field};
+use crate::json::Json;
 
 pub(super) const METADATA_KEY: &str = "__metadata__";
 pub(super) const MAX_HEADER_LEN: u64 = 100_000_000;
-const MAX_DEPTH: usize = 8;
 
 const DTYPES: [(&str, DType); 8] = [
     ("F32", DType::F32),
@@ -39,231 +39,6 @@ pub(super) struct Header {
     pub metadata: BTreeMap<String, String>,
 }
 
-#[derive(Debug)]
-enum Value {
-    Object(Vec<(String, Value)>),
-    Array(Vec<Value>),
-    String(String),
-    Number(u64),
-}
-
-struct Parser<'a> {
-    bytes: &'a [u8],
-    at: usize,
-}
-
-impl Parser<'_> {
-    fn fail<T>(&self, kind: JsonErrorKind) -> CheckpointResult<T> {
-        Err(CheckpointError::Json(JsonError {
-            offset: self.at,
-            kind,
-        }))
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.at).copied()
-    }
-
-    fn skip_space(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.at += 1;
-        }
-    }
-
-    fn next(&mut self) -> CheckpointResult<u8> {
-        match self.peek() {
-            Some(byte) => {
-                self.at += 1;
-                Ok(byte)
-            }
-            None => self.fail(JsonErrorKind::UnexpectedEnd),
-        }
-    }
-
-    fn expect(&mut self, want: u8) -> CheckpointResult<()> {
-        let byte = self.next()?;
-        if byte == want {
-            Ok(())
-        } else {
-            self.at -= 1;
-            self.fail(JsonErrorKind::UnexpectedByte(byte))
-        }
-    }
-
-    fn value(&mut self, depth: usize) -> CheckpointResult<Value> {
-        self.skip_space();
-        match self.peek() {
-            None => self.fail(JsonErrorKind::UnexpectedEnd),
-            Some(b'{') => self.object(depth),
-            Some(b'[') => self.array(depth),
-            Some(b'"') => Ok(Value::String(self.string()?)),
-            Some(b'0'..=b'9') => self.number(),
-            Some(byte) => self.fail(JsonErrorKind::UnexpectedByte(byte)),
-        }
-    }
-
-    fn object(&mut self, depth: usize) -> CheckpointResult<Value> {
-        if depth >= MAX_DEPTH {
-            return self.fail(JsonErrorKind::TooDeep);
-        }
-        self.expect(b'{')?;
-        let mut members: Vec<(String, Value)> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        self.skip_space();
-        if self.peek() == Some(b'}') {
-            self.at += 1;
-            return Ok(Value::Object(members));
-        }
-        loop {
-            self.skip_space();
-            let key = self.string()?;
-            if !seen.insert(key.clone()) {
-                return Err(CheckpointError::DuplicateKey { name: key });
-            }
-            self.skip_space();
-            self.expect(b':')?;
-            let value = self.value(depth + 1)?;
-            members.push((key, value));
-            self.skip_space();
-            match self.next()? {
-                b',' => {}
-                b'}' => return Ok(Value::Object(members)),
-                byte => {
-                    self.at -= 1;
-                    return self.fail(JsonErrorKind::UnexpectedByte(byte));
-                }
-            }
-        }
-    }
-
-    fn array(&mut self, depth: usize) -> CheckpointResult<Value> {
-        if depth >= MAX_DEPTH {
-            return self.fail(JsonErrorKind::TooDeep);
-        }
-        self.expect(b'[')?;
-        let mut items = Vec::new();
-        self.skip_space();
-        if self.peek() == Some(b']') {
-            self.at += 1;
-            return Ok(Value::Array(items));
-        }
-        loop {
-            items.push(self.value(depth + 1)?);
-            self.skip_space();
-            match self.next()? {
-                b',' => {}
-                b']' => return Ok(Value::Array(items)),
-                byte => {
-                    self.at -= 1;
-                    return self.fail(JsonErrorKind::UnexpectedByte(byte));
-                }
-            }
-        }
-    }
-
-    fn number(&mut self) -> CheckpointResult<Value> {
-        let start = self.at;
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.at += 1;
-        }
-        if self.at - start > 1 && self.bytes[start] == b'0' {
-            self.at = start;
-            return self.fail(JsonErrorKind::InvalidNumber);
-        }
-        if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
-            return self.fail(JsonErrorKind::InvalidNumber);
-        }
-        let mut value: u64 = 0;
-        for &digit in &self.bytes[start..self.at] {
-            value = match value
-                .checked_mul(10)
-                .and_then(|v| v.checked_add(u64::from(digit - b'0')))
-            {
-                Some(next) => next,
-                None => {
-                    self.at = start;
-                    return self.fail(JsonErrorKind::NumberTooLarge);
-                }
-            };
-        }
-        Ok(Value::Number(value))
-    }
-
-    fn hex4(&mut self) -> CheckpointResult<u32> {
-        let mut code = 0u32;
-        for _ in 0..4 {
-            let digit = match self.next()? {
-                byte @ b'0'..=b'9' => byte - b'0',
-                byte @ b'a'..=b'f' => byte - b'a' + 10,
-                byte @ b'A'..=b'F' => byte - b'A' + 10,
-                _ => {
-                    self.at -= 1;
-                    return self.fail(JsonErrorKind::InvalidEscape);
-                }
-            };
-            code = code * 16 + u32::from(digit);
-        }
-        Ok(code)
-    }
-
-    fn string(&mut self) -> CheckpointResult<String> {
-        self.expect(b'"')?;
-        let mut out: Vec<u8> = Vec::new();
-        loop {
-            let byte = self.next()?;
-            match byte {
-                b'"' => break,
-                b'\\' => {
-                    let escaped = match self.next()? {
-                        b'"' => '"',
-                        b'\\' => '\\',
-                        b'/' => '/',
-                        b'b' => '\u{8}',
-                        b'f' => '\u{c}',
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        b'u' => {
-                            let high = self.hex4()?;
-                            let code = if (0xD800..0xDC00).contains(&high) {
-                                if self.next()? != b'\\' || self.next()? != b'u' {
-                                    return self.fail(JsonErrorKind::InvalidUnicode);
-                                }
-                                let low = self.hex4()?;
-                                if !(0xDC00..0xE000).contains(&low) {
-                                    return self.fail(JsonErrorKind::InvalidUnicode);
-                                }
-                                0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)
-                            } else {
-                                high
-                            };
-                            match char::from_u32(code) {
-                                Some(c) => c,
-                                None => return self.fail(JsonErrorKind::InvalidUnicode),
-                            }
-                        }
-                        _ => {
-                            self.at -= 1;
-                            return self.fail(JsonErrorKind::InvalidEscape);
-                        }
-                    };
-                    let mut buf = [0u8; 4];
-                    out.extend_from_slice(escaped.encode_utf8(&mut buf).as_bytes());
-                }
-                0..=0x1f => {
-                    self.at -= 1;
-                    return self.fail(JsonErrorKind::UnexpectedByte(byte));
-                }
-                _ => out.push(byte),
-            }
-        }
-        match String::from_utf8(out) {
-            Ok(text) => Ok(text),
-            Err(_) => self.fail(JsonErrorKind::InvalidUnicode),
-        }
-    }
-}
-
 fn bad(name: Option<&str>, field: Field) -> CheckpointError {
     CheckpointError::BadField {
         name: name.map(str::to_owned),
@@ -271,17 +46,26 @@ fn bad(name: Option<&str>, field: Field) -> CheckpointError {
     }
 }
 
-fn to_usize(name: &str, field: Field, value: &Value) -> CheckpointResult<usize> {
-    match value {
-        Value::Number(n) => usize::try_from(*n).map_err(|_| bad(Some(name), field)),
-        _ => Err(bad(Some(name), field)),
-    }
+fn to_usize(name: &str, field: Field, value: &Json) -> CheckpointResult<usize> {
+    value.as_usize().ok_or_else(|| bad(Some(name), field))
 }
 
-fn entry(name: &str, value: Value) -> CheckpointResult<Entry> {
-    let Value::Object(members) = value else {
-        return Err(bad(Some(name), Field::Entry));
+/// Members of an object, rejecting a key given twice.
+fn members(value: Json, field: Field, name: Option<&str>) -> CheckpointResult<Vec<(String, Json)>> {
+    let Json::Object(members) = value else {
+        return Err(bad(name, field));
     };
+    let mut seen = HashSet::new();
+    for (key, _) in &members {
+        if !seen.insert(key.as_str()) {
+            return Err(CheckpointError::DuplicateKey { name: key.clone() });
+        }
+    }
+    Ok(members)
+}
+
+fn entry(name: &str, value: Json) -> CheckpointResult<Entry> {
+    let members = members(value, Field::Entry, Some(name))?;
     let (mut dtype, mut shape, mut offsets) = (None, None, None);
     for (key, value) in members {
         let slot = match key.as_str() {
@@ -295,7 +79,7 @@ fn entry(name: &str, value: Value) -> CheckpointResult<Entry> {
     let (Some(dtype), Some(shape), Some(offsets)) = (dtype, shape, offsets) else {
         return Err(bad(Some(name), Field::Entry));
     };
-    let Value::String(dtype_text) = dtype else {
+    let Json::String(dtype_text) = dtype else {
         return Err(bad(Some(name), Field::DType));
     };
     let Some((_, dtype)) = DTYPES.iter().find(|(n, _)| *n == dtype_text) else {
@@ -304,14 +88,14 @@ fn entry(name: &str, value: Value) -> CheckpointResult<Entry> {
             dtype: dtype_text,
         });
     };
-    let Value::Array(dims) = shape else {
+    let Json::Array(dims) = shape else {
         return Err(bad(Some(name), Field::Shape));
     };
     let shape = dims
         .iter()
         .map(|d| to_usize(name, Field::Shape, d))
         .collect::<CheckpointResult<Vec<usize>>>()?;
-    let Value::Array(pair) = offsets else {
+    let Json::Array(pair) = offsets else {
         return Err(bad(Some(name), Field::DataOffsets));
     };
     let [begin, end] = pair.as_slice() else {
@@ -326,14 +110,11 @@ fn entry(name: &str, value: Value) -> CheckpointResult<Entry> {
     })
 }
 
-fn metadata(value: Value) -> CheckpointResult<BTreeMap<String, String>> {
-    let Value::Object(members) = value else {
-        return Err(bad(None, Field::Metadata));
-    };
-    members
+fn metadata(value: Json) -> CheckpointResult<BTreeMap<String, String>> {
+    members(value, Field::Metadata, None)?
         .into_iter()
         .map(|(key, value)| match value {
-            Value::String(text) => Ok((key, text)),
+            Json::String(text) => Ok((key, text)),
             _ => Err(bad(None, Field::Metadata)),
         })
         .collect()
@@ -348,25 +129,8 @@ pub(super) fn byte_size(dtype: DType, shape: &[usize]) -> Option<usize> {
 /// Parse and validate a header against a data buffer of `data_len` bytes. Entries come back
 /// ordered by position in the buffer.
 pub(super) fn parse(json: &str, data_len: usize) -> CheckpointResult<Header> {
-    let mut parser = Parser {
-        bytes: json.as_bytes(),
-        at: 0,
-    };
-    parser.skip_space();
-    if parser.peek() != Some(b'{') {
-        return match parser.peek() {
-            Some(byte) => parser.fail(JsonErrorKind::UnexpectedByte(byte)),
-            None => parser.fail(JsonErrorKind::UnexpectedEnd),
-        };
-    }
-    let root = parser.value(0)?;
-    parser.skip_space();
-    if parser.peek().is_some() {
-        return parser.fail(JsonErrorKind::TrailingData);
-    }
-    let Value::Object(members) = root else {
-        return Err(bad(None, Field::Header));
-    };
+    let root = Json::parse(json).map_err(CheckpointError::Json)?;
+    let members = members(root, Field::Header, None)?;
     let mut header = Header::default();
     for (name, value) in members {
         if name == METADATA_KEY {
@@ -457,6 +221,7 @@ mod tests {
         };
         let json_error = |text: &str| matches!(parse(text, 4), Err(CheckpointError::Json(_)));
         for text in [
+            format!("{}1{}", "[".repeat(40), "]".repeat(40)).as_str(),
             "",
             "[]",
             "{",
@@ -465,17 +230,13 @@ mod tests {
             "{\"a\":01}",
             "{\"a\":-1}",
             "{\"a\":1.5}",
+            r#"{"a":{"dtype":"U8","dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#,
         ] {
             assert!(parse(text, 4).is_err(), "{text}");
         }
         assert!(json_error("{\"a\":\"\\q\"}"));
         assert!(json_error("{\"a\":\"\\ud800\"}"));
         assert!(json_error("{\"a\":\"x\ny\"}"));
-        assert!(json_error(&format!(
-            "{}1{}",
-            "[".repeat(40),
-            "]".repeat(40)
-        )));
         assert!(json_error(&"{\"a\":".repeat(40)));
         assert!(json_error("{\"a\":99999999999999999999999}"));
         assert!(matches!(

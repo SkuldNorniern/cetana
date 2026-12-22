@@ -5,29 +5,10 @@ use std::path::PathBuf;
 
 use numina::DType;
 
+use crate::json::JsonParseError;
 use crate::nn::NnError;
 use crate::optim::OptimError;
 use crate::tensor::TensorError;
-
-/// What went wrong while parsing the JSON header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JsonErrorKind {
-    UnexpectedEnd,
-    UnexpectedByte(u8),
-    InvalidEscape,
-    InvalidUnicode,
-    InvalidNumber,
-    NumberTooLarge,
-    TooDeep,
-    TrailingData,
-}
-
-/// A JSON syntax error with the byte offset where it was found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct JsonError {
-    pub offset: usize,
-    pub kind: JsonErrorKind,
-}
 
 /// Which part of a tensor entry has the wrong JSON shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +49,7 @@ pub enum CheckpointError {
         file_len: usize,
     },
     HeaderNotUtf8,
-    Json(JsonError),
+    Json(JsonParseError),
     BadField {
         name: Option<String>,
         field: Field,
@@ -151,9 +132,7 @@ impl Display for CheckpointError {
                 "header of {header_len} bytes does not fit in file of {file_len} bytes"
             ),
             CheckpointError::HeaderNotUtf8 => write!(f, "header is not valid UTF-8"),
-            CheckpointError::Json(error) => {
-                write!(f, "header JSON {:?} at byte {}", error.kind, error.offset)
-            }
+            CheckpointError::Json(error) => write!(f, "header {error}"),
             CheckpointError::BadField { name, field } => match name {
                 Some(name) => write!(f, "{name}: bad {field:?}"),
                 None => write!(f, "bad {field:?}"),
@@ -207,6 +186,7 @@ impl Error for CheckpointError {
             CheckpointError::Tensor(error) => Some(error),
             CheckpointError::Module(error) => Some(error),
             CheckpointError::Optim(error) => Some(error),
+            CheckpointError::Json(error) => Some(error),
             _ => None,
         }
     }

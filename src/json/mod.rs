@@ -1,4 +1,5 @@
-//! A small JSON reader for model configs and tokenizer files.
+//! A small JSON reader and writer for configs, tokenizer files, checkpoint headers and
+//! profiler traces.
 
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
@@ -11,6 +12,8 @@ const MAX_DEPTH: usize = 64;
 pub enum Json {
     Null,
     Bool(bool),
+    /// A literal without sign, fraction or exponent, kept exact.
+    Integer(u64),
     Number(f64),
     String(String),
     Array(Vec<Json>),
@@ -25,6 +28,7 @@ pub enum JsonSyntax {
     InvalidEscape,
     InvalidUnicode,
     InvalidNumber,
+    NumberTooLarge,
     TooDeep,
     TrailingData,
 }
@@ -49,6 +53,7 @@ impl Display for Json {
         match self {
             Json::Null => f.write_str("null"),
             Json::Bool(value) => write!(f, "{value}"),
+            Json::Integer(value) => write!(f, "{value}"),
             Json::Number(value) if !value.is_finite() => f.write_str("null"),
             Json::Number(value) => write!(f, "{value}"),
             Json::String(text) => write_string(f, text),
@@ -126,14 +131,21 @@ impl Json {
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Json::Number(n) => Some(*n),
+            Json::Integer(n) => Some(*n as f64),
             _ => None,
         }
     }
 
-    /// A number that is a non-negative integer.
+    /// An [`Integer`](Json::Integer) literal.
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Json::Integer(n) => Some(*n),
+            _ => None,
+        }
+    }
+
     pub fn as_usize(&self) -> Option<usize> {
-        let n = self.as_f64()?;
-        (n >= 0.0 && n.fract() == 0.0 && n < 9.0e15).then_some(n as usize)
+        usize::try_from(self.as_u64()?).ok()
     }
 
     pub fn as_bool(&self) -> Option<bool> {
@@ -292,6 +304,15 @@ impl Reader<'_> {
         let leading_zero = digits.len() > 1
             && digits.starts_with('0')
             && !digits[1..].starts_with(['.', 'e', 'E']);
+        if !leading_zero && !text.contains(['-', '+', '.', 'e', 'E']) {
+            return match text.parse::<u64>() {
+                Ok(n) => Ok(Json::Integer(n)),
+                Err(_) => {
+                    self.at = start;
+                    self.fail(JsonSyntax::NumberTooLarge)
+                }
+            };
+        }
         match text.parse::<f64>() {
             Ok(n)
                 if n.is_finite()
@@ -391,7 +412,7 @@ mod tests {
         let doc = Json::Object(vec![
             (
                 "a\"b".to_string(),
-                Json::Array(vec![Json::Number(1.5), Json::Null]),
+                Json::Array(vec![Json::Number(1.5), Json::Integer(7), Json::Null]),
             ),
             ("c".to_string(), Json::String("x\n\u{1}\u{e9}".to_string())),
         ]);
@@ -406,6 +427,15 @@ mod tests {
         .unwrap();
         let a = doc.get("a").unwrap().as_array().unwrap();
         assert_eq!(a[0].as_usize(), Some(1));
+        assert_eq!(
+            Json::parse("18446744073709551615").unwrap().as_u64(),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            Json::parse("18446744073709551616").unwrap_err().syntax,
+            JsonSyntax::NumberTooLarge
+        );
+        assert_eq!(Json::parse("2.0").unwrap().as_usize(), None);
         assert_eq!(a[1].as_f64(), Some(-2500.0));
         assert_eq!(a[2].as_bool(), Some(true));
         assert!(a[4].is_null());

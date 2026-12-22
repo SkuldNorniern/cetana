@@ -359,15 +359,15 @@ pub fn trace_json() -> String {
                         "dur".to_string(),
                         Json::Number(event.duration_ns as f64 / 1e3),
                     ),
-                    ("pid".to_string(), Json::Number(1.0)),
-                    ("tid".to_string(), Json::Number(event.thread as f64)),
+                    ("pid".to_string(), Json::Integer(1)),
+                    ("tid".to_string(), Json::Integer(event.thread)),
                 ];
                 if event.category == "range"
                     && let Some(&gpu_ns) = store.gpu_ranges.get(&(event.thread, event.start_ns))
                 {
                     fields.push((
                         "args".to_string(),
-                        Json::Object(vec![("gpu_ns".to_string(), Json::Number(gpu_ns as f64))]),
+                        Json::Object(vec![("gpu_ns".to_string(), Json::Integer(gpu_ns))]),
                     ));
                 }
                 Json::Object(fields)
@@ -377,10 +377,10 @@ pub fn trace_json() -> String {
             events.push(Json::Object(vec![
                 ("name".to_string(), Json::String("thread_name".to_string())),
                 ("ph".to_string(), Json::String("M".to_string())),
-                ("pid".to_string(), Json::Number(1.0)),
+                ("pid".to_string(), Json::Integer(1)),
                 (
                     "tid".to_string(),
-                    Json::Number((GPU_TRACK_BASE + device as u64) as f64),
+                    Json::Integer(GPU_TRACK_BASE + device as u64),
                 ),
                 (
                     "args".to_string(),
