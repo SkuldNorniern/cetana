@@ -123,7 +123,7 @@ impl Gpu {
         let used = t.len * elem_bytes(t.dtype)?;
         count_download();
         self.note_fault(CaptureFault::HostRead);
-        Ok(self.host_exclusive(|| self.device.read_buffer(t.buf, 0, used as u64))??)
+        Ok(self.host_read(|| self.device.read_buffer(t.buf, 0, used as u64))??)
     }
 
     /// Read `dst.len()` bytes of `t` starting at `byte_offset` into `dst`.

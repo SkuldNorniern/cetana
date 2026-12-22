@@ -217,11 +217,14 @@ impl Gpu {
         Ok(self.wait_pending()?)
     }
 
-    /// Make queued launches safe for the host to read or write buffers they use, by waiting
-    /// for them. HIP would order a blocking copy behind its stream itself, but its kernels
-    /// then run markedly slower while the host blocks on a deep queue.
+    /// Make queued launches safe for the host to read or write buffers they use. HIP orders
+    /// host access behind its stream; other backends refuse access to buffers in flight.
     pub(crate) fn host_barrier(&self) -> zengpu::Result<()> {
-        self.wait_pending()
+        if self.backend == BackendPreference::Hip {
+            self.flush()
+        } else {
+            self.wait_pending()
+        }
     }
 
     /// Whether host writes are queued behind launches instead of copied with the device idle:
@@ -249,10 +252,23 @@ impl Gpu {
     pub(crate) fn host_exclusive<R>(&self, read: impl FnOnce() -> R) -> zengpu::Result<R> {
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         self.submit_queue(&mut queue)?;
-        let writes = wait_all(&mut self.writes.lock().unwrap_or_else(PoisonError::into_inner));
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        writes.and(wait_all(&mut pending))?;
+        if self.backend != BackendPreference::Hip {
+            let writes = wait_all(&mut self.writes.lock().unwrap_or_else(PoisonError::into_inner));
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            writes.and(wait_all(&mut pending))?;
+        }
         Ok(read())
+    }
+
+    /// [`host_exclusive`](Self::host_exclusive) for a host read. On HIP it first waits for
+    /// the launches so far without holding other threads back: HIP would order the copy
+    /// behind its stream itself, but its kernels run markedly slower while the host blocks
+    /// in a copy behind a deep queue.
+    pub(crate) fn host_read<R>(&self, read: impl FnOnce() -> R) -> zengpu::Result<R> {
+        if self.backend == BackendPreference::Hip {
+            self.wait_pending()?;
+        }
+        self.host_exclusive(read)
     }
 
     fn wait_pending(&self) -> zengpu::Result<()> {
