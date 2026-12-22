@@ -7,6 +7,7 @@ use numina::{DType, NdArray};
 
 use super::anomaly::check;
 use super::error::{AnomalyPhase, AutodiffError, AutodiffResult};
+use super::row_grad::RowGrad;
 use crate::device::Device;
 use crate::storage::Storage;
 use crate::tensor::{Tensor, TensorError};
@@ -122,7 +123,8 @@ pub(super) struct Node {
     pub(super) id: u64,
     value: RwLock<Tensor>,
     requires_grad: bool,
-    grad: Mutex<Option<Tensor>>,
+    pub(super) grad: Mutex<Option<Tensor>>,
+    pub(super) rows: Mutex<Option<RowGrad>>,
     ready: Mutex<Option<GradHook>>,
     pub(super) edge: Option<Edge>,
 }
@@ -165,6 +167,7 @@ impl Var {
             value: RwLock::new(value),
             requires_grad,
             grad: Mutex::new(None),
+            rows: Mutex::new(None),
             ready: Mutex::new(None),
             edge,
         }))
@@ -318,9 +321,10 @@ impl Var {
             .clone()
     }
 
-    /// Drop the accumulated gradient.
+    /// Drop the accumulated dense and row-list gradients.
     pub fn zero_grad(&self) {
         *self.0.grad.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.set_row_grad(None);
     }
 
     /// Replace the accumulated gradient, as gradient clipping does.
@@ -349,6 +353,15 @@ impl Var {
 
     pub(super) fn accumulate_grad(&self, grad: Tensor) -> AutodiffResult<()> {
         let mut slot = self.0.grad.lock().unwrap_or_else(PoisonError::into_inner);
+        if self
+            .0
+            .rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+        {
+            return Err(AutodiffError::MixedGrad);
+        }
         let next = match slot.take() {
             Some(total) => total.add(&grad)?,
             None => grad.contiguous()?,

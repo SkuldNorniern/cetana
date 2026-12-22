@@ -58,6 +58,8 @@ pub enum AutodiffError {
     },
     /// A [`Var::custom`](super::Var::custom) rule failed; the caller holds the cause.
     CustomBackward,
+    /// A leaf received a dense gradient and a row-list gradient in the same pass.
+    MixedGrad,
 }
 
 impl Display for AutodiffError {
@@ -97,6 +99,12 @@ impl Display for AutodiffError {
                 classes,
             } => write!(f, "target {target} at {at} is outside {classes} classes"),
             AutodiffError::CustomBackward => write!(f, "a custom gradient rule failed"),
+            AutodiffError::MixedGrad => {
+                write!(
+                    f,
+                    "a leaf cannot hold a dense and a row-list gradient at once"
+                )
+            }
             AutodiffError::InvalidLabelSmoothing { epsilon } => {
                 write!(f, "label smoothing {epsilon} is outside [0, 1]")
             }
