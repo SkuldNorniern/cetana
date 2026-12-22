@@ -27,6 +27,10 @@ pub(crate) struct Session {
     /// the traced code lets go of them, so tracing a step holds no more than running it.
     values: Vec<Option<Tensor>>,
     pins: usize,
+    /// Pins among `pins` that let a sweep recompute cheap values instead of keeping them.
+    remat_pins: usize,
+    /// Values a cheap one-input elementwise node made under such pins alone.
+    cheap: Vec<bool>,
     consts: HashMap<ConstKey, ValueId>,
     /// Enclosing sessions whose values become extra inputs instead of constants.
     outer: Vec<u64>,
@@ -90,15 +94,32 @@ pub(crate) fn forbid_read(op: &'static str, t: &Tensor) -> TensorResult<()> {
 /// dropped, so a reverse or forward sweep can read them back.
 pub(crate) struct Pin {
     session: Option<u64>,
+    remat: bool,
 }
 
 /// Pin the active session.
 pub(crate) fn pin() -> Pin {
+    pin_with(false)
+}
+
+/// Pin the active session except for the results of cheap one-input elementwise nodes,
+/// which a sweep that records its work computes again from their kept input.
+pub(crate) fn pin_remat() -> Pin {
+    pin_with(true)
+}
+
+fn pin_with(remat: bool) -> Pin {
     let session = with_session(|s| {
         s.pins += 1;
+        s.remat_pins += usize::from(remat);
         s.id
     });
-    Pin { session }
+    Pin { session, remat }
+}
+
+/// Whether a node of `op` is cheap enough to run again rather than keep its result.
+pub(crate) fn recomputable(op: &Op) -> bool {
+    matches!(op, Op::Unary(_) | Op::BinaryScalar(..))
 }
 
 impl Drop for Pin {
@@ -109,6 +130,7 @@ impl Drop for Pin {
                 return;
             };
             s.pins -= 1;
+            s.remat_pins -= usize::from(self.remat);
             if s.pins > 0 {
                 return;
             }
@@ -195,6 +217,8 @@ impl Session {
             graph: Graph::default(),
             values: Vec::new(),
             pins: 0,
+            remat_pins: 0,
+            cheap: Vec::new(),
             consts: HashMap::new(),
             outer: Vec::new(),
             lifted: HashMap::new(),
@@ -209,12 +233,20 @@ impl Session {
         })
     }
 
+    /// True while one remat pin alone holds the session, so a value it lets go of is
+    /// made inside the range its sweep captures.
+    fn only_remat(&self) -> bool {
+        self.pins == 1 && self.remat_pins == 1
+    }
+
     fn add(&mut self, op: Op, inputs: Vec<ValueId>, outs: &[Tensor]) -> Vec<ValueId> {
-        let keep = self.pins > 0 || matches!(op, Op::Input(_) | Op::Const(_));
+        let cheap = self.only_remat() && recomputable(&op);
+        let keep = (self.pins > 0 && !cheap) || matches!(op, Op::Input(_) | Op::Const(_));
         let infos = outs.iter().map(ValueInfo::of).collect();
         let ids = self.graph.push(op, inputs, infos);
         self.values
             .extend(outs.iter().map(|t| keep.then(|| t.detached())));
+        self.cheap.extend(outs.iter().map(|_| cheap));
         ids
     }
 
@@ -282,7 +314,11 @@ impl Session {
     fn record(&mut self, op: Op, inputs: &[&Tensor], outs: Vec<Tensor>) -> Vec<Tensor> {
         let ids: Vec<ValueId> = inputs.iter().map(|t| self.bind(t)).collect();
         if self.pins > 0 {
+            let only_remat = self.only_remat();
             for (id, t) in ids.iter().zip(inputs) {
+                if only_remat && self.cheap.get(id.index()) == Some(&true) {
+                    continue;
+                }
                 if let Some(slot @ None) = self.values.get_mut(id.index()) {
                     *slot = Some(t.detached());
                 }

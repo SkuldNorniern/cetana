@@ -2,9 +2,11 @@ use std::collections::{HashMap, HashSet};
 
 use numina::DType;
 
+use super::apply::apply;
 use super::error::{TraceError, TraceResult};
-use super::graph::{Node, Op, ValueId};
-use super::record::{Pin, Recording, pin, recording, unrecorded, with_session};
+use super::graph::{Node, Op, ValueId, ValueInfo};
+use super::record::{Pin, Recording, pin, pin_remat, recording, unrecorded, with_session};
+use super::remat::{record_node, trace_closed};
 use super::vjp::{sum_to_dims, vjp_rule};
 use crate::tensor::{Tensor, TensorError};
 use crate::tree::{self, Tree, from_leaves};
@@ -19,37 +21,83 @@ pub(crate) fn is_float(dtype: DType) -> bool {
 #[derive(Default)]
 pub(crate) struct Tape {
     pub(crate) nodes: Vec<Node>,
-    pub(crate) ins: Vec<Vec<Tensor>>,
-    pub(crate) outs: Vec<Vec<Tensor>>,
+    /// The value of each input and output of each node, `None` where the session let a
+    /// cheap one go to be computed again.
+    pub(crate) ins: Vec<Vec<Option<Tensor>>>,
+    pub(crate) outs: Vec<Vec<Option<Tensor>>>,
+    /// Shape and dtype of each input and output of each node.
+    pub(crate) in_info: Vec<Vec<ValueInfo>>,
+    pub(crate) out_info: Vec<Vec<ValueInfo>>,
+}
+
+pub(crate) fn released() -> TraceError {
+    TraceError::Tensor(TensorError::NotTraceable {
+        op: "released value",
+    })
 }
 
 /// The nodes the active session recorded from `start` on, under a [`Pin`] taken before,
 /// with their values.
-pub(crate) fn capture(start: usize) -> TraceResult<Tape> {
+pub(crate) fn capture(start: usize) -> Tape {
     with_session(|session| {
         let nodes: Vec<Node> = session.graph.nodes[start..].to_vec();
-        let values = |ids: &[ValueId]| -> TraceResult<Vec<Tensor>> {
+        let values = |ids: &[ValueId]| ids.iter().map(|&id| session.tensor(id)).collect();
+        let infos = |ids: &[ValueId]| {
             ids.iter()
-                .map(|&id| {
-                    session
-                        .tensor(id)
-                        .ok_or(TraceError::Tensor(TensorError::NotTraceable {
-                            op: "released value",
-                        }))
-                })
+                .map(|&id| session.graph.info(id).clone())
                 .collect()
         };
-        let ins = nodes
-            .iter()
-            .map(|n| values(&n.inputs))
-            .collect::<TraceResult<_>>()?;
-        let outs = nodes
-            .iter()
-            .map(|n| values(&n.outputs))
-            .collect::<TraceResult<_>>()?;
-        Ok(Tape { nodes, ins, outs })
+        Tape {
+            ins: nodes.iter().map(|n| values(&n.inputs)).collect(),
+            outs: nodes.iter().map(|n| values(&n.outputs)).collect(),
+            in_info: nodes.iter().map(|n| infos(&n.inputs)).collect(),
+            out_info: nodes.iter().map(|n| infos(&n.outputs)).collect(),
+            nodes,
+        }
     })
-    .unwrap_or_else(|| Ok(Tape::default()))
+    .unwrap_or_default()
+}
+
+/// Every value of `values`, or [`released`] if one is missing.
+pub(crate) fn all(values: &[Option<Tensor>]) -> TraceResult<Vec<Tensor>> {
+    values
+        .iter()
+        .map(|t| t.clone().ok_or_else(released))
+        .collect()
+}
+
+/// Value `id` of `tape`, kept or computed again from the node that made it, recorded as a
+/// rematerialized node so it is not merged with the original.
+fn value(
+    tape: &Tape,
+    producer: &HashMap<ValueId, (usize, usize)>,
+    id: ValueId,
+    kept: Option<&Tensor>,
+) -> TraceResult<Tensor> {
+    if let Some(t) = kept {
+        return Ok(t.clone());
+    }
+    let &(at, slot) = producer.get(&id).ok_or_else(released)?;
+    let node = &tape.nodes[at];
+    if let Some(Some(t)) = tape.outs[at].get(slot) {
+        return Ok(t.clone());
+    }
+    let ins = node
+        .inputs
+        .iter()
+        .zip(&tape.ins[at])
+        .map(|(&id, t)| value(tape, producer, id, t.as_ref()))
+        .collect::<TraceResult<Vec<Tensor>>>()?;
+    let op = node.op.clone();
+    let run = |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
+        let refs: Vec<&Tensor> = v.iter().collect();
+        apply(&op, &refs)
+    };
+    let (body, outs, captures) = trace_closed(run, &ins)?;
+    let mut args = ins;
+    args.extend(captures);
+    let outs = record_node(Op::Remat(body), &args, outs)?;
+    outs.into_iter().nth(slot).ok_or_else(released)
 }
 
 /// Session value of each tensor, `None` for tensors the active session never saw.
@@ -147,16 +195,22 @@ fn backward(
     wrt: &[Tensor],
     pinned: Pin,
 ) -> TraceResult<Vec<Option<Tensor>>> {
-    let tape = capture(start)?;
+    let mut tape = capture(start);
     drop(pinned);
     let wrt_ids = ids_of(wrt);
     let root_ids = ids_of(roots);
+    let mut producer = HashMap::new();
+    for (at, node) in tape.nodes.iter().enumerate() {
+        for (slot, id) in node.outputs.iter().enumerate() {
+            producer.insert(*id, (at, slot));
+        }
+    }
 
     let mut requires: HashSet<ValueId> = wrt_ids.iter().flatten().copied().collect();
-    for (node, outs) in tape.nodes.iter().zip(&tape.outs) {
+    for (node, outs) in tape.nodes.iter().zip(&tape.out_info) {
         if node.inputs.iter().any(|id| requires.contains(id)) {
             for (id, out) in node.outputs.iter().zip(outs) {
-                if is_float(out.dtype()) {
+                if is_float(out.dtype) {
                     requires.insert(*id);
                 }
             }
@@ -171,10 +225,11 @@ fn backward(
             grads.add(*id, seed.clone())?;
         }
     }
-    for ((node, ins), outs) in tape.nodes.iter().zip(tape.ins).zip(tape.outs).rev() {
+    for at in (0..tape.nodes.len()).rev() {
         if grads.is_empty() {
             break;
         }
+        let node = &tape.nodes[at];
         let gs = node
             .outputs
             .iter()
@@ -196,21 +251,35 @@ fn backward(
         ) = (
             &node.op,
             node.inputs.as_slice(),
-            ins.as_slice(),
+            tape.in_info[at].as_slice(),
             gs.as_slice(),
         ) {
             if requires.contains(id) {
-                grads.add_slice(*id, input.dims(), *axis, (*start, *end), g.clone())?;
+                grads.add_slice(*id, &input.dims, *axis, (*start, *end), g.clone())?;
             }
             continue;
         }
+        let ins = node
+            .inputs
+            .iter()
+            .zip(&tape.ins[at])
+            .map(|(&id, t)| value(&tape, &producer, id, t.as_ref()))
+            .collect::<TraceResult<Vec<Tensor>>>()?;
+        let outs = node
+            .outputs
+            .iter()
+            .zip(&tape.outs[at])
+            .map(|(&id, t)| value(&tape, &producer, id, t.as_ref()))
+            .collect::<TraceResult<Vec<Tensor>>>()?;
+        tape.ins[at] = Vec::new();
+        tape.outs[at] = Vec::new();
         let need: Vec<bool> = node.inputs.iter().map(|id| requires.contains(id)).collect();
         let input_grads = vjp_rule(&node.op, &ins, &outs, &gs, &need)?;
-        for ((id, input), grad) in node.inputs.iter().zip(&ins).zip(input_grads) {
+        for ((id, input), grad) in node.inputs.iter().zip(&tape.in_info[at]).zip(input_grads) {
             let Some(grad) = grad.filter(|_| requires.contains(id)) else {
                 continue;
             };
-            grads.add(*id, sum_to_dims(&grad, input.dims())?)?;
+            grads.add(*id, sum_to_dims(&grad, &input.dims)?)?;
         }
     }
     let mut done: HashMap<ValueId, Option<Tensor>> = HashMap::new();
@@ -252,7 +321,7 @@ pub(crate) fn pull<E: From<TraceError>>(
         (None, placeholders)
     };
     let start = with_session(|s| s.graph.nodes.len()).unwrap_or(0);
-    let pinned = pin();
+    let pinned = if own { pin() } else { pin_remat() };
     let outs = f(&placeholders)?;
     let seeds = seeds(&outs)?;
     let targets: Vec<Tensor> = placeholders

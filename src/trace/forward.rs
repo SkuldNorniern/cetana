@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::error::{TraceError, TraceResult};
-use super::grad::{capture, ids_of, is_float};
+use super::grad::{all, capture, ids_of, is_float};
 use super::graph::{Graph, ValueId};
 use super::interpret::trace;
 use super::jvp::jvp_rule;
@@ -20,7 +20,7 @@ fn forward(
     outs: &[Tensor],
     pinned: Pin,
 ) -> TraceResult<Vec<Option<Tensor>>> {
-    let tape = capture(start)?;
+    let tape = capture(start);
     drop(pinned);
     let mut known: HashMap<ValueId, Tensor> = HashMap::new();
     for (id, t) in ids_of(inputs).into_iter().zip(tangents) {
@@ -41,8 +41,9 @@ fn forward(
         if ts.iter().all(Option::is_none) {
             continue;
         }
-        let found = jvp_rule(&node.op, ins, values, &ts)?;
-        for ((id, value), t) in node.outputs.iter().zip(values).zip(found) {
+        let (ins, values) = (all(ins)?, all(values)?);
+        let found = jvp_rule(&node.op, &ins, &values, &ts)?;
+        for ((id, value), t) in node.outputs.iter().zip(&values).zip(found) {
             let Some(t) = t.filter(|_| is_float(value.dtype())) else {
                 continue;
             };

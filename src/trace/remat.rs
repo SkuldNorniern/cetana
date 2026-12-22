@@ -100,7 +100,7 @@ mod tests {
         let remats = graph
             .nodes()
             .iter()
-            .filter(|n| matches!(n.op, Op::Remat(_)))
+            .filter(|n| matches!(&n.op, Op::Remat(body) if body.graph().nodes().len() > 4))
             .count();
         assert_eq!(remats, 2);
         assert_close(&graph.run(&inputs).unwrap(), &want, 1e-12);
