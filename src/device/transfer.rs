@@ -82,7 +82,7 @@ impl PendingUpload {
 
 impl Gpu {
     /// Lease `len` bytes of pinned host memory, reusing a returned allocation of that size.
-    pub fn host_bytes(&self, len: usize) -> DeviceResult<HostBytes> {
+    pub(crate) fn host_bytes(&self, len: usize) -> DeviceResult<HostBytes> {
         let reused = self
             .host_pinned
             .lock()
@@ -113,7 +113,7 @@ impl Gpu {
 
     /// Start copying `len` bytes of `t` from `byte_offset` into pinned host memory. The copy
     /// runs after every launch recorded so far and overlaps launches recorded later.
-    pub fn start_download(
+    pub(crate) fn start_download(
         &self,
         t: &DeviceBuffer,
         byte_offset: usize,
@@ -140,7 +140,11 @@ impl Gpu {
 
     /// Start copying `bytes` into a new device buffer of `dtype`. Launches recorded later that
     /// read the buffer wait for the copy.
-    pub fn start_upload(&self, dtype: DType, bytes: HostBytes) -> DeviceResult<PendingUpload> {
+    pub(crate) fn start_upload(
+        &self,
+        dtype: DType,
+        bytes: HostBytes,
+    ) -> DeviceResult<PendingUpload> {
         let width = elem_bytes(dtype)?;
         if bytes.len() % width != 0 {
             return Err(DeviceError::LengthMismatch {
