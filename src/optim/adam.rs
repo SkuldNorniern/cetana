@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use numina::DType;
 
 use super::Optimizer;
-use super::error::{OptimResult, require};
+use super::error::{OptimResult, reject_row_grads, require};
 use super::group::{Hyper, ParamGroup, flatten};
 use crate::autodiff::Var;
 use crate::tensor::{AdamTensors, AdamUpdate, Tensor, adam_update_many};
@@ -213,6 +213,7 @@ impl AdamCore {
     }
 
     fn run(&mut self, skip: Option<&Tensor>) -> OptimResult<()> {
+        reject_row_grads(&self.params)?;
         let c = self.config;
         if let Some(flag) = skip
             && flag.device().is_cpu()

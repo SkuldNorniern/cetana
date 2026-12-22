@@ -149,7 +149,10 @@ mod tests {
     use crate::autodiff::{AutodiffError, Var};
     use crate::device::Device;
     use crate::nn::gpu_device;
-    use crate::optim::{Adagrad, AdagradConfig, OptimError, Optimizer, ParamGroup};
+    use crate::optim::{
+        Adagrad, AdagradConfig, Adam, AdamConfig, AdamW, OptimError, Optimizer, ParamGroup, Sgd,
+        SgdConfig,
+    };
 
     const ROWS: usize = 600;
     const DIM: usize = 6;
@@ -263,6 +266,22 @@ mod tests {
             adagrad.step(),
             Err(OptimError::RowGradUnsupported { param: 0 })
         ));
+        let pair = || {
+            let held = w();
+            held.set_row_grad(Some(grad.clone()));
+            vec![w(), held]
+        };
+        let mut dense: [Box<dyn Optimizer>; 3] = [
+            Box::new(Sgd::new(pair(), SgdConfig::default()).unwrap()),
+            Box::new(Adam::new(pair(), AdamConfig::default()).unwrap()),
+            Box::new(AdamW::new(pair(), AdamConfig::default()).unwrap()),
+        ];
+        for optimizer in &mut dense {
+            assert!(matches!(
+                optimizer.step(),
+                Err(OptimError::RowGradUnsupported { param: 1 })
+            ));
+        }
         let both = w();
         both.set_row_grad(Some(grad.clone()));
         both.set_grad(Some(Tensor::ones(&[3, 2], DType::F32, &cpu).unwrap()));

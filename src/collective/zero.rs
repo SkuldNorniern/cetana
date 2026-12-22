@@ -14,7 +14,7 @@ use crate::autodiff::{AutodiffError, Var};
 use crate::checkpoint::CheckpointError;
 use crate::device::Device;
 use crate::nn::NnError;
-use crate::optim::{OptimError, OptimResult, Optimizer, ParamGroup};
+use crate::optim::{OptimError, OptimResult, Optimizer, ParamGroup, reject_row_grads};
 use crate::tensor::{Tensor, TensorError, clip_factor, scale_many_by, sum_of_squares_tensor};
 
 /// What is partitioned across the ranks of a [`Zero`] optimizer.
@@ -257,6 +257,7 @@ impl<O: Optimizer> Zero<O> {
     /// Update this rank's slices with the inner optimizer, then all-gather them into every
     /// parameter.
     pub fn step(&mut self) -> Result<()> {
+        reject_row_grads(&self.params)?;
         self.optimizer.step()?;
         self.gather_params()
     }
@@ -401,7 +402,7 @@ pub(super) mod tests {
     use super::super::DEFAULT_BUCKET_BYTES;
     use super::super::shard_state::shard_path;
     use super::*;
-    use crate::autodiff::functional;
+    use crate::autodiff::{RowGrad, functional};
     use crate::checkpoint::temp_path;
     use crate::nn::{Activation, Linear, Module, Sequential};
     use crate::optim::{AdamConfig, AdamW, clip_grad_norm};
@@ -519,6 +520,21 @@ pub(super) mod tests {
             zero.clip_grad_norm(CLIP).unwrap();
             zero.step().unwrap();
         }
+        let cpu = Device::cpu();
+        let stray = RowGrad::new(
+            Tensor::from_slice(&[0i32], &[1], &cpu).unwrap(),
+            Tensor::zeros(&[1, 1], DType::F32, &cpu).unwrap(),
+        )
+        .unwrap();
+        let row_param = net.parameter_vars()[0].clone();
+        row_param.set_row_grad(Some(stray));
+        assert!(matches!(
+            zero.step(),
+            Err(ZeroError::Optim(OptimError::RowGradUnsupported {
+                param: 0
+            }))
+        ));
+        row_param.zero_grad();
         if stage == ZeroStage::Gradients {
             for var in net.parameter_vars() {
                 assert!(var.grad().is_none(), "gradients are freed after reduction");

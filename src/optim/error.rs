@@ -3,7 +3,7 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use numina::DType;
 
-use crate::autodiff::AutodiffError;
+use crate::autodiff::{AutodiffError, Var};
 use crate::tensor::TensorError;
 
 /// Errors from building or stepping an optimizer.
@@ -114,6 +114,15 @@ impl From<TensorError> for OptimError {
 
 /// Result alias for [`OptimError`].
 pub type OptimResult<T> = Result<T, OptimError>;
+
+/// Fail with [`OptimError::RowGradUnsupported`] at the first of `params` holding a row-list
+/// gradient, for optimizers that only step dense gradients.
+pub(crate) fn reject_row_grads(params: &[Var]) -> OptimResult<()> {
+    match params.iter().position(|param| param.row_grad().is_some()) {
+        Some(param) => Err(OptimError::RowGradUnsupported { param }),
+        None => Ok(()),
+    }
+}
 
 pub(super) fn require(ok: bool, name: &'static str, value: f64) -> OptimResult<()> {
     if ok {

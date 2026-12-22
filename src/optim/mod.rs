@@ -24,6 +24,7 @@ pub use adagrad::{Adagrad, AdagradConfig};
 pub use adam::{Adam, AdamConfig, AdamW};
 pub use clip::{clip_grad_norm, clip_grad_value};
 pub use ema::Ema;
+pub(crate) use error::reject_row_grads;
 pub use error::{OptimError, OptimResult};
 pub use group::ParamGroup;
 pub use lion::{Lion, LionConfig};

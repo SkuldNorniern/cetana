@@ -11,7 +11,7 @@ use super::zero::{Result, ZeroError, clip_sharded, pack};
 use crate::autodiff::{AutodiffError, BackwardFn, Var, is_grad_enabled, with_no_grad};
 use crate::device::Device;
 use crate::nn::NnResult;
-use crate::optim::{OptimResult, Optimizer, ParamGroup};
+use crate::optim::{OptimResult, Optimizer, ParamGroup, reject_row_grads};
 use crate::tensor::Tensor;
 
 /// Forward computation of one [`FsdpUnit`]: the module's own forward, closed over the
@@ -393,6 +393,9 @@ impl<O: Optimizer> Fsdp<O> {
     /// Update this rank's slices with the inner optimizer.
     pub fn step(&mut self) -> Result<()> {
         for unit in &self.units {
+            reject_row_grads(&unit.params)?;
+        }
+        for unit in &self.units {
             unit.forget_gather();
         }
         Ok(self.optimizer.step()?)
@@ -471,10 +474,11 @@ mod tests {
         BATCH, CLIP, STEPS, adam, batch, close, param_groups, single_rank,
     };
     use super::*;
+    use crate::autodiff::RowGrad;
     use crate::autodiff::functional;
     use crate::device::Device;
     use crate::nn::{Linear, Module};
-    use crate::optim::AdamW;
+    use crate::optim::{AdamW, OptimError};
 
     struct Net {
         first: Arc<Linear>,
@@ -562,6 +566,19 @@ mod tests {
             fsdp.clip_grad_norm(CLIP).unwrap();
             fsdp.step().unwrap();
         }
+        let cpu = Device::cpu();
+        let stray = RowGrad::new(
+            Tensor::from_slice(&[0i32], &[1], &cpu).unwrap(),
+            Tensor::zeros(&[1, 1], DType::F32, &cpu).unwrap(),
+        )
+        .unwrap();
+        let row_param = net.second.parameter_vars()[0].clone();
+        row_param.set_row_grad(Some(stray));
+        assert!(matches!(
+            fsdp.step(),
+            Err(ZeroError::Optim(OptimError::RowGradUnsupported { .. }))
+        ));
+        row_param.zero_grad();
         let resting = net.first.parameter_vars()[0].value().numel();
         let shard = fsdp.shard_numel();
         fsdp.gather_all().unwrap();

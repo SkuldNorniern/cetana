@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use numina::DType;
 
 use super::Optimizer;
-use super::error::{OptimResult, require};
+use super::error::{OptimResult, reject_row_grads, require};
 use super::group::{Hyper, ParamGroup, flatten};
 use crate::autodiff::Var;
 use crate::tensor::{SgdUpdate, Tensor};
@@ -124,6 +124,7 @@ impl Sgd {
 
 impl Optimizer for Sgd {
     fn step(&mut self) -> OptimResult<()> {
+        reject_row_grads(&self.params)?;
         for index in 0..self.params.len() {
             let param = self.params[index].clone();
             let Some(grad) = param.grad() else { continue };
