@@ -27,9 +27,8 @@ use std::time::Instant;
 use cetana::DType;
 use cetana::autodiff::{functional, no_grad};
 use cetana::device::Device;
-#[cfg(feature = "gpu")]
-use cetana::device::launches;
 use cetana::optim::{AdamConfig, AdamW, Optimizer, clip_grad_norm};
+use cetana::profiler;
 use cetana::tensor::{SampleParams, Tensor};
 use cetana::tokenizer::Tokenizer;
 
@@ -41,16 +40,6 @@ mod error;
 mod generate;
 mod model;
 mod weights;
-
-#[cfg(feature = "gpu")]
-fn launch_count() -> u64 {
-    launches()
-}
-
-#[cfg(not(feature = "gpu"))]
-fn launch_count() -> u64 {
-    0
-}
 
 struct Failure(String);
 
@@ -233,9 +222,9 @@ fn run() -> Result<(), Failure> {
     if env::args().any(|a| a == "--warmup") {
         generate_batch(&model, &rows, 2, &params, &[])?;
     }
-    let launched = launch_count();
+    let launched = profiler::launches();
     let out = generate_batch(&model, &rows, max_new, &params, &stop)?;
-    let launched = launch_count() - launched;
+    let launched = profiler::launches() - launched;
     for (prompt, tokens) in prompts.iter().zip(&out.tokens) {
         let ids: Vec<u32> = tokens.iter().map(|&t| t as u32).collect();
         println!("--- {prompt}{}", tokenizer.decode(&ids, true));

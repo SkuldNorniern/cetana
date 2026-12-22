@@ -143,9 +143,9 @@ mod tests {
     use numina::DType;
 
     use super::*;
-    #[cfg(feature = "gpu")]
-    use crate::device::downloads;
     use crate::nn::gpu_device;
+    #[cfg(feature = "gpu")]
+    use crate::profiler::downloads;
 
     fn param(grad: &[f32]) -> Var {
         let cpu = Device::cpu();

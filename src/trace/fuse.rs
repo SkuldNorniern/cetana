@@ -463,7 +463,7 @@ mod device_tests {
 
     use super::tests::{chain, inputs};
     use super::*;
-    use crate::device::launches;
+    use crate::profiler::launches;
     use crate::trace::check::{assert_close, gpu};
     use crate::trace::jit;
 

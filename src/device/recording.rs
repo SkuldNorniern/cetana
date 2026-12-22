@@ -11,7 +11,7 @@ use super::Gpu;
 use super::error::{DeviceError, Result};
 use super::inline::FastBuild;
 use super::pipeline::Queued;
-use super::profile::count_launches;
+use crate::profiler::count_launches;
 
 /// Why a recorded region cannot be replayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

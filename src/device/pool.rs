@@ -1,11 +1,9 @@
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use zengpu::{BufferDesc, BufferUsage, MemoryUsage};
 
 use super::Gpu;
-use super::profile::{ALLOC_NS, prof};
 
 /// Recycled buffers kept per size bucket: at least this many...
 const POOL_BUCKET_CAP: usize = 32;
@@ -91,7 +89,6 @@ impl Gpu {
         {
             return Ok(buf);
         }
-        let start = prof().then(Instant::now);
         let result = self.device.create_buffer(BufferDesc {
             size: byte_size as u64,
             usage: BufferUsage::STORAGE
@@ -100,9 +97,6 @@ impl Gpu {
                 | BufferUsage::TRANSFER_DST,
             memory: MemoryUsage::GpuOnly,
         });
-        if let Some(start) = start {
-            ALLOC_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
         if result.is_ok() {
             self.stats
                 .reserved

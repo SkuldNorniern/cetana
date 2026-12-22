@@ -228,10 +228,10 @@ mod tests {
 
     use super::*;
     use crate::autodiff::RowGrad;
-    #[cfg(feature = "gpu")]
-    use crate::device::downloads;
     use crate::nn::gpu_device;
     use crate::optim::{Adam, AdamConfig};
+    #[cfg(feature = "gpu")]
+    use crate::profiler::downloads;
 
     fn host(t: &Tensor) -> Vec<f32> {
         t.to(&Device::cpu())

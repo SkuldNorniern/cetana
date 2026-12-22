@@ -6,7 +6,7 @@
 //! or when the previous batch ended, whichever is later. Ranges carry the device time of the
 //! kernels launched inside them as `gpu_ns`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
@@ -29,6 +29,28 @@ static NEXT_THREAD: AtomicU64 = AtomicU64::new(1);
 thread_local! {
     static OPEN: RefCell<Vec<(String, u64)>> = const { RefCell::new(Vec::new()) };
     static THREAD: u64 = NEXT_THREAD.fetch_add(1, Ordering::Relaxed);
+    static LAUNCHES: Cell<u64> = const { Cell::new(0) };
+    static DOWNLOADS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Kernels launched by the calling thread since it started, profiler on or off.
+pub fn launches() -> u64 {
+    LAUNCHES.with(Cell::get)
+}
+
+/// Device to host reads made by the calling thread since it started, profiler on or off.
+pub fn downloads() -> u64 {
+    DOWNLOADS.with(Cell::get)
+}
+
+#[cfg(feature = "gpu")]
+pub(crate) fn count_launches(n: u64) {
+    LAUNCHES.with(|c| c.set(c.get() + n));
+}
+
+#[cfg(feature = "gpu")]
+pub(crate) fn count_download() {
+    DOWNLOADS.with(|c| c.set(c.get() + 1));
 }
 
 #[derive(Debug)]

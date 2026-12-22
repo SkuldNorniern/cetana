@@ -71,8 +71,6 @@ use cetana::collective::{
 };
 use cetana::data::{DataLoader, DistributedSampler, TokenBuffer, TokenDataset, TokenWidth};
 use cetana::device::Device;
-#[cfg(feature = "gpu")]
-use cetana::device::prof_report;
 use cetana::nn::Module;
 use cetana::optim::{
     AdamConfig, AdamW, Cosine, GradScaler, LrSchedule, OptimResult, Optimizer, ParamGroup,
@@ -120,30 +118,6 @@ fn pick_device() -> Result<Device, Failure> {
         }
         other => Err(Failure(format!("unknown device {other}"))),
     }
-}
-
-#[cfg(feature = "gpu")]
-fn report_profile(step: usize) {
-    let report = prof_report();
-    if (1..3).contains(&step) {
-        println!("step {} profile: {report}", step + 1);
-    }
-}
-
-#[cfg(not(feature = "gpu"))]
-fn report_profile(_step: usize) {}
-
-#[cfg(feature = "gpu")]
-use cetana::device::launches;
-
-#[cfg(feature = "gpu")]
-fn launch_count() -> u64 {
-    launches()
-}
-
-#[cfg(not(feature = "gpu"))]
-fn launch_count() -> u64 {
-    0
 }
 
 struct Options {
@@ -591,11 +565,10 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
     });
 
     let tokens_per_step = batch * world * config.block;
-    let profile = env::var("ZEN_PROF").is_ok();
     let warm = (steps / 4).min(10);
     let mut window = Instant::now();
     let mut timed = Instant::now();
-    let mut launched = launch_count();
+    let mut launched = profiler::launches();
     let tracing = lead && options.profile.is_some();
     if tracing {
         profiler::enable();
@@ -675,16 +648,12 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
         }
         profiler::end_range("optimizer")?;
 
-        if profile {
-            report_profile(step);
-        }
-
         let logging = (step + 1) % log_every == 0 || step == 0;
         if logging || step + 1 == warm || step + 1 == steps {
             let value = mean_across_ranks(group.as_ref(), &loss)?;
             if step + 1 == warm {
                 timed = Instant::now();
-                launched = launch_count();
+                launched = profiler::launches();
             }
             if logging && lead {
                 let done = if step == 0 { 1 } else { log_every };
@@ -706,7 +675,7 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
             "mean {rate:.0} tokens/s over the last {} steps",
             steps - warm
         );
-        let launches = (launch_count() - launched) as f64 / (steps - warm) as f64;
+        let launches = (profiler::launches() - launched) as f64 / (steps - warm) as f64;
         println!("{launches:.0} kernel launches per step");
     }
 

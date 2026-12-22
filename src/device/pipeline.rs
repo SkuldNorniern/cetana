@@ -1,7 +1,6 @@
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::sync::PoisonError;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use zengpu::shader::create_zsl;
 use zengpu::{
@@ -12,8 +11,7 @@ use zengpu::{
 use super::Gpu;
 use super::error::{DeviceError, Result};
 use super::inline::{Inline, MAX_BINDINGS};
-use super::profile::{DISPATCH_NS, N_DISPATCH, count_launches, prof, record_kernel};
-use crate::profiler::{launch_start, record_launch, tag_launch};
+use crate::profiler::{count_launches, launch_start, record_launch, tag_launch};
 
 /// A compiled kernel kept alive for the device's lifetime.
 pub(super) struct CachedPipeline {
@@ -158,31 +156,17 @@ impl Gpu {
             grid,
         };
         self.note_launch(&op);
-        if !prof() {
-            let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            queue.push(op);
-            let result = if queue.len() >= MAX_QUEUED {
-                self.submit_queue(&mut queue).map_err(DeviceError::from)
-            } else {
-                Ok(())
-            };
-            if let Some(start) = traced {
-                record_launch(self.pipeline_name(pipeline), start);
-            }
-            return result;
-        }
-        let start = Instant::now();
-        let result = self.device.dispatch(pipeline, bindings, grid);
-        DISPATCH_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        N_DISPATCH.fetch_add(1, Ordering::Relaxed);
-        record_kernel(
-            self.pipeline_name(pipeline),
-            start.elapsed().as_nanos() as u64,
-        );
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.push(op);
+        let result = if queue.len() >= MAX_QUEUED {
+            self.submit_queue(&mut queue).map_err(DeviceError::from)
+        } else {
+            Ok(())
+        };
         if let Some(start) = traced {
             record_launch(self.pipeline_name(pipeline), start);
         }
-        result.map_err(DeviceError::from)
+        result
     }
 
     pub(super) fn submit_queue(&self, queue: &mut Vec<Queued>) -> zengpu::Result<()> {

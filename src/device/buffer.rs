@@ -1,14 +1,14 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use numina::{DType, as_bytes};
 use zengpu::{BackendPreference, SubmissionStatus};
 
 use super::Gpu;
 use super::error::{DeviceError, Result};
-use super::profile::{DOWNLOAD_NS, UPLOAD_NS, count_download, prof};
 use super::recording::CaptureFault;
+use crate::profiler::count_download;
 
 const META_CAP: usize = 4096;
 
@@ -110,26 +110,16 @@ impl Gpu {
         }
         let tensor = self.alloc_dev_dtype(bytes.len() / width, dtype)?;
         self.host_barrier()?;
-        let start = prof().then(Instant::now);
         self.note_host_write(tensor.buf);
-        let result = self.write_host(tensor.buf, bytes);
-        if let Some(start) = start {
-            UPLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-        result?;
+        self.write_host(tensor.buf, bytes)?;
         Ok(tensor)
     }
 
     pub(crate) fn download_dev_bytes(&self, t: &DeviceBuffer) -> Result<Vec<u8>> {
         let used = t.len * elem_bytes(t.dtype)?;
-        let start = prof().then(Instant::now);
         count_download();
         self.note_fault(CaptureFault::HostRead);
-        let result = self.host_exclusive(|| self.device.read_buffer(t.buf, 0, used as u64))?;
-        if let Some(start) = start {
-            DOWNLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-        Ok(result?)
+        Ok(self.host_exclusive(|| self.device.read_buffer(t.buf, 0, used as u64))??)
     }
 
     /// Read `dst.len()` bytes of `t` starting at `byte_offset` into `dst`.
@@ -147,15 +137,9 @@ impl Gpu {
                 got: dst.len(),
             });
         }
-        let start = prof().then(Instant::now);
         count_download();
         self.note_fault(CaptureFault::HostRead);
-        let result =
-            self.host_exclusive(|| self.device.read_buffer_into(t.buf, byte_offset as u64, dst))?;
-        if let Some(start) = start {
-            DOWNLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-        Ok(result?)
+        Ok(self.host_exclusive(|| self.device.read_buffer_into(t.buf, byte_offset as u64, dst))??)
     }
 
     /// Device buffer holding `values`, uploaded once per distinct content while the cache
@@ -175,12 +159,8 @@ impl Gpu {
         }
         let buf = self.alloc(values.len() * 4)?;
         self.host_barrier()?;
-        let start = prof().then(Instant::now);
         self.note_host_write(buf);
         let result = self.write_host(buf, as_bytes(values));
-        if let Some(start) = start {
-            UPLOAD_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
         if let Err(error) = result {
             self.recycle(buf, values.len() * 4);
             return Err(error.into());

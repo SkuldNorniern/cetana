@@ -18,8 +18,6 @@ mod placement;
 #[cfg(feature = "gpu")]
 mod pool;
 #[cfg(feature = "gpu")]
-mod profile;
-#[cfg(feature = "gpu")]
 mod recording;
 #[cfg(feature = "gpu")]
 mod transfer;
@@ -35,8 +33,6 @@ pub(crate) use gpu_time::collect_gpu_times;
 pub use placement::{Device, DeviceInfo, devices};
 #[cfg(feature = "gpu")]
 pub use pool::MemoryStats;
-#[cfg(feature = "gpu")]
-pub use profile::{downloads, launches, prof_report};
 #[cfg(feature = "gpu")]
 pub use recording::CaptureFault;
 #[cfg(feature = "gpu")]
