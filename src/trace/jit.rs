@@ -95,6 +95,16 @@ where
     /// The optimised graph for `statics` and the signature of `inputs`, compiling it on
     /// first use.
     pub fn graph(&self, statics: &S, inputs: &[Tensor]) -> Result<Arc<Graph>, E> {
+        Ok(self.compiled(statics, inputs)?.0)
+    }
+
+    /// The graph for `statics` and `inputs`, and the results of the trace that built it
+    /// when this call compiled it.
+    fn compiled(
+        &self,
+        statics: &S,
+        inputs: &[Tensor],
+    ) -> Result<(Arc<Graph>, Option<Vec<Tensor>>), E> {
         let key = (statics.clone(), signature(inputs));
         let cached = self
             .cache
@@ -104,17 +114,27 @@ where
             .cloned();
         if let Some(graph) = cached {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(graph);
+            return Ok((graph, None));
         }
-        let (traced, _) = trace(|v: &[Tensor]| (self.f)(statics, v), inputs)?;
+        let (traced, outputs) = trace(|v: &[Tensor]| (self.f)(statics, v), inputs)?;
         let graph = Arc::new(compile(&traced)?);
         self.compiles.fetch_add(1, Ordering::Relaxed);
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(Arc::clone(cache.entry(key).or_insert(graph)))
+        Ok((Arc::clone(cache.entry(key).or_insert(graph)), Some(outputs)))
     }
 
-    /// Run the compiled function on `statics` and `inputs`.
+    /// Run the compiled function on `statics` and `inputs`. The call that compiles a
+    /// signature returns what tracing it computed, so the function runs once per call
+    /// and nodes that update their inputs in place do so once.
     pub fn call(&self, statics: &S, inputs: &[Tensor]) -> Result<Vec<Tensor>, E> {
+        let fresh = !self
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&(statics.clone(), signature(inputs)));
+        if fresh && let (_, Some(outputs)) = self.compiled(statics, inputs)? {
+            return Ok(outputs);
+        }
         let replays = Arc::clone(
             self.replays
                 .lock()
@@ -405,7 +425,7 @@ mod tests {
                 assert_close(&compiled.call(&statics, &[x]).unwrap(), &[want], 0.0);
             }
         }
-        assert_eq!((compiled.compiles() - before, compiled.replays()), (2, 4));
+        assert_eq!((compiled.compiles() - before, compiled.replays()), (2, 2));
     }
 
     #[test]
