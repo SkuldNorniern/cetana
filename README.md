@@ -25,7 +25,7 @@ let net = Sequential::new()
 let mut optimizer = Adam::new(net.parameter_vars(), AdamConfig::default())?;
 for _ in 0..300 {
     optimizer.zero_grad();
-    functional::mse(&net.forward(&x)?, &y, functional::Reduction::Mean)?.backward()?;
+    functional::mse(&net.forward(&x)?, &y, Reduction::Mean)?.backward()?;
     optimizer.step()?;
 }
 
