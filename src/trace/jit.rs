@@ -1,18 +1,22 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::capture::Replays;
-use super::error::TraceError;
+use numina::DType;
+
+use super::error::{TraceError, TraceResult};
 use super::graph::Graph;
 use super::interpret::trace;
 use crate::device::Device;
 use crate::tensor::Tensor;
+use crate::tree::{self, Tree, from_leaves};
 
 type Function<S, E> = dyn Fn(&S, &[Tensor]) -> Result<Vec<Tensor>, E> + Send + Sync;
 
-/// Compiled form of a function: one optimised graph per input signature.
+/// [`Jit`] over a flat list of tensors.
 ///
 /// The function is traced the first time it sees a combination of shapes, dtypes and
 /// devices, optimised, and cached. Tensors the function captures are baked into the
@@ -21,11 +25,11 @@ type Function<S, E> = dyn Fn(&S, &[Tensor]) -> Result<Vec<Tensor>, E> + Send + S
 ///
 /// On a device the launches of the first run of each graph are recorded and later calls
 /// with the same input layouts replay them, as [`capture`](super::capture) does.
-pub struct Jit<E = TraceError>(JitStatic<(), E>);
+pub(crate) struct FlatJit<E = TraceError>(JitStatic<(), E>);
 
-/// Like [`Jit`] for a function that also reads a plain value `S`, such as a flag or a
+/// Like [`FlatJit`] for a function that also reads a plain value `S`, such as a flag or a
 /// size, that steers the trace: each distinct value compiles graphs of its own.
-pub struct JitStatic<S, E = TraceError> {
+pub(crate) struct JitStatic<S, E = TraceError> {
     f: Box<Function<S, E>>,
     cache: Mutex<HashMap<(S, String), Arc<Graph>>>,
     replays: Mutex<HashMap<S, Arc<Replays>>>,
@@ -34,14 +38,14 @@ pub struct JitStatic<S, E = TraceError> {
 }
 
 /// Compile `f` for repeated calls.
-pub fn jit<E: From<TraceError>>(
+pub(crate) fn flat_jit<E: From<TraceError>>(
     f: impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E> + Send + Sync + 'static,
-) -> Jit<E> {
-    Jit(jit_static(move |_: &(), inputs: &[Tensor]| f(inputs)))
+) -> FlatJit<E> {
+    FlatJit(jit_static(move |_: &(), inputs: &[Tensor]| f(inputs)))
 }
 
 /// Compile `f`, whose first argument is static, for repeated calls.
-pub fn jit_static<S, E>(
+pub(crate) fn jit_static<S, E>(
     f: impl Fn(&S, &[Tensor]) -> Result<Vec<Tensor>, E> + Send + Sync + 'static,
 ) -> JitStatic<S, E>
 where
@@ -57,7 +61,7 @@ where
     }
 }
 
-fn signature(inputs: &[Tensor]) -> String {
+pub(super) fn signature(inputs: &[Tensor]) -> String {
     format!(
         "{:?}",
         inputs
@@ -146,7 +150,7 @@ where
     }
 }
 
-impl<E: From<TraceError>> Jit<E> {
+impl<E: From<TraceError>> FlatJit<E> {
     /// The optimised graph for the signature of `inputs`, compiling it on first use.
     pub fn graph(&self, inputs: &[Tensor]) -> Result<Arc<Graph>, E> {
         self.0.graph(&(), inputs)
@@ -173,6 +177,118 @@ impl<E: From<TraceError>> Jit<E> {
     }
 }
 
+type Skeletons<T> = Mutex<HashMap<String, T>>;
+
+/// Compiled form of a function from one tree to another: one optimised graph per
+/// signature of the argument's leaves.
+///
+/// The function is traced the first time it sees a combination of leaf shapes, dtypes
+/// and devices, optimised, and cached. Tensors it captures are baked into the graph as
+/// constants, and so is everything in the argument that is not a leaf, such as sizes and
+/// flags: anything that changes between calls must be a leaf. `E` is the error type of
+/// the function; it must hold any [`TraceError`].
+///
+/// On a device the launches of the first run of each graph are recorded and later calls
+/// with the same input layouts replay them, as [`capture`](super::capture) does.
+pub struct Jit<A, O, E = TraceError> {
+    flat: FlatJit<E>,
+    args: Arc<Skeletons<A>>,
+    outs: Arc<Skeletons<O>>,
+}
+
+/// Compile `f` for repeated calls.
+pub fn jit<A, O, E>(f: impl Fn(&A) -> Result<O, E> + Send + Sync + 'static) -> Jit<A, O, E>
+where
+    A: Tree + Send + 'static,
+    O: Tree + Send + 'static,
+    E: From<TraceError>,
+{
+    let args: Arc<Skeletons<A>> = Arc::default();
+    let outs: Arc<Skeletons<O>> = Arc::default();
+    let (shapes, results) = (Arc::clone(&args), Arc::clone(&outs));
+    let flat = flat_jit(move |inputs: &[Tensor]| -> Result<Vec<Tensor>, E> {
+        let key = signature(inputs);
+        let arg = {
+            let shapes = shapes.lock().unwrap_or_else(PoisonError::into_inner);
+            let like = shapes.get(&key).ok_or(TraceError::Arity {
+                expected: 0,
+                got: inputs.len(),
+            })?;
+            from_leaves(like, inputs.to_vec()).map_err(TraceError::from)?
+        };
+        let out = f(&arg)?;
+        let leaves = tree::leaves(&out);
+        let skeleton = hollow(&out)?;
+        results
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, skeleton);
+        Ok(leaves)
+    });
+    Jit { flat, args, outs }
+}
+
+/// `tree` with every leaf replaced by an empty host tensor, kept to rebuild results
+/// without holding their memory.
+fn hollow<T: Tree>(tree: &T) -> TraceResult<T> {
+    let empty = Tensor::zeros(&[0], DType::F32, &Device::cpu())?;
+    let count = tree::leaf_count(tree);
+    Ok(from_leaves(tree, vec![empty; count])?)
+}
+
+impl<A, O, E> Jit<A, O, E>
+where
+    A: Tree,
+    O: Tree,
+    E: From<TraceError>,
+{
+    /// Run the compiled function on `args`.
+    pub fn call(&self, args: &A) -> Result<O, E> {
+        let inputs = tree::leaves(args);
+        let key = self.remember(args, &inputs)?;
+        let leaves = self.flat.call(&inputs)?;
+        let outs = self.outs.lock().unwrap_or_else(PoisonError::into_inner);
+        let like = outs.get(&key).ok_or(TraceError::Arity {
+            expected: leaves.len(),
+            got: 0,
+        })?;
+        Ok(from_leaves(like, leaves).map_err(TraceError::from)?)
+    }
+
+    /// The optimised graph for the signature of `args`, compiling it on first use.
+    pub fn graph(&self, args: &A) -> Result<Arc<Graph>, E> {
+        let inputs = tree::leaves(args);
+        self.remember(args, &inputs)?;
+        self.flat.graph(&inputs)
+    }
+
+    /// The signature of `inputs`, the leaves of `args`, after keeping the shape of
+    /// `args` for it.
+    fn remember(&self, args: &A, inputs: &[Tensor]) -> TraceResult<String> {
+        let key = signature(inputs);
+        let mut shapes = self.args.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Entry::Vacant(slot) = shapes.entry(key.clone()) {
+            slot.insert(hollow(args)?);
+        }
+        Ok(key)
+    }
+
+    /// Number of signatures compiled so far.
+    pub fn compiles(&self) -> usize {
+        self.flat.compiles()
+    }
+
+    /// Number of calls served from the cache, replays included.
+    pub fn hits(&self) -> usize {
+        self.flat.hits()
+    }
+
+    /// Number of calls served by replaying recorded launches.
+    pub fn replays(&self) -> usize {
+        self.flat.replays()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::slice::from_ref;
@@ -181,7 +297,7 @@ mod tests {
     use crate::device::Device;
     use crate::trace::TraceResult;
     use crate::trace::check::{assert_close, gpu, rand};
-    use crate::trace::{Op, value_and_grad};
+    use crate::trace::{Op, flat_value_and_grad};
 
     fn redundant(v: &[Tensor]) -> TraceResult<Vec<Tensor>> {
         let (x, w) = (&v[0], &v[1]);
@@ -203,7 +319,7 @@ mod tests {
         for (device, tol) in devices {
             let inputs = [rand(&[4, 3], 1, &device), rand(&[3, 5], 2, &device)];
             let (traced, _) = trace(redundant, &inputs).unwrap();
-            let compiled = jit(redundant);
+            let compiled = flat_jit(redundant);
             let optimized = compiled.graph(&inputs).unwrap();
             assert!(optimized.compute_nodes() < traced.compute_nodes());
             assert_eq!(
@@ -226,7 +342,7 @@ mod tests {
     #[test]
     fn cache_hits_on_same_signature_and_recompiles_on_new_shape() {
         let cpu = Device::cpu();
-        let compiled = jit(|v| Ok::<_, TraceError>(vec![v[0].mul(&v[0])?.sum(&[0], false)?]));
+        let compiled = flat_jit(|v| Ok::<_, TraceError>(vec![v[0].mul(&v[0])?.sum(&[0], false)?]));
         let a = rand(&[3, 2], 1, &cpu);
         compiled.call(from_ref(&a)).unwrap();
         assert_eq!((compiled.compiles(), compiled.hits()), (1, 0));
@@ -240,7 +356,7 @@ mod tests {
         );
         assert_eq!(compiled.compiles(), 2);
         let ints = Tensor::from_slice(&[1i32, 2], &[2], &cpu).unwrap();
-        let cast = jit(|v| Ok::<_, TraceError>(vec![v[0].to_dtype(numina::DType::F32)?]));
+        let cast = flat_jit(|v| Ok::<_, TraceError>(vec![v[0].to_dtype(numina::DType::F32)?]));
         cast.call(from_ref(&ints)).unwrap();
         cast.call(&[rand(&[2], 1, &cpu)]).unwrap();
         assert_eq!(cast.compiles(), 2);
@@ -297,9 +413,9 @@ mod tests {
         use std::sync::OnceLock;
 
         let cpu = Device::cpu();
-        let slot: Arc<OnceLock<Jit>> = Arc::new(OnceLock::new());
+        let slot: Arc<OnceLock<FlatJit>> = Arc::new(OnceLock::new());
         let inner = Arc::clone(&slot);
-        let compiled = jit(move |v| {
+        let compiled = flat_jit(move |v| {
             if v[0].rank() == 2 {
                 let row = v[0].sum(&[0], false)?;
                 let Some(this) = inner.get() else {
@@ -327,11 +443,11 @@ mod tests {
             ])
         };
         let step = move |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
-            let (mut values, grads) = value_and_grad(loss, &[0, 1])(v)?;
+            let (mut values, grads) = flat_value_and_grad(loss, &[0, 1])(v)?;
             values.extend(grads);
             Ok(values)
         };
-        let compiled = jit(step);
+        let compiled = flat_jit(step);
         for seed in [1, 2] {
             let inputs = [rand(&[4, 3], seed, &cpu), rand(&[3, 5], seed + 10, &cpu)];
             assert_close(

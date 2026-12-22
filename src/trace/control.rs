@@ -629,7 +629,7 @@ mod tests {
     use super::*;
     use crate::autodiff::check::{input, tensor};
     use crate::trace::check::assert_near;
-    use crate::trace::{grad, jit, jvp, trace, vmap};
+    use crate::trace::{flat_grad, flat_jit, jvp, trace, vmap};
 
     fn data(dims: &[usize], seed: u64) -> Tensor {
         tensor(&input(dims, seed, -1.0, 1.0), DType::F64, &Device::cpu())
@@ -697,16 +697,16 @@ mod tests {
             &unrolled(&fresh).unwrap(),
             1e-12,
         );
-        let want = grad(loss(unrolled), &[0, 1, 2])(&inputs).unwrap();
+        let want = flat_grad(loss(unrolled), &[0, 1, 2])(&inputs).unwrap();
         assert_near(
-            &grad(loss(scanned), &[0, 1, 2])(&inputs).unwrap(),
+            &flat_grad(loss(scanned), &[0, 1, 2])(&inputs).unwrap(),
             &want,
             1e-12,
         );
-        let compiled = jit(grad(loss(scanned), &[0, 1, 2]));
+        let compiled = flat_jit(flat_grad(loss(scanned), &[0, 1, 2]));
         assert_near(
             &compiled.call(&fresh).unwrap(),
-            &grad(loss(unrolled), &[0, 1, 2])(&fresh).unwrap(),
+            &flat_grad(loss(unrolled), &[0, 1, 2])(&fresh).unwrap(),
             1e-12,
         );
         let tangents = [data(&[1, 3], 7), data(&[5, 3], 8), data(&[3, 3], 9)];
@@ -717,13 +717,13 @@ mod tests {
         );
         let second = |f: fn(&[Tensor]) -> TraceResult<Vec<Tensor>>| {
             move |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
-                let g = grad(loss(f), &[0, 1, 2])(v)?;
+                let g = flat_grad(loss(f), &[0, 1, 2])(v)?;
                 Ok(vec![g[2].mul(&g[2])?.sum(&[0, 1], false)?])
             }
         };
         assert_near(
-            &grad(second(scanned), &[0, 1, 2])(&inputs).unwrap(),
-            &grad(second(unrolled), &[0, 1, 2])(&inputs).unwrap(),
+            &flat_grad(second(scanned), &[0, 1, 2])(&inputs).unwrap(),
+            &flat_grad(second(unrolled), &[0, 1, 2])(&inputs).unwrap(),
             1e-10,
         );
         let batch = [
@@ -801,13 +801,13 @@ mod tests {
             }
         };
         let (graph, _) = trace(branchy, &up).unwrap();
-        let compiled = jit(grad(total(branchy), &[0, 1]));
+        let compiled = flat_jit(flat_grad(total(branchy), &[0, 1]));
         for inputs in [&up, &down] {
             assert_near(&branchy(inputs).unwrap(), &taken(inputs).unwrap(), 0.0);
             assert_near(&graph.run(inputs).unwrap(), &taken(inputs).unwrap(), 1e-12);
-            let want = grad(total(branch_of(inputs)), &[0, 1])(inputs).unwrap();
+            let want = flat_grad(total(branch_of(inputs)), &[0, 1])(inputs).unwrap();
             assert_near(
-                &grad(total(branchy), &[0, 1])(inputs).unwrap(),
+                &flat_grad(total(branchy), &[0, 1])(inputs).unwrap(),
                 &want,
                 1e-12,
             );
@@ -861,7 +861,7 @@ mod tests {
     fn while_loop_runs_until_the_predicate_fails() {
         let x = Tensor::from_slice(&[0.5f64, 0.25], &[2], &Device::cpu()).unwrap();
         let limit = |v: f64| Tensor::from_slice(&[v], &[1], &Device::cpu()).unwrap();
-        let compiled = jit(doubling);
+        let compiled = flat_jit(doubling);
         for (bound, steps) in [(10.0, 4.0), (0.5, 0.0), (100.0, 8.0)] {
             let inputs = [x.clone(), limit(bound)];
             let eager = doubling(&inputs).unwrap();
@@ -870,7 +870,7 @@ mod tests {
         }
         assert_eq!(compiled.compiles(), 1);
         assert!(matches!(
-            grad(
+            flat_grad(
                 |v: &[Tensor]| Ok::<_, TraceError>(vec![doubling(v)?[0].sum(&[0], false)?]),
                 &[0]
             )(&[x, limit(3.0)]),

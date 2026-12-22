@@ -549,18 +549,11 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
     let compiled = options.jit.then(|| {
         let model = Arc::clone(&model);
         jit(
-            move |inputs: &[Tensor]| -> Result<Vec<Tensor>, TraceError> {
-                let n = inputs.len() - 2;
-                let argnums: Vec<usize> = (0..n).collect();
-                let vg = value_and_grad(
-                    |v: &[Tensor]| {
-                        Ok::<_, TraceError>(vec![model.loss_with(&v[..n], &v[n], &v[n + 1])?])
-                    },
-                    &argnums,
-                );
-                let (mut outs, grads) = vg(inputs)?;
-                outs.extend(grads);
-                Ok(outs)
+            move |(params, batch): &(Vec<Tensor>, (Tensor, Tensor))| -> Result<(Tensor, Vec<Tensor>), TraceError> {
+                let loss = |p: &Vec<Tensor>, (ids, targets): &(Tensor, Tensor)| {
+                    model.loss_with(p, ids, targets)
+                };
+                value_and_grad(loss)(params, batch)
             },
         )
     });
@@ -590,15 +583,12 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
         }
         let loss = match &compiled {
             Some(step) => {
-                let mut inputs: Vec<Tensor> = params.iter().map(Var::value).collect();
-                inputs.push(ids);
-                inputs.push(targets);
-                let mut outs = step.call(&inputs)?;
-                let grads = outs.split_off(1);
+                let values: Vec<Tensor> = params.iter().map(Var::value).collect();
+                let (loss, grads) = step.call(&(values, (ids, targets)))?;
                 for (param, grad) in params.iter().zip(grads) {
                     param.set_grad(Some(grad));
                 }
-                outs.remove(0)
+                loss
             }
             None => match &engine {
                 Engine::Fsdp(fsdp) => {

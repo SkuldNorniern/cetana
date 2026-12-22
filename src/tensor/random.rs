@@ -229,7 +229,7 @@ impl Tensor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trace::{TraceError, jit};
+    use crate::trace::{TraceError, flat_jit};
 
     #[test]
     fn philox_matches_published_vectors() {
@@ -246,7 +246,7 @@ mod tests {
     #[test]
     fn traced_draws_follow_the_key_argument() {
         let cpu = Device::cpu();
-        let masked = jit(|inputs| {
+        let masked = flat_jit(|inputs| {
             let mask = Tensor::random(RandomKind::Mask { p: 0.5 }, &[64], DType::F32, &inputs[1])?;
             Ok::<_, TraceError>(vec![inputs[0].mul(&mask)?])
         });

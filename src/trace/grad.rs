@@ -7,6 +7,7 @@ use super::graph::{Node, ValueId};
 use super::record::{Recording, recording, unrecorded, with_session};
 use super::vjp::{sum_to_dims, vjp_rule};
 use crate::tensor::Tensor;
+use crate::tree::{self, Tree, from_leaves};
 
 /// Outputs of a function together with gradients of its inputs.
 type OutsAndGrads = (Vec<Tensor>, Vec<Tensor>);
@@ -174,6 +175,24 @@ fn zeros_for(grad: Option<Tensor>, like: &Tensor) -> TraceResult<Tensor> {
     }
 }
 
+fn scalar_seed(outs: &[Tensor]) -> TraceResult<Vec<Option<Tensor>>> {
+    let root = outs.first().ok_or(TraceError::Arity {
+        expected: 1,
+        got: 0,
+    })?;
+    if root.numel() != 1 {
+        return Err(TraceError::NotScalar {
+            dims: root.dims().to_vec(),
+        });
+    }
+    Ok(vec![Some(Tensor::ones(
+        root.dims(),
+        root.dtype(),
+        &root.device(),
+    )?)])
+}
+
+#[cfg(test)]
 fn run<E: From<TraceError>>(
     f: &impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
     argnums: &[usize],
@@ -186,23 +205,7 @@ fn run<E: From<TraceError>>(
     for &argnum in argnums {
         wrt[argnum] = true;
     }
-    let seed = |outs: &[Tensor]| -> TraceResult<Vec<Option<Tensor>>> {
-        let root = outs.first().ok_or(TraceError::Arity {
-            expected: 1,
-            got: 0,
-        })?;
-        if root.numel() != 1 {
-            return Err(TraceError::NotScalar {
-                dims: root.dims().to_vec(),
-            });
-        }
-        Ok(vec![Some(Tensor::ones(
-            root.dims(),
-            root.dtype(),
-            &root.device(),
-        )?)])
-    };
-    let (outs, grads) = pull(f, inputs, &wrt, seed)?;
+    let (outs, grads) = pull(f, inputs, &wrt, scalar_seed)?;
     let grads = argnums
         .iter()
         .map(|&a| zeros_for(grads[a].clone(), &inputs[a]))
@@ -210,14 +213,81 @@ fn run<E: From<TraceError>>(
     Ok((outs, grads))
 }
 
-/// Function computing `f` and the gradient of its first output, which must have one
-/// element, with respect to the inputs at `argnums`.
+/// Function computing `f` and the gradient of the loss it returns, a one-element tensor,
+/// with respect to every floating-point leaf of its first argument; the gradient tree
+/// has the shape of that argument, with zeros for leaves that are not floating point.
+/// The second argument is not differentiated.
 ///
-/// Returns every output of `f` and one gradient per argnum, each shaped like its input.
-/// The backward pass uses the same rules as [`Var`](crate::autodiff::Var). Inside
-/// [`trace`](super::trace), a [`Jit`](super::Jit) or another transform the backward ops
-/// are recorded too, so gradients nest: `grad(grad(f))` is the second derivative.
-pub fn value_and_grad<E: From<TraceError>>(
+/// Outside a transform the forward pass is recorded on a private tape and the backward
+/// pass runs right away. Inside [`jit`](super::jit) or another transform the backward
+/// ops are recorded too, so gradients nest: `grad(grad(f))` is the second derivative.
+pub fn value_and_grad<P: Tree, A: Tree, E: From<TraceError>>(
+    f: impl Fn(&P, &A) -> Result<Tensor, E>,
+) -> impl Fn(&P, &A) -> Result<(Tensor, P), E> {
+    let with_aux = value_and_grad_aux(move |params: &P, args: &A| Ok((f(params, args)?, ())));
+    move |params, args| with_aux(params, args).map(|((loss, ()), grads)| (loss, grads))
+}
+
+/// Like [`value_and_grad`] returning only the gradient tree.
+pub fn grad<P: Tree, A: Tree, E: From<TraceError>>(
+    f: impl Fn(&P, &A) -> Result<Tensor, E>,
+) -> impl Fn(&P, &A) -> Result<P, E> {
+    let both = value_and_grad(f);
+    move |params, args| both(params, args).map(|(_, grads)| grads)
+}
+
+/// Like [`value_and_grad`] for an `f` that also returns a tree of other results, such as
+/// new running statistics, which come back beside the loss and are not differentiated.
+pub fn value_and_grad_aux<P: Tree, A: Tree, X: Tree, E: From<TraceError>>(
+    f: impl Fn(&P, &A) -> Result<(Tensor, X), E>,
+) -> impl Fn(&P, &A) -> Result<((Tensor, X), P), E> {
+    move |params, args| {
+        let mut inputs = tree::leaves(params);
+        let n = inputs.len();
+        args.leaves(&mut inputs);
+        let wrt: Vec<bool> = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| i < n && is_float(t.dtype()))
+            .collect();
+        let mut aux = None;
+        let flat = |v: &[Tensor]| -> Result<Vec<Tensor>, E> {
+            let p = from_leaves(params, v[..n].to_vec()).map_err(TraceError::from)?;
+            let a = from_leaves(args, v[n..].to_vec()).map_err(TraceError::from)?;
+            let (loss, extra) = f(&p, &a)?;
+            let mut outs = vec![loss];
+            extra.leaves(&mut outs);
+            aux = Some(extra);
+            Ok(outs)
+        };
+        let (mut outs, grads) = pull(flat, &inputs, &wrt, scalar_seed)?;
+        let grads = grads
+            .into_iter()
+            .zip(&inputs)
+            .take(n)
+            .map(|(g, like)| zeros_for(g, like))
+            .collect::<TraceResult<Vec<_>>>()?;
+        let grads = from_leaves(params, grads).map_err(TraceError::from)?;
+        let extra = outs.split_off(1);
+        let aux = match aux {
+            Some(aux) => from_leaves(&aux, extra).map_err(TraceError::from)?,
+            None => {
+                return Err(TraceError::Arity {
+                    expected: 1,
+                    got: 0,
+                }
+                .into());
+            }
+        };
+        let loss = outs.remove(0);
+        Ok(((loss, aux), grads))
+    }
+}
+
+/// [`value_and_grad`] over a flat list: every output of `f` and the gradient of the first
+/// with respect to each input at `argnums`.
+#[cfg(test)]
+pub(crate) fn flat_value_and_grad<E: From<TraceError>>(
     f: impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
     argnums: &[usize],
 ) -> impl Fn(&[Tensor]) -> Result<OutsAndGrads, E> {
@@ -225,8 +295,9 @@ pub fn value_and_grad<E: From<TraceError>>(
     move |inputs| run(&f, &argnums, inputs)
 }
 
-/// Like [`value_and_grad`] returning only the gradients.
-pub fn grad<E: From<TraceError>>(
+/// Like [`flat_value_and_grad`] returning only the gradients.
+#[cfg(test)]
+pub(crate) fn flat_grad<E: From<TraceError>>(
     f: impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
     argnums: &[usize],
 ) -> impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E> {
@@ -532,7 +603,7 @@ mod tests {
             let f = loss_fn(op.as_ref());
             let tensors: Vec<Tensor> = inputs.iter().map(|i| tensor(i, DType::F64, &cpu)).collect();
             let argnums: Vec<usize> = (0..inputs.len()).collect();
-            let (values, got) = value_and_grad(&f, &argnums)(&tensors).unwrap();
+            let (values, got) = flat_value_and_grad(&f, &argnums)(&tensors).unwrap();
             assert_eq!(values.len(), 1, "{name}");
             let want = grads(
                 op.as_ref(),
@@ -595,7 +666,7 @@ mod tests {
                 let f = loss_fn(op.as_ref());
                 let argnums: Vec<usize> = (0..inputs.len()).collect();
                 let vg = |ts: &[Tensor]| -> TraceResult<Vec<Tensor>> {
-                    let (mut values, grads) = value_and_grad(&f, &argnums)(ts)?;
+                    let (mut values, grads) = flat_value_and_grad(&f, &argnums)(ts)?;
                     values.extend(grads);
                     Ok(values)
                 };
@@ -661,16 +732,16 @@ mod tests {
         let x = tensor(&input(&[3], 1, -1.0, 1.0), DType::F32, &cpu);
         let y = tensor(&input(&[3], 2, -1.0, 1.0), DType::F32, &cpu);
         let f = |v: &[Tensor]| Ok(vec![v[0].mul(&v[0])?.sum(&[0], false)?]);
-        let g = grad(f, &[0, 1])(&[x.clone(), y.clone()]).unwrap();
+        let g = flat_grad(f, &[0, 1])(&[x.clone(), y.clone()]).unwrap();
         assert_close(&g[..1], &[x.mul_scalar(2.0).unwrap()], 1e-6);
         assert!(host64(&g[1]).iter().all(|&v| v == 0.0));
         let wide = |v: &[Tensor]| Ok(vec![v[0].exp()?]);
         assert!(matches!(
-            grad(wide, &[0])(from_ref(&x)),
+            flat_grad(wide, &[0])(from_ref(&x)),
             Err(TraceError::NotScalar { .. })
         ));
         assert!(matches!(
-            grad(f, &[2])(&[x.clone(), y.clone()]),
+            flat_grad(f, &[2])(&[x.clone(), y.clone()]),
             Err(TraceError::ArgNumOutOfRange { .. })
         ));
         let gamma = Tensor::ones(&[3], DType::F32, &cpu).unwrap();
@@ -680,7 +751,7 @@ mod tests {
             let (_, mean, _) = x.layer_norm(&gamma, &beta, 1e-5)?;
             Ok(vec![mean.sum(&[0], false)?])
         };
-        let spread = grad(stats, &[0])(from_ref(&x)).unwrap();
+        let spread = flat_grad(stats, &[0])(from_ref(&x)).unwrap();
         assert!(
             host64(&spread[0])
                 .iter()
@@ -689,10 +760,10 @@ mod tests {
         let ids = Tensor::from_slice(&[1i32, 2], &[2], &cpu).unwrap();
         let int = |v: &[Tensor]| Ok(vec![v[0].to_dtype(DType::F32)?.sum(&[0], false)?]);
         assert!(matches!(
-            grad(int, &[0])(&[ids]),
+            flat_grad(int, &[0])(&[ids]),
             Err(TraceError::NotFloat { argnum: 0, .. })
         ));
-        let (_, values) = value_and_grad(f, &[0])(&[x.clone(), y]).unwrap();
+        let (_, values) = flat_value_and_grad(f, &[0])(&[x.clone(), y]).unwrap();
         assert_eq!(values.len(), 1);
     }
 
@@ -854,7 +925,7 @@ mod tests {
 
     fn all_grads(f: &Loss, xs: &[Tensor]) -> TraceResult<Vec<Tensor>> {
         let argnums: Vec<usize> = (0..xs.len()).collect();
-        grad(|v: &[Tensor]| Ok::<_, TraceError>(vec![f(v)?]), &argnums)(xs)
+        flat_grad(|v: &[Tensor]| Ok::<_, TraceError>(vec![f(v)?]), &argnums)(xs)
     }
 
     #[test]
@@ -880,8 +951,8 @@ mod tests {
                 }
                 Ok(vec![sum])
             };
-            let hvp = grad(&along, &argnums)(&xs).unwrap_or_else(|e| panic!("{name}: {e}"));
-            let (graph, _) = trace(grad(&along, &argnums), &xs).unwrap();
+            let hvp = flat_grad(&along, &argnums)(&xs).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (graph, _) = trace(flat_grad(&along, &argnums), &xs).unwrap();
             assert_close(&graph.run(&xs).unwrap(), &hvp, 1e-9);
             let eps = 1e-4;
             let shifted = |sign: f64| -> Vec<Vec<f64>> {
@@ -916,9 +987,9 @@ mod tests {
         let x = tensor(&input(&[4], 1, -2.0, 2.0), DType::F64, &cpu);
         let sin = |v: &[Tensor]| Ok::<_, TraceError>(vec![total(&v[0].sin()?)?]);
         let sum = |t: Tensor| -> TraceResult<Vec<Tensor>> { Ok(vec![total(&t)?]) };
-        let d1 = |v: &[Tensor]| sum(grad(sin, &[0])(v)?.remove(0));
-        let d2 = |v: &[Tensor]| sum(grad(d1, &[0])(v)?.remove(0));
-        let d3 = grad(d2, &[0])(from_ref(&x)).unwrap();
+        let d1 = |v: &[Tensor]| sum(flat_grad(sin, &[0])(v)?.remove(0));
+        let d2 = |v: &[Tensor]| sum(flat_grad(d1, &[0])(v)?.remove(0));
+        let d3 = flat_grad(d2, &[0])(from_ref(&x)).unwrap();
         let want: Vec<f64> = host64(&x).iter().map(|v| -v.cos()).collect();
         close(&host64(&d3[0]), &want, 1e-12, "third derivative of sin");
     }
@@ -943,7 +1014,7 @@ mod tests {
 
     #[test]
     fn transforms_carry_the_function_error_type() {
-        use crate::trace::{jit, vmap};
+        use crate::trace::{flat_jit, vmap};
 
         let cpu = Device::cpu();
         let x = tensor(&input(&[2, 3], 1, -1.0, 1.0), DType::F64, &cpu);
@@ -953,15 +1024,15 @@ mod tests {
             }
             Ok(vec![v[0].mul(&v[0])?.sum(&[0, 1], false)?])
         };
-        let g = grad(f, &[0])(from_ref(&x)).unwrap();
+        let g = flat_grad(f, &[0])(from_ref(&x)).unwrap();
         assert_close(&g, &[x.mul_scalar(2.0).unwrap()], 1e-12);
         let empty = Tensor::zeros(&[0, 3], DType::F64, &cpu).unwrap();
         assert!(matches!(
-            grad(f, &[0])(from_ref(&empty)),
+            flat_grad(f, &[0])(from_ref(&empty)),
             Err(ModelError::EmptyBatch)
         ));
         assert!(matches!(
-            jit(f).call(from_ref(&empty)),
+            flat_jit(f).call(from_ref(&empty)),
             Err(ModelError::EmptyBatch)
         ));
         assert!(matches!(
@@ -969,7 +1040,7 @@ mod tests {
             Err(ModelError::EmptyBatch)
         ));
         assert!(matches!(
-            grad(f, &[3])(from_ref(&x)),
+            flat_grad(f, &[3])(from_ref(&x)),
             Err(ModelError::Trace(TraceError::ArgNumOutOfRange { .. }))
         ));
     }

@@ -6,7 +6,7 @@
 mod apply;
 mod capture;
 #[cfg(test)]
-mod check;
+pub(crate) mod check;
 mod control;
 mod custom;
 mod decompose;
@@ -31,11 +31,15 @@ pub use custom::{custom_jvp, custom_vjp};
 pub use error::{TraceError, TraceResult};
 pub use forward::{Linearized, jvp, linearize};
 pub use fuse::{Fused, Step};
-pub use grad::{grad, value_and_grad, vjp};
+#[cfg(test)]
+pub(crate) use grad::{flat_grad, flat_value_and_grad};
+pub use grad::{grad, value_and_grad, value_and_grad_aux, vjp};
 pub use graph::{Body, Graph, Node, Op, ReduceOp, ValueId, ValueInfo};
 pub use interpret::trace;
 pub use jacobian::{jacfwd, jacrev};
-pub use jit::{Jit, JitStatic, jit, jit_static};
+#[cfg(test)]
+pub(crate) use jit::flat_jit;
+pub use jit::{Jit, jit};
 pub use remat::checkpoint;
 pub use vmap::vmap;
 

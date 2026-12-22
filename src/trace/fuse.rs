@@ -465,14 +465,14 @@ mod device_tests {
     use super::*;
     use crate::profiler::launches;
     use crate::trace::check::{assert_close, gpu};
-    use crate::trace::jit;
+    use crate::trace::flat_jit;
 
     #[test]
     fn device_kernel_matches_eager_and_launches_less() {
         let Some(device) = gpu() else { return };
         for (dtype, tol) in [(DType::F32, 1e-5), (DType::BF16, 1e-6)] {
             let ins = inputs(dtype, 3, &device);
-            let compiled = jit(chain);
+            let compiled = flat_jit(chain);
             let kernels = compiled
                 .graph(&ins)
                 .unwrap()

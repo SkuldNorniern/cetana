@@ -29,8 +29,8 @@ for _ in 0..300 {
     optimizer.step()?;
 }
 
-let dx = trace::grad(f, &[0])(&[t.clone()])?;
-let y = trace::jit(f).call(&[t])?;
+let dx = trace::grad(f)(&t, &())?;
+let y = trace::jit(g).call(&t)?;
 ```
 
 `examples/` has xor, mlp_classify, cnn_classify, gpt2 and llama.

@@ -381,7 +381,7 @@ mod tests {
     #[test]
     fn remat_block_matches_kept_activations() {
         use crate::autodiff::with_no_grad;
-        use crate::trace::{grad, trace};
+        use crate::trace::{flat_grad, trace};
 
         let cpu = Device::cpu();
         let make = |remat: bool| {
@@ -421,7 +421,7 @@ mod tests {
                 let out = with_no_grad(|| block.forward(&Var::new(v[0].clone())))?.value();
                 Ok(vec![out.mul(&out)?.mean(&[0, 1, 2], false)?])
             };
-            let (graph, _) = trace(grad(loss, &[0]), &[x.value()]).unwrap();
+            let (graph, _) = trace(flat_grad(loss, &[0]), &[x.value()]).unwrap();
             (
                 graph.run(&[x.value()]).unwrap()[0].to_vec::<f64>().unwrap(),
                 graph,

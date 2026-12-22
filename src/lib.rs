@@ -14,5 +14,6 @@ pub mod profiler;
 pub mod tensor;
 pub mod tokenizer;
 pub mod trace;
+pub mod tree;
 
 pub use numina::{BFloat16, DType, DTypeInfo, Float16};

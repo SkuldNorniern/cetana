@@ -192,7 +192,7 @@ mod tests {
     use crate::device::Device;
     use crate::tensor::{Conv2dSpec, Pool2dSpec, TensorResult};
     use crate::trace::check::assert_close;
-    use crate::trace::{grad, jacfwd, jacrev};
+    use crate::trace::{flat_grad, jacfwd, jacrev};
 
     type Map = Box<dyn Fn(&[Tensor]) -> TensorResult<Vec<Tensor>>>;
 
@@ -447,14 +447,14 @@ mod tests {
             let h = xs[0].matmul(&w)?.tanh()?.softmax(1)?;
             Ok(vec![h.mul(&h)?.sum(&[0, 1], false)?])
         };
-        let (_, hvp) = jvp(grad(loss, &[0]), from_ref(&x), from_ref(&v)).unwrap();
+        let (_, hvp) = jvp(flat_grad(loss, &[0]), from_ref(&x), from_ref(&v)).unwrap();
         let along = |xs: &[Tensor]| -> TraceResult<Vec<Tensor>> {
-            let g = grad(loss, &[0])(xs)?;
+            let g = flat_grad(loss, &[0])(xs)?;
             Ok(vec![g[0].mul(&v)?.sum(&[0, 1], false)?])
         };
-        let want = grad(along, &[0])(from_ref(&x)).unwrap();
+        let want = flat_grad(along, &[0])(from_ref(&x)).unwrap();
         assert_close(&hvp, &want, 1e-12);
-        let hessian = jacfwd(grad(loss, &[0]), 0)(from_ref(&x)).unwrap();
+        let hessian = jacfwd(flat_grad(loss, &[0]), 0)(from_ref(&x)).unwrap();
         assert_eq!(hessian[0].dims(), &[2, 3, 2, 3]);
         let flat = hessian[0].reshape(&[6, 6]).unwrap();
         let product = flat.matmul(&v.reshape(&[6, 1]).unwrap()).unwrap();

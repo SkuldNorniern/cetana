@@ -58,7 +58,7 @@ mod tests {
     use crate::autodiff::check::{input, tensor};
     use crate::device::Device;
     use crate::trace::check::{assert_near as assert_close, gpu};
-    use crate::trace::{TraceResult, grad, jit, jvp, trace, vmap};
+    use crate::trace::{TraceResult, flat_grad, flat_jit, jvp, trace, vmap};
 
     #[test]
     fn checkpoint_keeps_values_and_derivatives() {
@@ -93,10 +93,10 @@ mod tests {
             }
         };
         let inputs = [x.clone(), w.clone()];
-        let want = grad(model(false), &[0, 1])(&inputs).unwrap();
-        let got = grad(model(true), &[0, 1])(&inputs).unwrap();
+        let want = flat_grad(model(false), &[0, 1])(&inputs).unwrap();
+        let got = flat_grad(model(true), &[0, 1])(&inputs).unwrap();
         assert_close(&got, &want, 1e-12);
-        let (graph, _) = trace(grad(model(true), &[0, 1]), &inputs).unwrap();
+        let (graph, _) = trace(flat_grad(model(true), &[0, 1]), &inputs).unwrap();
         let remats = graph
             .nodes()
             .iter()
@@ -104,19 +104,19 @@ mod tests {
             .count();
         assert_eq!(remats, 2);
         assert_close(&graph.run(&inputs).unwrap(), &want, 1e-12);
-        let compiled = jit(grad(model(true), &[0, 1]));
+        let compiled = flat_jit(flat_grad(model(true), &[0, 1]));
         assert_close(&compiled.call(&inputs).unwrap(), &want, 1e-12);
         let hess = |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
-            let g = grad(model(true), &[0, 1])(v)?;
+            let g = flat_grad(model(true), &[0, 1])(v)?;
             Ok(vec![g[0].sum(&[0, 1], false)?])
         };
         let plain = |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
-            let g = grad(model(false), &[0, 1])(v)?;
+            let g = flat_grad(model(false), &[0, 1])(v)?;
             Ok(vec![g[0].sum(&[0, 1], false)?])
         };
         assert_close(
-            &grad(hess, &[0, 1])(&inputs).unwrap(),
-            &grad(plain, &[0, 1])(&inputs).unwrap(),
+            &flat_grad(hess, &[0, 1])(&inputs).unwrap(),
+            &flat_grad(plain, &[0, 1])(&inputs).unwrap(),
             1e-6,
         );
         let t = [
@@ -131,7 +131,7 @@ mod tests {
         if let Some(device) = gpu() {
             let on = |t: &Tensor| t.to_dtype(DType::F32).unwrap().to(&device).unwrap();
             let moved = [on(&x), on(&w)];
-            let compiled = jit(grad(model(true), &[0, 1]));
+            let compiled = flat_jit(flat_grad(model(true), &[0, 1]));
             assert_close(&compiled.call(&moved).unwrap(), &want, 1e-3);
             let fused = compiled.graph(&moved).unwrap();
             let bodies_fused = fused.nodes().iter().any(|n| match &n.op {

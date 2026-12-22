@@ -248,7 +248,7 @@ mod tests {
     use crate::autodiff::check::{input, tensor};
     use crate::device::Device;
     use crate::trace::check::assert_near;
-    use crate::trace::{grad, jit, jvp, trace, vmap};
+    use crate::trace::{flat_grad, flat_jit, jvp, trace, vmap};
 
     fn data(dims: &[usize], seed: u64) -> Tensor {
         tensor(&input(dims, seed, -2.0, 2.0), DType::F64, &Device::cpu())
@@ -290,31 +290,39 @@ mod tests {
             1e-12,
         );
         assert_near(
-            &grad(total(softplus), &[0])(from_ref(&x)).unwrap(),
+            &flat_grad(total(softplus), &[0])(from_ref(&x)).unwrap(),
             from_ref(&sigmoid),
             1e-12,
         );
         let second = |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
-            Ok(vec![grad(total(softplus), &[0])(v)?[0].sum(&[0], false)?])
+            Ok(vec![
+                flat_grad(total(softplus), &[0])(v)?[0].sum(&[0], false)?,
+            ])
         };
         let slope = sigmoid
             .mul(&sigmoid.neg().unwrap().add_scalar(1.0).unwrap())
             .unwrap();
         assert_near(
-            &grad(second, &[0])(from_ref(&x)).unwrap(),
+            &flat_grad(second, &[0])(from_ref(&x)).unwrap(),
             from_ref(&slope),
             1e-12,
         );
         let pair = [data(&[3], 2), data(&[3], 3)];
         let ones = Tensor::ones(&[3], DType::F64, &Device::cpu()).unwrap();
         let want = [ones.mul_scalar(0.5).unwrap(), ones.neg().unwrap()];
-        assert_near(&grad(total(halved), &[0, 1])(&pair).unwrap(), &want, 1e-12);
         assert_near(
-            &jit(grad(total(halved), &[0, 1])).call(&pair).unwrap(),
+            &flat_grad(total(halved), &[0, 1])(&pair).unwrap(),
             &want,
             1e-12,
         );
-        let (graph, _) = trace(grad(total(halved), &[0, 1]), &pair).unwrap();
+        assert_near(
+            &flat_jit(flat_grad(total(halved), &[0, 1]))
+                .call(&pair)
+                .unwrap(),
+            &want,
+            1e-12,
+        );
+        let (graph, _) = trace(flat_grad(total(halved), &[0, 1]), &pair).unwrap();
         assert!(graph.nodes().iter().any(|n| n.op.name() == "custom_vjp"));
         let t = [data(&[3], 4), data(&[3], 5)];
         let tangent = t[0].mul_scalar(0.5).unwrap().sub(&t[1]).unwrap();
@@ -363,12 +371,12 @@ mod tests {
             1e-12,
         );
         assert_near(
-            &grad(total(doubled_sin), &[0])(from_ref(&x)).unwrap(),
+            &flat_grad(total(doubled_sin), &[0])(from_ref(&x)).unwrap(),
             from_ref(&twice),
             1e-12,
         );
         assert_near(
-            &jit(grad(total(doubled_sin), &[0]))
+            &flat_jit(flat_grad(total(doubled_sin), &[0]))
                 .call(from_ref(&x))
                 .unwrap(),
             from_ref(&twice),
