@@ -3,7 +3,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use numina::{DType, as_bytes};
-use zengpu::{BackendPreference, SubmissionStatus};
+use zengpu::SubmissionStatus;
 
 use super::Gpu;
 use super::error::{DeviceError, DeviceResult};
@@ -78,10 +78,10 @@ impl Drop for DeviceBuffer {
 }
 
 impl Gpu {
-    /// Copy `bytes` into `buf` for launches recorded later. HIP stages them in pinned memory
-    /// and queues the copy without a host wait; other backends copy before returning.
+    /// Copy `bytes` into `buf` for launches recorded later. HIP and CUDA stage them in pinned
+    /// memory and queue the copy without a host wait; other backends copy before returning.
     fn write_host(&self, buf: zengpu::BufferHandle, bytes: &[u8]) -> zengpu::Result<()> {
-        if self.backend != BackendPreference::Hip {
+        if !self.queues_host_writes() {
             return self.device.write_buffer(buf, 0, bytes);
         }
         let submission = self.device.submit_write_buffer(0, buf, 0, bytes)?;
@@ -113,7 +113,7 @@ impl Gpu {
             });
         }
         let tensor = self.alloc_dev_dtype(bytes.len() / width, dtype)?;
-        self.host_barrier()?;
+        self.write_barrier()?;
         self.note_host_write(tensor.buf);
         self.write_host(tensor.buf, bytes)?;
         Ok(tensor)
@@ -162,7 +162,7 @@ impl Gpu {
             return Ok((owned.buf, Some(owned)));
         }
         let buf = self.alloc(values.len() * 4)?;
-        self.host_barrier()?;
+        self.write_barrier()?;
         self.note_host_write(buf);
         let result = self.write_host(buf, as_bytes(values));
         if let Err(error) = result {

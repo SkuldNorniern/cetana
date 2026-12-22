@@ -227,6 +227,25 @@ impl Gpu {
         }
     }
 
+    /// Whether host writes are queued behind launches instead of copied with the device idle:
+    /// HIP orders them on its stream, and CUDA makes later launches wait on each upload's event.
+    pub(crate) fn queues_host_writes(&self) -> bool {
+        matches!(
+            self.backend,
+            BackendPreference::Hip | BackendPreference::Cuda
+        )
+    }
+
+    /// Make queued launches safe for a host write that follows. Backends that queue writes
+    /// only submit the launches; others wait for them.
+    pub(crate) fn write_barrier(&self) -> zengpu::Result<()> {
+        if self.queues_host_writes() {
+            self.flush()
+        } else {
+            self.wait_pending()
+        }
+    }
+
     /// [`host_barrier`](Self::host_barrier) and then `read`, with launches from other threads
     /// held back until it returns, so none can start using a buffer between the barrier and
     /// the host access. `read` must not launch.
