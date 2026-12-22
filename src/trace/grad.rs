@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use numina::DType;
 
 use super::error::{TraceError, TraceResult};
-use super::graph::{Node, ValueId};
+use super::graph::{Node, Op, ValueId};
 use super::record::{Recording, recording, unrecorded, with_session};
 use super::vjp::{sum_to_dims, vjp_rule};
 use crate::tensor::Tensor;
@@ -55,6 +55,77 @@ fn accumulate(grads: &mut HashMap<ValueId, Tensor>, id: ValueId, grad: Tensor) -
     Ok(())
 }
 
+/// Gradients of slices of one value along one axis, written into a single tensor when the
+/// value's own gradient is needed rather than each scattered and summed.
+struct Slices {
+    axis: usize,
+    dims: Vec<usize>,
+    parts: Vec<Tensor>,
+    ranges: Vec<(usize, usize)>,
+}
+
+/// Cotangents gathered during a reverse sweep.
+#[derive(Default)]
+struct Cotangents {
+    dense: HashMap<ValueId, Tensor>,
+    sliced: HashMap<ValueId, Slices>,
+}
+
+impl Cotangents {
+    fn is_empty(&self) -> bool {
+        self.dense.is_empty() && self.sliced.is_empty()
+    }
+
+    fn add(&mut self, id: ValueId, grad: Tensor) -> TraceResult<()> {
+        accumulate(&mut self.dense, id, grad)
+    }
+
+    fn add_slice(
+        &mut self,
+        id: ValueId,
+        dims: &[usize],
+        axis: usize,
+        range: (usize, usize),
+        grad: Tensor,
+    ) -> TraceResult<()> {
+        if let Some(held) = self.sliced.get(&id)
+            && held.axis != axis
+            && let Some(dense) = self.flush(id)?
+        {
+            self.add(id, dense)?;
+        }
+        let held = self.sliced.entry(id).or_insert_with(|| Slices {
+            axis,
+            dims: dims.to_vec(),
+            parts: Vec::new(),
+            ranges: Vec::new(),
+        });
+        held.parts.push(grad);
+        held.ranges.push(range);
+        Ok(())
+    }
+
+    fn flush(&mut self, id: ValueId) -> TraceResult<Option<Tensor>> {
+        let Some(held) = self.sliced.remove(&id) else {
+            return Ok(None);
+        };
+        Ok(Some(Tensor::scatter_slices(
+            &held.parts,
+            &held.dims,
+            held.axis,
+            &held.ranges,
+        )?))
+    }
+
+    fn take(&mut self, id: ValueId) -> TraceResult<Option<Tensor>> {
+        let dense = self.dense.remove(&id);
+        Ok(match (dense, self.flush(id)?) {
+            (Some(dense), Some(sliced)) => Some(dense.add(&sliced)?),
+            (dense, sliced) => dense.or(sliced),
+        })
+    }
+}
+
 /// Reverse sweep over the nodes recorded from `start`: cotangents of `wrt` given a
 /// cotangent for each of `roots`, `None` where `wrt` does not reach a root.
 fn backward(
@@ -78,20 +149,45 @@ fn backward(
         }
     }
 
-    let mut grads: HashMap<ValueId, Tensor> = HashMap::new();
+    let mut grads = Cotangents::default();
     for (id, seed) in root_ids.iter().zip(seeds) {
         if let (Some(id), Some(seed)) = (id, seed)
             && requires.contains(id)
         {
-            accumulate(&mut grads, *id, seed.clone())?;
+            grads.add(*id, seed.clone())?;
         }
     }
     for ((node, ins), outs) in tape.nodes.iter().zip(&tape.ins).zip(&tape.outs).rev() {
         if grads.is_empty() {
             break;
         }
-        let gs: Vec<Option<Tensor>> = node.outputs.iter().map(|id| grads.remove(id)).collect();
+        let gs = node
+            .outputs
+            .iter()
+            .map(|id| grads.take(*id))
+            .collect::<TraceResult<Vec<Option<Tensor>>>>()?;
         if gs.iter().all(Option::is_none) {
+            continue;
+        }
+        if let (
+            Op::Slice {
+                axis,
+                start,
+                end,
+                step: 1,
+            },
+            [id],
+            [input],
+            [Some(g)],
+        ) = (
+            &node.op,
+            node.inputs.as_slice(),
+            ins.as_slice(),
+            gs.as_slice(),
+        ) {
+            if requires.contains(id) {
+                grads.add_slice(*id, input.dims(), *axis, (*start, *end), g.clone())?;
+            }
             continue;
         }
         let need: Vec<bool> = node.inputs.iter().map(|id| requires.contains(id)).collect();
@@ -100,13 +196,25 @@ fn backward(
             let Some(grad) = grad.filter(|_| requires.contains(id)) else {
                 continue;
             };
-            accumulate(&mut grads, *id, sum_to_dims(&grad, input.dims())?)?;
+            grads.add(*id, sum_to_dims(&grad, input.dims())?)?;
         }
     }
-    Ok(wrt_ids
-        .iter()
-        .map(|id| id.and_then(|id| grads.get(&id).cloned()))
-        .collect())
+    let mut done: HashMap<ValueId, Option<Tensor>> = HashMap::new();
+    let mut found = Vec::with_capacity(wrt_ids.len());
+    for id in wrt_ids {
+        found.push(match id {
+            Some(id) => match done.get(&id) {
+                Some(grad) => grad.clone(),
+                None => {
+                    let grad = grads.take(id)?;
+                    done.insert(id, grad.clone());
+                    grad
+                }
+            },
+            None => None,
+        });
+    }
+    Ok(found)
 }
 
 /// Run `f` on `inputs` and pull the cotangents `seeds(outputs)` back to the inputs
