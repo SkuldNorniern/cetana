@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::result::Result as StdResult;
-use std::slice::from_ref;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use numina::DType;
@@ -18,26 +17,38 @@ use crate::tree::{self, Tree, TreeResult, join};
 struct Leaf {
     dims: Vec<usize>,
     numel: usize,
-    /// Elements of one rank's slice.
-    len: usize,
     dtype: DType,
     device: Device,
+    /// The packed vector of leaves of this dtype and device that holds the leaf.
+    kind: usize,
+    /// Where the leaf starts in that vector.
+    offset: usize,
+    /// This rank's piece of the leaf: where it starts in the rank's chunk and in the leaf,
+    /// and its length, zero when the leaf lies wholly in other ranks' chunks.
+    at: usize,
+    from: usize,
+    len: usize,
 }
 
 struct Layout {
     leaves: Vec<Leaf>,
     names: Vec<String>,
     world: usize,
+    /// Elements of one rank's chunk of each packed vector.
+    chunks: Vec<usize>,
 }
 
 /// A tree whose leaves are split across the ranks of a group (fully sharded data
 /// parallelism, ZeRO stage 3).
 ///
-/// Every leaf of the full tree is flattened, zero padded to a multiple of the world size,
-/// and cut into one equal slice per rank; a rank keeps only its own. As a [`Tree`] its
-/// leaves are this rank's 1-D slices, named like the full tree's leaves, so an optimizer
-/// trains them like any parameters and `init_with` can choose [`Hyper`](crate::optim::Hyper)
-/// by name (not by shape: every slice is 1-D).
+/// The leaves of the full tree of one dtype and device are flattened and packed end to
+/// end, the packed vector zero padded to a multiple of the world size and cut into one
+/// equal chunk per rank; a rank keeps only its own, as one 1-D slice per leaf (empty where
+/// the leaf lies wholly in other ranks' chunks). As a [`Tree`] its leaves are these slices,
+/// named like the full tree's leaves, so an optimizer trains them like any parameters and
+/// `init_with` can choose [`Hyper`](crate::optim::Hyper) by name (not by shape: every slice
+/// is 1-D). Gathering a unit is one all-gather per packed vector, and its full leaves are
+/// views of the result.
 ///
 /// [`gather`](Self::gather) rebuilds the full tree inside the loss, and its gradient
 /// arrives as slice gradients already averaged over the ranks:
@@ -75,22 +86,51 @@ impl<P: Tree> Sharded<P> {
             let works = leaves.iter().map(|t| group.broadcast_async(t, 0)).collect();
             leaves = wait_all(works)?;
         }
+        let mut kinds: Vec<(DType, Device, usize)> = Vec::new();
         let mut layout = Vec::with_capacity(leaves.len());
-        let mut slices = Vec::with_capacity(leaves.len());
-        let mut placeholders = Vec::with_capacity(leaves.len());
         for leaf in &leaves {
+            let (dtype, device) = (leaf.dtype(), leaf.device());
+            let kind = match kinds
+                .iter()
+                .position(|(t, d, _)| *t == dtype && *d == device)
+            {
+                Some(kind) => kind,
+                None => {
+                    kinds.push((dtype, device.clone(), 0));
+                    kinds.len() - 1
+                }
+            };
             let numel = leaf.numel();
-            let len = numel.div_ceil(world);
-            let flat = pack(from_ref(leaf), len * world)?;
-            slices.push(flat.narrow(0, rank * len, len)?.copy()?);
-            placeholders.push(Tensor::zeros(&[0], leaf.dtype(), &Device::cpu())?);
+            let offset = kinds[kind].2;
+            kinds[kind].2 += numel;
             layout.push(Leaf {
                 dims: leaf.dims().to_vec(),
                 numel,
-                len,
-                dtype: leaf.dtype(),
-                device: leaf.device(),
+                dtype,
+                device,
+                kind,
+                offset,
+                at: 0,
+                from: 0,
+                len: 0,
             });
+        }
+        let chunks: Vec<usize> = kinds.iter().map(|k| k.2.div_ceil(world)).collect();
+        let mut slices = Vec::with_capacity(leaves.len());
+        let mut placeholders = Vec::with_capacity(leaves.len());
+        for (leaf, info) in leaves.iter().zip(&mut layout) {
+            let chunk = chunks[info.kind];
+            let (lo, hi) = (rank * chunk, (rank + 1) * chunk);
+            let (first, last) = (info.offset, info.offset + info.numel);
+            let (start, end) = (lo.clamp(first, last), hi.clamp(first, last));
+            if start < end {
+                info.at = start - lo;
+                info.from = start - first;
+                info.len = end - start;
+            }
+            let flat = leaf.reshape(&[info.numel])?;
+            slices.push(flat.narrow(0, info.from, info.len)?.copy()?);
+            placeholders.push(Tensor::zeros(&[0], leaf.dtype(), &Device::cpu())?);
         }
         Ok(Sharded {
             group: group.clone(),
@@ -99,6 +139,7 @@ impl<P: Tree> Sharded<P> {
                 leaves: layout,
                 names: tree::names(full),
                 world,
+                chunks,
             }),
             slices,
         })
@@ -296,18 +337,16 @@ pub fn clip_grad_norm_across<P: Tree>(
     Ok((tree::from_leaves(grads, scaled)?, norm))
 }
 
-/// Groups of positions into `indices` whose leaves share a dtype and device.
-fn by_kind(layout: &Layout, indices: &[usize]) -> Vec<Vec<usize>> {
-    let mut groups: Vec<Vec<usize>> = Vec::new();
+/// Positions into `indices`, grouped by the packed vector their leaves belong to, each
+/// group with that vector's index and in packing order. `indices` must name every leaf of
+/// each vector it touches, in order.
+fn by_kind(layout: &Layout, indices: &[usize]) -> Vec<(usize, Vec<usize>)> {
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
     for (k, &leaf) in indices.iter().enumerate() {
-        let info = &layout.leaves[leaf];
-        let same = |g: &Vec<usize>| {
-            let head = &layout.leaves[indices[g[0]]];
-            head.dtype == info.dtype && head.device == info.device
-        };
-        match groups.iter_mut().find(|g| same(g)) {
-            Some(group) => group.push(k),
-            None => groups.push(vec![k]),
+        let kind = layout.leaves[leaf].kind;
+        match groups.iter_mut().find(|(g, _)| *g == kind) {
+            Some((_, group)) => group.push(k),
+            None => groups.push((kind, vec![k])),
         }
     }
     groups
@@ -320,7 +359,7 @@ enum Gathering {
 }
 
 /// Start gathering the full leaves `indices` of `layout` from this rank's `slices` of
-/// them: one all-gather per dtype and device.
+/// them: one all-gather per packed vector.
 fn start_gather(
     group: &ProcessGroup,
     layout: &Layout,
@@ -329,10 +368,17 @@ fn start_gather(
 ) -> TraceResult<Gathering> {
     let packed = by_kind(layout, indices)
         .iter()
-        .map(|kind| {
-            let parts: Vec<Tensor> = kind.iter().map(|&k| slices[k].clone()).collect();
-            let len = parts.iter().map(Tensor::numel).sum();
-            pack(&parts, len)
+        .map(|(kind, members)| {
+            let parts: Vec<Tensor> = members
+                .iter()
+                .filter(|&&k| layout.leaves[indices[k]].len > 0)
+                .map(|&k| slices[k].clone())
+                .collect();
+            if parts.is_empty() {
+                let head = &layout.leaves[indices[members[0]]];
+                return Tensor::zeros(&[layout.chunks[*kind]], head.dtype, &head.device);
+            }
+            pack(&parts, layout.chunks[*kind])
         })
         .collect::<TensorResult<Vec<_>>>()?;
     Ok(if layout.world == 1 {
@@ -342,7 +388,8 @@ fn start_gather(
     })
 }
 
-/// The full leaves a [`start_gather`] of the same `indices` began.
+/// The full leaves a [`start_gather`] of the same `indices` began, as views of the
+/// gathered vectors.
 fn finish_gather(
     layout: &Layout,
     indices: &[usize],
@@ -352,22 +399,14 @@ fn finish_gather(
         Gathering::Done(packed) => packed,
         Gathering::Started(works) => wait_all(works)?,
     };
-    let kinds = by_kind(layout, indices);
     let mut out: Vec<Option<Tensor>> = vec![None; indices.len()];
-    for (kind, flat) in kinds.iter().zip(&gathered) {
-        let total: usize = kind.iter().map(|&k| layout.leaves[indices[k]].len).sum();
-        let mut offset = 0;
-        for &k in kind {
+    for ((_, members), flat) in by_kind(layout, indices).iter().zip(&gathered) {
+        for &k in members {
             let leaf = &layout.leaves[indices[k]];
-            let pieces = (0..layout.world)
-                .map(|r| flat.narrow(0, r * total + offset, leaf.len))
-                .collect::<TensorResult<Vec<_>>>()?;
-            let whole = match pieces.as_slice() {
-                [only] => only.clone(),
-                _ => Tensor::cat0(&pieces)?,
-            };
-            out[k] = Some(whole.narrow(0, 0, leaf.numel)?.reshape(&leaf.dims)?);
-            offset += leaf.len;
+            out[k] = Some(
+                flat.narrow(0, leaf.offset, leaf.numel)?
+                    .reshape(&leaf.dims)?,
+            );
         }
     }
     Ok(out.into_iter().flatten().collect())
@@ -388,7 +427,7 @@ fn gather_slices(
 }
 
 /// This rank's slices of the mean over ranks of the full leaves `fulls`, which are the
-/// leaves `indices` of `layout`: one reduce-scatter per dtype and device.
+/// leaves `indices` of `layout`: one reduce-scatter per packed vector.
 fn scatter_fulls(
     group: &ProcessGroup,
     layout: &Layout,
@@ -396,25 +435,13 @@ fn scatter_fulls(
     fulls: &[Tensor],
 ) -> TraceResult<Vec<Tensor>> {
     let kinds = by_kind(layout, indices);
-    let mut packed = Vec::with_capacity(kinds.len());
-    for kind in &kinds {
-        let padded = kind
-            .iter()
-            .map(|&k| {
-                let leaf = &layout.leaves[indices[k]];
-                pack(from_ref(&fulls[k]), leaf.len * layout.world)
-            })
-            .collect::<TensorResult<Vec<_>>>()?;
-        let mut parts = Vec::with_capacity(kind.len() * layout.world);
-        for r in 0..layout.world {
-            for (&k, flat) in kind.iter().zip(&padded) {
-                let len = layout.leaves[indices[k]].len;
-                parts.push(flat.narrow(0, r * len, len)?);
-            }
-        }
-        let total = parts.iter().map(Tensor::numel).sum();
-        packed.push(pack(&parts, total)?);
-    }
+    let packed = kinds
+        .iter()
+        .map(|(kind, members)| {
+            let parts: Vec<Tensor> = members.iter().map(|&k| fulls[k].clone()).collect();
+            pack(&parts, layout.chunks[*kind] * layout.world)
+        })
+        .collect::<TensorResult<Vec<_>>>()?;
     let reduced = if layout.world == 1 {
         packed
     } else {
@@ -425,12 +452,10 @@ fn scatter_fulls(
         wait_all(works)?
     };
     let mut out: Vec<Option<Tensor>> = vec![None; indices.len()];
-    for (kind, flat) in kinds.iter().zip(&reduced) {
-        let mut offset = 0;
-        for &k in kind {
-            let len = layout.leaves[indices[k]].len;
-            out[k] = Some(flat.narrow(0, offset, len)?);
-            offset += len;
+    for ((_, members), chunk) in kinds.iter().zip(&reduced) {
+        for &k in members {
+            let leaf = &layout.leaves[indices[k]];
+            out[k] = Some(chunk.narrow(0, leaf.at, leaf.len)?);
         }
     }
     Ok(out.into_iter().flatten().collect())
@@ -520,6 +545,8 @@ fn scatter_op(
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
+
+    use std::slice::from_ref;
 
     use super::super::ddp::tests::{close, on_local_ranks, skew, weights};
     use super::*;
