@@ -22,7 +22,7 @@ let net = Sequential::new()
     .push(Linear::new(2, 8, true, 1, DType::F32, &device)?)
     .push(Activation::Tanh)
     .push(Linear::new(8, 1, true, 2, DType::F32, &device)?);
-let mut optimizer = AdamW::new(net.parameter_vars(), AdamConfig::default())?;
+let mut optimizer = Adam::new(net.parameter_vars(), AdamConfig::default())?;
 for _ in 0..300 {
     optimizer.zero_grad();
     functional::mse(&net.forward(&x)?, &y)?.backward()?;

@@ -5,6 +5,6 @@ pub use crate::nn::{
     Activation, BatchNorm2d, Conv2d, Dropout, Embedding, Flatten, LayerNorm, Linear, MaxPool2d,
     Module, Sequential,
 };
-pub use crate::optim::{Adam, AdamW, Optimizer, Sgd};
+pub use crate::optim::{Adam, Optimizer, Sgd};
 pub use crate::tensor::Tensor;
 pub use crate::{BFloat16, DType, Float16};

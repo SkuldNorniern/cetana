@@ -144,7 +144,7 @@ mod tests {
 
     use super::*;
     use crate::checkpoint::temp_path;
-    use crate::optim::{AdamConfig, AdamW};
+    use crate::optim::{Adam, AdamConfig};
 
     fn parameter(values: Vec<f32>) -> Var {
         let n = values.len();
@@ -154,14 +154,14 @@ mod tests {
     #[test]
     fn files_of_another_rank_or_shape_are_rejected() {
         let var = parameter(vec![1.0, 2.0]);
-        let mut adam = AdamW::new(vec![var.clone()], AdamConfig::default()).unwrap();
+        let mut adam = Adam::new(vec![var.clone()], AdamConfig::default()).unwrap();
         let path = temp_path("shard");
         let cpu = Device::cpu();
         save_shards(&path, 0, 2, from_ref(&var), &adam).unwrap();
         let written = shard_path(&path, 0, 2);
 
         let wider = parameter(vec![0.0; 3]);
-        let mut other = AdamW::new(vec![wider.clone()], AdamConfig::default()).unwrap();
+        let mut other = Adam::new(vec![wider.clone()], AdamConfig::default()).unwrap();
         let result = load_shards(&path, 0, 2, &[wider], &mut other, &cpu);
         assert!(matches!(
             result,

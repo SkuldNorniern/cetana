@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::{Adam, AdamCore, AdamW, Moments};
+use super::{Adam, Moments};
 use crate::optim::error::OptimResult;
 use crate::optim::state::{check_names, reject_unknown, step_tensor, take_buffer, take_step};
 use crate::tensor::Tensor;
@@ -10,8 +10,13 @@ const EXP_AVG_SQ: &str = "exp_avg_sq";
 const STEP: &str = "step";
 const MASTER: &str = "master";
 
-impl AdamCore {
-    fn state_dict(&self, names: &[String]) -> OptimResult<BTreeMap<String, Tensor>> {
+impl Adam {
+    /// Moments as `exp_avg.<name>` and `exp_avg_sq.<name>` plus an i32 scalar
+    /// `step.<name>` for every parameter that has been stepped, and the `f32` master copy
+    /// as `master.<name>` where the optimizer keeps one. `names` pairs with the
+    /// parameters the optimizer was built from, for example from `Module::parameters`.
+    /// Hyperparameters and the learning rate are not stored.
+    pub fn state_dict(&self, names: &[String]) -> OptimResult<BTreeMap<String, Tensor>> {
         check_names(&self.params, names)?;
         let mut out = BTreeMap::new();
         for (name, moments) in names.iter().zip(&self.state) {
@@ -29,7 +34,10 @@ impl AdamCore {
         Ok(out)
     }
 
-    fn load_state_dict(
+    /// Replace the moments from a [`state_dict`](Self::state_dict). A parameter has all of
+    /// its three entries or none; shapes must match and no other keys may be present. The
+    /// optimizer is untouched on error.
+    pub fn load_state_dict(
         &mut self,
         names: &[String],
         state: &BTreeMap<String, Tensor>,
@@ -64,50 +72,6 @@ impl AdamCore {
         reject_unknown(state, &known)?;
         self.state = next;
         Ok(())
-    }
-}
-
-impl Adam {
-    /// Moments as `exp_avg.<name>` and `exp_avg_sq.<name>` plus an i32 scalar
-    /// `step.<name>` for every parameter that has been stepped, and the `f32` master copy
-    /// as `master.<name>` where the optimizer keeps one. `names` pairs with the
-    /// parameters the optimizer was built from, for example from `Module::parameters`.
-    /// Hyperparameters and the learning rate are not stored.
-    pub fn state_dict(&self, names: &[String]) -> OptimResult<BTreeMap<String, Tensor>> {
-        self.0.state_dict(names)
-    }
-
-    /// Replace the moments from a [`state_dict`](Self::state_dict). A parameter has all of
-    /// its three entries or none; shapes must match and no other keys may be present. The
-    /// optimizer is untouched on error.
-    pub fn load_state_dict(
-        &mut self,
-        names: &[String],
-        state: &BTreeMap<String, Tensor>,
-    ) -> OptimResult<()> {
-        self.0.load_state_dict(names, state)
-    }
-}
-
-impl AdamW {
-    /// Moments as `exp_avg.<name>` and `exp_avg_sq.<name>` plus an i32 scalar
-    /// `step.<name>` for every parameter that has been stepped, and the `f32` master copy
-    /// as `master.<name>` where the optimizer keeps one. `names` pairs with the
-    /// parameters the optimizer was built from, for example from `Module::parameters`.
-    /// Hyperparameters and the learning rate are not stored.
-    pub fn state_dict(&self, names: &[String]) -> OptimResult<BTreeMap<String, Tensor>> {
-        self.0.state_dict(names)
-    }
-
-    /// Replace the moments from a [`state_dict`](Self::state_dict). A parameter has all of
-    /// its three entries or none; shapes must match and no other keys may be present. The
-    /// optimizer is untouched on error.
-    pub fn load_state_dict(
-        &mut self,
-        names: &[String],
-        state: &BTreeMap<String, Tensor>,
-    ) -> OptimResult<()> {
-        self.0.load_state_dict(names, state)
     }
 }
 
@@ -164,10 +128,11 @@ mod tests {
         let config = AdamConfig {
             lr: 0.05,
             weight_decay: 0.1,
+            decoupled_weight_decay: decoupled,
             ..AdamConfig::default()
         };
         let a_params = params(device);
-        let mut a = AdamCore::new(a_params.clone(), config, decoupled).unwrap();
+        let mut a = Adam::new(a_params.clone(), config).unwrap();
         for round in 0..3 {
             feed(&a_params, round);
             a.run(None).unwrap();
@@ -182,7 +147,7 @@ mod tests {
             .collect();
 
         let b_params = copies(&a_params);
-        let mut b = AdamCore::new(b_params.clone(), config, decoupled).unwrap();
+        let mut b = Adam::new(b_params.clone(), config).unwrap();
         let (state, _) = checkpoint::load(&path, device).unwrap();
         let _ = fs::remove_file(&path);
         b.load_state_dict(&names(), &state).unwrap();
@@ -194,7 +159,7 @@ mod tests {
             assert_eq!(values(&a_params), values(&b_params));
         }
         let fresh_params = copies(&a_params);
-        let mut fresh = AdamCore::new(fresh_params.clone(), config, decoupled).unwrap();
+        let mut fresh = Adam::new(fresh_params.clone(), config).unwrap();
         feed(&a_params, 6);
         feed(&fresh_params, 6);
         a.run(None).unwrap();

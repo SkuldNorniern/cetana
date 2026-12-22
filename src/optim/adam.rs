@@ -8,15 +8,17 @@ use super::group::{Hyper, ParamGroup, flatten};
 use crate::autodiff::Var;
 use crate::tensor::{AdamTensors, AdamUpdate, Tensor, adam_update_many};
 
-/// Hyperparameters for [`Adam`] and [`AdamW`].
+/// Hyperparameters for [`Adam`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AdamConfig {
     pub lr: f64,
     pub beta1: f64,
     pub beta2: f64,
     pub eps: f64,
-    /// L2 penalty for [`Adam`]; decoupled decay for [`AdamW`].
+    /// L2 penalty added to the gradient, or with `decoupled_weight_decay` a decay of the
+    /// weight itself (AdamW).
     pub weight_decay: f64,
+    pub decoupled_weight_decay: bool,
 }
 
 impl Default for AdamConfig {
@@ -27,6 +29,7 @@ impl Default for AdamConfig {
             beta2: 0.999,
             eps: 1e-8,
             weight_decay: 0.0,
+            decoupled_weight_decay: false,
         }
     }
 }
@@ -56,37 +59,41 @@ fn is_half(dtype: DType) -> bool {
     matches!(dtype, DType::BF16 | DType::F16)
 }
 
+/// Adam, or AdamW with [`AdamConfig::decoupled_weight_decay`].
 #[derive(Debug)]
-struct AdamCore {
+pub struct Adam {
     params: Vec<Var>,
     hyper: Vec<Hyper>,
     config: AdamConfig,
-    decoupled: bool,
     master_weights: bool,
     state: Vec<Option<Moments>>,
 }
 
-impl AdamCore {
-    fn new(params: Vec<Var>, config: AdamConfig, decoupled: bool) -> OptimResult<AdamCore> {
+impl Adam {
+    /// Validates the configuration.
+    pub fn new(params: Vec<Var>, config: AdamConfig) -> OptimResult<Adam> {
         let hyper = Hyper::uniform(config.weight_decay, params.len());
-        AdamCore::build(params, hyper, config, decoupled)
+        Adam::build(params, hyper, config)
     }
 
-    fn grouped(
-        groups: Vec<ParamGroup>,
-        config: AdamConfig,
-        decoupled: bool,
-    ) -> OptimResult<AdamCore> {
+    /// Like `new` with the weight decay of each group in place of `config.weight_decay`
+    /// and the learning rate scaled by each group's `lr_scale`.
+    pub fn with_groups(groups: Vec<ParamGroup>, config: AdamConfig) -> OptimResult<Adam> {
         let (params, hyper) = flatten(groups)?;
-        AdamCore::build(params, hyper, config, decoupled)
+        Adam::build(params, hyper, config)
     }
 
-    fn build(
-        params: Vec<Var>,
-        hyper: Vec<Hyper>,
-        config: AdamConfig,
-        decoupled: bool,
-    ) -> OptimResult<AdamCore> {
+    /// Keep an `f32` master copy of every bf16 and f16 parameter: the update is computed
+    /// and accumulated in `f32` and the parameter takes its rounded value, so small steps
+    /// are not lost to rounding. Costs 4 bytes per element of those parameters and is
+    /// included in the state dict. The copy is made at a parameter's first step, so set
+    /// parameter values before stepping or restore the optimizer state afterwards.
+    pub fn with_master_weights(mut self) -> Adam {
+        self.master_weights = true;
+        self
+    }
+
+    fn build(params: Vec<Var>, hyper: Vec<Hyper>, config: AdamConfig) -> OptimResult<Adam> {
         require(config.lr >= 0.0 && config.lr.is_finite(), "lr", config.lr)?;
         require((0.0..1.0).contains(&config.beta1), "beta1", config.beta1)?;
         require((0.0..1.0).contains(&config.beta2), "beta2", config.beta2)?;
@@ -97,11 +104,10 @@ impl AdamCore {
             config.weight_decay,
         )?;
         let state = params.iter().map(|_| None).collect();
-        Ok(AdamCore {
+        Ok(Adam {
             params,
             hyper,
             config,
-            decoupled,
             master_weights: false,
             state,
         })
@@ -114,7 +120,7 @@ impl AdamCore {
         let mut g = grad.clone();
         let mut w = w.clone();
         if decay != 0.0 {
-            if self.decoupled {
+            if c.decoupled_weight_decay {
                 w = w.mul_scalar(1.0 - lr * decay)?;
             } else {
                 g = g.add(&w.mul_scalar(decay)?)?;
@@ -258,7 +264,7 @@ impl AdamCore {
                 beta2: c.beta2,
                 eps: c.eps,
                 weight_decay: hyper.decay,
-                decoupled: self.decoupled,
+                decoupled: c.decoupled_weight_decay,
             };
             let items: Vec<AdamTensors<'_>> = fused
                 .iter()
@@ -350,52 +356,25 @@ fn count_skips(skip: Option<&Tensor>, fused: &mut [(Tensor, Tensor, Moments)]) -
     Ok(())
 }
 
-/// Adam with weight decay applied as an L2 penalty on the gradient.
-#[derive(Debug)]
-pub struct Adam(AdamCore);
-
-impl Adam {
-    /// Validates the configuration.
-    pub fn new(params: Vec<Var>, config: AdamConfig) -> OptimResult<Adam> {
-        Ok(Adam(AdamCore::new(params, config, false)?))
-    }
-
-    /// Like `new` with the weight decay of each group in place of `config.weight_decay`
-    /// and the learning rate scaled by each group's `lr_scale`.
-    pub fn with_groups(groups: Vec<ParamGroup>, config: AdamConfig) -> OptimResult<Adam> {
-        Ok(Adam(AdamCore::grouped(groups, config, false)?))
-    }
-
-    /// Keep an `f32` master copy of every bf16 and f16 parameter: the update is computed
-    /// and accumulated in `f32` and the parameter takes its rounded value, so small steps
-    /// are not lost to rounding. Costs 4 bytes per element of those parameters and is
-    /// included in the state dict. The copy is made at a parameter's first step, so set
-    /// parameter values before stepping or restore the optimizer state afterwards.
-    pub fn with_master_weights(mut self) -> Adam {
-        self.0.master_weights = true;
-        self
-    }
-}
-
 impl Optimizer for Adam {
     fn step(&mut self) -> OptimResult<()> {
-        self.0.run(None)
+        self.run(None)
     }
 
     fn step_unless_inf(&mut self, found_inf: &Tensor) -> OptimResult<()> {
-        self.0.run(Some(found_inf))
+        self.run(Some(found_inf))
     }
 
     fn zero_grad(&self) {
-        self.0.params.iter().for_each(Var::zero_grad);
+        self.params.iter().for_each(Var::zero_grad);
     }
 
     fn lr(&self) -> f64 {
-        self.0.config.lr
+        self.config.lr
     }
 
     fn set_lr(&mut self, lr: f64) {
-        self.0.config.lr = lr;
+        self.config.lr = lr;
     }
 
     fn state_dict(&self, names: &[String]) -> OptimResult<BTreeMap<String, Tensor>> {
@@ -411,72 +390,18 @@ impl Optimizer for Adam {
     }
 }
 
-/// Adam with weight decay decoupled from the gradient.
-#[derive(Debug)]
-pub struct AdamW(AdamCore);
-
-impl AdamW {
-    /// Validates the configuration.
-    pub fn new(params: Vec<Var>, config: AdamConfig) -> OptimResult<AdamW> {
-        Ok(AdamW(AdamCore::new(params, config, true)?))
-    }
-
-    /// Like `new` with the weight decay of each group in place of `config.weight_decay`
-    /// and the learning rate scaled by each group's `lr_scale`.
-    pub fn with_groups(groups: Vec<ParamGroup>, config: AdamConfig) -> OptimResult<AdamW> {
-        Ok(AdamW(AdamCore::grouped(groups, config, true)?))
-    }
-
-    /// Keep an `f32` master copy of every bf16 and f16 parameter: the update is computed
-    /// and accumulated in `f32` and the parameter takes its rounded value, so small steps
-    /// are not lost to rounding. Costs 4 bytes per element of those parameters and is
-    /// included in the state dict. The copy is made at a parameter's first step, so set
-    /// parameter values before stepping or restore the optimizer state afterwards.
-    pub fn with_master_weights(mut self) -> AdamW {
-        self.0.master_weights = true;
-        self
-    }
-}
-
-impl Optimizer for AdamW {
-    fn step(&mut self) -> OptimResult<()> {
-        self.0.run(None)
-    }
-
-    fn step_unless_inf(&mut self, found_inf: &Tensor) -> OptimResult<()> {
-        self.0.run(Some(found_inf))
-    }
-
-    fn zero_grad(&self) {
-        self.0.params.iter().for_each(Var::zero_grad);
-    }
-
-    fn lr(&self) -> f64 {
-        self.0.config.lr
-    }
-
-    fn set_lr(&mut self, lr: f64) {
-        self.0.config.lr = lr;
-    }
-
-    fn state_dict(&self, names: &[String]) -> OptimResult<BTreeMap<String, Tensor>> {
-        AdamW::state_dict(self, names)
-    }
-
-    fn load_state_dict(
-        &mut self,
-        names: &[String],
-        state: &BTreeMap<String, Tensor>,
-    ) -> OptimResult<()> {
-        AdamW::load_state_dict(self, names, state)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::device::Device;
     use crate::nn::gpu_device;
+
+    fn adamw(config: AdamConfig) -> AdamConfig {
+        AdamConfig {
+            decoupled_weight_decay: true,
+            ..config
+        }
+    }
 
     fn param(values: &[f32]) -> Var {
         let w = Tensor::from_slice(values, &[values.len()], &Device::cpu()).unwrap();
@@ -522,11 +447,11 @@ mod tests {
         let grads = [[0.5f32, -1.0], [0.2, 0.3], [-0.4, 2.0]];
         for decoupled in [false, true] {
             let w = param(&[1.0, 2.0]);
-            let mut optimizer: Box<dyn Optimizer> = if decoupled {
-                Box::new(AdamW::new(vec![w.clone()], config).unwrap())
-            } else {
-                Box::new(Adam::new(vec![w.clone()], config).unwrap())
+            let config = AdamConfig {
+                decoupled_weight_decay: decoupled,
+                ..config
             };
+            let mut optimizer = Adam::new(vec![w.clone()], config).unwrap();
             for g in &grads {
                 feed(&w, g);
                 optimizer.step().unwrap();
@@ -552,7 +477,10 @@ mod tests {
         };
         let w = param(&[1.0, 2.0]);
         feed(&w, &[0.5, -1.0]);
-        AdamW::new(vec![w.clone()], config).unwrap().step().unwrap();
+        Adam::new(vec![w.clone()], adamw(config))
+            .unwrap()
+            .step()
+            .unwrap();
         let got = read(&w);
         assert!((got[0] - 0.989).abs() < 1e-6 && (got[1] - 2.008).abs() < 1e-6);
         let w = param(&[1.0, 2.0]);
@@ -586,7 +514,7 @@ mod tests {
                     Var::parameter(w)
                 })
                 .collect();
-            let mut adam = AdamW::new(vars.clone(), config).unwrap();
+            let mut adam = Adam::new(vars.clone(), adamw(config)).unwrap();
             if master {
                 adam = adam.with_master_weights();
             }
@@ -640,7 +568,7 @@ mod tests {
         adam.step().unwrap();
         feed(&w, &[1.0, 2.0, 3.0]);
         assert!(adam.step().is_err());
-        assert_eq!(adam.0.state[0].as_ref().map(|s| s.steps), Some(1));
+        assert_eq!(adam.state[0].as_ref().map(|s| s.steps), Some(1));
     }
 
     #[test]
@@ -666,11 +594,11 @@ mod tests {
                     ParamGroup::new(vec![vars[1].clone()], 0.0).with_lr_scale(0.5),
                     ParamGroup::new(vec![vars[2].clone()], 0.1).with_lr_scale(2.0),
                 ];
-                let mut optimizer: Box<dyn Optimizer> = if decoupled {
-                    Box::new(AdamW::with_groups(groups, config).unwrap())
-                } else {
-                    Box::new(Adam::with_groups(groups, config).unwrap())
+                let config = AdamConfig {
+                    decoupled_weight_decay: decoupled,
+                    ..config
                 };
+                let mut optimizer = Adam::with_groups(groups, config).unwrap();
                 for g in &grads {
                     for var in &vars {
                         var.set_grad(Some(Tensor::from_slice(g, &[2], device).unwrap()));
@@ -744,7 +672,14 @@ mod tests {
                             Var::parameter(w)
                         })
                         .collect();
-                    let core = AdamCore::new(vars.clone(), config, decoupled).unwrap();
+                    let core = Adam::new(
+                        vars.clone(),
+                        AdamConfig {
+                            decoupled_weight_decay: decoupled,
+                            ..config
+                        },
+                    )
+                    .unwrap();
                     (vars, core)
                 };
                 let (on_cpu, mut cpu_core) = make(&Device::cpu());
@@ -807,7 +742,7 @@ mod tests {
                 .unwrap();
             let run = |master: bool| {
                 let w = Var::parameter(bf16(&start));
-                let mut opt = AdamW::new(vec![w.clone()], config).unwrap();
+                let mut opt = Adam::new(vec![w.clone()], adamw(config)).unwrap();
                 if master {
                     opt = opt.with_master_weights();
                 }
@@ -855,11 +790,11 @@ mod tests {
                 worst_with <= 0.004 && worst_without > 0.005,
                 "{device:?} {worst_with} {worst_without}"
             );
-            let mut again = AdamW::new(Vec::new(), config)
+            let mut again = Adam::new(Vec::new(), adamw(config))
                 .unwrap()
                 .with_master_weights();
             assert!(again.load_state_dict(&[], &BTreeMap::new()).is_ok());
-            let mut fresh = AdamW::new(vec![Var::parameter(bf16(&start))], config)
+            let mut fresh = Adam::new(vec![Var::parameter(bf16(&start))], adamw(config))
                 .unwrap()
                 .with_master_weights();
             fresh.load_state_dict(&["w".to_string()], &state).unwrap();

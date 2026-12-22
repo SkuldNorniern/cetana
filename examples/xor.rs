@@ -11,7 +11,7 @@ use cetana::autodiff::{Var, functional};
 use cetana::checkpoint::{load_module, save_module};
 use cetana::device::Device;
 use cetana::nn::{Activation, Linear, Module, Sequential};
-use cetana::optim::{AdamConfig, AdamW, Optimizer};
+use cetana::optim::{Adam, AdamConfig, Optimizer};
 use cetana::tensor::Tensor;
 
 struct Failure(String);
@@ -67,10 +67,11 @@ fn run() -> Result<(), Failure> {
     let y = Tensor::from_vec(vec![0.0f32, 1.0, 1.0, 0.0], &[4, 1], &device)?;
     let (x, y) = (Var::new(x), Var::new(y));
 
-    let mut optimizer = AdamW::new(
+    let mut optimizer = Adam::new(
         net.parameter_vars(),
         AdamConfig {
             lr: 0.05,
+            decoupled_weight_decay: true,
             ..AdamConfig::default()
         },
     )?;

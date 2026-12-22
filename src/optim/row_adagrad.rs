@@ -150,8 +150,7 @@ mod tests {
     use crate::device::Device;
     use crate::nn::gpu_device;
     use crate::optim::{
-        Adagrad, AdagradConfig, Adam, AdamConfig, AdamW, OptimError, Optimizer, ParamGroup, Sgd,
-        SgdConfig,
+        Adagrad, AdagradConfig, Adam, AdamConfig, OptimError, Optimizer, ParamGroup, Sgd, SgdConfig,
     };
 
     const ROWS: usize = 600;
@@ -271,10 +270,9 @@ mod tests {
             held.set_row_grad(Some(grad.clone()));
             vec![w(), held]
         };
-        let mut dense: [Box<dyn Optimizer>; 3] = [
+        let mut dense: [Box<dyn Optimizer>; 2] = [
             Box::new(Sgd::new(pair(), SgdConfig::default()).unwrap()),
             Box::new(Adam::new(pair(), AdamConfig::default()).unwrap()),
-            Box::new(AdamW::new(pair(), AdamConfig::default()).unwrap()),
         ];
         for optimizer in &mut dense {
             assert!(matches!(

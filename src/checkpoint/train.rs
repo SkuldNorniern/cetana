@@ -209,11 +209,11 @@ mod tests {
     use crate::autodiff::{Var, functional};
     use crate::data::{DataLoader, ShuffledSampler, TensorDataset};
     use crate::nn::{Activation, Linear, Sequential, gpu_device};
-    use crate::optim::{AdamConfig, AdamW, LrSchedule, OneCycle, ScalerConfig, Sgd, SgdConfig};
+    use crate::optim::{Adam, AdamConfig, LrSchedule, OneCycle, ScalerConfig, Sgd, SgdConfig};
 
     struct Run {
         net: Sequential,
-        optimizer: AdamW,
+        optimizer: Adam,
         scaler: GradScaler,
         ema: Ema,
         progress: TrainProgress,
@@ -231,10 +231,11 @@ mod tests {
             let params = net.parameter_vars();
             let config = AdamConfig {
                 weight_decay: 0.01,
+                decoupled_weight_decay: true,
                 ..AdamConfig::default()
             };
             Run {
-                optimizer: AdamW::new(params.clone(), config).unwrap(),
+                optimizer: Adam::new(params.clone(), config).unwrap(),
                 scaler: GradScaler::new(ScalerConfig::default(), device).unwrap(),
                 ema: Ema::new(params, 0.9).unwrap(),
                 net,

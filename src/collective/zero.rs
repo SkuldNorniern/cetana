@@ -405,7 +405,7 @@ pub(super) mod tests {
     use crate::autodiff::{RowGrad, functional};
     use crate::checkpoint::temp_path;
     use crate::nn::{Activation, Linear, Module, Sequential};
-    use crate::optim::{AdamConfig, AdamW, clip_grad_norm};
+    use crate::optim::{Adam, AdamConfig, clip_grad_norm};
 
     pub(in crate::collective) const BATCH: usize = 12;
     pub(in crate::collective) const STEPS: usize = 8;
@@ -435,6 +435,7 @@ pub(super) mod tests {
     pub(in crate::collective) fn adam() -> AdamConfig {
         AdamConfig {
             lr: 0.02,
+            decoupled_weight_decay: true,
             ..AdamConfig::default()
         }
     }
@@ -470,7 +471,7 @@ pub(super) mod tests {
 
     pub(in crate::collective) fn single_rank(device: &Device) -> Vec<f32> {
         let net = model(device);
-        let mut adam = AdamW::with_groups(param_groups(&net), adam()).unwrap();
+        let mut adam = Adam::with_groups(param_groups(&net), adam()).unwrap();
         let params = net.parameter_vars();
         for step in 0..STEPS {
             let (x, y) = batch(step, 0..BATCH, device);
@@ -503,7 +504,7 @@ pub(super) mod tests {
             }
         }
         let mut zero = Zero::new(&group, param_groups(&net), stage, bucket_bytes, |groups| {
-            AdamW::with_groups(groups, adam())
+            Adam::with_groups(groups, adam())
         })
         .unwrap();
         let per = BATCH / group.world_size();
@@ -588,7 +589,7 @@ pub(super) mod tests {
             }
         }
         let mut zero = Zero::new(&group, param_groups(&net), stage, 64, |groups| {
-            AdamW::with_groups(groups, adam())
+            Adam::with_groups(groups, adam())
         })
         .unwrap();
         if resume {

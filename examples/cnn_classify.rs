@@ -16,7 +16,7 @@ use cetana::nn::{
     Activation, AdaptiveAvgPool2d, BatchNorm2d, Conv2d, Conv2dConfig, Flatten, Linear, MaxPool2d,
     Module, Sequential,
 };
-use cetana::optim::{AdamConfig, AdamW, Optimizer};
+use cetana::optim::{Adam, AdamConfig, Optimizer};
 use cetana::tensor::{Conv2dSpec, Pool2dSpec, Tensor};
 
 struct Failure(String);
@@ -171,10 +171,11 @@ fn run() -> Result<(), Failure> {
         .push(Flatten)
         .push(Linear::new(16 * 4, CLASSES, true, 3, DType::F32, &cpu)?);
     net.to(&device)?;
-    let mut optimizer = AdamW::new(
+    let mut optimizer = Adam::new(
         net.parameter_vars(),
         AdamConfig {
             lr: 5e-3,
+            decoupled_weight_decay: true,
             ..AdamConfig::default()
         },
     )?;

@@ -478,7 +478,7 @@ mod tests {
     use crate::autodiff::functional;
     use crate::device::Device;
     use crate::nn::{Linear, Module};
-    use crate::optim::{AdamW, OptimError};
+    use crate::optim::{Adam, OptimError};
 
     struct Net {
         first: Arc<Linear>,
@@ -546,7 +546,7 @@ mod tests {
         let mut fsdp = Fsdp::new(
             &group,
             vec![groups_of(&net.first), groups_of(&net.second)],
-            |groups| AdamW::with_groups(groups, adam()),
+            |groups| Adam::with_groups(groups, adam()),
         )
         .unwrap();
         fsdp.set_prefetch(prefetch);

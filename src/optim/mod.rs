@@ -21,7 +21,7 @@ mod state;
 
 pub use adafactor::{Adafactor, AdafactorConfig};
 pub use adagrad::{Adagrad, AdagradConfig};
-pub use adam::{Adam, AdamConfig, AdamW};
+pub use adam::{Adam, AdamConfig};
 pub use clip::{clip_grad_norm, clip_grad_value};
 pub use ema::Ema;
 pub(crate) use error::reject_row_grads;
@@ -49,9 +49,9 @@ pub trait Optimizer {
     fn step(&mut self) -> OptimResult<()>;
 
     /// Like [`step`](Optimizer::step) but changing nothing when the one-element `f32`
-    /// tensor `found_inf` is not zero, as left by [`GradScaler::unscale_`]. Adam and AdamW
-    /// read the flag inside their fused kernels, with no host read, and still count the
-    /// step for bias correction; parameters they update unfused and every SGD parameter
+    /// tensor `found_inf` is not zero, as left by [`GradScaler::unscale_`]. Adam
+    /// reads the flag inside its fused kernels, with no host read, and still counts the
+    /// step for bias correction; parameters it updates unfused and every SGD parameter
     /// read the flag on the host.
     fn step_unless_inf(&mut self, found_inf: &Tensor) -> OptimResult<()>;
 
@@ -110,7 +110,7 @@ mod tests {
             .unwrap();
         let (x, y) = (Var::new(x), Var::new(y));
         let params = net.parameter_vars();
-        let mut adam = AdamW::new(params.clone(), AdamConfig::default()).unwrap();
+        let mut adam = Adam::new(params.clone(), AdamConfig::default()).unwrap();
         let schedule = Cosine {
             base: 0.05,
             min: 0.001,

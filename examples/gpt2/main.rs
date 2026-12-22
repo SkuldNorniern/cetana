@@ -34,7 +34,7 @@
 //! processes on one machine (`CETANA_SHM_SLOTS`, `CETANA_SHM_SLOT_BYTES`).
 //!
 //! `--zero 1|2|3` shards memory across the ranks of a `--ddp` group: 1 keeps only a slice of
-//! the AdamW state per rank, 2 also reduce-scatters gradients so a rank holds a slice of
+//! the Adam state per rank, 2 also reduce-scatters gradients so a rank holds a slice of
 //! them, and 3 also keeps parameters as slices, gathering each transformer block only while
 //! it runs. The loss curve matches plain `--ddp`. It does not combine with `--jit` or
 //! `--grad-scaler`.
@@ -73,7 +73,7 @@ use cetana::data::{DataLoader, DistributedSampler, TokenBuffer, TokenDataset, To
 use cetana::device::Device;
 use cetana::nn::Module;
 use cetana::optim::{
-    AdamConfig, AdamW, Cosine, GradScaler, LrSchedule, OptimResult, Optimizer, ParamGroup,
+    Adam, AdamConfig, Cosine, GradScaler, LrSchedule, OptimResult, Optimizer, ParamGroup,
     ScalerConfig, clip_grad_norm,
 };
 use cetana::parallel::Schedule;
@@ -387,13 +387,13 @@ fn rank_device(_on_gpu: bool, _rank: usize) -> Result<Device, Failure> {
 }
 
 enum Engine {
-    Plain(AdamW),
-    Zero(Zero<AdamW>),
-    Fsdp(Fsdp<AdamW>),
+    Plain(Adam),
+    Zero(Zero<Adam>),
+    Fsdp(Fsdp<Adam>),
 }
 
 impl Engine {
-    fn optimizer_mut(&mut self) -> &mut AdamW {
+    fn optimizer_mut(&mut self) -> &mut Adam {
         match self {
             Engine::Plain(optimizer) => optimizer,
             Engine::Zero(zero) => zero.optimizer_mut(),
@@ -476,11 +476,12 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
     let config_adam = AdamConfig {
         lr,
         beta2: 0.99,
+        decoupled_weight_decay: true,
         ..AdamConfig::default()
     };
     let master = options.master_weights;
-    let make = move |groups: Vec<ParamGroup>| -> OptimResult<AdamW> {
-        let optimizer = AdamW::with_groups(groups, config_adam)?;
+    let make = move |groups: Vec<ParamGroup>| -> OptimResult<Adam> {
+        let optimizer = Adam::with_groups(groups, config_adam)?;
         Ok(if master {
             optimizer.with_master_weights()
         } else {

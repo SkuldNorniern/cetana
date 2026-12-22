@@ -27,7 +27,7 @@ use std::time::Instant;
 use cetana::DType;
 use cetana::autodiff::{functional, no_grad};
 use cetana::device::Device;
-use cetana::optim::{AdamConfig, AdamW, Optimizer, clip_grad_norm};
+use cetana::optim::{Adam, AdamConfig, Optimizer, clip_grad_norm};
 use cetana::profiler;
 use cetana::tensor::{SampleParams, Tensor};
 use cetana::tokenizer::Tokenizer;
@@ -130,9 +130,10 @@ fn finetune(model: &mut Llama, tokenizer: &Tokenizer, path: &str) -> Result<(), 
     let config = AdamConfig {
         lr: number("--lr", 1e-4)?,
         weight_decay: 0.0,
+        decoupled_weight_decay: true,
         ..AdamConfig::default()
     };
-    let mut optimizer = AdamW::new(params.clone(), config)?;
+    let mut optimizer = Adam::new(params.clone(), config)?;
     let device = model.device();
     let mut state: u64 = number("--seed", 0)?;
     let started = Instant::now();

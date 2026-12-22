@@ -9,7 +9,7 @@ use crate::kernels::{AdamScalars, AdamSlot, RuleStep, SgdScalars, adam_slots};
 #[cfg(feature = "gpu")]
 use crate::trace::forbid;
 
-/// Hyperparameters of one Adam or AdamW step for [`adam_update_many`].
+/// Hyperparameters of one Adam step for [`adam_update_many`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct AdamUpdate {
     pub lr: f64,

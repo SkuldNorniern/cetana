@@ -9,7 +9,7 @@ use cetana::nn::{
     BlockNorm, Embedding, LayerNorm, Linear, Module, ModuleList, NnError, NnResult,
     TransformerBlock,
 };
-use cetana::optim::{AdamConfig, AdamW, Cosine, LrSchedule, Optimizer, ParamGroup};
+use cetana::optim::{Adam, AdamConfig, Cosine, LrSchedule, Optimizer, ParamGroup};
 use cetana::parallel::{
     ColumnParallelLinear, Pipeline, Schedule, TensorParallel, VocabParallelEmbedding,
     vocab_parallel_cross_entropy,
@@ -291,7 +291,7 @@ pub fn train(
         .iter()
         .cloned()
         .partition(|var| var.dims().len() >= 2);
-    let mut optimizer = AdamW::with_groups(
+    let mut optimizer = Adam::with_groups(
         vec![
             ParamGroup::new(matrices, 0.01),
             ParamGroup::new(vectors, 0.0),
@@ -299,6 +299,7 @@ pub fn train(
         AdamConfig {
             lr,
             beta2: 0.99,
+            decoupled_weight_decay: true,
             ..AdamConfig::default()
         },
     )?;
