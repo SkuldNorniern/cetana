@@ -22,6 +22,8 @@ pub enum CaptureFault {
     HostRandom,
     /// The region launched work on a second device.
     OtherDevice,
+    /// The region ran a collective, which other ranks must join on every call.
+    Collective,
 }
 
 impl Display for CaptureFault {
@@ -30,6 +32,7 @@ impl Display for CaptureFault {
             CaptureFault::HostRead => write!(f, "it reads device data on the host"),
             CaptureFault::HostRandom => write!(f, "it draws host-keyed random numbers"),
             CaptureFault::OtherDevice => write!(f, "it launches on another device"),
+            CaptureFault::Collective => write!(f, "it runs a collective"),
         }
     }
 }
@@ -242,6 +245,9 @@ impl Gpu {
             let Some(capture) = slot.as_mut() else {
                 return;
             };
+            if capture.fault.is_some() {
+                return;
+            }
             if capture.gpu != id(self) {
                 capture.fault.get_or_insert(CaptureFault::OtherDevice);
                 return;
@@ -257,6 +263,9 @@ impl Gpu {
 
     pub(super) fn note_alloc(&self, buf: BufferHandle, bytes: usize) {
         with_capture(self, |capture| {
+            if capture.fault.is_some() {
+                return;
+            }
             capture.allocated.insert(buf.index());
             let start = capture.ops.len();
             let lives = capture.lives.entry(buf.index()).or_default();
@@ -277,11 +286,23 @@ impl Gpu {
         });
     }
 
-    /// Mark the region this thread records on this device as not replayable.
+    /// Mark the region this thread records on this device as not replayable, and stop
+    /// keeping the buffers it binds out of the pool: nothing will replay them.
     pub(crate) fn note_fault(&self, fault: CaptureFault) {
+        let mut held = HashSet::default();
         with_capture(self, |capture| {
-            capture.fault.get_or_insert(fault);
+            if capture.fault.is_some() {
+                return;
+            }
+            capture.fault = Some(fault);
+            capture.ops.clear();
+            capture.free.clear();
+            capture.lives.clear();
+            capture.allocated.clear();
+            held = take(&mut capture.held);
         });
+        let held: Vec<u32> = held.into_iter().collect();
+        self.release(&held);
     }
 
     fn hold(&self, index: u32) {

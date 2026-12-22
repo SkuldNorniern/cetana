@@ -19,10 +19,23 @@ use super::shm::{self, ShmLink};
 use super::tcp::{self, TcpLink};
 use super::udp::{self, UdpLink};
 use super::work::Work;
+#[cfg(feature = "gpu")]
+use crate::device::CaptureFault;
 use crate::device::Device;
 use crate::tensor::{PendingRead, PendingTensor, Tensor, TensorResult};
 
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Keep a region recorded for replay on `device` from replaying: a replay would skip the
+/// collective the other ranks wait for.
+fn unrecordable(device: &Device) {
+    #[cfg(feature = "gpu")]
+    if let Device::Gpu(gpu) = device {
+        gpu.note_fault(CaptureFault::Collective);
+    }
+    #[cfg(not(feature = "gpu"))]
+    let _ = device;
+}
 
 enum Transport {
     Solo,
@@ -174,6 +187,7 @@ impl ProcessGroup {
     /// copying to the host now, overlapping launches recorded after this call, and the result
     /// is copied back by a second thread, so the next collective does not wait for the copy.
     pub fn all_reduce_async(&self, t: &Tensor, op: ReduceOp) -> Work<Tensor> {
+        unrecordable(&t.device());
         let t = t.clone();
         let read = check_reduce(op, t.dtype())
             .ok()
@@ -213,6 +227,7 @@ impl ProcessGroup {
 
     /// Every rank receives `root`'s tensor; other ranks pass a tensor of the same shape and dtype.
     pub fn broadcast_async(&self, t: &Tensor, root: usize) -> Work<Tensor> {
+        unrecordable(&t.device());
         let t = t.clone();
         let world_size = self.world_size;
         self.submit(move |link| {
@@ -232,6 +247,7 @@ impl ProcessGroup {
 
     /// Concatenate every rank's equally shaped tensor along dimension 0, in rank order.
     pub fn all_gather_async(&self, t: &Tensor) -> Work<Tensor> {
+        unrecordable(&t.device());
         let t = t.clone();
         let read = self.start_read(&t, wire_dtype(t.dtype()), !self.peer);
         self.submit_staged(move |link| link.all_gather(&t, read))
@@ -245,6 +261,7 @@ impl ProcessGroup {
     /// Element `i` of `n` goes to rank `i * world_size / n`'s chunk boundaries, so uneven
     /// sizes give some ranks one element more.
     pub fn reduce_scatter_async(&self, t: &Tensor, op: ReduceOp) -> Work<Tensor> {
+        unrecordable(&t.device());
         let t = t.clone();
         let read = check_reduce(op, t.dtype())
             .ok()
@@ -260,6 +277,7 @@ impl ProcessGroup {
     /// Transfers between one pair arrive in the order they were sent. Only in-process groups
     /// from [`local`](Self::local) support point-to-point transfers.
     pub fn send_async(&self, t: &Tensor, dst: usize) -> Work<()> {
+        unrecordable(&t.device());
         let t = t.clone();
         self.submit(move |link| link.send(t, dst))
     }
@@ -271,6 +289,7 @@ impl ProcessGroup {
     /// The next tensor rank `src` sent to this rank, moved to `device`. Blocks the group's
     /// worker until it arrives, so collectives queued behind it wait too.
     pub fn recv_async(&self, src: usize, device: &Device) -> Work<Tensor> {
+        unrecordable(device);
         let device = device.clone();
         self.submit(move |link| link.recv(src, &device))
     }
