@@ -6,10 +6,10 @@ use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, elem_b
 
 fn convert_source(from: &str, to: &str) -> String {
     let load = match (from, to) {
-        ("f64", "f64") => "x[i]",
-        (_, "f64") => "f64(x[i])",
-        ("f64", _) => "f32(x[i])",
-        _ => "x[i]",
+        (a, b) if a == b => "x[i]".to_owned(),
+        (_, "f64" | "i32") => format!("{to}(x[i])"),
+        ("f64" | "i32", _) => "f32(x[i])".to_owned(),
+        _ => "x[i]".to_owned(),
     };
     format!(
         "push P {{ n: u32 }}
@@ -78,7 +78,11 @@ impl Gpu {
             self.require_double()?;
         }
         let op = "cast_dev";
-        let (Some(from_ty), Some(to_ty)) = (compute_buffer(x.dtype), compute_buffer(to)) else {
+        let ty = |dtype| match dtype {
+            DType::I32 => Some("i32"),
+            other => compute_buffer(other),
+        };
+        let (Some(from_ty), Some(to_ty)) = (ty(x.dtype), ty(to)) else {
             return Err(DeviceError::UnsupportedCast { from: x.dtype, to });
         };
         let out = self.alloc_dev_dtype(x.len, to)?;

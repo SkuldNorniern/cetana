@@ -166,8 +166,8 @@ pub(in crate::tensor) fn atan2(y: &Tensor, x: &Tensor) -> TensorResult<Tensor> {
 }
 
 pub(in crate::tensor) fn cast(a: &Tensor, to: DType) -> TensorResult<Tensor> {
-    let floats = [DType::F32, DType::BF16, DType::F16, DType::F64];
-    if !floats.contains(&a.dtype) || !floats.contains(&to) {
+    let known = [DType::F32, DType::BF16, DType::F16, DType::F64, DType::I32];
+    if !known.contains(&a.dtype) || !known.contains(&to) {
         return Err(unsupported("to_dtype", to));
     }
     let a_dense = dense(a)?;
@@ -213,6 +213,27 @@ mod tests {
         close(&ga.softmax(1).unwrap(), &ca.softmax(1).unwrap(), 1e-5);
         let (cbias, gbias) = pair(&data(6, 3), &[6], &dev);
         close(&ga.add(&gbias).unwrap(), &ca.add(&cbias).unwrap(), 1e-6);
+    }
+
+    #[test]
+    fn integer_casts_match_cpu() {
+        let Some(device) = gpu() else { return };
+        let cpu = Device::cpu();
+        let ints = Tensor::from_slice(&[-7i32, 0, 3, 1 << 20, 12345], &[5], &cpu).unwrap();
+        let floats = Tensor::from_slice(&[-2.75f32, -0.5, 0.0, 3.5, 99.9], &[5], &cpu).unwrap();
+        for to in [DType::F32, DType::BF16] {
+            let want = ints.to_dtype(to).unwrap().to_dtype(DType::F64).unwrap();
+            let got = ints.to(&device).unwrap().to_dtype(to).unwrap();
+            let got = got.to(&cpu).unwrap().to_dtype(DType::F64).unwrap();
+            assert_eq!(got.to_vec::<f64>().unwrap(), want.to_vec::<f64>().unwrap());
+        }
+        let want = floats
+            .to_dtype(DType::I32)
+            .unwrap()
+            .to_vec::<i32>()
+            .unwrap();
+        let got = floats.to(&device).unwrap().to_dtype(DType::I32).unwrap();
+        assert_eq!(got.to(&cpu).unwrap().to_vec::<i32>().unwrap(), want);
     }
 
     #[test]
