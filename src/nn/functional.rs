@@ -310,7 +310,7 @@ mod tests {
     use super::*;
     use crate::device::Device;
     use crate::nn::check::{
-        check_device, check_numeric, check_numeric_device, gpu, input, tensor, values,
+        Input, check_device, check_numeric, check_numeric_device, gpu, input, tensor, values,
     };
     use crate::trace::value_and_grad;
 
@@ -567,6 +567,73 @@ mod tests {
             let (want, got) = (run(&Device::cpu()), run(&device));
             for (a, b) in want.iter().zip(&got) {
                 assert!((a - b).abs() < 1e-4, "{a} {b}");
+            }
+        }
+    }
+
+    fn decode(v: &[Tensor], window: Option<usize>, lengths: &[i32]) -> NnResult<Tensor> {
+        let device = v[0].device();
+        let (batch, heads, tq) = (v[0].dims()[0], v[0].dims()[1], v[0].dims()[2]);
+        let tk = v[1].dims()[2];
+        let lengths = ids(lengths, &[lengths.len()], &device);
+        let slopes: Vec<f32> = (0..heads).map(|h| 0.25f32.powi(h as i32 + 1)).collect();
+        let slopes = Tensor::from_slice(&slopes, &[heads], &device)?;
+        let mask = tensor(
+            &input(&[batch, tq, tk], 164, -1.0, 0.0),
+            v[0].dtype(),
+            &device,
+        );
+        let config = AttentionConfig {
+            causal: true,
+            scale: 0.3,
+            window,
+            softcap: window.map(|_| 4.0),
+            alibi: window.map(|_| &slopes),
+            mask: window.map(|_| &mask),
+            lengths: Some(&lengths),
+            ..Default::default()
+        };
+        attention_with(&v[0], &v[1], &v[2], &config)
+    }
+
+    #[test]
+    fn decode_attention_over_device_lengths_matches_host() {
+        let short = [
+            input(&[2, 4, 3, 8], 165, -1.0, 1.0),
+            input(&[2, 2, 9, 8], 166, -1.0, 1.0),
+            input(&[2, 2, 9, 8], 167, -1.0, 1.0),
+        ];
+        let cut = |v: &[Tensor]| decode(v, Some(4), &[6, 9]);
+        check_numeric(&cut, &short, 1e-5);
+        let Some(device) = gpu() else { return };
+        let long = [
+            input(&[2, 8, 1, 64], 168, -1.0, 1.0),
+            input(&[2, 2, 300, 64], 169, -1.0, 1.0),
+            input(&[2, 2, 300, 64], 170, -1.0, 1.0),
+        ];
+        type Case<'a> = (&'a dyn Fn(&[Tensor]) -> NnResult<Tensor>, &'a [Input]);
+        let plain = |v: &[Tensor]| decode(v, None, &[300, 129]);
+        let slid = |v: &[Tensor]| decode(v, Some(140), &[257, 3]);
+        let shared = |v: &[Tensor]| decode(v, Some(37), &[200]);
+        let full = |v: &[Tensor]| attention(&v[0], &v[1], &v[2], None, true, 0.3);
+        let cases: [Case<'_>; 5] = [
+            (&cut, &short[..]),
+            (&plain, &long[..]),
+            (&slid, &long[..]),
+            (&shared, &long[..]),
+            (&full, &long[..]),
+        ];
+        for (op, inputs) in cases {
+            for (dtype, tol) in [(DType::F32, 1e-4), (DType::BF16, 3e-2)] {
+                let run = |device: &Device| {
+                    let ts: Vec<Tensor> = inputs.iter().map(|i| tensor(i, dtype, device)).collect();
+                    let out = op(&ts).unwrap().to(&Device::cpu()).unwrap();
+                    out.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap()
+                };
+                let (want, got) = (run(&Device::cpu()), run(&device));
+                for (a, b) in want.iter().zip(&got) {
+                    assert!((a - b).abs() < tol, "{dtype:?}: {a} {b}");
+                }
             }
         }
     }

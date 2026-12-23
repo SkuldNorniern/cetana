@@ -10,7 +10,9 @@ use super::error::TensorResult;
 #[cfg(feature = "gpu")]
 use super::gpu::{buffer, dense, wrap};
 #[cfg(feature = "gpu")]
-use crate::kernels::{AttentionVariant, VariantInputs};
+use crate::device::Gpu;
+#[cfg(feature = "gpu")]
+use crate::kernels::{AttentionVariant, DecodeInputs, DecodeVariant, VariantInputs};
 use crate::trace::{Op, pair, record_many, triple};
 
 /// Attention beyond a causal mask, for [`Tensor::attention_with`].
@@ -24,6 +26,11 @@ use crate::trace::{Op, pair, record_many, triple};
 /// - `cu_seqlens`, an `I32` `[n + 1]` of offsets rising from 0 to `time`, splits the time
 ///   axis into `n` packed sequences that see only themselves. It needs `batch == 1` and
 ///   as many queries as keys, and stays on the device.
+/// - `lengths`, an `I32` `[batch]` or `[1]` read on the device, lets sequence `b` see only
+///   its first `lengths[b]` keys (at most `tk`, at least `tq`), with its queries the last
+///   `tq` of those positions; causal masks, windows and ALiBi count from there. One query
+///   per head over a preallocated key-value cache runs as a split-key decode kernel, so a
+///   recorded step serves every length.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AttentionConfig<'a> {
     pub causal: bool,
@@ -33,10 +40,12 @@ pub struct AttentionConfig<'a> {
     pub softcap: Option<f64>,
     pub alibi: Option<&'a Tensor>,
     pub cu_seqlens: Option<&'a Tensor>,
+    pub lengths: Option<&'a Tensor>,
 }
 
 /// The recorded form of an [`AttentionConfig`]: its options, and which of its tensors
-/// follow the queries, keys and values as inputs, in the order mask, alibi, cu_seqlens.
+/// follow the queries, keys and values as inputs, in the order mask, alibi, cu_seqlens,
+/// lengths.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AttentionSpec {
     pub causal: bool,
@@ -46,6 +55,7 @@ pub struct AttentionSpec {
     pub mask: bool,
     pub alibi: bool,
     pub packed: bool,
+    pub lengths: bool,
 }
 
 impl AttentionConfig<'_> {
@@ -58,6 +68,7 @@ impl AttentionConfig<'_> {
             mask: self.mask.is_some(),
             alibi: self.alibi.is_some(),
             packed: self.cu_seqlens.is_some(),
+            lengths: self.lengths.is_some(),
         }
     }
 
@@ -66,6 +77,7 @@ impl AttentionConfig<'_> {
             .into_iter()
             .chain(self.alibi)
             .chain(self.cu_seqlens)
+            .chain(self.lengths)
     }
 }
 
@@ -87,6 +99,7 @@ impl AttentionSpec {
             mask: take(self.mask)?,
             alibi: take(self.alibi)?,
             cu_seqlens: take(self.packed)?,
+            lengths: take(self.lengths)?,
         })
     }
 }
@@ -114,19 +127,51 @@ fn check(op: &'static str, q: &Tensor, c: &AttentionConfig<'_>, e: Extent) -> Te
     if e.tk < e.tq && c.window.is_some() {
         return Err(invalid(op));
     }
+    if let Some(lengths) = c.lengths {
+        q.same_device(lengths)?;
+        let rows = lengths.numel();
+        if lengths.dtype() != DType::I32 || (rows != 1 && rows != e.batch) || c.cu_seqlens.is_some()
+        {
+            return Err(invalid(op));
+        }
+    }
     Ok(())
+}
+
+/// `F32` query position minus key position, `[tq, tk]`, or `[rows, 1, tq, tk]` with
+/// `lengths`; and with `lengths` a bool mask of the keys past each sequence's length.
+fn offsets(
+    c: &AttentionConfig<'_>,
+    e: Extent,
+    q: &Tensor,
+) -> TensorResult<(Tensor, Option<Tensor>)> {
+    let device = q.device();
+    let cols = Tensor::arange(0.0, e.tk as f64, 1.0, DType::F32, &device)?.reshape(&[1, e.tk])?;
+    let Some(lengths) = c.lengths else {
+        let shift = e.tk.saturating_sub(e.tq) as f64;
+        let rows = Tensor::arange(shift, shift + e.tq as f64, 1.0, DType::F32, &device)?
+            .reshape(&[e.tq, 1])?;
+        return Ok((rows.sub(&cols)?, None));
+    };
+    let n = lengths.numel();
+    let len = lengths
+        .to_dtype(DType::F32)?
+        .maximum_scalar(0.0)?
+        .minimum_scalar(e.tk as f64)?
+        .reshape(&[n, 1, 1, 1])?;
+    let rows = Tensor::arange(-(e.tq as f64), 0.0, 1.0, DType::F32, &device)?
+        .reshape(&[1, 1, e.tq, 1])?
+        .add(&len)?;
+    let cols = cols.reshape(&[1, 1, 1, e.tk])?;
+    Ok((rows.sub(&cols)?, Some(cols.ge(&len)?)))
 }
 
 /// Bool `[tq, tk]` masks, true where a query does not see a key.
 fn hidden(c: &AttentionConfig<'_>, e: Extent, q: &Tensor) -> TensorResult<Vec<Tensor>> {
     let device = q.device();
-    let shift = e.tk.saturating_sub(e.tq) as f64;
-    let rows = Tensor::arange(shift, shift + e.tq as f64, 1.0, DType::F32, &device)?
-        .reshape(&[e.tq, 1])?;
-    let cols = Tensor::arange(0.0, e.tk as f64, 1.0, DType::F32, &device)?.reshape(&[1, e.tk])?;
-    let ahead = rows.sub(&cols)?;
+    let (ahead, beyond) = offsets(c, e, q)?;
     let zero = Tensor::full(&[1], 0.0, DType::F32, &device)?;
-    let mut masks = Vec::new();
+    let mut masks: Vec<Tensor> = beyond.into_iter().collect();
     if c.causal {
         masks.push(ahead.lt(&zero)?);
     }
@@ -169,16 +214,11 @@ fn scores(
         s = s.add(&batch_mask(mask)?)?;
     }
     if let Some(slopes) = c.alibi {
-        let shift = (e.tk - e.tq) as f64;
-        let device = q.device();
-        let rows = Tensor::arange(shift, shift + e.tq as f64, 1.0, DType::F32, &device)?
-            .reshape(&[e.tq, 1])?;
-        let cols =
-            Tensor::arange(0.0, e.tk as f64, 1.0, DType::F32, &device)?.reshape(&[1, e.tk])?;
+        let (ahead, _) = offsets(c, e, q)?;
         let bias = slopes
             .to_dtype(DType::F32)?
             .reshape(&[1, e.heads, 1, 1])?
-            .mul(&cols.sub(&rows)?)?
+            .mul(&ahead.neg()?)?
             .to_dtype(q.dtype())?;
         s = s.add(&bias)?;
     }
@@ -220,7 +260,40 @@ impl Tensor {
         let e = extent("attention_with", self, k, v)?;
         check("attention_with", self, c, e)?;
         #[cfg(feature = "gpu")]
-        if self.on_gpu() && device_supported(self.dtype(), e) {
+        if self.on_gpu()
+            && device_supported(self.dtype(), e)
+            && e.tq == 1
+            && c.cu_seqlens.is_none()
+            && Gpu::decode_fits(e.dim, e.heads / e.kv_heads)
+        {
+            let (q, k, v) = (strided(self)?, strided(k)?, strided(v)?);
+            let (mask, slopes, _) = device_extras(c)?;
+            let lengths = c.lengths.map(dense).transpose()?;
+            let (qv, kv, vv) = (view(&q)?, view(&k)?, view(&v)?);
+            let shape = shape_of(e, c.causal, c.scale, mask.as_ref());
+            let inputs = DecodeInputs {
+                lengths: lengths.as_ref().map(buffer).transpose()?,
+                mask: mask.as_ref().map(buffer).transpose()?,
+                slopes: slopes.as_ref().map(buffer).transpose()?,
+            };
+            let var = DecodeVariant {
+                lengths: c.lengths.is_some(),
+                mask: c.mask.is_some(),
+                window: c.window.unwrap_or(0),
+                softcap: c.softcap.unwrap_or(0.0) as f32,
+                alibi: c.alibi.is_some(),
+            };
+            let (out, lse) =
+                qv.buf
+                    .gpu()
+                    .attention_decode_dev([&qv, &kv, &vv], inputs, &shape, &var)?;
+            return Ok((
+                wrap(out, &[e.batch, e.heads, e.tq, e.dim])?,
+                wrap(lse, &[e.batch, e.heads, e.tq])?,
+            ));
+        }
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() && device_supported(self.dtype(), e) && c.lengths.is_none() {
             let (q, k, v) = (strided(self)?, strided(k)?, strided(v)?);
             let (mask, slopes, cu) = device_extras(c)?;
             let (qv, kv, vv) = (view(&q)?, view(&k)?, view(&v)?);
@@ -295,7 +368,7 @@ impl Tensor {
         self.same_dtype("attention_with_backward", out)?;
         self.same_dtype("attention_with_backward", dout)?;
         #[cfg(feature = "gpu")]
-        if self.on_gpu() && device_supported(self.dtype(), e) {
+        if self.on_gpu() && device_supported(self.dtype(), e) && c.lengths.is_none() {
             let (q, k, v) = (strided(self)?, strided(k)?, strided(v)?);
             let (mask, slopes, cu) = device_extras(c)?;
             let (out, lse, dout) = (dense(out)?, dense(lse)?, dense(dout)?);
