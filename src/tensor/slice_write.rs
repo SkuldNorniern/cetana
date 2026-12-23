@@ -4,6 +4,7 @@ use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
 #[cfg(feature = "gpu")]
 use crate::trace::forbid;
+use crate::trace::{Op, record};
 
 impl Tensor {
     /// Copy `values` into this tensor in place, over the `values.dims()[axis]` entries
@@ -73,6 +74,76 @@ impl Tensor {
             return super::gpu::write_slice_at(self, values, &window, axis, &index);
         }
         Err(TensorError::NotDeviceResident)
+    }
+}
+
+impl Tensor {
+    /// This tensor with `values` written over the `values.dims()[axis]` entries along
+    /// `axis` from the start held in the single `I32` element of `index`, or unchanged when
+    /// they would not fit there. On a device the write happens in place, as in
+    /// [`write_slice_at_`](Tensor::write_slice_at_), and the result shares this tensor's
+    /// storage; on the host the result is a new tensor.
+    ///
+    /// Traces record the write, so a jitted function that takes a buffer, writes it this
+    /// way and returns the result updates whatever buffer each call passes, with no copy.
+    /// Code after the write must read the result, not this tensor.
+    pub fn write_slice_at(
+        &self,
+        values: &Tensor,
+        axis: usize,
+        index: &Tensor,
+    ) -> TensorResult<Tensor> {
+        record(
+            || Op::WriteSliceAt { axis },
+            &[self, values, index],
+            || self.write_slice_at_run(values, axis, index),
+        )
+    }
+
+    fn write_slice_at_run(
+        &self,
+        values: &Tensor,
+        axis: usize,
+        index: &Tensor,
+    ) -> TensorResult<Tensor> {
+        if !self.device().is_cpu() {
+            self.write_slice_at_(values, axis, index)?;
+            return Ok(self.clone());
+        }
+        let invalid = TensorError::Numina(NuminaError::InvalidOperand {
+            op: "write_slice_at",
+        });
+        self.same_device(values)?;
+        self.same_device(index)?;
+        self.same_dtype("write_slice_at", values)?;
+        if index.dtype() != DType::I32 || index.numel() != 1 || values.rank() != self.rank() {
+            return Err(invalid);
+        }
+        let (len, size) = match (values.dims().get(axis), self.dims().get(axis)) {
+            (Some(&len), Some(&size)) if len <= size => (len, size),
+            _ => return Err(invalid),
+        };
+        let same_rest = (0..self.rank()).all(|a| a == axis || self.dims()[a] == values.dims()[a]);
+        if !same_rest {
+            return Err(NuminaError::ShapeMismatch {
+                expected: self.dims().to_vec(),
+                got: values.dims().to_vec(),
+            }
+            .into());
+        }
+        let start = index.contiguous()?.to_vec::<i32>()?[0];
+        let Some(start) = usize::try_from(start).ok().filter(|&s| s + len <= size) else {
+            return self.copy();
+        };
+        let parts: Vec<Tensor> = [
+            self.narrow(axis, 0, start)?,
+            values.clone(),
+            self.narrow(axis, start + len, size - start - len)?,
+        ]
+        .into_iter()
+        .filter(|part| part.dims()[axis] > 0)
+        .collect();
+        Tensor::cat(&parts, axis)
     }
 }
 

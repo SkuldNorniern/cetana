@@ -335,6 +335,7 @@ fn primary_vjp(
         | Op::While { .. }
         | Op::CustomVjp { .. }
         | Op::CustomJvp { .. }
+        | Op::WriteSliceAt { .. }
         | Op::Host(_) => return Ok(None),
     }
     .map(Some)?)

@@ -316,7 +316,7 @@ mod tests {
     use super::*;
     use crate::device::Device;
     use crate::trace::TraceResult;
-    use crate::trace::check::{assert_close, gpu, rand};
+    use crate::trace::check::{assert_close, gpu, host, rand};
     use crate::trace::{Op, flat_value_and_grad};
 
     fn redundant(v: &[Tensor]) -> TraceResult<Vec<Tensor>> {
@@ -477,5 +477,42 @@ mod tests {
             );
         }
         assert_eq!((compiled.compiles(), compiled.hits()), (1, 1));
+    }
+
+    #[test]
+    fn jitted_write_updates_the_passed_buffer_at_a_device_position() {
+        let mut devices = vec![Device::cpu()];
+        devices.extend(gpu());
+        for device in devices {
+            let step =
+                |(cache, row, pos): &(Tensor, Tensor, Tensor)| -> TraceResult<(Tensor, Tensor)> {
+                    let cache = cache.write_slice_at(row, 0, pos)?;
+                    Ok((cache.sum(&[1], false)?, cache))
+                };
+            let compiled = jit(step);
+            let mut cache = Tensor::zeros(&[5, 2], DType::F32, &device).unwrap();
+            let first = cache.clone();
+            let mut want = vec![0.0f32; 10];
+            for at in [0i32, 3, 1, 4, 7] {
+                let row = rand(&[1, 2], at as u64, &device);
+                if (0..5).contains(&at) {
+                    want[at as usize * 2..at as usize * 2 + 2].copy_from_slice(&host(&row));
+                }
+                let pos = Tensor::from_slice(&[at], &[1], &device).unwrap();
+                let (sums, next) = compiled.call(&(cache, row, pos)).unwrap();
+                assert_eq!(host(&next), want, "{device:?} at {at}");
+                let rows: Vec<f32> = want.chunks(2).map(|r| r[0] + r[1]).collect();
+                assert_close(
+                    &[sums],
+                    &[Tensor::from_vec(rows, &[5], &device).unwrap()],
+                    1e-6,
+                );
+                if !device.is_cpu() {
+                    assert!(next.shares_storage(&first));
+                }
+                cache = next;
+            }
+            assert_eq!(compiled.compiles(), 1);
+        }
     }
 }

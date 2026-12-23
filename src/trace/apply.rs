@@ -100,6 +100,7 @@ fn primitive(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
             let parts: Vec<Tensor> = inputs.iter().map(|&t| t.clone()).collect();
             one(Tensor::scatter_slices(&parts, dims, *axis, ranges))
         }
+        Op::WriteSliceAt { axis } => one(x?.write_slice_at(at(inputs, 1)?, *axis, at(inputs, 2)?)),
         Op::Contiguous => one(x?.contiguous()),
         Op::Copy => one(x?.copy()),
         Op::ToDType(dtype) => one(x?.to_dtype(*dtype)),

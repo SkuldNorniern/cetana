@@ -106,6 +106,7 @@ impl Graph {
                 continue;
             }
             let foldable = !matches!(node.op, Op::Input(_))
+                && !node.op.updates_input()
                 && !node.inputs.is_empty()
                 && node.inputs.iter().all(|id| known.contains_key(id))
                 && node

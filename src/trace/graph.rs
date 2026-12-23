@@ -124,6 +124,12 @@ pub enum Op {
         axis: usize,
         ranges: Vec<(usize, usize)>,
     },
+    /// The first input with the second written over it along `axis`, from the start held
+    /// in the third; see [`Tensor::write_slice_at`]. On a device the first input is updated
+    /// in place.
+    WriteSliceAt {
+        axis: usize,
+    },
     Contiguous,
     Copy,
     ToDType(DType),
@@ -295,6 +301,7 @@ impl Op {
             Op::Squeeze(_) => "squeeze",
             Op::ScatterSlice { .. } => "scatter_slice",
             Op::ScatterSlices { .. } => "scatter_slices",
+            Op::WriteSliceAt { .. } => "write_slice_at",
             Op::Contiguous => "contiguous",
             Op::Copy => "copy",
             Op::ToDType(_) => "to_dtype",
@@ -348,6 +355,12 @@ impl Op {
                 | Op::CustomJvp { .. }
                 | Op::Host(_)
         )
+    }
+
+    /// True for operations that write into their first input instead of making a new
+    /// value, so they must run at their place in the graph and never at compile time.
+    pub fn updates_input(&self) -> bool {
+        matches!(self, Op::WriteSliceAt { .. })
     }
 
     /// True for operations that only reinterpret strides and launch no kernel.

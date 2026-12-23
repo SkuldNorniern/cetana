@@ -93,7 +93,9 @@ pub(crate) fn jvp_rule(
     let t = |at: usize| ts.get(at).cloned().flatten();
     let one = |r: TensorResult<Tensor>| r.map(|t| vec![Some(t)]);
     Ok(match op {
-        Op::Host(_) => return Err(TensorError::NotDifferentiable { op: op.name() }.into()),
+        Op::Host(_) | Op::WriteSliceAt { .. } => {
+            return Err(TensorError::NotDifferentiable { op: op.name() }.into());
+        }
         Op::Input(_)
         | Op::Const(_)
         | Op::Random { .. }
