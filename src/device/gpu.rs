@@ -173,6 +173,24 @@ mod tests {
     }
 
     #[test]
+    fn idle_larger_buffer_serves_a_request_and_returns_to_its_size() {
+        let Ok(gpu) = Gpu::new() else {
+            println!("skipping idle_larger_buffer_serves_a_request: no adapter");
+            return;
+        };
+        let big = gpu.alloc_dev(3 << 18).unwrap();
+        let handle = big.buf;
+        drop(big);
+        let created = gpu.memory_stats().device_allocation_count;
+        let small = gpu.alloc_dev(2 << 18).unwrap();
+        assert_eq!(small.buf, handle);
+        drop(small);
+        let again = gpu.alloc_dev(3 << 18).unwrap();
+        assert_eq!(again.buf, handle);
+        assert_eq!(gpu.memory_stats().device_allocation_count, created);
+    }
+
+    #[test]
     fn memory_stats_track_live_peak_and_reserved() {
         let Ok(gpu) = Gpu::new() else {
             println!("skipping memory_stats_track_live_peak_and_reserved: no adapter");

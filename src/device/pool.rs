@@ -12,6 +12,10 @@ const POOL_BUCKET_CAP: usize = 32;
 /// ...and more while the bucket holds at most this many idle bytes. A transformer step has more
 /// live activations of one shape than the count cap, and each overflow frees and reallocates.
 const POOL_BUCKET_BYTES: usize = 64 << 20;
+/// A request no idle buffer of its size can serve takes the smallest idle one up to this many
+/// quarters of its size before the device makes a new one, so sizes whose peaks fall at different
+/// points of a step share buffers.
+const LEND_QUARTERS: usize = 8;
 
 /// Buffers of one size handed out and not yet pooled again, and the most there have been.
 #[derive(Default)]
@@ -28,6 +32,8 @@ pub(super) struct PoolStats {
     allocations: AtomicU64,
     device_allocations: AtomicU64,
     sizes: Mutex<HashMap<usize, SizeUse>>,
+    /// Own size of each live buffer once handed out for a smaller request, by buffer index.
+    lent: Mutex<HashMap<u32, usize>>,
 }
 
 /// Device memory counters, like `torch.cuda.memory_stats` reduced to what training needs.
@@ -46,22 +52,24 @@ pub struct MemoryStats {
 }
 
 impl PoolStats {
-    fn take(&self, byte_size: usize) {
+    /// Count a `byte_size` request served by a buffer of `held` bytes.
+    fn take(&self, byte_size: usize, held: usize) {
         let bytes = byte_size as u64;
         let live = self.live.fetch_add(bytes, Ordering::Relaxed) + bytes;
         self.peak.fetch_max(live, Ordering::Relaxed);
         self.allocations.fetch_add(1, Ordering::Relaxed);
         let mut sizes = self.sizes.lock().unwrap_or_else(PoisonError::into_inner);
-        let size = sizes.entry(byte_size).or_default();
+        let size = sizes.entry(held).or_default();
         size.live += 1;
         size.most = size.most.max(size.live);
     }
 
-    /// Returns the most buffers of `byte_size` live at once so far.
-    fn give(&self, byte_size: usize) -> usize {
+    /// Uncount a `byte_size` request served by a buffer of `held` bytes. Returns the most
+    /// buffers of `held` bytes live at once so far.
+    fn give(&self, byte_size: usize, held: usize) -> usize {
         self.live.fetch_sub(byte_size as u64, Ordering::Relaxed);
         let mut sizes = self.sizes.lock().unwrap_or_else(PoisonError::into_inner);
-        let size = sizes.entry(byte_size).or_default();
+        let size = sizes.entry(held).or_default();
         size.live = size.live.saturating_sub(1);
         size.most
     }
@@ -92,8 +100,8 @@ impl Gpu {
         let buf = match self.reuse_held(byte_size) {
             Some(buf) => buf,
             None => {
-                let buf = self.take_or_create(byte_size)?;
-                self.stats.take(byte_size);
+                let (buf, held) = self.take_or_create(byte_size)?;
+                self.stats.take(byte_size, held);
                 buf
             }
         };
@@ -101,15 +109,29 @@ impl Gpu {
         Ok(buf)
     }
 
-    fn take_or_create(&self, byte_size: usize) -> zengpu::Result<zengpu::BufferHandle> {
-        if let Some(buf) = self
-            .pool
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_mut(&byte_size)
-            .and_then(Vec::pop)
+    /// A buffer for `byte_size` bytes and its own size.
+    fn take_or_create(&self, byte_size: usize) -> zengpu::Result<(zengpu::BufferHandle, usize)> {
         {
-            return Ok(buf);
+            let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(buf) = pool.get_mut(&byte_size).and_then(Vec::pop) {
+                return Ok((buf, byte_size));
+            }
+            let limit = byte_size.saturating_mul(LEND_QUARTERS) / 4;
+            let larger = pool
+                .iter()
+                .filter(|&(&size, idle)| size > byte_size && size <= limit && !idle.is_empty())
+                .map(|(&size, _)| size)
+                .min();
+            if let Some(size) = larger
+                && let Some(buf) = pool.get_mut(&size).and_then(Vec::pop)
+            {
+                self.stats
+                    .lent
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(buf.index(), size);
+                return Ok((buf, size));
+            }
         }
         let result = self.device.create_buffer(BufferDesc {
             size: byte_size as u64,
@@ -127,7 +149,7 @@ impl Gpu {
                 .device_allocations
                 .fetch_add(1, Ordering::Relaxed);
         }
-        result
+        result.map(|buf| (buf, byte_size))
     }
 
     /// Return `buf` to the pool, or keep it aside, still counted as allocated, while a
@@ -139,8 +161,16 @@ impl Gpu {
         self.pool_buffer(buf, byte_size);
     }
 
-    pub(super) fn pool_buffer(&self, buf: zengpu::BufferHandle, byte_size: usize) {
-        let most = self.stats.give(byte_size);
+    pub(super) fn pool_buffer(&self, buf: zengpu::BufferHandle, requested: usize) {
+        let byte_size = self
+            .stats
+            .lent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&buf.index())
+            .copied()
+            .unwrap_or(requested);
+        let most = self.stats.give(requested, byte_size);
         let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
         let already_pooled = pool
             .get(&byte_size)
@@ -165,6 +195,11 @@ impl Gpu {
         } else {
             drop(pool);
             let _ = self.flush();
+            self.stats
+                .lent
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&buf.index());
             self.device.destroy_buffer(buf);
             self.stats
                 .reserved
