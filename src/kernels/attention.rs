@@ -1,8 +1,8 @@
-use zengpu::{Bindings, Scalar};
+use zengpu::{BackendPreference, Bindings, Scalar};
 
 use super::launch::{count, groups_for};
 use super::walk::float_buffer;
-use super::{flash, flash_staged};
+use super::{flash, flash_mma, flash_staged};
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype};
 
 pub(crate) const MAX_HEAD_DIM: usize = 128;
@@ -486,7 +486,7 @@ fn wmma_vectors(
     dout: Option<&DeviceBuffer>,
 ) -> Vec<u32> {
     let mut all = indices.to_vec();
-    if plan.wmma {
+    if plan.flavor.is_some() {
         all.extend([q.buf.index(), k.buf.index(), v.buf.index()]);
         all.extend(dout.map(|d| d.buf.index()));
     } else if let Some(d) = dout {
@@ -499,8 +499,19 @@ struct Plan {
     ty: &'static str,
     scalars: Vec<Scalar>,
     rows: usize,
-    wmma: bool,
-    staged: bool,
+    /// Set when the launch runs on wave matrix instructions.
+    flavor: Option<Flavor>,
+}
+
+/// Which wave matrix kernels a launch takes, by fragment layout.
+#[derive(Clone, Copy)]
+enum Flavor {
+    /// HIP's wave32 layout, `flash.rs`.
+    Wave32,
+    /// CUDA's `mma.sync` layout, `flash_mma.rs`.
+    Mma,
+    /// No assumed layout, `flash_staged.rs`.
+    Staged,
 }
 
 impl Gpu {
@@ -578,19 +589,28 @@ impl Gpu {
         }
         scalars.push(count(op, heads / kv_heads)?);
         scalars.push(count(op, if batched_mask { tq * tk } else { 0 })?);
-        let wmma = self.attention_wmma(dtype, dim);
+        // The layout is the device's own, not that of `kernel_backend()`; only HIP's staged
+        // test run differs.
+        let flavor = self.attention_wmma(dtype, dim).then(|| {
+            if self.backend == BackendPreference::Cuda {
+                Flavor::Mma
+            } else if self.fragment_layout_known() {
+                Flavor::Wave32
+            } else {
+                Flavor::Staged
+            }
+        });
         Ok(Plan {
             ty,
             scalars,
-            rows: if wmma {
+            rows: if flavor.is_some() {
                 flash::ROWS
             } else if dim <= 64 {
                 64
             } else {
                 32
             },
-            wmma,
-            staged: wmma && !self.fragment_layout_known(),
+            flavor,
         })
     }
 
@@ -627,24 +647,27 @@ impl Gpu {
             return self.attention_split(views, mask, shape, plan, (out, lse));
         }
         let keys = if dim <= 64 { 32 } else { 16 };
-        let pipeline = if plan.staged {
-            self.pipeline_text(
-                Kernel::new("attn_fwd_staged", "bf16").with(dim as u64),
-                || Ok(flash_staged::forward_source(dim)),
-                [flash::THREADS as u32, 1, 1],
-            )?
-        } else if plan.wmma {
-            self.pipeline_text(
+        let pipeline = match plan.flavor {
+            Some(Flavor::Wave32) => self.pipeline_text(
                 Kernel::new("attn_fwd_wmma", "bf16").with(dim as u64),
                 || Ok(flash::forward_source(dim)),
                 [flash::THREADS as u32, 1, 1],
-            )?
-        } else {
-            self.pipeline_text(
+            )?,
+            Some(Flavor::Mma) => self.pipeline_text(
+                Kernel::new("attn_fwd_mma", "bf16").with(dim as u64),
+                || Ok(flash_mma::forward_source(dim)),
+                [flash::THREADS as u32, 1, 1],
+            )?,
+            Some(Flavor::Staged) => self.pipeline_text(
+                Kernel::new("attn_fwd_staged", "bf16").with(dim as u64),
+                || Ok(flash_staged::forward_source(dim)),
+                [flash::THREADS as u32, 1, 1],
+            )?,
+            None => self.pipeline_text(
                 Kernel::new("attn_fwd", plan.ty).with(dim as u64),
                 || Ok(forward_source(plan.ty, dim, plan.rows, keys)),
                 [plan.rows as u32, 1, 1],
-            )?
+            )?,
         };
         let mask_buf = mask.unwrap_or(views[0].buf);
         let indices = [
@@ -807,24 +830,27 @@ impl Gpu {
         let too_big = || DeviceError::SizeOverflow { op };
         let grid_y = (batch * heads) as u32;
         let keys = if dim <= 64 { 32 } else { 16 };
-        let pipeline = if plan.staged {
-            self.pipeline_text(
-                Kernel::new("attn_dq_staged", "bf16").with(dim as u64),
-                || Ok(flash_staged::dq_source(dim)),
-                [flash::THREADS as u32, 1, 1],
-            )?
-        } else if plan.wmma {
-            self.pipeline_text(
+        let pipeline = match plan.flavor {
+            Some(Flavor::Wave32) => self.pipeline_text(
                 Kernel::new("attn_dq_wmma", "bf16").with(dim as u64),
                 || Ok(flash::dq_source(dim)),
                 [flash::THREADS as u32, 1, 1],
-            )?
-        } else {
-            self.pipeline_text(
+            )?,
+            Some(Flavor::Mma) => self.pipeline_text(
+                Kernel::new("attn_dq_mma", "bf16").with(dim as u64),
+                || Ok(flash_mma::dq_source(dim)),
+                [flash::THREADS as u32, 1, 1],
+            )?,
+            Some(Flavor::Staged) => self.pipeline_text(
+                Kernel::new("attn_dq_staged", "bf16").with(dim as u64),
+                || Ok(flash_staged::dq_source(dim)),
+                [flash::THREADS as u32, 1, 1],
+            )?,
+            None => self.pipeline_text(
                 Kernel::new("attn_dq", plan.ty).with(dim as u64),
                 || Ok(dq_source(plan.ty, dim, plan.rows, keys)),
                 [plan.rows as u32, 1, 1],
-            )?
+            )?,
         };
         let indices = [
             views[0].buf.buf.index(),
@@ -854,24 +880,27 @@ impl Gpu {
         ];
         self.dispatch_profiled(pipeline, bindings, grid)?;
         let queries = dkv_queries(dim, plan.rows, self.device.compute_caps().shared_bytes);
-        let pipeline = if plan.staged {
-            self.pipeline_text(
-                Kernel::new("attn_dkv_staged", "bf16").with(dim as u64),
-                || Ok(flash_staged::dkv_source(dim)),
-                [flash::THREADS as u32, 1, 1],
-            )?
-        } else if plan.wmma {
-            self.pipeline_text(
+        let pipeline = match plan.flavor {
+            Some(Flavor::Wave32) => self.pipeline_text(
                 Kernel::new("attn_dkv_wmma", "bf16").with(dim as u64),
                 || Ok(flash::dkv_source(dim)),
                 [flash::THREADS as u32, 1, 1],
-            )?
-        } else {
-            self.pipeline_text(
+            )?,
+            Some(Flavor::Mma) => self.pipeline_text(
+                Kernel::new("attn_dkv_mma", "bf16").with(dim as u64),
+                || Ok(flash_mma::dkv_source(dim)),
+                [flash::THREADS as u32, 1, 1],
+            )?,
+            Some(Flavor::Staged) => self.pipeline_text(
+                Kernel::new("attn_dkv_staged", "bf16").with(dim as u64),
+                || Ok(flash_staged::dkv_source(dim)),
+                [flash::THREADS as u32, 1, 1],
+            )?,
+            None => self.pipeline_text(
                 Kernel::new("attn_dkv", plan.ty).with(dim as u64 | (queries as u64) << 32),
                 || Ok(dkv_source(plan.ty, dim, plan.rows, queries)),
                 [plan.rows as u32, 1, 1],
-            )?
+            )?,
         };
         let indices = [
             views[0].buf.buf.index(),

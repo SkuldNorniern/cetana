@@ -7,6 +7,7 @@ mod conv;
 mod double;
 mod elementwise;
 mod flash;
+mod flash_mma;
 mod flash_staged;
 mod fused;
 mod gemm;

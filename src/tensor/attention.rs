@@ -550,7 +550,7 @@ mod tests {
 
     #[cfg(feature = "gpu")]
     #[test]
-    fn staged_fragment_attention_matches_the_composed_reference() {
+    fn fragment_attention_matches_the_composed_reference() {
         with_cuda_kernels(|| {
             for dim in [16, 32, 48, 64, 80, 96, 112, 128] {
                 compare(case(dim, 70, 70, true, false, DType::BF16));
@@ -564,6 +564,13 @@ mod tests {
                 mask: 1,
                 ..case(64, 9, 40, true, false, DType::BF16)
             });
+            // As many key heads as query heads, for the packed gradients.
+            for dim in [16, 64, 128] {
+                compare(Case {
+                    kv_heads: 6,
+                    ..case(dim, 70, 70, true, true, DType::BF16)
+                });
+            }
         });
     }
 

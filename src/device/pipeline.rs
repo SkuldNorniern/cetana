@@ -143,7 +143,7 @@ impl Gpu {
     }
 
     /// Whether fragment elements sit where HIP's wave32 layout puts them, as kernels that
-    /// read or write single fragment elements assume. CUDA's layout is opaque.
+    /// read or write single fragment elements assume. CUDA has its own.
     pub(crate) fn fragment_layout_known(&self) -> bool {
         self.kernel_backend() == BackendPreference::Hip
     }
