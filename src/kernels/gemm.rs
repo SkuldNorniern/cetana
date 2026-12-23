@@ -411,7 +411,6 @@ fn wmma_source(
     staged: bool,
     pipelined: bool,
 ) -> String {
-    let pipelined = pipelined && !ta;
     let bias = bias && !split;
     let out = if split { "f32" } else { "bf16" };
     let (bm, bn) = (tile.bm, tile.bn);
@@ -430,7 +429,20 @@ fn wmma_source(
         ""
     };
     let stage = |k_tile: &str, a_off: &str, b_off: &str| {
-        let a = if ta {
+        let a = if ta && pipelined {
+            KnStage {
+                x: "a",
+                dst: "a_s",
+                cols: bm,
+                threads,
+                block: "block_row",
+                col_limit: "p.m",
+                tile: k_tile,
+                off: a_off,
+                copy: true,
+            }
+            .source()
+        } else if ta {
             stage_a_km(bm, threads, tile.transpose_halves)
         } else {
             WmmaStage {
@@ -475,8 +487,11 @@ fn wmma_source(
         };
         a + &b
     };
+    // Pipelined, a stored `[k][m]` is staged as is and read with `frag_load_a_t`.
+    let a_kn = ta && pipelined;
+    let pitch_a = bm + 8;
     let pitch_b = bn + 8;
-    let a_len = bm * pitch;
+    let a_len = if a_kn { WMMA_BK * pitch_a } else { bm * pitch };
     let b_len = if tb { bn * pitch } else { WMMA_BK * pitch_b };
     let stages = if pipelined { 2 } else { 1 };
     let (a_at, b_at) = if pipelined {
@@ -495,10 +510,17 @@ fn wmma_source(
     let mut steps = String::new();
     for kk in (0..WMMA_BK).step_by(16) {
         for i in 0..mi {
-            steps.push_str(&format!(
-                "let fa{i}_{kk}: frag<bf16, 16, 16, a> = frag_load_a(a_s, {a_at}(wave_row + {}u32) * {pitch}u32 + {kk}u32, {pitch}u32)\n",
-                i * 16
-            ));
+            steps.push_str(&if a_kn {
+                format!(
+                    "let fa{i}_{kk}: frag<bf16, 16, 16, a> = frag_load_a_t(a_s, {a_at}{kk}u32 * {pitch_a}u32 + wave_row + {}u32, {pitch_a}u32)\n",
+                    i * 16
+                )
+            } else {
+                format!(
+                    "let fa{i}_{kk}: frag<bf16, 16, 16, a> = frag_load_a(a_s, {a_at}(wave_row + {}u32) * {pitch}u32 + {kk}u32, {pitch}u32)\n",
+                    i * 16
+                )
+            });
         }
         for j in 0..ni {
             if tb {
@@ -597,7 +619,7 @@ barrier()
             stage("t", "0u32", "0u32")
         )
     };
-    let halves_view = if ta && tile.transpose_halves {
+    let halves_view = if ta && !a_kn && tile.transpose_halves {
         "view a_s2: array<u32x2> = a_s\n"
     } else {
         ""
