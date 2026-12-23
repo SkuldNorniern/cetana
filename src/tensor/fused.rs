@@ -709,7 +709,7 @@ mod tests {
     fn layer_norm_matches_cpu_reference() {
         let Some(dev) = gpu() else { return };
         for (dtype, tol) in [(DType::F32, 1e-4), (DType::BF16, 5e-2)] {
-            for dims in [[3usize, 5, 40], [2, 3, 300], [1, 1, 1]] {
+            for dims in [[3usize, 5, 40], [2, 3, 300], [8, 130, 384], [1, 1, 1]] {
                 let n = dims[2];
                 let total: usize = dims.iter().product();
                 let (cx, gx) = pair(&data(total, 1), &dims, dtype, &dev);
