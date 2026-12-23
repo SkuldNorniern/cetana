@@ -8,7 +8,8 @@ use super::error::TraceResult;
 use super::fuse::Fused;
 use crate::device::Device;
 use crate::tensor::{
-    AttentionSpec, Conv2dSpec, FloatClass, MathOp, Pool2dSpec, RandomKind, ScanOp, Tensor,
+    AttentionSpec, Conv2dSpec, FloatClass, MathOp, Pool2dSpec, RandomKind, SampleConfig, ScanOp,
+    Tensor,
 };
 
 /// Name of one value in a [`Graph`].
@@ -204,6 +205,9 @@ pub enum Op {
         dims: Vec<usize>,
         dtype: DType,
     },
+    /// One `I32` token per row of logits drawn as the config says, with the step read from
+    /// the second input; see [`Tensor::sample_logits_at`].
+    SampleLogits(SampleConfig),
     /// Elementwise steps compiled into one kernel by [`Graph::fuse_elementwise`].
     Fused(Arc<Fused>),
     /// A function run as one node whose intermediates are recomputed, not kept, for its
@@ -332,6 +336,7 @@ impl Op {
             Op::AdaptiveAvgPool2d(_) => "adaptive_avg_pool2d",
             Op::AdaptiveAvgPool2dBackward { .. } => "adaptive_avg_pool2d_backward",
             Op::Random { .. } => "random",
+            Op::SampleLogits(_) => "sample_logits",
             Op::Fused(_) => "fused",
             Op::Remat(_) => "remat",
             Op::ScanLoop { .. } => "scan",

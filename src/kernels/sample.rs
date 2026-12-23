@@ -17,11 +17,16 @@ pub(crate) struct SampleSettings {
 
 const SEARCH_STEPS: u32 = 40;
 
-fn source(ty: &str) -> String {
+fn source(ty: &str, device_step: bool) -> String {
+    let (steps, step) = if device_step {
+        ("steps: device buffer<i32>, ", "u32(steps[0])")
+    } else {
+        ("", "p.step")
+    };
     format!(
         "push P {{ vocab: u32, temp: f32, top_k: u32, top_p: f32, seed: u32, step: u32 }}
 @workgroup_size(256)
-kernel sample_rows(x: device buffer<{ty}>, out: device mut buffer<i32>, p: P, id: global_id) {{
+kernel sample_rows(x: device buffer<{ty}>, {steps}out: device mut buffer<i32>, p: P, id: global_id) {{
 shared part: array<f32, 256>
 shared pick: array<f32, 2>
 let r = group_id().x
@@ -117,7 +122,7 @@ part[lane] = w
 barrier()
 let total = workgroup_reduce_add(w)
 let final_j = workgroup_reduce_max(last)
-let h = p.seed ^ (p.step * 2654435769u32) ^ (r * 2246822519u32)
+let h = p.seed ^ ({step} * 2654435769u32) ^ (r * 2246822519u32)
 h = h ^ (h >> 16u32)
 h = h * 2146121005u32
 h = h ^ (h >> 15u32)
@@ -167,15 +172,20 @@ impl Gpu {
     /// One token index per row of `rows` rows of `vocab` logits: the first maximum when the
     /// temperature is not positive, otherwise a draw from the softmax of the logits over
     /// the temperature, limited to the `top_k` largest and the smallest nucleus holding
-    /// `top_p` of the mass. The uniform draw comes from `seed`, `step` and the row.
+    /// `top_p` of the mass. The uniform draw comes from `seed`, `step` and the row, or with
+    /// `steps` from the step held in its single `I32` element, so a recording replays a
+    /// fresh draw for each step it is given.
     pub(crate) fn sample_rows_dev(
         &self,
         logits: &DeviceBuffer,
         rows: usize,
         vocab: usize,
         settings: SampleSettings,
+        steps: Option<&DeviceBuffer>,
     ) -> DeviceResult<DeviceBuffer> {
-        self.note_fault(CaptureFault::HostRandom);
+        if steps.is_none() {
+            self.note_fault(CaptureFault::HostRandom);
+        }
         let op = "sample_rows";
         let dtype = logits.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
@@ -194,10 +204,18 @@ impl Gpu {
             Scalar::U32(settings.seed),
             Scalar::U32(settings.step),
         ];
+        if let Some(steps) = steps
+            && (steps.dtype() != DType::I32 || steps.len() != 1)
+        {
+            return Err(DeviceError::InvalidShape { op });
+        }
+        let mut buffers = vec![logits];
+        buffers.extend(steps);
+        buffers.push(&out);
         self.launch_groups(
-            Kernel::new("sample_rows", ty),
-            || Ok(source(ty)),
-            &[logits, &out],
+            Kernel::new("sample_rows", ty).with(u64::from(steps.is_some())),
+            || Ok(source(ty, steps.is_some())),
+            &buffers,
             &scalars,
             u32::try_from(rows).map_err(|_| DeviceError::SizeOverflow { op })?,
         )?;

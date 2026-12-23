@@ -99,6 +99,7 @@ pub(crate) fn jvp_rule(
         Op::Input(_)
         | Op::Const(_)
         | Op::Random { .. }
+        | Op::SampleLogits(_)
         | Op::Compare(_)
         | Op::Classify(_)
         | Op::ArgReduce { .. }

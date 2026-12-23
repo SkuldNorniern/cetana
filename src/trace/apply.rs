@@ -202,6 +202,7 @@ fn primitive(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
             one(x?.adaptive_avg_pool2d_backward(input_dims))
         }
         Op::Random { kind, dims, dtype } => one(Tensor::random(*kind, dims, *dtype, x?)),
+        Op::SampleLogits(config) => one(x?.sample_logits_at(config, at(inputs, 1)?)),
         Op::Fused(kernel) => Tensor::fused(kernel, inputs),
     }
 }

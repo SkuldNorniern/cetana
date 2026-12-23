@@ -10,6 +10,7 @@ use crate::device::Device;
 use crate::kernels::SampleSettings;
 #[cfg(feature = "gpu")]
 use crate::trace::forbid;
+use crate::trace::{Op, record};
 
 /// How [`Tensor::sample_logits`] draws a token from each row of logits.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -117,9 +118,35 @@ impl Tensor {
     /// One `I32` token per row of this `[rows, vocab]` tensor of logits, drawn as
     /// described by `config`, on the device of the logits with no host copy.
     pub fn sample_logits(&self, config: &SampleConfig) -> TensorResult<Tensor> {
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            forbid("sample_logits")?;
+        }
+        self.sample_run(config, None)
+    }
+
+    /// Like [`sample_logits`](Tensor::sample_logits) with the step read on the device
+    /// from the single `I32` element of `step` in place of `config.step`. Traces record
+    /// it, so a jitted decoding step given its position as `step` draws afresh at every
+    /// position with no host copy.
+    pub fn sample_logits_at(&self, config: &SampleConfig, step: &Tensor) -> TensorResult<Tensor> {
+        record(
+            || Op::SampleLogits(*config),
+            &[self, step],
+            || self.sample_run(config, Some(step)),
+        )
+    }
+
+    fn sample_run(&self, config: &SampleConfig, step: Option<&Tensor>) -> TensorResult<Tensor> {
         let invalid = TensorError::Numina(NuminaError::InvalidOperand {
             op: "sample_logits",
         });
+        if let Some(step) = step {
+            self.same_device(step)?;
+            if step.dtype() != DType::I32 || step.numel() != 1 {
+                return Err(invalid);
+            }
+        }
         let &[rows, vocab] = self.dims() else {
             return Err(invalid);
         };
@@ -128,7 +155,6 @@ impl Tensor {
         }
         #[cfg(feature = "gpu")]
         if self.on_gpu() && matches!(self.dtype(), DType::F32 | DType::BF16) {
-            forbid("sample_logits")?;
             let logits = dense(self)?;
             let buf = buffer(&logits)?;
             let settings = SampleSettings {
@@ -138,16 +164,27 @@ impl Tensor {
                 seed: fold(config.seed),
                 step: fold(config.step),
             };
-            let out = buf.gpu().sample_rows_dev(buf, rows, vocab, settings)?;
+            let step = step.map(Tensor::contiguous).transpose()?;
+            let steps = step.as_ref().map(buffer).transpose()?;
+            let out = buf
+                .gpu()
+                .sample_rows_dev(buf, rows, vocab, settings, steps)?;
             return wrap(out, &[rows]);
         }
         let device = self.device();
         let host = self.to_dtype(DType::F32)?.to(&Device::cpu())?;
         let values = host.to_vec::<f32>()?;
+        let config = match step {
+            Some(step) => SampleConfig {
+                step: u64::from(step.to(&Device::cpu())?.to_vec::<i32>()?[0] as u32),
+                ..*config
+            },
+            None => *config,
+        };
         let picks: Vec<i32> = values
             .chunks(vocab)
             .enumerate()
-            .map(|(r, row)| draw(row, config, r as u32))
+            .map(|(r, row)| draw(row, &config, r as u32))
             .collect();
         Tensor::from_vec(picks, &[rows], &Device::cpu())?.to(&device)
     }
@@ -208,6 +245,7 @@ mod tests {
 
     use super::*;
     use crate::autodiff::check::values;
+    use crate::trace::{TraceError, jit};
 
     fn logits(rows: usize, vocab: usize, device: &Device) -> Tensor {
         let data: Vec<f32> = values(rows * vocab, 21, -4.0, 4.0)
@@ -288,6 +326,15 @@ mod tests {
                 .collect();
             assert!(draws.iter().any(|d| d != &draws[0]));
             assert_eq!(draws[1], picks(&t, &later));
+            let step = jit(move |(logits, step): &(Tensor, Tensor)| {
+                Ok::<_, TraceError>(logits.sample_logits_at(&free, step)?)
+            });
+            for s in [3u64, 0, 7, 7, 2] {
+                let at = Tensor::from_slice(&[s as i32], &[1], device).unwrap();
+                let got = step.call(&(t.clone(), at)).unwrap();
+                let got = got.to(&Device::cpu()).unwrap().to_vec::<i32>().unwrap();
+                assert_eq!(got, draws[s as usize], "{device:?} step {s}");
+            }
         }
         if devices.len() > 1 {
             let free = SampleConfig {

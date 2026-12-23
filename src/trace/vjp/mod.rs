@@ -150,6 +150,7 @@ fn primary_vjp(
         Op::Input(_)
         | Op::Const(_)
         | Op::Random { .. }
+        | Op::SampleLogits(_)
         | Op::Compare(_)
         | Op::Classify(_)
         | Op::ArgReduce { .. }
