@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::mem::take;
@@ -53,6 +54,38 @@ fn planned_life(
         .iter()
         .rposition(|life| life.start <= at && life.end.is_none_or(|end| at < end))?;
     lives[life].end.map(|_| life)
+}
+
+/// Buffer sizes for allocations living over the inclusive launch ranges `spans` of
+/// `(first, last, bytes)`, and the buffer each allocation takes. Largest first, each goes
+/// to the smallest buffer free over its whole range, so later small allocations cannot
+/// split up the room a large one needs.
+fn place(spans: &[(usize, usize, usize)]) -> (Vec<usize>, Vec<usize>) {
+    let mut order: Vec<usize> = (0..spans.len()).collect();
+    order.sort_by_key(|&u| (Reverse(spans[u].2), spans[u].0));
+    let mut sizes: Vec<usize> = Vec::new();
+    let mut busy: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut placed = vec![0; spans.len()];
+    for u in order {
+        let (first, last, bytes) = spans[u];
+        let free = |ranges: &Vec<(usize, usize)>| {
+            let after = ranges.partition_point(|&(start, _)| start <= last);
+            after == 0 || ranges[after - 1].1 < first
+        };
+        let pick = (0..sizes.len())
+            .filter(|&at| free(&busy[at]))
+            .min_by_key(|&at| sizes[at]);
+        let at = pick.unwrap_or_else(|| {
+            sizes.push(bytes);
+            busy.push(Vec::new());
+            sizes.len() - 1
+        });
+        let ranges = &mut busy[at];
+        let slot = ranges.partition_point(|&(start, _)| start < first);
+        ranges.insert(slot, (first, last));
+        placed[u] = at;
+    }
+    (sizes, placed)
 }
 
 /// Launches the recording thread has made on one device so far.
@@ -153,9 +186,8 @@ impl Gpu {
     }
 
     /// Give the buffers allocated and freed inside a region fresh storage shared by
-    /// allocations whose launches never overlap, a buffer serving any allocation that fits
-    /// and growing to the largest it serves. Releases the buffers no launch binds any more
-    /// and returns them with the ones that took their place.
+    /// allocations whose launches never overlap, laid out by [`place`]. Releases the buffers
+    /// no launch binds any more and returns them with the ones that took their place.
     fn plan(
         &self,
         ops: &mut [Queued],
@@ -179,30 +211,11 @@ impl Gpu {
                 }
             }
         }
-        let mut fresh: Vec<(usize, usize)> = Vec::new();
-        let mut placed = Vec::with_capacity(uses.len());
-        for &(_, first, last, bytes) in &uses {
-            let idle = fresh
-                .iter()
-                .enumerate()
-                .filter(|(_, (_, busy))| *busy < first);
-            let fits = idle
-                .clone()
-                .filter(|(_, (size, _))| *size >= bytes)
-                .min_by_key(|(_, (size, _))| *size);
-            let pick = fits
-                .or_else(|| idle.max_by_key(|(_, (size, _))| *size))
-                .map(|(at, _)| at);
-            let at = match pick {
-                Some(at) => at,
-                None => {
-                    fresh.push((0, 0));
-                    fresh.len() - 1
-                }
-            };
-            fresh[at] = (fresh[at].0.max(bytes), last);
-            placed.push(at);
-        }
+        let ranges: Vec<(usize, usize, usize)> = uses
+            .iter()
+            .map(|&(_, first, last, bytes)| (first, last, bytes))
+            .collect();
+        let (fresh, placed) = place(&ranges);
         let mut retired: Vec<u32> = uses.iter().map(|u| u.0).collect();
         retired.sort_unstable();
         retired.dedup();
@@ -214,7 +227,7 @@ impl Gpu {
         });
         self.release(&retired);
         let mut handles = Vec::with_capacity(fresh.len());
-        for &(bytes, _) in &fresh {
+        for &bytes in &fresh {
             let buf = self.alloc(bytes)?;
             self.hold(buf.index());
             self.recycle(buf, bytes);
@@ -465,5 +478,43 @@ impl Drop for Recording {
     fn drop(&mut self) {
         let held = take(&mut self.held);
         self.gpu.release(&held);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::place;
+
+    #[test]
+    fn placed_ranges_never_share_a_buffer_while_both_live() {
+        let mut spans = Vec::new();
+        let mut seed = 7u64;
+        for _ in 0..300 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let first = (seed >> 33) as usize % 500;
+            let len = (seed >> 13) as usize % 40;
+            let bytes = 1 + (seed >> 45) as usize % 4096;
+            spans.push((first, first + len, bytes));
+        }
+        let (sizes, placed) = place(&spans);
+        for (u, &(first, last, bytes)) in spans.iter().enumerate() {
+            assert!(sizes[placed[u]] >= bytes);
+            for (v, &(f, l, _)) in spans.iter().enumerate().skip(u + 1) {
+                assert!(placed[u] != placed[v] || l < first || last < f);
+            }
+        }
+        let peak = (0..540)
+            .map(|at| {
+                spans
+                    .iter()
+                    .filter(|&&(f, l, _)| f <= at && at <= l)
+                    .map(|s| s.2)
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap();
+        assert!(sizes.iter().sum::<usize>() < 2 * peak);
     }
 }
