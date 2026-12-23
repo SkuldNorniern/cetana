@@ -444,7 +444,11 @@ qb{j}_{half} = bias[p.bias_off + (block_col + wave_col + {}u32 + 2u32 * qt) * p.
     for i in 0..mi {
         for h in 0..2 {
             // Words of this row: bf16 pairs in `w`, or the pairs' two f32 in `l` and `u`.
-            let (w, l, u) = (format!("w{i}_{h}_"), format!("l{i}_{h}_"), format!("u{i}_{h}_"));
+            let (w, l, u) = (
+                format!("w{i}_{h}_"),
+                format!("l{i}_{h}_"),
+                format!("u{i}_{h}_"),
+            );
             for j in 0..4 {
                 let (acc, e) = (format!("acc{i}_{}", j / 2), 4 * (j % 2) + 2 * h);
                 let v0 = format!("(frag_get({acc}, {e}) + qb{j}_0)");
