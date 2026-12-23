@@ -4,6 +4,7 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 use numina::DType;
 
 use crate::collective::CollectiveError;
+use crate::distributed::DistributedError;
 use crate::tensor::TensorError;
 use crate::tree::TreeError;
 
@@ -13,6 +14,7 @@ pub enum TraceError {
     Tensor(TensorError),
     Tree(TreeError),
     Collective(CollectiveError),
+    Distributed(Box<DistributedError>),
     Arity {
         expected: usize,
         got: usize,
@@ -86,6 +88,7 @@ impl Display for TraceError {
             TraceError::Tensor(error) => write!(f, "tensor error: {error}"),
             TraceError::Tree(error) => write!(f, "tree error: {error}"),
             TraceError::Collective(error) => write!(f, "collective error: {error}"),
+            TraceError::Distributed(error) => write!(f, "distributed error: {error}"),
             TraceError::Arity { expected, got } => {
                 write!(f, "expected {expected} inputs, got {got}")
             }
@@ -161,6 +164,7 @@ impl Error for TraceError {
             TraceError::Tensor(error) => Some(error),
             TraceError::Tree(error) => Some(error),
             TraceError::Collective(error) => Some(error),
+            TraceError::Distributed(error) => Some(error.as_ref()),
             _ => None,
         }
     }

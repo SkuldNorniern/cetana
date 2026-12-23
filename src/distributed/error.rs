@@ -1,0 +1,315 @@
+use std::error::Error;
+use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::io::ErrorKind;
+use std::result::Result as StdResult;
+
+use numina::DType;
+
+use crate::checkpoint::CheckpointError;
+use crate::nn::NnError;
+use crate::optim::OptimError;
+use crate::tensor::TensorError;
+use crate::trace::{ReduceOp, TraceError};
+use crate::tree::TreeError;
+
+/// Step of a transport that an I/O failure happened in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoContext {
+    Bind,
+    Accept,
+    Connect,
+    Handshake,
+    ReadFrame,
+    WriteFrame,
+    Configure,
+}
+
+/// Why a connection was refused while joining.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeFault {
+    BadMagic,
+    Version,
+    AuthFailed,
+    /// The peer's settings differ from ours: process count, streams or sealing.
+    Mismatch,
+    BadTable,
+    DuplicateRank,
+}
+
+/// Why a frame was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameFault {
+    AuthFailed,
+    TooLarge,
+    /// The frame belongs to another collective, lane or position in the stream: the ranks
+    /// are out of step.
+    TagMismatch,
+    Malformed,
+}
+
+/// Why a group stopped being usable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkFault {
+    Timeout,
+    PeerClosed,
+    Frame(FrameFault),
+    Io,
+}
+
+/// A [`Config`](super::Config) field, or group argument, outside what is allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigField {
+    Processes,
+    Rank,
+    Streams,
+    Devices,
+    Mesh,
+    Counts,
+}
+
+/// What is wrong with a launcher environment variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvFault {
+    Missing,
+    Malformed,
+}
+
+/// Errors from groups, collectives and the parallel strategies built on them.
+#[derive(Debug)]
+pub enum DistributedError {
+    Tensor(TensorError),
+    Trace(TraceError),
+    Tree(TreeError),
+    Optim(OptimError),
+    Nn(NnError),
+    Checkpoint(CheckpointError),
+    Io {
+        kind: ErrorKind,
+        context: IoContext,
+        peer: Option<usize>,
+    },
+    Timeout {
+        peer: usize,
+    },
+    PeerClosed {
+        peer: usize,
+    },
+    Handshake {
+        peer: Option<usize>,
+        fault: HandshakeFault,
+    },
+    Frame {
+        peer: usize,
+        fault: FrameFault,
+    },
+    /// An earlier collective failed mid-flight and left the ranks out of step; the group
+    /// must be rebuilt.
+    GroupBroken {
+        cause: LinkFault,
+    },
+    /// The group's worker is gone.
+    GroupClosed,
+    UnsupportedDType {
+        dtype: DType,
+    },
+    UnsupportedReduce {
+        op: ReduceOp,
+        dtype: DType,
+    },
+    ShapeMismatch {
+        expected: Vec<usize>,
+        got: Vec<usize>,
+    },
+    RankOutOfRange {
+        rank: usize,
+        size: usize,
+    },
+    /// A point-to-point transfer named the calling rank as its peer.
+    SelfTransfer {
+        rank: usize,
+    },
+    /// A rank needed a connection to more remote peers than it may hold.
+    TooManyPeers {
+        cap: usize,
+    },
+    BadConfig {
+        field: ConfigField,
+    },
+    Env {
+        name: &'static str,
+        fault: EnvFault,
+    },
+    NoMicrobatches,
+    /// The last pipeline stage returned something other than one value.
+    LossNotScalar {
+        dims: Vec<usize>,
+    },
+}
+
+impl DistributedError {
+    /// The fault this error leaves a group in, when it interrupted a transfer.
+    pub(super) fn link_fault(&self) -> Option<LinkFault> {
+        match self {
+            Self::Timeout { .. } => Some(LinkFault::Timeout),
+            Self::PeerClosed { .. } => Some(LinkFault::PeerClosed),
+            Self::Frame { fault, .. } => Some(LinkFault::Frame(*fault)),
+            Self::Io { .. } => Some(LinkFault::Io),
+            _ => None,
+        }
+    }
+}
+
+impl Display for DistributedError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        match self {
+            Self::Tensor(error) => write!(f, "tensor error: {error}"),
+            Self::Trace(error) => write!(f, "trace error: {error}"),
+            Self::Tree(error) => write!(f, "tree error: {error}"),
+            Self::Optim(error) => write!(f, "optimizer error: {error}"),
+            Self::Nn(error) => write!(f, "module error: {error}"),
+            Self::Checkpoint(error) => write!(f, "checkpoint error: {error}"),
+            Self::Io {
+                kind,
+                context,
+                peer: Some(peer),
+            } => write!(f, "i/o error {kind} during {context:?} with rank {peer}"),
+            Self::Io { kind, context, .. } => write!(f, "i/o error {kind} during {context:?}"),
+            Self::Timeout { peer } => write!(f, "timed out waiting for rank {peer}"),
+            Self::PeerClosed { peer } => write!(f, "rank {peer} closed the connection"),
+            Self::Handshake {
+                peer: Some(peer),
+                fault,
+            } => write!(f, "handshake with rank {peer} failed: {fault:?}"),
+            Self::Handshake { fault, .. } => write!(f, "handshake failed: {fault:?}"),
+            Self::Frame { peer, fault } => write!(f, "frame from rank {peer} refused: {fault:?}"),
+            Self::GroupBroken { cause } => {
+                write!(f, "group is broken by an earlier {cause:?} fault")
+            }
+            Self::GroupClosed => write!(f, "group worker is gone"),
+            Self::UnsupportedDType { dtype } => write!(f, "collectives do not carry {dtype}"),
+            Self::UnsupportedReduce { op, dtype } => {
+                write!(f, "{op:?} reduction is not defined for {dtype}")
+            }
+            Self::ShapeMismatch { expected, got } => {
+                write!(f, "expected shape {expected:?}, got {got:?}")
+            }
+            Self::RankOutOfRange { rank, size } => {
+                write!(f, "rank {rank} is outside a group of {size}")
+            }
+            Self::SelfTransfer { rank } => write!(f, "rank {rank} cannot transfer to itself"),
+            Self::TooManyPeers { cap } => {
+                write!(
+                    f,
+                    "a rank may hold connections to at most {cap} remote peers"
+                )
+            }
+            Self::BadConfig { field } => write!(f, "invalid {field:?}"),
+            Self::Env { name, fault } => write!(f, "environment variable {name}: {fault:?}"),
+            Self::NoMicrobatches => write!(f, "a pipeline step needs at least one microbatch"),
+            Self::LossNotScalar { dims } => {
+                write!(
+                    f,
+                    "the last stage returned shape {dims:?}, not a scalar loss"
+                )
+            }
+        }
+    }
+}
+
+impl Error for DistributedError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Tensor(error) => Some(error),
+            Self::Trace(error) => Some(error),
+            Self::Tree(error) => Some(error),
+            Self::Optim(error) => Some(error),
+            Self::Nn(error) => Some(error),
+            Self::Checkpoint(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<TensorError> for DistributedError {
+    fn from(error: TensorError) -> Self {
+        Self::Tensor(error)
+    }
+}
+
+impl From<numina::NuminaError> for DistributedError {
+    fn from(error: numina::NuminaError) -> Self {
+        Self::Tensor(error.into())
+    }
+}
+
+impl From<TraceError> for DistributedError {
+    fn from(error: TraceError) -> Self {
+        match error {
+            TraceError::Distributed(error) => *error,
+            TraceError::Tensor(error) => Self::Tensor(error),
+            TraceError::Tree(error) => Self::Tree(error),
+            error => Self::Trace(error),
+        }
+    }
+}
+
+impl From<TreeError> for DistributedError {
+    fn from(error: TreeError) -> Self {
+        Self::Tree(error)
+    }
+}
+
+impl From<OptimError> for DistributedError {
+    fn from(error: OptimError) -> Self {
+        match error {
+            OptimError::Trace(error) => error.into(),
+            error => Self::Optim(error),
+        }
+    }
+}
+
+impl From<NnError> for DistributedError {
+    fn from(error: NnError) -> Self {
+        match error {
+            NnError::Distributed(error) => *error,
+            NnError::Trace(error) => error.into(),
+            error => Self::Nn(error),
+        }
+    }
+}
+
+impl From<CheckpointError> for DistributedError {
+    fn from(error: CheckpointError) -> Self {
+        Self::Checkpoint(error)
+    }
+}
+
+impl From<DistributedError> for TraceError {
+    fn from(error: DistributedError) -> Self {
+        match error {
+            DistributedError::Trace(error) => error,
+            error => TraceError::Distributed(Box::new(error)),
+        }
+    }
+}
+
+impl From<DistributedError> for NnError {
+    fn from(error: DistributedError) -> Self {
+        match error {
+            DistributedError::Nn(error) => error,
+            error => NnError::Distributed(Box::new(error)),
+        }
+    }
+}
+
+impl From<DistributedError> for OptimError {
+    fn from(error: DistributedError) -> Self {
+        match error {
+            DistributedError::Optim(error) => error,
+            error => OptimError::Trace(error.into()),
+        }
+    }
+}
+
+/// Result alias for [`DistributedError`].
+pub type DistributedResult<T> = StdResult<T, DistributedError>;
