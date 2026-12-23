@@ -12,6 +12,82 @@ pub(crate) fn roll_split(shift: isize, n: usize) -> usize {
     shift.rem_euclid(n as isize) as usize
 }
 
+/// The tensor of `dims` that `parts` already are, side by side along `axis` at `ranges`
+/// covering it, when they are views of one storage laid out as slices of a single view.
+fn stitched(
+    parts: &[Tensor],
+    dims: &[usize],
+    axis: usize,
+    ranges: &[(usize, usize)],
+) -> Option<Tensor> {
+    let first = parts.first()?;
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by_key(|&i| ranges[i].0);
+    let mut next = 0;
+    for &i in &order {
+        if ranges[i].0 != next {
+            return None;
+        }
+        next = ranges[i].1;
+    }
+    if next != *dims.get(axis)? {
+        return None;
+    }
+    let lead = &parts[order[0]];
+    let (s0, o0) = (ranges[order[0]].0, lead.layout.offset());
+    let mut step: Option<isize> = None;
+    for (part, &(start, end)) in parts.iter().zip(ranges) {
+        if !part.shares_storage(first) || part.rank() != dims.len() {
+            return None;
+        }
+        if end - start > 1 {
+            let own = part.layout.strides()[axis];
+            if step.is_some_and(|s| s != own) {
+                return None;
+            }
+            step = Some(own);
+        }
+    }
+    for (part, &(start, _)) in parts.iter().zip(ranges) {
+        let (gap, shift) = (
+            start as isize - s0 as isize,
+            part.layout.offset() as isize - o0 as isize,
+        );
+        if gap == 0 {
+            if shift != 0 {
+                return None;
+            }
+            continue;
+        }
+        if shift % gap != 0 || step.is_some_and(|s| s != shift / gap) {
+            return None;
+        }
+        step = Some(shift / gap);
+    }
+    let step = step.unwrap_or(0);
+    if step <= 0 && dims[axis] > 1 {
+        return None;
+    }
+    let mut strides = lead.layout.strides().to_vec();
+    for (d, stride) in strides.iter_mut().enumerate() {
+        if d == axis {
+            *stride = step;
+            continue;
+        }
+        let along: Vec<isize> = parts
+            .iter()
+            .filter(|_| dims[d] > 1)
+            .map(|p| p.layout.strides()[d])
+            .collect();
+        if along.windows(2).any(|w| w[0] != w[1]) {
+            return None;
+        }
+    }
+    let offset = usize::try_from(o0 as isize - s0 as isize * step).ok()?;
+    let layout = Layout::from_parts(Shape::try_from(dims).ok()?, strides, offset).ok()?;
+    Some(lead.view_of(layout))
+}
+
 impl Tensor {
     /// View with another shape; copies only when the strides cannot express it.
     pub fn reshape(&self, shape: &[usize]) -> TensorResult<Tensor> {
@@ -270,6 +346,9 @@ impl Tensor {
             }
             targets.push(target);
         }
+        if let Some(whole) = stitched(parts, dims, axis, ranges) {
+            return Ok(whole);
+        }
         #[cfg(feature = "gpu")]
         if first.on_gpu() {
             let mut order: Vec<usize> = (0..ranges.len()).collect();
@@ -328,6 +407,29 @@ mod tests {
         let n: usize = dims.iter().product();
         let data: Vec<f32> = (0..n).map(|i| i as f32).collect();
         Tensor::from_vec(data, dims, &Device::cpu()).unwrap()
+    }
+
+    #[test]
+    fn scatter_slices_of_adjacent_views_is_their_view() {
+        let base = iota(&[4, 3, 5]).permute(&[1, 0, 2]).unwrap();
+        let parts: Vec<Tensor> = [(2, 4), (0, 1), (1, 2)]
+            .iter()
+            .map(|&(a, b)| base.narrow(1, a, b - a).unwrap())
+            .collect();
+        let ranges = [(2, 4), (0, 1), (1, 2)];
+        let whole = Tensor::scatter_slices(&parts, base.dims(), 1, &ranges).unwrap();
+        assert!(whole.shares_storage(&base));
+        assert_eq!(
+            whole.contiguous().unwrap().to_vec::<f32>().unwrap(),
+            base.contiguous().unwrap().to_vec::<f32>().unwrap()
+        );
+        let apart = [parts[0].clone(), parts[1].copy().unwrap(), parts[2].clone()];
+        let summed = Tensor::scatter_slices(&apart, base.dims(), 1, &ranges).unwrap();
+        assert!(!summed.shares_storage(&base));
+        assert_eq!(
+            summed.to_vec::<f32>().unwrap(),
+            base.contiguous().unwrap().to_vec::<f32>().unwrap()
+        );
     }
 
     #[test]
