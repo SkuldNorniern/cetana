@@ -671,12 +671,13 @@ impl Gpu {
             return Ok((dq, dk, dv));
         }
         let delta = self.alloc_dev_dtype(rows_q, numina::DType::F32)?;
+        let lanes = self.subgroup();
         self.launch_groups(
-            Kernel::new("attn_delta", plan.ty).with(dim as u64),
-            || Ok(delta_source(plan.ty, dim)),
+            Kernel::new("attn_delta", plan.ty).with(dim as u64 | (lanes as u64) << 32),
+            || Ok(delta_source(plan.ty, dim, false, lanes)),
             &[dout, out, &delta],
             &[count(op, rows_q)?],
-            groups_for(op, rows_q)?,
+            groups_for(op, rows_q * lanes)?,
         )?;
         let too_big = || DeviceError::SizeOverflow { op };
         let grid_y = (batch * heads) as u32;

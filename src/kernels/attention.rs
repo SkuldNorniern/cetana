@@ -145,44 +145,43 @@ lse[bh * p.tq + row] = m + log(max(denom, 1.0e-30))
     )
 }
 
-pub(super) fn delta_source(ty: &str, d: usize) -> String {
-    format!(
-        "push P {{ n: u32 }}
-@workgroup_size(256)
-kernel attn_delta(dout: device buffer<{ty}>, out: device buffer<{ty}>, delta: device mut buffer<f32>, p: P, id: global_id) {{
-let i = id.x
-if i < p.n {{
-let acc: f32 = 0.0
-for d in 0..{d}u32 {{
-acc = acc + dout[i * {d}u32 + d] * out[i * {d}u32 + d]
-}}
-delta[i] = acc
-}}
-}}
-"
-    )
-}
+/// Threads of a delta launch's workgroup, as [`groups_for`] counts them.
+pub(super) const DELTA_BLOCK: usize = super::launch::BLOCK as usize;
 
-/// [`delta_source`] over an output and its gradient stored `[batch, time, heads, dim]`.
-fn delta_interleaved_source(ty: &str, d: usize) -> String {
+/// `delta[i] = dot(dout_i, out_i)`, a subgroup of `lanes` per row; `interleaved` reads rows
+/// stored `[batch, time, heads, dim]`.
+pub(super) fn delta_source(ty: &str, d: usize, interleaved: bool, lanes: usize) -> String {
+    let (push, start) = match interleaved {
+        true => (
+            "n: u32, heads: u32, tq: u32",
+            "let bh = row / p.tq\nlet r = row - bh * p.tq\nlet b = bh / p.heads\nlet first = (b * p.tq + r) * p.heads + bh - b * p.heads",
+        ),
+        false => ("n: u32", "let first = row"),
+    };
     format!(
-        "push P {{ n: u32, heads: u32, tq: u32 }}
-@workgroup_size(256)
+        "push P {{ {push} }}
+@workgroup_size({DELTA_BLOCK})
 kernel attn_delta(dout: device buffer<{ty}>, out: device buffer<{ty}>, delta: device mut buffer<f32>, p: P, id: global_id) {{
-let i = id.x
-if i < p.n {{
-let bh = i / p.tq
-let r = i - bh * p.tq
-let b = bh / p.heads
-let at = ((b * p.tq + r) * p.heads + bh - b * p.heads) * {d}u32
+let lane = local_id().x % {lanes}u32
+let wanted = group_id().x * {waves}u32 + local_id().x / {lanes}u32
+let row = min(wanted, p.n - 1u32)
+{start}
+let at = first * {d}u32
 let acc: f32 = 0.0
-for d in 0..{d}u32 {{
-acc = acc + dout[at + d] * out[at + d]
+for c in 0..{chunks}u32 {{
+let j = c * {lanes}u32 + lane
+if j < {d}u32 {{
+acc = acc + dout[at + j] * out[at + j]
 }}
-delta[i] = acc
+}}
+let total = subgroup_reduce_add(acc)
+if lane == 0u32 && wanted < p.n {{
+delta[row] = total
 }}
 }}
-"
+",
+        waves = DELTA_BLOCK / lanes,
+        chunks = d.div_ceil(lanes),
     )
 }
 
@@ -819,12 +818,13 @@ impl Gpu {
         }
         let plan = self.attention_plan(op, shape, views, mask, packed)?;
         let delta = self.alloc_dev_dtype(rows_q, numina::DType::F32)?;
+        let lanes = self.subgroup();
         self.launch_groups(
-            Kernel::new("attn_delta_interleaved", plan.ty).with(dim as u64),
-            || Ok(delta_interleaved_source(plan.ty, dim)),
+            Kernel::new("attn_delta_interleaved", plan.ty).with(dim as u64 | (lanes as u64) << 32),
+            || Ok(delta_source(plan.ty, dim, true, lanes)),
             &[dout, out, &delta],
             &[count(op, rows_q)?, count(op, heads)?, count(op, tq)?],
-            groups_for(op, rows_q)?,
+            groups_for(op, rows_q * lanes)?,
         )?;
         let mask_buf = mask.unwrap_or(views[0].buf);
         let too_big = || DeviceError::SizeOverflow { op };
