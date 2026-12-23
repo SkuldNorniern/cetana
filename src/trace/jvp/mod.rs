@@ -248,6 +248,8 @@ pub(crate) fn jvp_rule(
         | Op::AdaptiveAvgPool2dBackward { .. } => linear(op, ins, ts)?,
         Op::LayerNorm { .. }
         | Op::LayerNormBackward
+        | Op::RmsNorm { .. }
+        | Op::Rope
         | Op::Attention { .. }
         | Op::AttentionBackward { .. }
         | Op::AttentionWith(_)

@@ -124,6 +124,8 @@ fn primitive(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
             )?;
             Ok(vec![dx, dgamma, dbeta])
         }
+        Op::RmsNorm { eps } => one(x?.rms_norm(at(inputs, 1)?, *eps)),
+        Op::Rope => one(x?.rope(at(inputs, 1)?, at(inputs, 2)?)),
         Op::Attention { causal, scale } => {
             let (out, lse) = x?.attention(
                 at(inputs, 1)?,

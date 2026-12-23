@@ -125,6 +125,31 @@ fn attention_backward(ins: &[Tensor], causal: bool, scale: f64) -> TensorResult<
     Ok(vec![dq, dk, dv])
 }
 
+fn rms_norm(x: &Tensor, gamma: &Tensor, eps: f64) -> TensorResult<Tensor> {
+    let compute = if x.dtype() == DType::F64 {
+        DType::F64
+    } else {
+        DType::F32
+    };
+    let wide = x.to_dtype(compute)?;
+    let last = x.rank() - 1;
+    let scale = wide
+        .mul(&wide)?
+        .mean(&[last], true)?
+        .add_scalar(eps)?
+        .rsqrt()?;
+    let y = wide.mul(&scale)?.mul(&gamma.to_dtype(compute)?)?;
+    y.to_dtype(x.dtype())
+}
+
+fn rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> TensorResult<Tensor> {
+    let half = x.dims()[3] / 2;
+    let (lo, hi) = (x.narrow(3, 0, half)?, x.narrow(3, half, half)?);
+    let turned = Tensor::cat(&[hi.neg()?, lo], 3)?;
+    let (cos, sin) = (cos.unsqueeze(2)?, sin.unsqueeze(2)?);
+    x.mul(&cos)?.add(&turned.mul(&sin)?)
+}
+
 fn cross_entropy_rows(x: &Tensor, targets: &Tensor) -> TensorResult<Vec<Tensor>> {
     let rows = x.dims()[0];
     let log_probs = x.log_softmax(1)?;
@@ -161,6 +186,8 @@ pub(crate) fn decompose(op: &Op, ins: &[Tensor]) -> TraceResult<Vec<Tensor>> {
         }
         Op::LayerNorm { eps } => layer_norm(at(ins, 0)?, at(ins, 1)?, at(ins, 2)?, *eps),
         Op::LayerNormBackward => layer_norm_backward(ins),
+        Op::RmsNorm { eps } => one(rms_norm(at(ins, 0)?, at(ins, 1)?, *eps)),
+        Op::Rope => one(rope(at(ins, 0)?, at(ins, 1)?, at(ins, 2)?)),
         Op::Attention { causal, scale } => attention(ins, *causal, *scale),
         Op::AttentionBackward { causal, scale } => attention_backward(ins, *causal, *scale),
         Op::AttentionWith(spec) => attention_with_composed(spec, ins, false),

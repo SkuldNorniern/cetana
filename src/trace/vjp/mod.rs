@@ -323,6 +323,8 @@ fn primary_vjp(
             some(g.adaptive_avg_pool2d([d[2], d[3]]))
         }
         Op::LayerNormBackward
+        | Op::RmsNorm { .. }
+        | Op::Rope
         | Op::AttentionBackward { .. }
         | Op::AttentionWithBackward(_)
         | Op::GroupedMatmulWeight

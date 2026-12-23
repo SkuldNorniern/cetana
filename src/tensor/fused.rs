@@ -9,10 +9,9 @@ use super::gpu::{buffer, dense, wrap};
 use crate::device::Device;
 #[cfg(feature = "gpu")]
 use crate::kernels::{NormVector, Span, scale_slots};
+#[cfg(feature = "gpu")]
+use crate::trace::recording;
 use crate::trace::{Fused, Op, forbid_read, pair, record, record_many, triple};
-#[cfg(feature = "gpu")]
-#[cfg(feature = "gpu")]
-use crate::trace::{forbid, recording};
 
 /// `(rows, n)` of a tensor viewed as rows over its last axis.
 fn rows_of(op: &'static str, t: &Tensor) -> TensorResult<(usize, usize)> {
@@ -292,9 +291,17 @@ impl Tensor {
     }
 
     /// Root-mean-square norm over the last axis scaled by `gamma`, with the statistics
-    /// and the product in `f32` and one rounding to the dtype of `self`. Forward only:
-    /// nothing is recorded for gradients or traces, and a trace refuses it.
+    /// and the product in `f32` and one rounding to the dtype of `self`. Traces record it
+    /// as one node, differentiated through its composite form.
     pub fn rms_norm(&self, gamma: &Tensor, eps: f64) -> TensorResult<Tensor> {
+        record(
+            || Op::RmsNorm { eps },
+            &[self, gamma],
+            || self.rms_norm_run(gamma, eps),
+        )
+    }
+
+    fn rms_norm_run(&self, gamma: &Tensor, eps: f64) -> TensorResult<Tensor> {
         let (rows, n) = rows_of("rms_norm", self)?;
         #[cfg(not(feature = "gpu"))]
         let _ = rows;
@@ -303,7 +310,6 @@ impl Tensor {
         self.same_dtype("rms_norm", gamma)?;
         #[cfg(feature = "gpu")]
         if self.on_gpu() && self.dtype() != DType::F64 {
-            forbid("rms_norm")?;
             let (x, gamma) = (dense(self)?, norm_vector(gamma)?);
             let xb = buffer(&x)?;
             let y = xb
@@ -325,9 +331,13 @@ impl Tensor {
 
     /// Rotary embedding of `self`, `[batch, time, heads, dim]`, by `cos` and `sin`,
     /// `[batch, time, dim]`: the first and second halves of each head turn as the real
-    /// and imaginary parts of `dim / 2` complex numbers. Forward only: nothing is recorded
-    /// for gradients or traces, and a trace refuses it.
+    /// and imaginary parts of `dim / 2` complex numbers. Traces record it as one node,
+    /// differentiated through its composite form.
     pub fn rope(&self, cos: &Tensor, sin: &Tensor) -> TensorResult<Tensor> {
+        record(|| Op::Rope, &[self, cos, sin], || self.rope_run(cos, sin))
+    }
+
+    fn rope_run(&self, cos: &Tensor, sin: &Tensor) -> TensorResult<Tensor> {
         let invalid = || TensorError::Numina(NuminaError::InvalidOperand { op: "rope" });
         let &[b, t, heads, dim] = self.dims() else {
             return Err(invalid());
@@ -343,7 +353,6 @@ impl Tensor {
         let _ = heads;
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            forbid("rope")?;
             let (x, cos, sin) = (dense(self)?, dense(cos)?, dense(sin)?);
             let (xb, cb, sb) = (buffer(&x)?, buffer(&cos)?, buffer(&sin)?);
             let y = xb.gpu().rope_dev(xb, cb, sb, heads, dim)?;

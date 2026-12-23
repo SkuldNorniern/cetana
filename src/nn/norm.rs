@@ -6,7 +6,6 @@ use super::init::Init;
 use super::module::Module;
 use crate::device::Device;
 use crate::tensor::Tensor;
-use crate::trace::recording;
 use crate::tree::{Tree, TreeResult, join};
 
 /// Normalisation over the last axis with learned scale and shift.
@@ -97,7 +96,7 @@ impl Tree for RMSNorm {
 
 impl Module for RMSNorm {
     fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
-        if self.f32_statistics && x.device() != Device::cpu() && !recording() {
+        if self.f32_statistics && x.device() != Device::cpu() {
             return Ok(x.rms_norm(&self.weight, self.eps)?);
         }
         let last = x.rank().saturating_sub(1);

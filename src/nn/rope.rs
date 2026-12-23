@@ -6,7 +6,6 @@ use super::error::{NnError, NnResult};
 use super::functional;
 use crate::device::Device;
 use crate::tensor::Tensor;
-use crate::trace::recording;
 use crate::tree::{Tree, TreeResult, join};
 
 /// How rotary frequencies are stretched for contexts longer than the model was trained on.
@@ -133,10 +132,10 @@ impl Rope {
         })
     }
 
-    /// Rotate `x`, `[batch, time, heads, head_dim]`, by `angles`. Outside a trace on a
-    /// device this is one fused kernel.
+    /// Rotate `x`, `[batch, time, heads, head_dim]`, by `angles`. On a device this is one
+    /// fused kernel.
     pub fn rotate(&self, x: &Tensor, angles: &RopeAngles) -> NnResult<Tensor> {
-        if x.device() != Device::cpu() && !recording() {
+        if x.device() != Device::cpu() {
             return Ok(x.rope(&angles.cos, &angles.sin)?);
         }
         let dims = x.dims();
