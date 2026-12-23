@@ -2,7 +2,6 @@ use numina::DType;
 use zengpu::{BackendPreference, Bindings, Scalar};
 
 use super::double::{compute_buffer, kernel_text};
-use super::launch::groups_for;
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype};
 
 /// One operand of a [`Gemm`]: where it starts, how far apart its batch entries are along
@@ -332,38 +331,6 @@ fn split_count(blocks: usize, k_tiles: usize, compute_units: usize) -> usize {
     target.div_ceil(blocks).min(k_tiles / 4).clamp(1, 16)
 }
 
-/// Adds the f32 partials of each split, then the bias, rounding once to bf16.
-fn split_sum_source(bias: bool) -> String {
-    let (bias_param, bias_add) = if bias {
-        (
-            "bias: device buffer<bf16>, ",
-            "v = v + bias[p.bias_off + (rc % p.n) * p.bias_st]\n",
-        )
-    } else {
-        ("", "")
-    };
-    format!(
-        "push P {{ total: u32, mn: u32, n: u32, splits: u32, bias_off: u32, bias_st: u32 }}
-@workgroup_size(256)
-kernel gemm_split_sum(ws: device buffer<f32>, c: device mut buffer<bf16>, {bias_param}p: P, id: global_id) {{
-let i = id.x
-if i < p.total {{
-let b = i / p.mn
-let rc = i - b * p.mn
-let base = b * p.splits * p.mn + rc
-let v: f32 = 0.0
-for s in 0..p.splits {{
-v = v + ws[base + s * p.mn]
-}}
-{bias_add}c[i] = v
-}}
-}}
-"
-    )
-}
-
-/// `split`: block `z` sums k tiles `[split * ks, split * ks + ks)` of batch `z / splits` and
-/// writes f32 partials to `c[z]`, for [`split_sum_source`] to add up. No bias then.
 /// Stores accumulator `acc` covering rows `row` and columns `col` of the wave's output through
 /// the wave's 16 by 16 tile of `cs`, never touching a fragment element: lane `lo` writes eight
 /// columns of row `lo`.
@@ -395,13 +362,70 @@ let v = bitcast_f32({word}_{acc}.{comp})
     out
 }
 
+/// Run by every block of a split gemm after its partials are stored: the last of the tile's
+/// `p.splits` blocks to count in on `count` sums them, adds the bias, writes `y` and sets the
+/// count back to zero for the next split gemm.
+fn split_fixup(tile: &WmmaTile, bias_add: &str) -> String {
+    let (bm, bn) = (tile.bm, tile.bn);
+    let threads = tile.threads();
+    let per = bm * bn / threads;
+    let mut out = format!(
+        "device_fence()
+barrier()
+let tiles_n = (p.n + {bn}u32 - 1u32) / {bn}u32
+let tiles_m = (p.m + {bm}u32 - 1u32) / {bm}u32
+let tile_id = (batch * tiles_m + group_id().y) * tiles_n + group_id().x
+if tid == 0u32 {{
+let seen = atomic_add(count, tile_id, 1u32)
+last_s[0] = seen
+}}
+barrier()
+if last_s[0] + 1u32 == p.splits {{
+device_fence()
+let mn = p.m * p.n
+"
+    );
+    // Splits outside, elements inside: each split's loads are independent, so they overlap.
+    for l in 0..per {
+        out.push_str(&format!(
+            "let fr{l} = block_row + (tid + {l}u32 * {threads}u32) / {bn}u32
+let fc{l} = block_col + (tid + {l}u32 * {threads}u32) % {bn}u32
+let fin{l} = fr{l} < p.m && fc{l} < p.n
+let fv{l}: f32 = 0.0
+"
+        ));
+    }
+    out.push_str("for s in 0..p.splits {\nlet sb = (batch * p.splits + s) * mn\n");
+    for l in 0..per {
+        out.push_str(&format!(
+            "if fin{l} {{\nfv{l} = fv{l} + c[sb + fr{l} * p.n + fc{l}]\n}}\n"
+        ));
+    }
+    out.push_str("}\n");
+    for l in 0..per {
+        out.push_str(&format!(
+            "if fin{l} {{
+let col = fc{l}
+let v = fv{l}
+{bias_add}y[batch * mn + fr{l} * p.n + col] = v
+}}
+"
+        ));
+    }
+    out.push_str("if tid == 0u32 {\ncount[tile_id] = 0u32\n}\n}\n");
+    out
+}
+
 /// Row pitch and per-wave length of the `f32` tile [`staged_store`] goes through: a pitch of 20
 /// keeps each eight-lane quarter of a wave on distinct banks for 16-byte reads.
 const CP: usize = 20;
 const CS: usize = 16 * CP;
 
-/// `staged`: the store reads no fragment element (see [`staged_store`]). `pipelined`: two
-/// shared stages, the next k tile copied in with `copy_async` while this one multiplies.
+/// `split`: block `z` sums k tiles `[split * ks, split * ks + ks)` of batch `z / splits` and
+/// writes f32 partials to `c[z]`; the last block of a tile to finish (see [`split_fixup`]) adds
+/// them up into `y`. `staged`: the store reads no fragment element (see [`staged_store`]).
+/// `pipelined`: two shared stages, the next k tile copied in with `copy_async` while this one
+/// multiplies.
 fn wmma_source(
     ta: bool,
     tb: bool,
@@ -411,7 +435,6 @@ fn wmma_source(
     staged: bool,
     pipelined: bool,
 ) -> String {
-    let bias = bias && !split;
     let out = if split { "f32" } else { "bf16" };
     let (bm, bn) = (tile.bm, tile.bn);
     let threads = tile.threads();
@@ -427,6 +450,15 @@ fn wmma_source(
         "v = v + bias[p.bias_off + col * p.bias_st]\n"
     } else {
         ""
+    };
+    let (store_bias, split_param, fixup) = if split {
+        (
+            "",
+            "y: device mut buffer<bf16>, count: device mut buffer<u32>, ",
+            split_fixup(tile, bias_add),
+        )
+    } else {
+        (bias_add, "", String::new())
     };
     let stage = |k_tile: &str, a_off: &str, b_off: &str| {
         let a = if ta && pipelined {
@@ -551,7 +583,7 @@ fn wmma_source(
                     &format!("acc{i}_{j}"),
                     &format!("block_row + wave_row + {}u32", i * 16),
                     &format!("block_col + wave_col + {}u32", j * 16),
-                    bias_add,
+                    store_bias,
                 ));
                 continue;
             }
@@ -561,7 +593,7 @@ let row = block_row + wave_row + {}u32 + frag_row(acc{i}_{j}, e)
 let col = block_col + wave_col + {}u32 + frag_col(acc{i}_{j}, e)
 let v = frag_get(acc{i}_{j}, e)
 if row < p.m && col < p.n {{
-{bias_add}c[z * p.m * p.n + row * p.n + col] = v
+{store_bias}c[z * p.m * p.n + row * p.n + col] = v
 }}
 }}
 ",
@@ -625,13 +657,18 @@ barrier()
         ""
     };
     let cu_mode = if ta { "@cu_mode\n" } else { "" };
+    let last_decl = if split {
+        "shared last_s: array<u32, 1>\n"
+    } else {
+        ""
+    };
     format!(
         "push P {{ m: u32, n: u32, k: u32, n1: u32, a_off: u32, a_s0: u32, a_s1: u32, a_ld: u32, b_off: u32, b_s0: u32, b_s1: u32, b_ld: u32, splits: u32, ks: u32, bias_off: u32, bias_st: u32 }}
 {cu_mode}@workgroup_size({threads})
-kernel gemm(a: device buffer<bf16>, b: device buffer<bf16>, c: device mut buffer<{out}>, {bias_param}a4: device buffer<u32x4>, b4: device buffer<u32x4>, p: P) {{
+kernel gemm(a: device buffer<bf16>, b: device buffer<bf16>, c: device mut buffer<{out}>, {bias_param}a4: device buffer<u32x4>, b4: device buffer<u32x4>, {split_param}p: P) {{
 shared a_s: array<bf16, {}>
 shared b_s: array<bf16, {}>
-view a_s4: array<u32x4> = a_s
+{last_decl}view a_s4: array<u32x4> = a_s
 {halves_view}view b_s4: array<u32x4> = b_s
 {staged_decl}let tid = local_id().x
 let block_row = group_id().y * {bm}u32
@@ -654,7 +691,7 @@ let t1 = t0 + p.ks
 if t1 > tiles {{
 t1 = tiles
 }}
-{main_loop}{store}}}
+{main_loop}{store}{fixup}}}
 ",
         stages * a_len,
         stages * b_len,
@@ -931,11 +968,12 @@ impl Gpu {
         };
         let out = partials.as_ref().unwrap_or(&c);
         let mut indices = vec![a.buf.index(), b.buf.index(), out.buf.index()];
-        if !split {
-            indices.extend(bias.map(|bias| bias.buf.buf.index()));
-        }
+        indices.extend(bias.map(|bias| bias.buf.buf.index()));
         if wmma {
             indices.extend([a.buf.index(), b.buf.index()]);
+        }
+        if split {
+            indices.extend([c.buf.index(), self.split_counts()?.index()]);
         }
         let bindings = Bindings {
             buffers: &indices,
@@ -949,24 +987,6 @@ impl Gpu {
             u32::try_from(entries * splits).map_err(|_| too_big())?,
         ];
         self.dispatch_profiled(pipeline, bindings, grid)?;
-        if let Some(partials) = &partials {
-            let mut buffers = vec![partials, &c];
-            buffers.extend(bias.map(|b| b.buf));
-            self.launch_groups(
-                Kernel::new("gemm_split_sum", tag).with(u64::from(bias.is_some())),
-                || Ok(split_sum_source(bias.is_some())),
-                &buffers,
-                &[
-                    word(c_len)?,
-                    word(m * n)?,
-                    word(n)?,
-                    word(splits)?,
-                    word(bias_off)?,
-                    word(bias_st)?,
-                ],
-                groups_for(op, c_len)?,
-            )?;
-        }
         Ok(c)
     }
 }

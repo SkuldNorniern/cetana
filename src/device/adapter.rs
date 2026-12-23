@@ -49,6 +49,7 @@ impl Gpu {
             pipeline_keys: Mutex::new(HashMap::default()),
             pool: Mutex::new(HashMap::new()),
             metas: Mutex::new(HashMap::default()),
+            split_counts: Mutex::new(None),
             pending: Mutex::new(Vec::new()),
             writes: Mutex::new(Vec::new()),
             queue: Mutex::new(Vec::new()),

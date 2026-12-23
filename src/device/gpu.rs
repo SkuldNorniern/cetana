@@ -37,6 +37,9 @@ pub struct Gpu {
     /// Kernel-parameter buffers keyed by content. Training repeats the same shapes every
     /// step, so each distinct walk uploads once.
     pub(super) metas: Mutex<HashMap<Vec<i32>, zengpu::BufferHandle, FastBuild>>,
+    /// Zeroed `u32` tile counts of split gemms, made on first use. Each gemm sets the counts it
+    /// used back to zero.
+    pub(super) split_counts: Mutex<Option<zengpu::BufferHandle>>,
     /// Launches not yet known to be finished. A stream runs them in order, so waiting on
     /// the last one covers all of them.
     pub(super) pending: Mutex<Vec<zengpu::Submission>>,
@@ -104,6 +107,16 @@ impl Drop for Gpu {
             if destroyed.insert(buf) {
                 self.device.destroy_buffer(buf);
             }
+        }
+        let counts = self
+            .split_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(buf) = counts
+            && destroyed.insert(buf)
+        {
+            self.device.destroy_buffer(buf);
         }
         for bucket in self
             .pool

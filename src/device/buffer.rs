@@ -173,6 +173,28 @@ impl Gpu {
         Ok((buf, None))
     }
 
+    /// Tile counts for split gemms, one per block of a split grid: those stay under two blocks
+    /// per compute unit.
+    pub(crate) fn split_counts(&self) -> DeviceResult<zengpu::BufferHandle> {
+        let mut counts = self
+            .split_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(buf) = *counts {
+            return Ok(buf);
+        }
+        let zeros = vec![0u32; 2 * self.compute_units.max(1) as usize];
+        let buf = self.alloc(zeros.len() * 4)?;
+        self.write_barrier()?;
+        self.note_host_write(buf);
+        if let Err(error) = self.write_host(buf, as_bytes(&zeros)) {
+            self.recycle(buf, zeros.len() * 4);
+            return Err(error.into());
+        }
+        *counts = Some(buf);
+        Ok(buf)
+    }
+
     pub(crate) fn alloc_dev(&self, len: usize) -> DeviceResult<DeviceBuffer> {
         self.alloc_dev_dtype(len, DType::F32)
     }
