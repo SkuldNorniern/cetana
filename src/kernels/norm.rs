@@ -19,7 +19,7 @@ if j < p.n {
 
 fn forward_source(ty: &str) -> String {
     format!(
-        "push P {{ n: u32, inv_n: f32, eps: f32 }}
+        "push P {{ n: u32, inv_n: f32, eps: f32, g_off: u32, g_st: u32, b_off: u32, b_st: u32 }}
 @cu_mode
 @workgroup_size({ROW_BLOCK})
 kernel layer_norm(x: device buffer<{ty}>, g: device buffer<{ty}>, b: device buffer<{ty}>, out: device mut buffer<{ty}>, mean_out: device mut buffer<f32>, rstd_out: device mut buffer<f32>, p: P, id: global_id) {{
@@ -38,7 +38,7 @@ q = q + d * d
 }}
 }}
 let rstd = 1.0 / sqrt(workgroup_reduce_add(q) * p.inv_n + p.eps)
-{SUM_LOOP}out[row + j] = (x[row + j] - mean) * rstd * g[j] + b[j]
+{SUM_LOOP}out[row + j] = (x[row + j] - mean) * rstd * g[p.g_off + j * p.g_st] + b[p.b_off + j * p.b_st]
 }}
 }}
 if lane == 0u32 {{
@@ -52,7 +52,7 @@ rstd_out[r] = rstd
 
 fn rms_source(ty: &str) -> String {
     format!(
-        "push P {{ n: u32, inv_n: f32, eps: f32 }}
+        "push P {{ n: u32, inv_n: f32, eps: f32, g_off: u32, g_st: u32 }}
 @workgroup_size({ROW_BLOCK})
 kernel rms_norm(x: device buffer<{ty}>, g: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{
 let r = group_id().x
@@ -65,7 +65,7 @@ q = q + v * v
 }}
 }}
 let rstd = 1.0 / sqrt(workgroup_reduce_add(q) * p.inv_n + p.eps)
-{SUM_LOOP}out[row + j] = x[row + j] * rstd * g[j]
+{SUM_LOOP}out[row + j] = x[row + j] * rstd * g[p.g_off + j * p.g_st]
 }}
 }}
 }}
@@ -75,7 +75,7 @@ let rstd = 1.0 / sqrt(workgroup_reduce_add(q) * p.inv_n + p.eps)
 
 fn input_source(ty: &str) -> String {
     format!(
-        "push P {{ n: u32, inv_n: f32 }}
+        "push P {{ n: u32, inv_n: f32, g_off: u32, g_st: u32 }}
 @workgroup_size({ROW_BLOCK})
 kernel layer_norm_dx(dy: device buffer<{ty}>, x: device buffer<{ty}>, g: device buffer<{ty}>, mean: device buffer<f32>, rstd: device buffer<f32>, out: device mut buffer<{ty}>, p: P, id: global_id) {{
 let r = group_id().x
@@ -86,14 +86,14 @@ let rs = rstd[r]
 let chunks = (p.n + 127u32) / 128u32
 let a: f32 = 0.0
 let b: f32 = 0.0
-{SUM_LOOP}let gd = dy[row + j] * g[j]
+{SUM_LOOP}let gd = dy[row + j] * g[p.g_off + j * p.g_st]
 a = a + gd
 b = b + gd * (x[row + j] - mu) * rs
 }}
 }}
 let m1 = workgroup_reduce_add(a) * p.inv_n
 let m2 = workgroup_reduce_add(b) * p.inv_n
-{SUM_LOOP}let gd = dy[row + j] * g[j]
+{SUM_LOOP}let gd = dy[row + j] * g[p.g_off + j * p.g_st]
 let xh = (x[row + j] - mu) * rs
 out[row + j] = rs * (gd - m1 - xh * m2)
 }}
@@ -144,14 +144,39 @@ db[col] = tb
     )
 }
 
+/// A vector of `n` elements of `buf`, `stride` apart from `offset` on: a scale or shift
+/// that may be a view into a larger buffer.
+#[derive(Clone, Copy)]
+pub(crate) struct NormVector<'a> {
+    pub buf: &'a DeviceBuffer,
+    pub offset: usize,
+    pub stride: usize,
+}
+
+impl NormVector<'_> {
+    fn words(&self, op: &'static str, n: usize, dtype: DType) -> DeviceResult<[Scalar; 2]> {
+        expect_dtype(op, self.buf.dtype(), dtype)?;
+        let last = n
+            .checked_sub(1)
+            .map_or(Some(self.offset), |k| {
+                k.checked_mul(self.stride)?.checked_add(self.offset)
+            })
+            .ok_or(DeviceError::SizeOverflow { op })?;
+        if n > 0 && last >= self.buf.len() {
+            return Err(DeviceError::InvalidShape { op });
+        }
+        Ok([count(op, self.offset)?, count(op, self.stride)?])
+    }
+}
+
 impl Gpu {
     /// Layer norm of each of `rows` rows of `n` elements: the output plus each row's mean
     /// and reciprocal standard deviation in `f32`.
     pub(crate) fn layer_norm_dev(
         &self,
         x: &DeviceBuffer,
-        gamma: &DeviceBuffer,
-        beta: &DeviceBuffer,
+        gamma: NormVector<'_>,
+        beta: NormVector<'_>,
         rows: usize,
         n: usize,
         eps: f32,
@@ -159,23 +184,29 @@ impl Gpu {
         let op = "layer_norm";
         let dtype = x.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
-        expect_dtype(op, gamma.dtype(), dtype)?;
-        expect_dtype(op, beta.dtype(), dtype)?;
         expect_len(op, x.len(), rows * n)?;
-        expect_len(op, gamma.len(), n)?;
-        expect_len(op, beta.len(), n)?;
+        let [g_off, g_st] = gamma.words(op, n, dtype)?;
+        let [b_off, b_st] = beta.words(op, n, dtype)?;
         let out = self.alloc_dev_dtype(rows * n, dtype)?;
         let mean = self.alloc_dev_dtype(rows, DType::F32)?;
         let rstd = self.alloc_dev_dtype(rows, DType::F32)?;
         if rows * n == 0 {
             return Ok((out, mean, rstd));
         }
-        let scalars = [count(op, n)?, Scalar::F32(1.0 / n as f32), Scalar::F32(eps)];
+        let scalars = [
+            count(op, n)?,
+            Scalar::F32(1.0 / n as f32),
+            Scalar::F32(eps),
+            g_off,
+            g_st,
+            b_off,
+            b_st,
+        ];
         self.launch_sized(
             Kernel::new("layer_norm", ty),
             || Ok(forward_source(ty)),
             ROW_BLOCK as u32,
-            &[x, gamma, beta, &out, &mean, &rstd],
+            &[x, gamma.buf, beta.buf, &out, &mean, &rstd],
             &scalars,
             [count_u32(op, rows)?, 1, 1],
         )?;
@@ -187,7 +218,7 @@ impl Gpu {
     pub(crate) fn rms_norm_dev(
         &self,
         x: &DeviceBuffer,
-        gamma: &DeviceBuffer,
+        gamma: NormVector<'_>,
         rows: usize,
         n: usize,
         eps: f32,
@@ -195,19 +226,24 @@ impl Gpu {
         let op = "rms_norm";
         let dtype = x.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
-        expect_dtype(op, gamma.dtype(), dtype)?;
         expect_len(op, x.len(), rows * n)?;
-        expect_len(op, gamma.len(), n)?;
+        let [g_off, g_st] = gamma.words(op, n, dtype)?;
         let out = self.alloc_dev_dtype(rows * n, dtype)?;
         if rows * n == 0 {
             return Ok(out);
         }
-        let scalars = [count(op, n)?, Scalar::F32(1.0 / n as f32), Scalar::F32(eps)];
+        let scalars = [
+            count(op, n)?,
+            Scalar::F32(1.0 / n as f32),
+            Scalar::F32(eps),
+            g_off,
+            g_st,
+        ];
         self.launch_sized(
             Kernel::new("rms_norm", ty),
             || Ok(rms_source(ty)),
             ROW_BLOCK as u32,
-            &[x, gamma, &out],
+            &[x, gamma.buf, &out],
             &scalars,
             [count_u32(op, rows)?, 1, 1],
         )?;
@@ -219,7 +255,7 @@ impl Gpu {
         &self,
         dy: &DeviceBuffer,
         x: &DeviceBuffer,
-        gamma: &DeviceBuffer,
+        gamma: NormVector<'_>,
         mean: &DeviceBuffer,
         rstd: &DeviceBuffer,
         [rows, n]: [usize; 2],
@@ -228,10 +264,9 @@ impl Gpu {
         let dtype = x.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         expect_dtype(op, dy.dtype(), dtype)?;
-        expect_dtype(op, gamma.dtype(), dtype)?;
         expect_len(op, x.len(), rows * n)?;
         expect_len(op, dy.len(), rows * n)?;
-        expect_len(op, gamma.len(), n)?;
+        let [g_off, g_st] = gamma.words(op, n, dtype)?;
         expect_len(op, mean.len(), rows)?;
         expect_len(op, rstd.len(), rows)?;
         let dx = self.alloc_dev_dtype(rows * n, dtype)?;
@@ -245,8 +280,8 @@ impl Gpu {
                 Kernel::new("layer_norm_dx", ty),
                 || Ok(input_source(ty)),
                 ROW_BLOCK as u32,
-                &[dy, x, gamma, mean, rstd, &dx],
-                &[count(op, n)?, Scalar::F32(1.0 / n as f32)],
+                &[dy, x, gamma.buf, mean, rstd, &dx],
+                &[count(op, n)?, Scalar::F32(1.0 / n as f32), g_off, g_st],
                 [count_u32(op, rows)?, 1, 1],
             )?;
         }

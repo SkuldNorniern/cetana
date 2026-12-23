@@ -8,7 +8,7 @@ use super::error::{TensorError, TensorResult};
 use super::gpu::{buffer, dense, wrap};
 use crate::device::Device;
 #[cfg(feature = "gpu")]
-use crate::kernels::{Span, scale_slots};
+use crate::kernels::{NormVector, Span, scale_slots};
 use crate::trace::{Fused, Op, forbid_read, pair, record, record_many, triple};
 #[cfg(feature = "gpu")]
 #[cfg(feature = "gpu")]
@@ -29,6 +29,25 @@ fn expect_features(op: &'static str, t: &Tensor, n: usize) -> TensorResult<()> {
     } else {
         Err(TensorError::Numina(NuminaError::InvalidOperand { op }))
     }
+}
+
+/// A `[n]` scale or shift as it lies in its buffer, copied first only when it runs backwards.
+#[cfg(feature = "gpu")]
+fn norm_vector(t: &Tensor) -> TensorResult<Tensor> {
+    match t.layout.strides() {
+        [s] if *s >= 0 => Ok(t.clone()),
+        _ => dense(t),
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn vector_of(t: &Tensor) -> TensorResult<NormVector<'_>> {
+    let stride = t.layout.strides().first().copied().unwrap_or(1);
+    Ok(NormVector {
+        buf: buffer(t)?,
+        offset: t.layout.offset(),
+        stride: usize::try_from(stride).unwrap_or(1),
+    })
 }
 
 /// `tensors` with every one that is not contiguous copied, so each is a run of its buffer.
@@ -285,9 +304,11 @@ impl Tensor {
         #[cfg(feature = "gpu")]
         if self.on_gpu() && self.dtype() != DType::F64 {
             forbid("rms_norm")?;
-            let (x, gamma) = (dense(self)?, dense(gamma)?);
-            let (xb, gb) = (buffer(&x)?, buffer(&gamma)?);
-            let y = xb.gpu().rms_norm_dev(xb, gb, rows, n, eps as f32)?;
+            let (x, gamma) = (dense(self)?, norm_vector(gamma)?);
+            let xb = buffer(&x)?;
+            let y = xb
+                .gpu()
+                .rms_norm_dev(xb, vector_of(&gamma)?, rows, n, eps as f32)?;
             return wrap(y, self.dims());
         }
         let compute = if self.dtype() == DType::F64 {
@@ -351,8 +372,9 @@ impl Tensor {
         #[cfg(feature = "gpu")]
         if self.on_gpu() && self.dtype() != DType::F64 {
             let x = dense(self)?;
-            let (gamma, beta) = (dense(gamma)?, dense(beta)?);
-            let (xb, gb, bb) = (buffer(&x)?, buffer(&gamma)?, buffer(&beta)?);
+            let (gamma, beta) = (norm_vector(gamma)?, norm_vector(beta)?);
+            let (gb, bb) = (vector_of(&gamma)?, vector_of(&beta)?);
+            let xb = buffer(&x)?;
             let (y, mean, rstd) = xb.gpu().layer_norm_dev(xb, gb, bb, rows, n, eps as f32)?;
             return Ok((
                 wrap(y, self.dims())?,
@@ -420,13 +442,13 @@ impl Tensor {
         self.same_dtype("layer_norm_backward", gamma)?;
         #[cfg(feature = "gpu")]
         if self.on_gpu() && self.dtype() != DType::F64 {
-            let (x, dy, gamma) = (dense(self)?, dense(dy)?, dense(gamma)?);
+            let (x, dy, gamma) = (dense(self)?, dense(dy)?, norm_vector(gamma)?);
             let (mean, rstd) = (dense(mean)?, dense(rstd)?);
             let (xb, db) = (buffer(&x)?, buffer(&dy)?);
             let (dx, dg, dbeta) = xb.gpu().layer_norm_backward_dev(
                 db,
                 xb,
-                buffer(&gamma)?,
+                vector_of(&gamma)?,
                 buffer(&mean)?,
                 buffer(&rstd)?,
                 [rows, n],
@@ -691,8 +713,10 @@ mod tests {
                 let n = dims[2];
                 let total: usize = dims.iter().product();
                 let (cx, gx) = pair(&data(total, 1), &dims, dtype, &dev);
-                let (cg, gg) = pair(&data(n, 2), &[n], dtype, &dev);
-                let (cb, gb) = pair(&data(n, 3), &[n], dtype, &dev);
+                let (cp, gp) = pair(&data(3 * n, 2), &[n, 3], dtype, &dev);
+                let col = |t: &Tensor, i: usize| t.narrow(1, i, 1).unwrap().squeeze(1).unwrap();
+                let (cg, gg) = (col(&cp, 1), col(&gp, 1));
+                let (cb, gb) = (col(&cp, 2), col(&gp, 2));
                 let (cd, gd) = pair(&data(total, 4), &dims, dtype, &dev);
                 let (cy, cm, cr) = cx.layer_norm(&cg, &cb, 1e-5).unwrap();
                 let (gy, gm, gr) = gx.layer_norm(&gg, &gb, 1e-5).unwrap();

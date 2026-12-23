@@ -55,6 +55,26 @@ impl Gemm {
     }
 }
 
+/// A bias of one value per output column: `n` elements of `buf`, `stride` apart from
+/// `offset` on.
+#[derive(Clone, Copy)]
+pub(crate) struct GemmBias<'a> {
+    pub buf: &'a DeviceBuffer,
+    pub offset: usize,
+    pub stride: usize,
+}
+
+impl GemmBias<'_> {
+    /// Whether `n` columns of it lie inside its buffer.
+    fn fits(&self, n: usize) -> bool {
+        n == 0
+            || (n - 1)
+                .checked_mul(self.stride)
+                .and_then(|v| v.checked_add(self.offset))
+                .is_some_and(|last| last < self.buf.len() && u32::try_from(last).is_ok())
+    }
+}
+
 /// Whether every element the operand names, as a `[rows, cols]` matrix over `batch`
 /// entries, lies inside a buffer of `len` elements.
 fn operand_fits(op: &GemmOperand, batch: [usize; 2], rows: usize, cols: usize, len: usize) -> bool {
@@ -306,12 +326,15 @@ fn split_count(blocks: usize, k_tiles: usize, compute_units: usize) -> usize {
 /// Adds the f32 partials of each split, then the bias, rounding once to bf16.
 fn split_sum_source(bias: bool) -> String {
     let (bias_param, bias_add) = if bias {
-        ("bias: device buffer<bf16>, ", "v = v + bias[rc % p.n]\n")
+        (
+            "bias: device buffer<bf16>, ",
+            "v = v + bias[p.bias_off + (rc % p.n) * p.bias_st]\n",
+        )
     } else {
         ("", "")
     };
     format!(
-        "push P {{ total: u32, mn: u32, n: u32, splits: u32 }}
+        "push P {{ total: u32, mn: u32, n: u32, splits: u32, bias_off: u32, bias_st: u32 }}
 @workgroup_size(256)
 kernel gemm_split_sum(ws: device buffer<f32>, c: device mut buffer<bf16>, {bias_param}p: P, id: global_id) {{
 let i = id.x
@@ -389,7 +412,11 @@ fn wmma_source(
     } else {
         ""
     };
-    let bias_add = if bias { "v = v + bias[col]\n" } else { "" };
+    let bias_add = if bias {
+        "v = v + bias[p.bias_off + col * p.bias_st]\n"
+    } else {
+        ""
+    };
     let stage_a = if ta {
         stage_a_km(bm, threads, tile.transpose_halves)
     } else {
@@ -502,7 +529,7 @@ if row < p.m && col < p.n {{
     };
     let cu_mode = if ta { "@cu_mode\n" } else { "" };
     format!(
-        "push P {{ m: u32, n: u32, k: u32, n1: u32, a_off: u32, a_s0: u32, a_s1: u32, a_ld: u32, b_off: u32, b_s0: u32, b_s1: u32, b_ld: u32, splits: u32, ks: u32 }}
+        "push P {{ m: u32, n: u32, k: u32, n1: u32, a_off: u32, a_s0: u32, a_s1: u32, a_ld: u32, b_off: u32, b_s0: u32, b_s1: u32, b_ld: u32, splits: u32, ks: u32, bias_off: u32, bias_st: u32 }}
 {cu_mode}@workgroup_size({threads})
 kernel gemm(a: device buffer<bf16>, b: device buffer<bf16>, c: device mut buffer<{out}>, {bias_param}a4: device buffer<u32x4>, b4: device buffer<u32x4>, p: P) {{
 shared a_s: array<bf16, {}>
@@ -583,9 +610,13 @@ fn zsl_source(ty: &str, ta: bool, tb: bool, tile: usize, bias: bool) -> String {
     } else {
         String::new()
     };
-    let bias_add = if bias { "v = v + bias[col]\n" } else { "" };
+    let bias_add = if bias {
+        "v = v + bias[p.bias_off + col * p.bias_st]\n"
+    } else {
+        ""
+    };
     format!(
-        "push P {{ m: u32, n: u32, k: u32, n1: u32, a_off: u32, a_s0: u32, a_s1: u32, a_ld: u32, b_off: u32, b_s0: u32, b_s1: u32, b_ld: u32 }}
+        "push P {{ m: u32, n: u32, k: u32, n1: u32, a_off: u32, a_s0: u32, a_s1: u32, a_ld: u32, b_off: u32, b_s0: u32, b_s1: u32, b_ld: u32, bias_off: u32, bias_st: u32 }}
 @workgroup_size({THREADS})
 kernel gemm(a: device buffer<{ty}>, b: device buffer<{ty}>, c: device mut buffer<{ty}>, {bias_param}p: P) {{
 shared a_tile: array<f32, {}>
@@ -670,15 +701,15 @@ impl Gpu {
         a: &DeviceBuffer,
         b: &DeviceBuffer,
         shape: Gemm,
-        bias: Option<&DeviceBuffer>,
+        bias: Option<GemmBias<'_>>,
     ) -> DeviceResult<DeviceBuffer> {
         let op = "gemm";
         let Gemm { m, n, k, .. } = shape;
         let dtype = a.dtype();
         expect_dtype(op, b.dtype(), dtype)?;
         if let Some(bias) = bias {
-            expect_dtype(op, bias.dtype(), dtype)?;
-            if bias.len() != n {
+            expect_dtype(op, bias.buf.dtype(), dtype)?;
+            if !bias.fits(n) {
                 return Err(DeviceError::InvalidShape { op });
             }
         }
@@ -787,6 +818,8 @@ impl Gpu {
         if wmma {
             scalars.extend([word(splits)?, word(ks)?]);
         }
+        let (bias_off, bias_st) = bias.map_or((0, 0), |b| (b.offset, b.stride));
+        scalars.extend([word(bias_off)?, word(bias_st)?]);
         let partials = if split {
             let len = c_len.checked_mul(splits).ok_or_else(too_big)?;
             Some(self.alloc_dev_dtype(len, DType::F32)?)
@@ -796,7 +829,7 @@ impl Gpu {
         let out = partials.as_ref().unwrap_or(&c);
         let mut indices = vec![a.buf.index(), b.buf.index(), out.buf.index()];
         if !split {
-            indices.extend(bias.map(|bias| bias.buf.index()));
+            indices.extend(bias.map(|bias| bias.buf.buf.index()));
         }
         if wmma {
             indices.extend([a.buf.index(), b.buf.index()]);
@@ -815,12 +848,19 @@ impl Gpu {
         self.dispatch_profiled(pipeline, bindings, grid)?;
         if let Some(partials) = &partials {
             let mut buffers = vec![partials, &c];
-            buffers.extend(bias);
+            buffers.extend(bias.map(|b| b.buf));
             self.launch_groups(
                 Kernel::new("gemm_split_sum", tag).with(u64::from(bias.is_some())),
                 || Ok(split_sum_source(bias.is_some())),
                 &buffers,
-                &[word(c_len)?, word(m * n)?, word(n)?, word(splits)?],
+                &[
+                    word(c_len)?,
+                    word(m * n)?,
+                    word(n)?,
+                    word(splits)?,
+                    word(bias_off)?,
+                    word(bias_st)?,
+                ],
                 groups_for(op, c_len)?,
             )?;
         }
@@ -832,7 +872,7 @@ impl Gpu {
 mod tests {
     use numina::{BFloat16, DType, as_bytes};
 
-    use super::{Gemm, GemmOperand};
+    use super::{Gemm, GemmBias, GemmOperand};
     use crate::device::{DeviceBuffer, DeviceResult, Gpu, with_cuda_kernels};
 
     fn bf16_round(x: f32) -> f32 {
@@ -913,7 +953,16 @@ mod tests {
                     let db = upload(gpu, dtype, &b)?;
                     let dbias = upload(gpu, dtype, &bias)?;
                     let shape = Gemm::dense(batch, [m, n, k], ta, tb);
-                    let out = gpu.gemm_bias_dev(&da, &db, shape, with_bias.then_some(&dbias))?;
+                    let out = gpu.gemm_bias_dev(
+                        &da,
+                        &db,
+                        shape,
+                        with_bias.then_some(GemmBias {
+                            buf: &dbias,
+                            offset: 0,
+                            stride: 1,
+                        }),
+                    )?;
                     assert_eq!(out.dtype(), dtype);
                     let got = download(gpu, &out)?;
                     for z in 0..batch {

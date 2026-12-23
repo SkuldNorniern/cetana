@@ -1,7 +1,7 @@
 use numina::DType;
 
-use super::{buffer, dense, is_dense, unsupported, wrap};
-use crate::kernels::{Gemm, GemmOperand};
+use super::{buffer, dense, unsupported, wrap};
+use crate::kernels::{Gemm, GemmBias, GemmOperand};
 use crate::tensor::{Tensor, TensorError, TensorResult};
 
 pub(in crate::tensor) fn matmul(a: &Tensor, b: &Tensor) -> TensorResult<Tensor> {
@@ -47,8 +47,15 @@ pub(in crate::tensor) fn matmul_bias(
         _ => Ok(out),
     };
     let fused = match bias {
-        Some(t) if is_dense(t, buffer(t)?) => Some(buffer(t)?),
-        _ => None,
+        Some(t) => match t.layout.strides() {
+            [s] if *s >= 0 && t.dims() == [n] => Some(GemmBias {
+                buf: buffer(t)?,
+                offset: t.layout.offset(),
+                stride: *s as usize,
+            }),
+            _ => None,
+        },
+        None => None,
     };
     let out = match gemm_plan(a, b) {
         Some(shape) => gpu.gemm_bias_dev(buffer(a)?, buffer(b)?, shape, fused)?,
@@ -190,6 +197,28 @@ mod tests {
         close(&ga.matmul(&gw).unwrap(), &ca.matmul(&cw).unwrap(), 1e-4);
         let (cm, gm) = pair(&data(35, 7), &[5, 7], &dev);
         close(&gm.matmul(&gw).unwrap(), &cm.matmul(&cw).unwrap(), 1e-4);
+    }
+
+    #[test]
+    fn matmul_bias_reads_a_strided_bias_view() {
+        let Some(dev) = gpu() else { return };
+        for dtype in [DType::F32, DType::BF16] {
+            let (ca, ga) = float_pair(&data(70 * 40, 1), &[70, 40], dtype, &dev);
+            let (cw, gw) = float_pair(&data(40 * 33, 2), &[40, 33], dtype, &dev);
+            let (cs, gs) = float_pair(&data(3 * 33 + 5, 3), &[3 * 33 + 5], dtype, &dev);
+            let pick = |t: &Tensor| t.narrow(0, 5, 99).unwrap().reshape(&[33, 3]).unwrap();
+            let (cb, gb) = (pick(&cs), pick(&gs));
+            let (cb, gb) = (
+                cb.narrow(1, 1, 1).unwrap().squeeze(1).unwrap(),
+                gb.narrow(1, 1, 1).unwrap().squeeze(1).unwrap(),
+            );
+            let got = ga.matmul_bias(&gw, &gb).unwrap();
+            let dense = ga.matmul_bias(&gw, &gb.copy().unwrap()).unwrap();
+            close(&got, &dense, 0.0);
+            if dtype == DType::F32 {
+                close(&got, &ca.matmul(&cw).unwrap().add(&cb).unwrap(), 1e-3);
+            }
+        }
     }
 
     #[test]

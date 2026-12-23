@@ -1,7 +1,7 @@
 use numina::DType;
 use zengpu::{Bindings, Scalar};
 
-use super::gemm::Gemm;
+use super::gemm::{Gemm, GemmBias};
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 
 const MAX_ROWS: usize = 8;
@@ -17,7 +17,11 @@ fn source(dtype: DType, rows: usize, bias: bool) -> String {
     } else {
         String::new()
     };
-    let bias_add = if bias { " + bias[col]" } else { "" };
+    let bias_add = if bias {
+        " + bias[p.bias_off + col * p.bias_st]"
+    } else {
+        ""
+    };
     let mut unpack = String::new();
     for e in 0..width {
         let word = ["x", "y", "z", "w"][e / (width / 4)];
@@ -47,7 +51,7 @@ fn source(dtype: DType, rows: usize, bias: bool) -> String {
         ));
     }
     format!(
-        "push P {{ m: u32, n: u32, k: u32, a_off: u32, a_s0: u32, a_ld: u32, b_off: u32, b_s0: u32, b_ld: u32 }}
+        "push P {{ m: u32, n: u32, k: u32, a_off: u32, a_s0: u32, a_ld: u32, b_off: u32, b_s0: u32, b_ld: u32, bias_off: u32, bias_st: u32 }}
 @workgroup_size({threads})
 kernel gemv(a4: device buffer<u32x4>, b4: device buffer<u32x4>, c: device mut buffer<{ty}>, {bias_param}p: P, id: global_id) {{
 let tid = local_id().x
@@ -81,7 +85,7 @@ impl Gpu {
         b: &DeviceBuffer,
         c: &DeviceBuffer,
         shape: &Gemm,
-        bias: Option<&DeviceBuffer>,
+        bias: Option<GemmBias<'_>>,
     ) -> DeviceResult<bool> {
         let dtype = a.dtype();
         if dtype == DType::F16 {
@@ -127,9 +131,11 @@ impl Gpu {
             word(shape.b.offset)?,
             word(shape.b.batch_strides[0])?,
             word(shape.b.ld)?,
+            word(bias.map_or(0, |b| b.offset))?,
+            word(bias.map_or(0, |b| b.stride))?,
         ];
         let mut indices = vec![a.buf.index(), b.buf.index(), c.buf.index()];
-        indices.extend(bias.map(|bias| bias.buf.index()));
+        indices.extend(bias.map(|bias| bias.buf.buf.index()));
         let bindings = Bindings {
             buffers: &indices,
             textures: &[],
