@@ -42,18 +42,15 @@ impl Display for CaptureFault {
 /// freed it and the host never wrote it, so the planner may move it.
 fn planned_life(
     lives: &HashMap<u32, Vec<Life>, FastBuild>,
-    host_written: &HashSet<u32, FastBuild>,
     index: u32,
     at: usize,
 ) -> Option<usize> {
-    if host_written.contains(&index) {
-        return None;
-    }
     let lives = lives.get(&index)?;
     let life = lives
         .iter()
         .rposition(|life| life.start <= at && life.end.is_none_or(|end| at < end))?;
-    lives[life].end.map(|_| life)
+    let life_of = &lives[life];
+    (life_of.end.is_some() && !life_of.host_written).then_some(life)
 }
 
 /// Buffer sizes for allocations living over the inclusive launch ranges `spans` of
@@ -110,6 +107,7 @@ struct Life {
     start: usize,
     end: Option<usize>,
     bytes: usize,
+    host_written: bool,
 }
 
 thread_local! {
@@ -172,7 +170,7 @@ impl Gpu {
             return Err(DeviceError::Capture(fault));
         }
         let mut ops = capture.ops;
-        let (retired, planned) = self.plan(&mut ops, &capture.lives, &capture.host_written)?;
+        let (retired, planned) = self.plan(&mut ops, &capture.lives)?;
         held.retain(|index| !retired.contains(index));
         held.extend(planned);
         Ok(Recording {
@@ -192,13 +190,12 @@ impl Gpu {
         &self,
         ops: &mut [Queued],
         lives: &HashMap<u32, Vec<Life>, FastBuild>,
-        host_written: &HashSet<u32, FastBuild>,
     ) -> DeviceResult<(Vec<u32>, Vec<u32>)> {
         let mut uses: Vec<(u32, usize, usize, usize)> = Vec::new();
         let mut spans: HashMap<(u32, usize), usize, FastBuild> = HashMap::default();
         for (at, op) in ops.iter().enumerate() {
             for &index in op.buffers.as_slice() {
-                let Some(life) = planned_life(lives, host_written, index, at) else {
+                let Some(life) = planned_life(lives, index, at) else {
                     continue;
                 };
                 let key = (index, life);
@@ -221,8 +218,7 @@ impl Gpu {
         retired.dedup();
         retired.retain(|index| {
             !ops.iter().enumerate().any(|(at, op)| {
-                op.buffers.as_slice().contains(index)
-                    && planned_life(lives, host_written, *index, at).is_none()
+                op.buffers.as_slice().contains(index) && planned_life(lives, *index, at).is_none()
             })
         });
         self.release(&retired);
@@ -236,7 +232,7 @@ impl Gpu {
         for (at, op) in ops.iter_mut().enumerate() {
             for slot in 0..op.buffers.as_slice().len() {
                 let index = op.buffers.as_slice()[slot];
-                let Some(life) = planned_life(lives, host_written, index, at) else {
+                let Some(life) = planned_life(lives, index, at) else {
                     continue;
                 };
                 if let Some(&u) = spans.get(&(index, life)) {
@@ -289,13 +285,23 @@ impl Gpu {
                 start,
                 end: None,
                 bytes,
+                host_written: false,
             });
         });
     }
 
     pub(super) fn note_host_write(&self, buf: BufferHandle) {
         with_capture(self, |capture| {
-            capture.host_written.insert(buf.index());
+            let index = buf.index();
+            capture.host_written.insert(index);
+            if let Some(open) = capture
+                .lives
+                .get_mut(&index)
+                .and_then(|lives| lives.last_mut())
+                .filter(|life| life.end.is_none())
+            {
+                open.host_written = true;
+            }
         });
     }
 
