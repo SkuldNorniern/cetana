@@ -175,7 +175,18 @@ impl Graph {
         let mut groups: Vec<Group> = Vec::new();
         let mut group_of: Vec<Option<usize>> = vec![None; self.nodes.len()];
         let mut reach: Vec<HashSet<usize>> = vec![HashSet::new(); self.nodes.len()];
+        let mut made: Vec<usize> = vec![0; self.nodes.len()];
         for (at, node) in self.nodes.iter().enumerate() {
+            made[at] = match &node.op {
+                Op::Input(_) | Op::Const(_) => 0,
+                op if op.is_view() => node
+                    .inputs
+                    .iter()
+                    .filter_map(|id| producer.get(id).map(|&p| made[p]))
+                    .max()
+                    .unwrap_or(0),
+                _ => at,
+            };
             let mut seen: HashSet<usize> = HashSet::new();
             for id in &node.inputs {
                 if let Some(&p) = producer.get(id) {
@@ -194,10 +205,11 @@ impl Graph {
                     if group.dtype != dtype || group.shape != shape {
                         continue;
                     }
+                    let start = group.members[0];
                     let cyclic = node.inputs.iter().any(|id| {
-                        producer
-                            .get(id)
-                            .is_some_and(|&p| group_of[p] != Some(g) && reach[p].contains(&g))
+                        producer.get(id).is_some_and(|&p| {
+                            group_of[p] != Some(g) && (reach[p].contains(&g) || made[p] > start)
+                        })
                     });
                     let mut externals = group.externals.clone();
                     externals.extend(
