@@ -25,6 +25,7 @@ pub(super) enum Op {
     Broadcast = 3,
     Barrier = 4,
     Point = 5,
+    Exchange = 6,
 }
 
 /// What a frame header says.

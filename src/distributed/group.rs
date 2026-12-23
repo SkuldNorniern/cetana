@@ -456,6 +456,70 @@ impl Group {
         })
     }
 
+    /// Concatenate every rank's tensor along dimension 0, in rank order, where the ranks may
+    /// hold different numbers of rows. The other dimensions and the dtype must match.
+    pub fn all_gather_v(&self, t: &Tensor) -> Work<Tensor> {
+        unrecordable(&t.device());
+        let t = t.clone();
+        let read = self.start_read(&t);
+        self.submit_staged(move |comm, plan| {
+            width(t.dtype())?;
+            let row = row_bytes(&t)?;
+            if plan.size() == 1 {
+                return Ok((PendingTensor::Ready(t.clone()), t.dtype()));
+            }
+            let mut counts = vec![0u8; 8 * plan.size()];
+            counts[8 * plan.rank..8 * plan.rank + 8]
+                .copy_from_slice(&(t.dims()[0] as u64).to_le_bytes());
+            algorithm::all_gather(comm, plan.ring(), &mut counts, &|i| (8 * i, 8 * i + 8))?;
+            let rows = decode_counts(plan, &counts)?;
+            let starts = byte_starts(plan, &rows, row)?;
+            let device = t.device();
+            let mut all = Tensor::staged_bytes(starts[plan.size()], &device)?;
+            let own = read.unwrap_or_else(|| t.begin_read())?.wait()?;
+            all[starts[plan.rank]..starts[plan.rank + 1]].copy_from_slice(&own);
+            drop(own);
+            algorithm::all_gather(comm, plan.ring(), &mut all, &|i| (starts[i], starts[i + 1]))?;
+            let mut dims = t.dims().to_vec();
+            dims[0] = rows.iter().sum();
+            Ok((
+                Tensor::begin_from_staged(t.dtype(), &dims, all, &device)?,
+                t.dtype(),
+            ))
+        })
+    }
+
+    /// Send rows of `t` to every rank: the first `send[0]` rows to rank 0, the next
+    /// `send[1]` to rank 1, and so on, and return the rows every rank sent here concatenated
+    /// in rank order, `recv[r]` of them from rank `r`. The ranks must agree on the counts
+    /// (an [`all_to_all`](Self::all_to_all) of them first is the usual way). It talks to
+    /// every rank of the group directly, opening a channel to each remote one.
+    pub fn all_to_all_v(&self, t: &Tensor, send: &[usize], recv: &[usize]) -> Work<Tensor> {
+        unrecordable(&t.device());
+        let (t, send, recv) = (t.clone(), send.to_vec(), recv.to_vec());
+        let read = self.start_read(&t);
+        self.submit_staged(move |comm, plan| exchange(comm, plan, &t, read, &send, &recv))
+    }
+
+    /// [`all_to_all_v`](Self::all_to_all_v) with `t`'s rows split evenly across the ranks
+    /// and as many rows received from each.
+    pub fn all_to_all(&self, t: &Tensor) -> Work<Tensor> {
+        unrecordable(&t.device());
+        let t = t.clone();
+        let read = self.start_read(&t);
+        self.submit_staged(move |comm, plan| {
+            let rows = t.dims().first().copied().unwrap_or(0);
+            if rows % plan.size() != 0 {
+                return Err(DistributedError::ShapeMismatch {
+                    expected: vec![rows - rows % plan.size()],
+                    got: t.dims().to_vec(),
+                });
+            }
+            let counts = vec![rows / plan.size(); plan.size()];
+            exchange(comm, plan, &t, read, &counts, &counts)
+        })
+    }
+
     /// Every rank receives `root`'s tensor; the others pass one of the same shape and dtype.
     pub fn broadcast(&self, t: &Tensor, root: usize) -> Work<Tensor> {
         unrecordable(&t.device());
@@ -691,6 +755,109 @@ fn all_gather(
     Ok((pending, t.dtype()))
 }
 
+/// Bytes of one row of `t`, which must have at least one dimension.
+fn row_bytes(t: &Tensor) -> DistributedResult<usize> {
+    let Some((_, rest)) = t.dims().split_first() else {
+        return Err(DistributedError::ShapeMismatch {
+            expected: vec![0],
+            got: Vec::new(),
+        });
+    };
+    Ok(t.dtype().byte_len(rest.iter().product())?)
+}
+
+fn decode_counts(plan: &Plan, bytes: &[u8]) -> DistributedResult<Vec<usize>> {
+    (0..plan.size())
+        .map(|i| {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&bytes[8 * i..8 * i + 8]);
+            usize::try_from(u64::from_le_bytes(word)).map_err(|_| DistributedError::Frame {
+                peer: plan.members[i],
+                fault: FrameFault::TooLarge,
+            })
+        })
+        .collect()
+}
+
+/// Where the rows of each rank start in a buffer of all of them, with the total last.
+fn byte_starts(plan: &Plan, rows: &[usize], row: usize) -> DistributedResult<Vec<usize>> {
+    let mut starts = Vec::with_capacity(rows.len() + 1);
+    let mut at = 0usize;
+    starts.push(0);
+    for (i, &n) in rows.iter().enumerate() {
+        at = n
+            .checked_mul(row)
+            .and_then(|bytes| at.checked_add(bytes))
+            .filter(|&end| end <= isize::MAX as usize)
+            .ok_or(DistributedError::Frame {
+                peer: plan.members[i],
+                fault: FrameFault::TooLarge,
+            })?;
+        starts.push(at);
+    }
+    Ok(starts)
+}
+
+/// Rank `r` sends its `send[d]`-row block to `d` and receives `recv[s]` rows from `s`,
+/// pairing with `r + k` and `r - k` in step `k`.
+fn exchange(
+    comm: &mut Comm,
+    plan: &Plan,
+    t: &Tensor,
+    read: Option<TensorResult<PendingRead>>,
+    send: &[usize],
+    recv: &[usize],
+) -> DistributedResult<(PendingTensor, DType)> {
+    width(t.dtype())?;
+    let row = row_bytes(t)?;
+    let size = plan.size();
+    let total: usize = send.iter().sum();
+    if send.len() != size || recv.len() != size || total != t.dims()[0] {
+        return Err(DistributedError::ShapeMismatch {
+            expected: vec![t.dims()[0]; size],
+            got: send.to_vec(),
+        });
+    }
+    let out_starts = byte_starts(plan, send, row)?;
+    let in_starts = byte_starts(plan, recv, row)?;
+    let device = t.device();
+    let mut dims = t.dims().to_vec();
+    dims[0] = recv.iter().sum();
+    let mut all = Tensor::staged_bytes(in_starts[size], &device)?;
+    let own = match read {
+        Some(read) => read?.wait()?,
+        None => t.begin_read()?.wait()?,
+    };
+    let me = plan.rank;
+    if recv[me] != send[me] {
+        return Err(DistributedError::ShapeMismatch {
+            expected: vec![send[me]],
+            got: vec![recv[me]],
+        });
+    }
+    all[in_starts[me]..in_starts[me + 1]].copy_from_slice(&own[out_starts[me]..out_starts[me + 1]]);
+    for step in 1..size {
+        let dst = (me + step) % size;
+        let src = (me + size - step) % size;
+        comm.send(
+            plan.peer(dst)?,
+            Op::Exchange,
+            &own[out_starts[dst]..out_starts[dst + 1]],
+        )?;
+        comm.recv_into(
+            plan.peer(src)?,
+            Op::Exchange,
+            &mut all[in_starts[src]..in_starts[src + 1]],
+        )?;
+    }
+    drop(own);
+    comm.flush()?;
+    Ok((
+        Tensor::begin_from_staged(t.dtype(), &dims, all, &device)?,
+        t.dtype(),
+    ))
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use std::net::{SocketAddr, TcpListener};
@@ -908,11 +1075,46 @@ pub(super) mod tests {
         ));
     }
 
+    fn check_variable_rows(group: &Group) {
+        let (rank, size) = (group.rank(), group.size());
+        let cpu = Device::cpu();
+        let rows =
+            |r: usize| -> Vec<f32> { (0..(r + 1) * 3).map(|i| (1000 * r + i) as f32).collect() };
+        let mine = Tensor::from_vec(rows(rank), &[rank + 1, 3], &cpu).unwrap();
+        let got = group.all_gather_v(&mine).wait().unwrap();
+        let want: Vec<f32> = (0..size).flat_map(rows).collect();
+        assert_eq!(got.dims(), [want.len() / 3, 3]);
+        assert_eq!(got.to_vec::<f32>().unwrap(), want);
+
+        let code = |src: usize, dst: usize, k: usize| (10_000 * src + 100 * dst + k) as f32;
+        let block = |src: usize, dst: usize, n: usize| -> Vec<f32> {
+            (0..n)
+                .flat_map(|k| [code(src, dst, k), -code(src, dst, k)])
+                .collect()
+        };
+        let count = |src: usize, dst: usize| (src + 2 * dst) % 3;
+        let send: Vec<usize> = (0..size).map(|d| count(rank, d)).collect();
+        let recv: Vec<usize> = (0..size).map(|s| count(s, rank)).collect();
+        let data: Vec<f32> = (0..size).flat_map(|d| block(rank, d, send[d])).collect();
+        let x = Tensor::from_vec(data, &[send.iter().sum(), 2], &cpu).unwrap();
+        let got = group.all_to_all_v(&x, &send, &recv).wait().unwrap();
+        let want: Vec<f32> = (0..size).flat_map(|s| block(s, rank, recv[s])).collect();
+        assert_eq!(got.dims(), [recv.iter().sum(), 2]);
+        assert_eq!(got.to_vec::<f32>().unwrap(), want);
+
+        let even: Vec<f32> = (0..size).flat_map(|d| block(rank, d, 2)).collect();
+        let x = Tensor::from_vec(even, &[2 * size, 2], &cpu).unwrap();
+        let got = group.all_to_all(&x).wait().unwrap();
+        let want: Vec<f32> = (0..size).flat_map(|s| block(s, rank, 2)).collect();
+        assert_eq!(got.to_vec::<f32>().unwrap(), want);
+    }
+
     fn everything(group: Group) {
         for n in [0, 1, 2, 5, 1001, 300_007] {
             check_all_reduce(&group, n);
         }
         check_other_collectives(&group);
+        check_variable_rows(&group);
         if group.size() > 1 {
             check_point_to_point(&group);
         }
