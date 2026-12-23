@@ -132,16 +132,19 @@ impl WmmaTile {
     }
 }
 
-/// Stages one operand tile into `dst`, laid out `[row][k]` with the shared pitch, from a
-/// global matrix whose `k` axis is contiguous (`k_major`) or whose row axis is.
+/// Stages one operand tile into `dst` at element `off`, laid out `[row][k]` with the shared
+/// pitch, from a global matrix whose `k` axis is contiguous. `tile` names the k tile. With
+/// `copy`, whole in-bounds chunks go through `copy_async`; partial ones are stored directly.
 struct WmmaStage<'a> {
     x: &'a str,
     dst: &'a str,
-    k_major: bool,
     rows: usize,
     threads: usize,
     block: &'a str,
     row_limit: &'a str,
+    tile: &'a str,
+    off: &'a str,
+    copy: bool,
 }
 
 impl WmmaStage<'_> {
@@ -149,73 +152,47 @@ impl WmmaStage<'_> {
         let WmmaStage {
             x,
             dst,
-            k_major,
             rows,
             threads,
             block,
             row_limit,
+            tile,
+            off,
+            copy,
         } = self;
         let loads = rows * WMMA_BK / 8 / threads;
         let base = format!("{x}_base");
         let pitch = WMMA_PITCH;
-        let words = pitch / 8;
-        let mut out = format!("for l in 0..{loads}u32 {{\nlet v = tid + l * {threads}u32\n");
-        if *k_major {
-            out.push_str(&format!(
-                "let r = v / 4u32
+        let chunk = format!("({off} + r * {pitch}u32 + k0) / 8u32");
+        let global = format!("({base} + gr * p.{x}_ld + gk) / 8u32");
+        let whole = if *copy {
+            format!("copy_async({dst}4, {chunk}, {x}4, {global})")
+        } else {
+            format!("{dst}4[{chunk}] = {x}4[{global}]")
+        };
+        let mut out = format!(
+            "for l in 0..{loads}u32 {{
+let v = tid + l * {threads}u32
+let r = v / 4u32
 let k0 = (v % 4u32) * 8u32
 let gr = {block} + r
-let gk = t * {WMMA_BK}u32 + k0
+let gk = {tile} * {WMMA_BK}u32 + k0
 if gr < {row_limit} && gk + 8u32 <= p.k && {x}_vec == 0u32 {{
-{dst}4[r * {words}u32 + k0 / 8u32] = {x}4[({base} + gr * p.{x}_ld + gk) / 8u32]
+{whole}
 }} else {{
 "
-            ));
-            for e in 0..8 {
-                out.push_str(&format!(
-                    "let {x}v{e}: f32 = 0.0
+        );
+        for e in 0..8 {
+            out.push_str(&format!(
+                "let {x}v{e}: f32 = 0.0
 if gr < {row_limit} && gk + {e}u32 < p.k {{
 {x}v{e} = {x}[{base} + gr * p.{x}_ld + gk + {e}u32]
 }}
-{dst}[r * {pitch}u32 + k0 + {e}u32] = {x}v{e}
-"
-                ));
-            }
-            out.push_str("}\n");
-        } else {
-            let per = rows / 8;
-            out.push_str(&format!(
-                "let k = v / {per}u32
-let r0 = (v % {per}u32) * 8u32
-let gk = t * {WMMA_BK}u32 + k
-let gr = {block} + r0
-if gk < p.k && gr + 8u32 <= {row_limit} && {x}_vec == 0u32 {{
-let w = {x}4[({base} + gk * p.{x}_ld + gr) / 8u32]
+{dst}[{off} + r * {pitch}u32 + k0 + {e}u32] = {x}v{e}
 "
             ));
-            for e in 0..8 {
-                let comp = ["x", "y", "z", "w"][e / 2];
-                let val = if e % 2 == 0 {
-                    format!("bitcast_f32((w.{comp} & 65535u32) << 16u32)")
-                } else {
-                    format!("bitcast_f32(w.{comp} & 4294901760u32)")
-                };
-                out.push_str(&format!("{dst}[(r0 + {e}u32) * {pitch}u32 + k] = {val}\n"));
-            }
-            out.push_str("} else {\n");
-            for e in 0..8 {
-                out.push_str(&format!(
-                    "let {x}v{e}: f32 = 0.0
-if gk < p.k && gr + {e}u32 < {row_limit} {{
-{x}v{e} = {x}[{base} + gk * p.{x}_ld + gr + {e}u32]
-}}
-{dst}[(r0 + {e}u32) * {pitch}u32 + k] = {x}v{e}
-"
-                ));
-            }
-            out.push_str("}\n");
         }
-        out.push_str("}\n");
+        out.push_str("}\n}\n");
         out
     }
 }
@@ -281,36 +258,68 @@ a_s[(mb * 8u32 + {e}u32) * {pitch}u32 + kb * 8u32 + {i}u32] = av{i}_{e}
     out
 }
 
-fn stage_b_kn(bn: usize, threads: usize) -> String {
-    let pitch = bn + 8;
-    let per = bn / 8;
-    let loads = WMMA_BK * per / threads;
-    let mut out = format!(
-        "for l in 0..{loads}u32 {{
+/// Stages a `[k][cols]` tile into `dst` at element `off` with pitch `cols + 8`, from a global
+/// matrix whose column axis is contiguous. Fields as in [`WmmaStage`].
+struct KnStage<'a> {
+    x: &'a str,
+    dst: &'a str,
+    cols: usize,
+    threads: usize,
+    block: &'a str,
+    col_limit: &'a str,
+    tile: &'a str,
+    off: &'a str,
+    copy: bool,
+}
+
+impl KnStage<'_> {
+    fn source(&self) -> String {
+        let KnStage {
+            x,
+            dst,
+            cols,
+            threads,
+            block,
+            col_limit,
+            tile,
+            off,
+            copy,
+        } = self;
+        let pitch = cols + 8;
+        let per = cols / 8;
+        let loads = WMMA_BK * per / threads;
+        let chunk = format!("({off} + k * {pitch}u32 + c0) / 8u32");
+        let global = format!("({x}_base + gk * p.{x}_ld + gc) / 8u32");
+        let whole = if *copy {
+            format!("copy_async({dst}4, {chunk}, {x}4, {global})")
+        } else {
+            format!("{dst}4[{chunk}] = {x}4[{global}]")
+        };
+        let mut out = format!(
+            "for l in 0..{loads}u32 {{
 let v = tid + l * {threads}u32
 let k = v / {per}u32
 let c0 = (v % {per}u32) * 8u32
-let gk = t * {WMMA_BK}u32 + k
-let gc = block_col + c0
-if gk < p.k && gc + 8u32 <= p.n && b_vec == 0u32 {{
-b_s4[(k * {pitch}u32 + c0) / 8u32] = b4[(b_base + gk * p.b_ld + gc) / 8u32]
+let gk = {tile} * {WMMA_BK}u32 + k
+let gc = {block} + c0
+if gk < p.k && gc + 8u32 <= {col_limit} && {x}_vec == 0u32 {{
+{whole}
 }} else {{
 "
-    );
-    for e in 0..8 {
-        {
+        );
+        for e in 0..8 {
             out.push_str(&format!(
-                "let bv{e}: f32 = 0.0
-if gk < p.k && gc + {e}u32 < p.n {{
-bv{e} = b[b_base + gk * p.b_ld + gc + {e}u32]
+                "let {x}v{e}: f32 = 0.0
+if gk < p.k && gc + {e}u32 < {col_limit} {{
+{x}v{e} = {x}[{x}_base + gk * p.{x}_ld + gc + {e}u32]
 }}
-b_s[k * {pitch}u32 + c0 + {e}u32] = bv{e}
+{dst}[{off} + k * {pitch}u32 + c0 + {e}u32] = {x}v{e}
 "
             ));
         }
+        out.push_str("}\n}\n");
+        out
     }
-    out.push_str("}\n}\n");
-    out
 }
 
 /// k splits that bring `blocks` up to about two per compute unit, keeping at least 4 k tiles
@@ -391,7 +400,8 @@ let v = bitcast_f32({word}_{acc}.{comp})
 const CP: usize = 20;
 const CS: usize = 16 * CP;
 
-/// `staged`: the store reads no fragment element (see [`staged_store`]).
+/// `staged`: the store reads no fragment element (see [`staged_store`]). `pipelined`: two
+/// shared stages, the next k tile copied in with `copy_async` while this one multiplies.
 fn wmma_source(
     ta: bool,
     tb: bool,
@@ -399,7 +409,9 @@ fn wmma_source(
     bias: bool,
     split: bool,
     staged: bool,
+    pipelined: bool,
 ) -> String {
+    let pipelined = pipelined && !ta;
     let bias = bias && !split;
     let out = if split { "f32" } else { "bf16" };
     let (bm, bn) = (tile.bm, tile.bn);
@@ -417,36 +429,61 @@ fn wmma_source(
     } else {
         ""
     };
-    let stage_a = if ta {
-        stage_a_km(bm, threads, tile.transpose_halves)
-    } else {
-        WmmaStage {
-            x: "a",
-            dst: "a_s",
-            k_major: true,
-            rows: bm,
-            threads,
-            block: "block_row",
-            row_limit: "p.m",
-        }
-        .source()
-    };
-    let stage_b = if tb {
-        WmmaStage {
-            x: "b",
-            dst: "b_s",
-            k_major: true,
-            rows: bn,
-            threads,
-            block: "block_col",
-            row_limit: "p.n",
-        }
-        .source()
-    } else {
-        stage_b_kn(bn, threads)
+    let stage = |k_tile: &str, a_off: &str, b_off: &str| {
+        let a = if ta {
+            stage_a_km(bm, threads, tile.transpose_halves)
+        } else {
+            WmmaStage {
+                x: "a",
+                dst: "a_s",
+                rows: bm,
+                threads,
+                block: "block_row",
+                row_limit: "p.m",
+                tile: k_tile,
+                off: a_off,
+                copy: pipelined,
+            }
+            .source()
+        };
+        let b = if tb {
+            WmmaStage {
+                x: "b",
+                dst: "b_s",
+                rows: bn,
+                threads,
+                block: "block_col",
+                row_limit: "p.n",
+                tile: k_tile,
+                off: b_off,
+                copy: pipelined,
+            }
+            .source()
+        } else {
+            KnStage {
+                x: "b",
+                dst: "b_s",
+                cols: bn,
+                threads,
+                block: "block_col",
+                col_limit: "p.n",
+                tile: k_tile,
+                off: b_off,
+                copy: pipelined,
+            }
+            .source()
+        };
+        a + &b
     };
     let pitch_b = bn + 8;
+    let a_len = bm * pitch;
     let b_len = if tb { bn * pitch } else { WMMA_BK * pitch_b };
+    let stages = if pipelined { 2 } else { 1 };
+    let (a_at, b_at) = if pipelined {
+        ("a_cur + ", "b_cur + ")
+    } else {
+        ("", "")
+    };
     let mut zero = String::new();
     for i in 0..mi {
         for j in 0..ni {
@@ -459,19 +496,19 @@ fn wmma_source(
     for kk in (0..WMMA_BK).step_by(16) {
         for i in 0..mi {
             steps.push_str(&format!(
-                "let fa{i}_{kk}: frag<bf16, 16, 16, a> = frag_load_a(a_s, (wave_row + {}u32) * {pitch}u32 + {kk}u32, {pitch}u32)\n",
+                "let fa{i}_{kk}: frag<bf16, 16, 16, a> = frag_load_a(a_s, {a_at}(wave_row + {}u32) * {pitch}u32 + {kk}u32, {pitch}u32)\n",
                 i * 16
             ));
         }
         for j in 0..ni {
             if tb {
                 steps.push_str(&format!(
-                    "let fb{j}_{kk}: frag<bf16, 16, 16, b> = frag_load_b_t(b_s, (wave_col + {}u32) * {pitch}u32 + {kk}u32, {pitch}u32)\n",
+                    "let fb{j}_{kk}: frag<bf16, 16, 16, b> = frag_load_b_t(b_s, {b_at}(wave_col + {}u32) * {pitch}u32 + {kk}u32, {pitch}u32)\n",
                     j * 16
                 ));
             } else {
                 steps.push_str(&format!(
-                    "let fb{j}_{kk}: frag<bf16, 16, 16, b> = frag_load_b(b_s, {kk}u32 * {pitch_b}u32 + wave_col + {}u32, {pitch_b}u32)\n",
+                    "let fb{j}_{kk}: frag<bf16, 16, 16, b> = frag_load_b(b_s, {b_at}{kk}u32 * {pitch_b}u32 + wave_col + {}u32, {pitch_b}u32)\n",
                     j * 16
                 ));
             }
@@ -511,16 +548,54 @@ if row < p.m && col < p.n {{
             ));
         }
     }
+    let cs_len = tile.waves_m * tile.waves_n * CS;
+    // The store runs after the last k tile, so with two stages the f32 tile fits in `a_s`,
+    // keeping both stages within 48 KiB.
+    let cs_decl = if pipelined && 2 * a_len * 2 >= cs_len * 4 {
+        "view cs: array<f32> = a_s\nview cs4: array<u32x4> = a_s\n".to_string()
+    } else {
+        format!("shared cs: array<f32, {cs_len}>\nview cs4: array<u32x4> = cs\n")
+    };
     let (staged_decl, lanes) = if staged {
         (
-            format!(
-                "shared cs: array<f32, {}>\nview cs4: array<u32x4> = cs\n",
-                tile.waves_m * tile.waves_n * CS
-            ),
+            cs_decl,
             "let lane = tid % 32u32\nlet lo = lane % 16u32\nlet hi = lane / 16u32\n",
         )
     } else {
         (String::new(), "")
+    };
+    let main_loop = if pipelined {
+        format!(
+            "if t0 < t1 {{
+{}}}
+copy_async_commit()
+for t in t0..t1 {{
+let cur = (t - t0) % 2u32
+let a_cur = cur * {a_len}u32
+let b_cur = cur * {b_len}u32
+let a_next = {a_len}u32 - a_cur
+let b_next = {b_len}u32 - b_cur
+let tn = t + 1u32
+if tn < t1 {{
+{}}}
+copy_async_commit()
+copy_async_wait(1)
+barrier()
+{steps}barrier()
+}}
+",
+            stage("t0", "0u32", "0u32"),
+            stage("tn", "a_next", "b_next"),
+        )
+    } else {
+        format!(
+            "for t in t0..t1 {{
+{}barrier()
+{steps}barrier()
+}}
+",
+            stage("t", "0u32", "0u32")
+        )
     };
     let halves_view = if ta && tile.transpose_halves {
         "view a_s2: array<u32x2> = a_s\n"
@@ -557,14 +632,10 @@ let t1 = t0 + p.ks
 if t1 > tiles {{
 t1 = tiles
 }}
-for t in t0..t1 {{
-{stage_a}{stage_b}barrier()
-{steps}barrier()
-}}
-{store}}}
+{main_loop}{store}}}
 ",
-        bm * pitch,
-        b_len,
+        stages * a_len,
+        stages * b_len,
         tile.waves_n,
         mi * 16,
         tile.waves_n,
@@ -787,7 +858,17 @@ impl Gpu {
             Some(pipeline) => pipeline,
             None if wmma => self.pipeline_text(
                 name,
-                || Ok(wmma_source(ta, tb, &layout, bias.is_some(), split, staged)),
+                || {
+                    Ok(wmma_source(
+                        ta,
+                        tb,
+                        &layout,
+                        bias.is_some(),
+                        split,
+                        staged,
+                        backend == BackendPreference::Cuda,
+                    ))
+                },
                 [layout.threads() as u32, 1, 1],
             )?,
             None => self.pipeline_text(
