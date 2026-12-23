@@ -17,8 +17,10 @@
 //! `s (W - 1)` for a mesh; with one process (`P = 1`) it holds none.
 
 mod algorithm;
+mod bucket;
 mod comm;
 mod config;
+mod data_parallel;
 mod error;
 mod group;
 mod handshake;
@@ -26,15 +28,19 @@ mod mailbox;
 mod process;
 mod reduce;
 mod sha256;
+mod shard_file;
 mod tcp;
+mod unit;
 mod wire;
 mod work;
 
 pub use config::Config;
+pub use data_parallel::{DEFAULT_BUCKET_BYTES, DEFAULT_PREFETCH, DataParallel, DpState, Shard};
 pub use error::{
     ConfigField, DistributedError, DistributedResult, EnvFault, FrameFault, HandshakeFault,
     IoContext, LinkFault,
 };
 pub use group::Group;
 pub use reduce::ReduceOp;
+pub use unit::Unit;
 pub use work::Work;
