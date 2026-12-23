@@ -34,7 +34,7 @@ mod unary;
 mod update;
 mod walk;
 
-pub(crate) use attention::{AttentionShape, AttentionView, MAX_HEAD_DIM};
+pub(crate) use attention::{AttentionGrads, AttentionShape, AttentionView, MAX_HEAD_DIM};
 pub(crate) use attention_variant::{AttentionVariant, VariantInputs};
 pub(crate) use elementwise::PLACE_SLOTS;
 pub(crate) use gemm::{Gemm, GemmOperand};

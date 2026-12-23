@@ -18,6 +18,14 @@ pub(crate) struct AttentionView<'a> {
     pub strides: [usize; 3],
 }
 
+/// Gradients of the queries, keys and values: one `[batch, time, 3, heads, dim]` buffer,
+/// laid out like the fused projection that made them, or one buffer each, `[batch, heads,
+/// time, dim]`, with key and value gradients per query head.
+pub(crate) enum AttentionGrads {
+    Packed(DeviceBuffer),
+    Split(DeviceBuffer, DeviceBuffer, DeviceBuffer),
+}
+
 /// Extents and options shared by the attention kernels.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AttentionShape {
@@ -32,7 +40,7 @@ pub(crate) struct AttentionShape {
     pub batched_mask: bool,
 }
 
-const PUSH: &str = "push P { heads: u32, tq: u32, tk: u32, scale: f32, causal: u32, has_mask: u32, q_off: u32, q_sb: u32, q_sh: u32, q_st: u32, k_off: u32, k_sb: u32, k_sh: u32, k_st: u32, v_off: u32, v_sb: u32, v_sh: u32, v_st: u32, group: u32, m_sb: u32 }";
+use flash::PUSH;
 
 pub(super) const NEG: &str = "-1.0e30";
 
@@ -56,7 +64,7 @@ fn forward_source(ty: &str, d: usize, rows: usize, keys: usize) -> String {
 kernel attn_fwd(q: device buffer<{ty}>, k: device buffer<{ty}>, v: device buffer<{ty}>, mask: device buffer<{ty}>, out: device mut buffer<{ty}>, lse: device mut buffer<f32>, p: P, id: global_id) {{
 shared ks: array<f32, {kv}>
 shared vs: array<f32, {kv}>
-{PROLOGUE}let row = group_id().x * {rows}u32 + tid
+{PROLOGUE}{layout}let row = group_id().x * {rows}u32 + tid
 let qr: array<f32, {d}>
 let o: array<f32, {d}>
 if row < p.tq {{
@@ -95,7 +103,7 @@ for d in 0..{d}u32 {{
 dot = dot + qr[d] * ks[jj * {d}u32 + d]
 }}
 let s = dot * p.scale
-if p.has_mask == 1u32 {{
+if (p.flags & 1u32) == 1u32 {{
 if row < p.tq && key < p.tk {{
 s = s + mask[m_base + row * p.tk + key]
 }}
@@ -124,7 +132,7 @@ barrier()
 }}
 if row < p.tq {{
 let inv = 1.0 / max(denom, 1.0e-30)
-let ob = (bh * p.tq + row) * {d}u32
+let ob = b * o_sb + h * o_sh + row * o_st
 for d in 0..{d}u32 {{
 out[ob + d] = o[d] * inv
 }}
@@ -132,7 +140,8 @@ lse[bh * p.tq + row] = m + log(max(denom, 1.0e-30))
 }}
 }}
 ",
-        kv = keys * d
+        kv = keys * d,
+        layout = flash::layout(d),
     )
 }
 
@@ -154,6 +163,29 @@ delta[i] = acc
     )
 }
 
+/// [`delta_source`] over an output and its gradient stored `[batch, time, heads, dim]`.
+fn delta_interleaved_source(ty: &str, d: usize) -> String {
+    format!(
+        "push P {{ n: u32, heads: u32, tq: u32 }}
+@workgroup_size(256)
+kernel attn_delta(dout: device buffer<{ty}>, out: device buffer<{ty}>, delta: device mut buffer<f32>, p: P, id: global_id) {{
+let i = id.x
+if i < p.n {{
+let bh = i / p.tq
+let r = i - bh * p.tq
+let b = bh / p.heads
+let at = ((b * p.tq + r) * p.heads + bh - b * p.heads) * {d}u32
+let acc: f32 = 0.0
+for d in 0..{d}u32 {{
+acc = acc + dout[at + d] * out[at + d]
+}}
+delta[i] = acc
+}}
+}}
+"
+    )
+}
+
 fn dq_source(ty: &str, d: usize, rows: usize, keys: usize) -> String {
     let loads = keys * d / rows;
     format!(
@@ -162,7 +194,7 @@ fn dq_source(ty: &str, d: usize, rows: usize, keys: usize) -> String {
 kernel attn_dq(q: device buffer<{ty}>, k: device buffer<{ty}>, v: device buffer<{ty}>, mask: device buffer<{ty}>, dout: device buffer<{ty}>, lse: device buffer<f32>, delta: device buffer<f32>, dq: device mut buffer<{ty}>, p: P, id: global_id) {{
 shared ks: array<f32, {kv}>
 shared vs: array<f32, {kv}>
-{PROLOGUE}let row = group_id().x * {rows}u32 + tid
+{PROLOGUE}{layout}let row = group_id().x * {rows}u32 + tid
 let qr: array<f32, {d}>
 let dor: array<f32, {d}>
 let acc: array<f32, {d}>
@@ -171,7 +203,7 @@ let dl: f32 = 0.0
 if row < p.tq {{
 for d in 0..{d}u32 {{
 qr[d] = q[q_base + row * p.q_st + d]
-dor[d] = dout[(bh * p.tq + row) * {d}u32 + d]
+dor[d] = dout[b * o_sb + h * o_sh + row * o_st + d]
 }}
 lr = lse[bh * p.tq + row]
 dl = delta[bh * p.tq + row]
@@ -205,7 +237,7 @@ dot = dot + qr[d] * ks[jj * {d}u32 + d]
 dp = dp + dor[d] * vs[jj * {d}u32 + d]
 }}
 let s = dot * p.scale
-if p.has_mask == 1u32 {{
+if (p.flags & 1u32) == 1u32 {{
 if row < p.tq && key < p.tk {{
 s = s + mask[m_base + row * p.tk + key]
 }}
@@ -221,12 +253,13 @@ barrier()
 }}
 if row < p.tq {{
 for d in 0..{d}u32 {{
-dq[(bh * p.tq + row) * {d}u32 + d] = acc[d] * p.scale
+dq[b * dq_sb + h * dq_sh + row * w_st + d] = acc[d] * p.scale
 }}
 }}
 }}
 ",
-        kv = keys * d
+        kv = keys * d,
+        layout = flash::layout(d),
     )
 }
 
@@ -255,7 +288,7 @@ shared qs: array<f32, {qd}>
 shared dos: array<f32, {qd}>
 shared ls: array<f32, {queries}>
 shared dls: array<f32, {queries}>
-{PROLOGUE}let col = group_id().x * {rows}u32 + tid
+{PROLOGUE}{layout}let col = group_id().x * {rows}u32 + tid
 let dka: array<f32, {d}>
 let dva: array<f32, {d}>
 for d in 0..{d}u32 {{
@@ -283,7 +316,7 @@ let qx: f32 = 0.0
 let gx: f32 = 0.0
 if r < p.tq {{
 qx = q[q_base + r * p.q_st + dd]
-gx = dout[(bh * p.tq + r) * {d}u32 + dd]
+gx = dout[b * o_sb + h * o_sh + r * o_st + dd]
 }}
 qs[idx] = qx
 dos[idx] = gx
@@ -309,7 +342,7 @@ dot = dot + ksh[tid * {pitch}u32 + d] * qs[ii * {d}u32 + d]
 dp = dp + vsh[tid * {pitch}u32 + d] * dos[ii * {d}u32 + d]
 }}
 let s = dot * p.scale
-if p.has_mask == 1u32 {{
+if (p.flags & 1u32) == 1u32 {{
 if r < p.tq && col < p.tk {{
 s = s + mask[m_base + r * p.tk + col]
 }}
@@ -326,14 +359,15 @@ barrier()
 }}
 if col < p.tk {{
 for d in 0..{d}u32 {{
-dk[(bh * p.tk + col) * {d}u32 + d] = dka[d] * p.scale
-dv[(bh * p.tk + col) * {d}u32 + d] = dva[d]
+dk[dk_off + b * kv_sb + h * kv_sh + col * w_st + d] = dka[d] * p.scale
+dv[dv_off + b * kv_sb + h * kv_sh + col * w_st + d] = dva[d]
 }}
 }}
 }}
 ",
         kr = rows * pitch,
         qd = queries * d,
+        layout = flash::layout(d),
     )
 }
 
@@ -361,7 +395,7 @@ for d in 0..{d}u32 {{
 dot = dot + qs[d] * k[k_base + key * p.k_st + d]
 }}
 s = dot * p.scale
-if p.has_mask == 1u32 {{
+if (p.flags & 1u32) == 1u32 {{
 s = s + mask[m_base + key]
 }}
 }}
@@ -481,6 +515,7 @@ impl Gpu {
         shape: &AttentionShape,
         [q, k, v]: [&AttentionView<'_>; 3],
         mask: Option<&DeviceBuffer>,
+        packed: bool,
     ) -> DeviceResult<Plan> {
         let dtype = q.buf.dtype();
         let ty = float_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
@@ -536,7 +571,7 @@ impl Gpu {
             count(op, tk)?,
             Scalar::F32(scale),
             Scalar::U32(u32::from(causal)),
-            Scalar::U32(u32::from(mask.is_some())),
+            Scalar::U32(u32::from(mask.is_some()) | u32::from(packed) << 1),
         ];
         for view in [q, k, v] {
             scalars.extend(words(op, view)?);
@@ -561,7 +596,8 @@ impl Gpu {
 
     /// Scaled dot-product attention over `[batch, heads, time, dim]` operands with an
     /// optional causal mask, aligned so the last query sees every key, and an optional
-    /// additive `[tq, tk]` mask. Gives the output and each row's log-sum-exp in `f32`.
+    /// additive `[tq, tk]` mask. Gives the output, stored `[batch, time, heads, dim]`, and
+    /// each row's log-sum-exp in `f32`.
     pub(crate) fn attention_dev(
         &self,
         views: [&AttentionView<'_>; 3],
@@ -569,7 +605,7 @@ impl Gpu {
         shape: &AttentionShape,
     ) -> DeviceResult<(DeviceBuffer, DeviceBuffer)> {
         let op = "attention";
-        let plan = self.attention_plan(op, shape, views, mask)?;
+        let plan = self.attention_plan(op, shape, views, mask, false)?;
         let AttentionShape {
             batch,
             heads,
@@ -708,19 +744,20 @@ impl Gpu {
     }
 
     /// Gradients of [`Gpu::attention_dev`] with respect to the queries, keys and values,
-    /// recomputed from the saved output and log-sum-exp. Key and value gradients come per
-    /// query head, `[batch, heads, tk, dim]`; heads sharing a key head are summed by the
-    /// caller.
+    /// recomputed from the saved output and log-sum-exp, the output and its gradient both
+    /// stored `[batch, time, heads, dim]`. Without
+    /// grouped heads and with as many keys as queries the gradients come
+    /// [`AttentionGrads::Packed`]; otherwise key and value gradients come per query head and
+    /// heads sharing a key head are summed by the caller.
     pub(crate) fn attention_backward_dev(
         &self,
         views: [&AttentionView<'_>; 3],
         mask: Option<&DeviceBuffer>,
         saved: [&DeviceBuffer; 3],
         shape: &AttentionShape,
-    ) -> DeviceResult<(DeviceBuffer, DeviceBuffer, DeviceBuffer)> {
+    ) -> DeviceResult<AttentionGrads> {
         let op = "attention_backward";
         let [out, lse, dout] = saved;
-        let plan = self.attention_plan(op, shape, views, mask)?;
         let AttentionShape {
             batch,
             heads,
@@ -737,21 +774,33 @@ impl Gpu {
         if out.len() != rows_q * dim || dout.len() != rows_q * dim || lse.len() != rows_q {
             return Err(DeviceError::InvalidShape { op });
         }
-        let dq = self.alloc_dev_dtype(rows_q * dim, dtype)?;
-        let dk = self.alloc_dev_dtype(batch * heads * tk * dim, dtype)?;
-        let dv = self.alloc_dev_dtype(batch * heads * tk * dim, dtype)?;
+        let packed = heads == shape.kv_heads && tq == tk;
+        let grads = if packed {
+            AttentionGrads::Packed(self.alloc_dev_dtype(3 * rows_q * dim, dtype)?)
+        } else {
+            AttentionGrads::Split(
+                self.alloc_dev_dtype(rows_q * dim, dtype)?,
+                self.alloc_dev_dtype(batch * heads * tk * dim, dtype)?,
+                self.alloc_dev_dtype(batch * heads * tk * dim, dtype)?,
+            )
+        };
+        let [dq, dk, dv] = match &grads {
+            AttentionGrads::Packed(all) => [all; 3],
+            AttentionGrads::Split(dq, dk, dv) => [dq, dk, dv],
+        };
         if rows_q * dim == 0 || tk == 0 {
-            self.zero_dev(&dq)?;
-            self.zero_dev(&dk)?;
-            self.zero_dev(&dv)?;
-            return Ok((dq, dk, dv));
+            for buf in [dq, dk, dv] {
+                self.zero_dev(buf)?;
+            }
+            return Ok(grads);
         }
+        let plan = self.attention_plan(op, shape, views, mask, packed)?;
         let delta = self.alloc_dev_dtype(rows_q, numina::DType::F32)?;
         self.launch_groups(
-            Kernel::new("attn_delta", plan.ty).with(dim as u64),
-            || Ok(delta_source(plan.ty, dim)),
+            Kernel::new("attn_delta_interleaved", plan.ty).with(dim as u64),
+            || Ok(delta_interleaved_source(plan.ty, dim)),
             &[dout, out, &delta],
-            &[count(op, rows_q)?],
+            &[count(op, rows_q)?, count(op, heads)?, count(op, tq)?],
             groups_for(op, rows_q)?,
         )?;
         let mask_buf = mask.unwrap_or(views[0].buf);
@@ -852,7 +901,7 @@ impl Gpu {
             1,
         ];
         self.dispatch_profiled(pipeline, bindings, grid)?;
-        Ok((dq, dk, dv))
+        Ok(grads)
     }
 }
 

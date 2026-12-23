@@ -22,7 +22,27 @@ impl Text {
     }
 }
 
-pub(super) const PUSH: &str = "push P { heads: u32, tq: u32, tk: u32, scale: f32, causal: u32, has_mask: u32, q_off: u32, q_sb: u32, q_sh: u32, q_st: u32, k_off: u32, k_sb: u32, k_sh: u32, k_st: u32, v_off: u32, v_sb: u32, v_sh: u32, v_st: u32, group: u32, m_sb: u32 }";
+pub(super) const PUSH: &str = "push P { heads: u32, tq: u32, tk: u32, scale: f32, causal: u32, flags: u32, q_off: u32, q_sb: u32, q_sh: u32, q_st: u32, k_off: u32, k_sb: u32, k_sh: u32, k_st: u32, v_off: u32, v_sb: u32, v_sh: u32, v_st: u32, group: u32, m_sb: u32 }";
+
+/// Strides of the output and its gradient, stored `[batch, time, heads, dim]`, and of the
+/// query, key and value gradients: packed `[batch, time, 3, heads, dim]` when bit 1 of
+/// `p.flags` is set, otherwise `[batch, heads, time, dim]` each.
+pub(super) fn layout(d: usize) -> String {
+    format!(
+        "let o_st = p.heads * {d}u32
+let o_sh = {d}u32
+let o_sb = p.tq * o_st
+let packed = (p.flags & 2u32) != 0u32
+let w_st = select(packed, 3u32 * o_st, {d}u32)
+let dq_sb = select(packed, p.tq * w_st, p.tq * o_st)
+let dq_sh = select(packed, {d}u32, p.tq * {d}u32)
+let kv_sb = select(packed, p.tk * w_st, p.tk * o_st)
+let kv_sh = select(packed, {d}u32, p.tk * {d}u32)
+let dk_off = select(packed, o_st, 0u32)
+let dv_off = select(packed, 2u32 * o_st, 0u32)
+"
+    )
+}
 
 pub(super) fn prologue(t: &mut Text) {
     t.line(
@@ -160,7 +180,7 @@ fn frag_set_all(t: &mut Text, frag: &str, vals: &[String]) {
 
 pub(super) fn mask_term(t: &mut Text, var: &str, mask_at: &str, guard: &str) {
     t.line(format!(
-        "if p.has_mask == 1u32 {{
+        "if (p.flags & 1u32) == 1u32 {{
 if {guard} {{
 {var} = {var} + mask[m_base + {mask_at}]
 }}
@@ -179,6 +199,7 @@ pub(super) fn forward_source(d: usize) -> String {
     shared_array(&mut t, "ks", keys * pitch);
     shared_array(&mut t, "vt", d * pitch_t);
     prologue(&mut t);
+    t.line(layout(d));
     t.line(format!(
         "let q0 = group_id().x * {BLOCK}u32
 let qrow = q0 + wave * 16u32 + lo"
@@ -329,7 +350,7 @@ let inv = 1.0 / safe",
         }
     }
     t.line("if qrow < p.tq {");
-    t.line(format!("let ob = (bh * p.tq + qrow) * {d}u32"));
+    t.line("let ob = b * o_sb + h * o_sh + qrow * o_st");
     for c in 0..dc {
         for i in 0..8 {
             t.line(format!(
@@ -360,10 +381,11 @@ pub(super) fn dq_source(d: usize) -> String {
     shared_array(&mut t, "vs", BLOCK * pitch);
     shared_array(&mut t, "kt", d * pitch_t);
     prologue(&mut t);
+    t.line(layout(d));
     t.line(format!(
         "let q0 = group_id().x * {BLOCK}u32
 let qrow = q0 + wave * 16u32 + lo
-let dbase = bh * p.tq * {d}u32"
+let dbase = b * o_sb + h * o_sh"
     ));
     stage(
         &mut t,
@@ -386,7 +408,7 @@ let dbase = bh * p.tq * {d}u32"
             rows: BLOCK,
             src: "dout",
             base: "dbase",
-            stride: &format!("{d}u32"),
+            stride: "o_st",
             first: "q0",
             limit: "p.tq",
             dst: Some(("vs", pitch)),
@@ -507,7 +529,7 @@ dq{c} = mma(fkt{kb}_{c}, db{kb}, dq{c})",
         }
     }
     t.line("if qrow < p.tq {");
-    t.line(format!("let ob = (bh * p.tq + qrow) * {d}u32"));
+    t.line("let ob = b * dq_sb + h * dq_sh + qrow * w_st");
     for c in 0..dc {
         for i in 0..8 {
             t.line(format!(
@@ -535,10 +557,11 @@ pub(super) fn dkv_source(d: usize) -> String {
 shared dls: array<f32, {queries}>"
     ));
     prologue(&mut t);
+    t.line(layout(d));
     t.line(format!(
         "let k0 = group_id().x * {BLOCK}u32
 let key = k0 + wave * 16u32 + lo
-let dbase = bh * p.tq * {d}u32"
+let dbase = b * o_sb + h * o_sh"
     ));
     stage(
         &mut t,
@@ -610,7 +633,7 @@ barrier()"
             rows: queries,
             src: "dout",
             base: "dbase",
-            stride: &format!("{d}u32"),
+            stride: "o_st",
             first: "q0",
             limit: "p.tq",
             dst: Some(("vs", pitch)),
@@ -704,12 +727,14 @@ let vv{c}_{e} = frag_get(dv{c}, {e}u32)"
     for e in 0..8 {
         t.line(format!(
             "if kw + {e}u32 < p.tk {{
-let ob = (bh * p.tk + kw + {e}u32) * {d}u32 + lo"
+let kr = (kw + {e}u32) * w_st + lo
+let ob = dk_off + b * kv_sb + h * kv_sh + kr
+let vb = dv_off + b * kv_sb + h * kv_sh + kr"
         ));
         for c in 0..dc {
             t.line(format!(
                 "dk[ob + {o}u32] = kv{c}_{e}
-dv[ob + {o}u32] = vv{c}_{e}",
+dv[vb + {o}u32] = vv{c}_{e}",
                 o = c * 16
             ));
         }

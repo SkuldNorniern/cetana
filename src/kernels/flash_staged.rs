@@ -6,7 +6,7 @@
 //! accumulator is ever rescaled.
 
 use super::flash::{
-    BLOCK, NEG, PUSH, Stage, THREADS, Text, WAVES, mask_term, prologue, shared_array, stage,
+    BLOCK, NEG, PUSH, Stage, THREADS, Text, WAVES, layout, mask_term, prologue, shared_array, stage,
 };
 
 /// Static shared memory a kernel may use on every backend.
@@ -103,6 +103,7 @@ pub(super) fn forward_source(d: usize) -> String {
         WAVES * 16 * pp
     ));
     prologue(&mut t);
+    t.line(layout(d));
     wave_tiles(&mut t, sp, pp);
     t.line(format!(
         "let q0 = group_id().x * {BLOCK}u32\nlet qrow = q0 + wave * 16u32 + lo"
@@ -264,7 +265,7 @@ o{c} = mma(fp{kb}, fv{kb}_{c}, o{c})",
         }
     }
     let accs: Vec<String> = (0..dc).map(|c| format!("o{c}")).collect();
-    t.line(format!("let ob = (bh * p.tq + qrow) * {d}u32"));
+    t.line("let ob = b * o_sb + h * o_sh + qrow * o_st");
     write_out(&mut t, &accs, sp, "qrow < p.tq", |c, e, v| {
         format!("out[ob + {}u32 + 8u32 * hi + {e}u32] = {v}", c * 16)
     });
@@ -288,17 +289,18 @@ pub(super) fn dq_source(d: usize) -> String {
         n = WAVES * 16 * sp,
     ));
     prologue(&mut t);
+    t.line(layout(d));
     wave_tiles(&mut t, sp, pp);
     t.line(format!(
         "let q0 = group_id().x * {BLOCK}u32
 let qrow = q0 + wave * 16u32 + lo
-let dbase = bh * p.tq * {d}u32"
+let dbase = b * o_sb + h * o_sh"
     ));
     let operands = [
         ("q", "q_base", "p.q_st", "qv", "fq"),
         ("dout", "dbase", "", "gv", "fg"),
     ];
-    let dstride = format!("{d}u32");
+    let dstride = String::from("o_st");
     for (i, (src, base, stride, vec, frag)) in operands.into_iter().enumerate() {
         if i > 0 {
             t.line("barrier()");
@@ -423,7 +425,7 @@ dq{c} = mma(fd{kb}, fkb{kb}_{c}, dq{c})",
     }
     t.line("}");
     let accs: Vec<String> = (0..dc).map(|c| format!("dq{c}")).collect();
-    t.line(format!("let ob = (bh * p.tq + qrow) * {d}u32"));
+    t.line("let ob = b * dq_sb + h * dq_sh + qrow * w_st");
     write_out(&mut t, &accs, sp, "qrow < p.tq", |c, e, v| {
         format!(
             "dq[ob + {}u32 + 8u32 * hi + {e}u32] = {v} * p.scale",
@@ -455,11 +457,12 @@ shared dls: array<f32, {queries}>",
         m = WAVES * 16 * pp,
     ));
     prologue(&mut t);
+    t.line(layout(d));
     wave_tiles(&mut t, sp, pp);
     t.line(format!(
         "let k0 = group_id().x * {BLOCK}u32
 let key = k0 + wave * 16u32 + lo
-let dbase = bh * p.tq * {d}u32"
+let dbase = b * o_sb + h * o_sh"
     ));
     for (i, (src, base, stride, vec, frag)) in [
         ("k", "k_base", "p.k_st", "kv", "fk"),
@@ -508,7 +511,7 @@ for tt in 0..(tiles - min(t0, tiles)) {{
 let q0 = (t0 + tt) * {queries}u32
 barrier()"
     ));
-    let dstride = format!("{d}u32");
+    let dstride = String::from("o_st");
     for (src, base, stride, dst, vec) in [
         ("q", "q_base", "p.q_st", "qs", "qv"),
         ("dout", "dbase", dstride.as_str(), "gs", "gv"),
@@ -603,7 +606,9 @@ dk{c} = mma(fd{qb}, fqb{qb}_{c}, dk{c})",
         }
     }
     t.line("}");
-    t.line(format!("let ob = (bh * p.tk + key) * {d}u32"));
+    t.line(
+        "let ob = dk_off + b * kv_sb + h * kv_sh + key * w_st\nlet vb = dv_off + b * kv_sb + h * kv_sh + key * w_st",
+    );
     let dks: Vec<String> = (0..dc).map(|c| format!("dk{c}")).collect();
     write_out(&mut t, &dks, sp, "key < p.tk", |c, e, v| {
         format!(
@@ -613,7 +618,7 @@ dk{c} = mma(fd{qb}, fqb{qb}_{c}, dk{c})",
     });
     let dvs: Vec<String> = (0..dc).map(|c| format!("dv{c}")).collect();
     write_out(&mut t, &dvs, sp, "key < p.tk", |c, e, v| {
-        format!("dv[ob + {}u32 + 8u32 * hi + {e}u32] = {v}", c * 16)
+        format!("dv[vb + {}u32 + 8u32 * hi + {e}u32] = {v}", c * 16)
     });
     t.line("}");
     t.0

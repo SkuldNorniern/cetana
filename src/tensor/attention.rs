@@ -5,7 +5,7 @@ use super::error::{TensorError, TensorResult};
 #[cfg(feature = "gpu")]
 use super::gpu::{buffer, dense, wrap};
 #[cfg(feature = "gpu")]
-use crate::kernels::{AttentionShape, AttentionView, MAX_HEAD_DIM};
+use crate::kernels::{AttentionGrads, AttentionShape, AttentionView, MAX_HEAD_DIM};
 use crate::trace::{Op, pair, record_many, triple};
 
 pub(super) const MASKED: f64 = -1e30;
@@ -196,7 +196,7 @@ impl Tensor {
                 .gpu()
                 .attention_dev([&qv, &kv, &vv], mask_buf, &shape)?;
             return Ok((
-                wrap(out, &[e.batch, e.heads, e.tq, e.dim])?,
+                wrap(out, &[e.batch, e.tq, e.heads, e.dim])?.permute(&[0, 2, 1, 3])?,
                 wrap(lse, &[e.batch, e.heads, e.tq])?,
             ));
         }
@@ -271,22 +271,31 @@ impl Tensor {
         if self.on_gpu() && device_supported(self.dtype(), e) && self.fused_pays(e, fused)? {
             let (q, k, v) = (strided(self)?, strided(k)?, strided(v)?);
             let mask = mask.map(dense).transpose()?;
-            let (out, lse, dout) = (dense(out)?, dense(lse)?, dense(dout)?);
+            let (out, dout, lse) = (interleaved(out)?, interleaved(dout)?, dense(lse)?);
             let (qv, kv, vv) = (view(&q)?, view(&k)?, view(&v)?);
             let shape = shape_of(e, causal, scale, mask.as_ref());
             let mask_buf = mask.as_ref().map(buffer).transpose()?;
-            let (dq, dk, dv) = qv.buf.gpu().attention_backward_dev(
+            let grads = qv.buf.gpu().attention_backward_dev(
                 [&qv, &kv, &vv],
                 mask_buf,
                 [buffer(&out)?, buffer(&lse)?, buffer(&dout)?],
                 &shape,
             )?;
             let kdims = [e.batch, e.heads, e.tk, e.dim];
-            return Ok((
-                wrap(dq, &[e.batch, e.heads, e.tq, e.dim])?,
-                fold_kv(wrap(dk, &kdims)?, e)?,
-                fold_kv(wrap(dv, &kdims)?, e)?,
-            ));
+            return match grads {
+                AttentionGrads::Packed(all) => {
+                    let all = wrap(all, &[e.batch, e.tq, 3, e.heads, e.dim])?;
+                    let part = |i: usize| -> TensorResult<Tensor> {
+                        all.narrow(2, i, 1)?.squeeze(2)?.permute(&[0, 2, 1, 3])
+                    };
+                    Ok((part(0)?, part(1)?, part(2)?))
+                }
+                AttentionGrads::Split(dq, dk, dv) => Ok((
+                    wrap(dq, &[e.batch, e.heads, e.tq, e.dim])?,
+                    fold_kv(wrap(dk, &kdims)?, e)?,
+                    fold_kv(wrap(dv, &kdims)?, e)?,
+                )),
+            };
         }
         let s = scores(self, k, mask, causal, scale, e)?;
         let lse = lse.to_dtype(self.dtype())?.unsqueeze(3)?;
@@ -368,6 +377,18 @@ pub(super) fn strided(t: &Tensor) -> TensorResult<Tensor> {
     let usable = strides.iter().all(|&s| s >= 0)
         && strides.last().is_none_or(|&s| s == 1 || t.dims()[3] == 1);
     if usable { Ok(t.clone()) } else { dense(t) }
+}
+
+/// `t`, `[batch, heads, time, dim]`, as a view of a `[batch, time, heads, dim]` buffer it
+/// fills, copied into one when it is not already.
+#[cfg(feature = "gpu")]
+fn interleaved(t: &Tensor) -> TensorResult<Tensor> {
+    let swapped = t.permute(&[0, 2, 1, 3])?;
+    let whole = t.layout.offset() == 0 && t.numel() == buffer(t)?.len();
+    if whole && swapped.is_contiguous() {
+        return Ok(t.clone());
+    }
+    swapped.contiguous()?.permute(&[0, 2, 1, 3])
 }
 
 #[cfg(feature = "gpu")]
