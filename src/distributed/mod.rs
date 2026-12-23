@@ -10,8 +10,9 @@
 //! - 2 connections for every collective (`2 s` sockets): its ring neighbours when the group
 //!   is one flat ring, or its neighbours in the ring among the ranks of the same local index
 //!   on the other hosts when every host brings as many ranks. That does not grow with `W`.
-//! - one more per remote peer it sends to or receives from directly, opened on first use,
-//!   up to 64 remote peers in all. A full mesh would need `W - 1`.
+//! - one more per remote peer it sends to or receives from directly ([`Group::send`],
+//!   [`Group::all_to_all_v`], [`ExpertParallel`]), opened on first use, up to 64 remote
+//!   peers in all. A full mesh would need `W - 1`.
 //!
 //! So a rank's sockets number `s (2 + k)` with `k <= 62` the direct peers it used, against
 //! `s (W - 1)` for a mesh; with one process (`P = 1`) it holds none.
@@ -22,6 +23,7 @@ mod comm;
 mod config;
 mod data_parallel;
 mod error;
+mod expert_parallel;
 mod group;
 mod handshake;
 mod mailbox;
@@ -43,6 +45,7 @@ pub use error::{
     ConfigField, DistributedError, DistributedResult, EnvFault, FrameFault, HandshakeFault,
     IoContext, LinkFault,
 };
+pub use expert_parallel::{ExpertParallel, ExpertRoute};
 pub use group::Group;
 pub use mesh::Mesh;
 pub use pipeline::{Pipeline, Schedule};

@@ -65,6 +65,7 @@ pub enum ConfigField {
     Devices,
     Mesh,
     Counts,
+    Experts,
 }
 
 /// What is wrong with a launcher environment variable.
