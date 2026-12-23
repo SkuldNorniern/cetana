@@ -2,7 +2,8 @@ use std::slice::from_ref;
 
 use numina::DType;
 
-use crate::collective::{ProcessGroup, ReduceOp};
+use super::group::Group;
+use super::reduce::ReduceOp;
 use crate::device::Device;
 use crate::nn::functional::{embedding, linear};
 use crate::nn::{
@@ -17,14 +18,14 @@ use crate::tree::{Tree, TreeResult, join};
 /// activations in the same order.
 #[derive(Clone)]
 pub struct TensorParallel {
-    group: ProcessGroup,
+    group: Group,
 }
 
-fn all_sum(group: &ProcessGroup, x: &Tensor) -> TraceResult<Tensor> {
-    Ok(group.all_reduce(x, ReduceOp::Sum)?)
+fn all_sum(group: &Group, x: &Tensor) -> TraceResult<Tensor> {
+    Ok(group.all_reduce(x, ReduceOp::Sum).wait()?)
 }
 
-fn copy_in_op(group: ProcessGroup, x: &Tensor) -> TraceResult<Tensor> {
+fn copy_in_op(group: Group, x: &Tensor) -> TraceResult<Tensor> {
     let back = group.clone();
     let outs = host_op(
         "copy_in",
@@ -38,7 +39,7 @@ fn copy_in_op(group: ProcessGroup, x: &Tensor) -> TraceResult<Tensor> {
     Ok(outs.into_iter().next().unwrap_or_else(|| x.clone()))
 }
 
-fn reduce_out_op(group: ProcessGroup, x: &Tensor) -> TraceResult<Tensor> {
+fn reduce_out_op(group: Group, x: &Tensor) -> TraceResult<Tensor> {
     let (forward, back) = (group.clone(), group);
     let outs = host_op(
         "reduce_out",
@@ -53,11 +54,11 @@ fn reduce_out_op(group: ProcessGroup, x: &Tensor) -> TraceResult<Tensor> {
 }
 
 impl TensorParallel {
-    pub fn new(group: ProcessGroup) -> TensorParallel {
+    pub fn new(group: Group) -> TensorParallel {
         TensorParallel { group }
     }
 
-    pub fn group(&self) -> &ProcessGroup {
+    pub fn group(&self) -> &Group {
         &self.group
     }
 
@@ -66,7 +67,7 @@ impl TensorParallel {
     }
 
     pub fn size(&self) -> usize {
-        self.group.world_size()
+        self.group.size()
     }
 
     /// Identity going forward, sum across the group going backward: enters a tensor-parallel
@@ -125,7 +126,7 @@ impl TensorParallel {
         let outs = host_op(
             "all_max",
             from_ref(t),
-            move |v| Ok(vec![group.all_reduce(&v[0], ReduceOp::Max)?]),
+            move |v| Ok(vec![group.all_reduce(&v[0], ReduceOp::Max).wait()?]),
             |_, _, _| Ok(vec![None]),
         )?;
         Ok(outs.into_iter().next().unwrap_or_else(|| t.clone()))
@@ -393,8 +394,7 @@ impl TransformerBlock {
 
 #[cfg(test)]
 mod tests {
-    use std::thread;
-
+    use super::super::group::tests::{drive, run_join};
     use super::*;
     #[cfg(feature = "gpu")]
     use crate::device::devices;
@@ -532,20 +532,24 @@ mod tests {
         }
     }
 
-    fn run_pair(devices: [Device; 2], dtype: DType, tol: f64) {
-        let groups = ProcessGroup::local(2).unwrap();
-        thread::scope(|scope| {
-            for (group, device) in groups.into_iter().zip(&devices) {
-                scope.spawn(move || {
-                    check_rank(device, dtype, &TensorParallel::new(group), tol);
-                });
-            }
+    fn run_pair(groups: Vec<Group>, dtype: DType, tol: f64) {
+        drive(groups, &|group: Group| {
+            let device = group.device().clone();
+            check_rank(&device, dtype, &TensorParallel::new(group), tol);
         });
     }
 
     #[test]
-    fn two_cpu_ranks_match_one_rank_forward_and_gradients() {
-        run_pair([Device::cpu(), Device::cpu()], DType::F32, 1e-4);
+    fn two_ranks_match_one_rank_forward_and_gradients() {
+        run_pair(
+            Group::local(&[Device::cpu(), Device::cpu()]).unwrap(),
+            DType::F32,
+            1e-4,
+        );
+        run_join(2, 1, 2, |group| {
+            let device = group.device().clone();
+            check_rank(&device, DType::F32, &TensorParallel::new(group), 1e-4);
+        });
     }
 
     #[cfg(feature = "gpu")]
@@ -562,15 +566,15 @@ mod tests {
         let Ok(b) = Device::gpu(infos[1].ordinal) else {
             return;
         };
-        run_pair([a, b], DType::F32, 2e-3);
+        run_pair(Group::local(&[a, b]).unwrap(), DType::F32, 2e-3);
     }
 
     #[test]
     fn shards_must_divide() {
-        let solo = TensorParallel::new(ProcessGroup::solo().unwrap());
+        let solo = TensorParallel::new(Group::solo(&Device::cpu()).unwrap());
         let full = Linear::new(4, 6, true, 1, DType::F32, &Device::cpu()).unwrap();
         assert!(ColumnParallelLinear::from_full(&full, 1, &solo).is_ok());
-        let pair = ProcessGroup::local(2).unwrap();
+        let pair = Group::local(&[Device::cpu(), Device::cpu()]).unwrap();
         let tp = TensorParallel::new(pair.into_iter().next().unwrap());
         let odd = Linear::new(5, 3, true, 1, DType::F32, &Device::cpu()).unwrap();
         assert!(matches!(

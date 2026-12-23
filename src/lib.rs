@@ -1,6 +1,5 @@
 pub mod autodiff;
 pub mod checkpoint;
-pub mod collective;
 pub mod data;
 pub mod device;
 pub mod distributed;
@@ -9,7 +8,6 @@ pub mod json;
 mod kernels;
 pub mod nn;
 pub mod optim;
-pub mod parallel;
 pub mod prelude;
 pub mod profiler;
 pub mod tensor;

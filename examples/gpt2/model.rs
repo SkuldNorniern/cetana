@@ -1,14 +1,14 @@
 use std::slice::from_ref;
-use std::sync::Arc;
 
 use crate::Failure;
 use cetana::DType;
-use cetana::collective::{Prefetch, ProcessGroup, Sharded, ZeroError};
 use cetana::device::Device;
+use cetana::distributed::{DataParallel, DistributedError, Unit};
 use cetana::nn::functional::{NllConfig, cross_entropy, linear_cross_entropy};
 use cetana::nn::{
     BlockNorm, Embedding, KvCache, LayerNorm, Linear, Module, NnResult, TransformerBlock,
 };
+use cetana::optim::Adam;
 use cetana::tensor::Tensor;
 use cetana::tree::{Tree, TreeResult, join};
 
@@ -181,18 +181,20 @@ fn head_loss(
 
 /// A [`Gpt`] whose parameters are sliced across the ranks of a group: the embeddings, each
 /// block, and the final norm with the head are units gathered only while they run.
-pub struct ShardedGpt {
-    embed: Sharded<(Embedding, Embedding)>,
-    blocks: Vec<Sharded<TransformerBlock>>,
-    top: Sharded<(LayerNorm, Linear)>,
-    prefetch: Arc<Prefetch>,
+/// [`Gpt`] as units of a data-parallel run: the embeddings, each block, and the final norm
+/// with the head, each whole or sliced across the ranks as the [`DataParallel`] shards.
+pub struct UnitGpt {
+    embed: Unit<(Embedding, Embedding)>,
+    blocks: Vec<Unit<TransformerBlock>>,
+    top: Unit<(LayerNorm, Linear)>,
+    dp: DataParallel<Adam>,
     positions_index: Tensor,
     config: Config,
     dtype: DType,
     device: Device,
 }
 
-impl Tree for ShardedGpt {
+impl Tree for UnitGpt {
     fn leaves(&self, out: &mut Vec<Tensor>) {
         self.embed.leaves(out);
         self.blocks.leaves(out);
@@ -200,11 +202,11 @@ impl Tree for ShardedGpt {
     }
 
     fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Self> {
-        Ok(ShardedGpt {
+        Ok(UnitGpt {
             embed: self.embed.rebuild(leaves)?,
             blocks: self.blocks.rebuild(leaves)?,
             top: self.top.rebuild(leaves)?,
-            prefetch: Arc::clone(&self.prefetch),
+            dp: self.dp.clone(),
             positions_index: self.positions_index.clone(),
             config: self.config,
             dtype: self.dtype,
@@ -219,18 +221,18 @@ impl Tree for ShardedGpt {
     }
 }
 
-impl ShardedGpt {
-    /// Rank 0's `model`, sliced across `group`, gathering `prefetch` blocks ahead.
-    pub fn new(group: &ProcessGroup, model: Gpt, prefetch: usize) -> Result<ShardedGpt, ZeroError> {
-        Ok(ShardedGpt {
-            embed: Sharded::new(group, &(model.tokens, model.positions))?,
+impl UnitGpt {
+    /// Rank 0's `model` as units of `dp`.
+    pub fn new(dp: &DataParallel<Adam>, model: Gpt) -> Result<UnitGpt, DistributedError> {
+        Ok(UnitGpt {
+            embed: dp.unit(&(model.tokens, model.positions))?,
             blocks: model
                 .blocks
                 .iter()
-                .map(|block| Sharded::new(group, block))
+                .map(|block| dp.unit(block))
                 .collect::<Result<_, _>>()?,
-            top: Sharded::new(group, &(model.ln_f, model.head))?,
-            prefetch: Prefetch::new(prefetch),
+            top: dp.unit(&(model.ln_f, model.head))?,
+            dp: dp.clone(),
             positions_index: model.positions_index,
             config: model.config,
             dtype: model.dtype,
@@ -243,17 +245,23 @@ impl ShardedGpt {
         let pos = self.positions_index.narrow(1, 0, t)?;
         let (tokens, positions) = self.embed.gather()?;
         let x = tokens.lookup(ids)?.add(&positions.lookup(&pos)?)?;
-        let block = |block: &TransformerBlock, h: &[Tensor]| -> Result<Vec<Tensor>, ZeroError> {
-            Ok(vec![block.forward(&h[0])?])
-        };
-        let x = Sharded::chain(&self.blocks, &self.prefetch, from_ref(&x), block)?;
-        let x = &x[0];
+        let block =
+            |block: &TransformerBlock, h: &[Tensor]| -> Result<Vec<Tensor>, DistributedError> {
+                Ok(vec![block.forward(&h[0])?])
+            };
+        let x = self.dp.chain(&self.blocks, from_ref(&x), block)?;
         let (ln_f, head) = self.top.gather()?;
-        Ok(head_loss(&ln_f, &head, x, targets, self.config.ce_chunk)?)
+        Ok(head_loss(
+            &ln_f,
+            &head,
+            &x[0],
+            targets,
+            self.config.ce_chunk,
+        )?)
     }
 
     /// The whole model, gathered on every rank.
-    pub fn full(&self) -> Result<Gpt, ZeroError> {
+    pub fn full(&self) -> Result<Gpt, DistributedError> {
         let (tokens, positions) = self.embed.full()?;
         let (ln_f, head) = self.top.full()?;
         Ok(Gpt {
@@ -262,7 +270,7 @@ impl ShardedGpt {
             blocks: self
                 .blocks
                 .iter()
-                .map(Sharded::full)
+                .map(Unit::full)
                 .collect::<Result<_, _>>()?,
             ln_f,
             head,

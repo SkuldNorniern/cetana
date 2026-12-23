@@ -162,6 +162,20 @@ pub struct DataParallel<O> {
     prefetch: Arc<Prefetch>,
 }
 
+/// A clone shares the group and the gathers in flight.
+impl<O: Clone> Clone for DataParallel<O> {
+    fn clone(&self) -> Self {
+        DataParallel {
+            group: self.group.clone(),
+            inner: self.inner.clone(),
+            shard: self.shard,
+            bucket_bytes: self.bucket_bytes,
+            max_grad_norm: self.max_grad_norm,
+            prefetch: Arc::clone(&self.prefetch),
+        }
+    }
+}
+
 impl<O: Optimizer> DataParallel<O> {
     pub fn new(group: &Group, inner: O, shard: Shard) -> DataParallel<O> {
         DataParallel {
@@ -622,15 +636,12 @@ fn gather_buckets(
 #[cfg(test)]
 mod tests {
     use std::fs::remove_file;
-    use std::net::{SocketAddr, TcpListener};
     use std::ops::Range;
     use std::slice::from_ref;
-    use std::thread;
-    use std::time::Duration;
 
     use numina::DType;
 
-    use super::super::Config;
+    use super::super::group::tests::{drive, run_join};
     use super::super::shard_file::shard_path;
     use super::*;
     use crate::checkpoint::temp_path;
@@ -784,50 +795,8 @@ mod tests {
         weights(&full)
     }
 
-    fn on_ranks<T: Send>(groups: Vec<Group>, run: impl Fn(Group) -> T + Sync) -> Vec<T> {
-        thread::scope(|scope| {
-            let handles: Vec<_> = groups
-                .into_iter()
-                .map(|group| {
-                    let run = &run;
-                    scope.spawn(move || run(group))
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        })
-    }
-
     fn on_local<T: Send>(world: usize, run: impl Fn(Group) -> T + Sync) -> Vec<T> {
-        on_ranks(Group::local(&vec![Device::cpu(); world]).unwrap(), run)
-    }
-
-    fn on_tcp<T: Send>(processes: usize, per: usize, run: impl Fn(Group) -> T + Sync) -> Vec<T> {
-        let master: SocketAddr = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        thread::scope(|scope| {
-            let handles: Vec<_> = (0..processes)
-                .map(|rank| {
-                    let run = &run;
-                    scope.spawn(move || {
-                        let config = Config {
-                            timeout: Duration::from_secs(20),
-                            streams: 2,
-                            ..Config::new(master, rank, processes, [5; 32])
-                        };
-                        on_ranks(
-                            Group::join(&config, &vec![Device::cpu(); per]).unwrap(),
-                            run,
-                        )
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().unwrap())
-                .collect()
-        })
+        drive(Group::local(&vec![Device::cpu(); world]).unwrap(), &run)
     }
 
     #[test]
@@ -839,11 +808,11 @@ mod tests {
                     close(&got, &want, 1e-4);
                 }
             }
-            for got in on_tcp(2, 1, |g| train_rank(g, shard, None)) {
+            for got in run_join(2, 1, 2, |g| train_rank(g, shard, None)) {
                 close(&got, &want, 1e-4);
             }
         }
-        for got in on_tcp(3, 2, |g| train_rank(g, Shard::Optimizer, None)) {
+        for got in run_join(3, 2, 2, |g| train_rank(g, Shard::Optimizer, None)) {
             close(&got, &want, 1e-4);
         }
     }
@@ -933,7 +902,7 @@ mod tests {
         };
         let want = single_rank();
         for shard in MODES {
-            for got in on_ranks(Group::local(&[a.clone(), b.clone()]).unwrap(), |g| {
+            for got in drive(Group::local(&[a.clone(), b.clone()]).unwrap(), &|g| {
                 train_rank(g, shard, None)
             }) {
                 close(&got, &want, 1e-3);

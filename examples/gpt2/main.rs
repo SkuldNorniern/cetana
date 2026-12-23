@@ -8,7 +8,7 @@
 //! sentences), `--save FILE` (checkpoint written after training), `--steps`, `--batch`, `--block`, `--layers`, `--heads`, `--embd`, `--lr`,
 //! `--log-every`, `--seed`, `--vocab` (output classes, at least the 256 byte values; larger
 //! sizes the embedding and head like a real tokenizer would), `--ce-chunk N` (the loss takes
-//! the head and cross entropy `N` rows at a time, so the full logits never exist), `--bucket-mb` (gradient bucket size for `--ddp`), `--prefetch` (blocks `--zero 3` gathers ahead, default 2).
+//! the head and cross entropy `N` rows at a time, so the full logits never exist), `--bucket-mb` (gradient bucket size for `--ddp`), `--prefetch` (blocks `--shard parameters` gathers ahead, default 2).
 //!
 //! `--profile FILE` records a scoped profile of the run and writes it as a Chrome trace (open in
 //! `chrome://tracing` or Perfetto), then prints the kernels that took longest, on the device
@@ -29,25 +29,25 @@
 //! instead of keeping them, eager or with `--jit`.
 //!
 //! Data-parallel training: `--ddp local:N` runs N ranks as threads of this process, rank `r` on
-//! `gpu:r` (or all on cpu), and `--ddp tcp` joins a group over TCP from `CETANA_MASTER_ADDR`,
+//! `gpu:r` (or all on cpu), and `--ddp join` joins a group over TCP from `CETANA_MASTER_ADDR`,
 //! `CETANA_RANK`, `CETANA_WORLD_SIZE` and `CETANA_JOIN_TOKEN` (64 hex digits), one process per
-//! rank on the device given by `--device`. `--batch` is per rank; the global batch is
-//! `batch * ranks`, so the loss curve matches one rank run with the global batch. `--ddp shm`
-//! joins the same way but carries gradients through shared memory between processes on one
-//! machine (`CETANA_SHM_SLOTS`, `CETANA_SHM_SLOT_BYTES`).
+//! host with one rank on the device given by `--device`, or `--ddp join:N` with N ranks on
+//! `gpu:0..N`. `--batch` is per rank; the global batch is `batch * ranks`, so the loss curve
+//! matches one rank run with the global batch.
 //!
-//! `--zero 2|3` shards memory across the ranks of a `--ddp` group: 2 keeps a slice of the
-//! Adam state per rank and reduce-scatters gradients into slices, 3 also keeps parameters as
-//! slices, gathering each transformer block while it runs and again in the backward pass,
-//! which recomputes the block. The loss curve matches plain
-//! `--ddp`. It does not combine with `--grad-scaler`.
+//! `--shard optimizer|parameters` splits memory across the ranks of a `--ddp` group:
+//! `optimizer` keeps a slice of the Adam state per rank and reduce-scatters gradients into
+//! slices, `parameters` also keeps parameters as slices, gathering each transformer block
+//! while it runs and again in the backward pass, which recomputes the block, unless
+//! `--keep-gathered` holds the gathered blocks until the backward pass. The loss curve
+//! matches plain `--ddp`.
 //!
 //! `--tp N` splits every layer across N ranks (attention heads, the MLP, the embedding and
 //! the output head by vocabulary), `--pp N` splits the blocks into N pipeline stages that
 //! train `--microbatches M` microbatches per step under `--schedule 1f1b|gpipe`. They compose
-//! with each other and with `--ddp local:D`; ranks are threads, `D * N_pp * N_tp` in all,
-//! rank `r` on `gpu:r`. `--batch` is per data-parallel replica. Gradients are not clipped, and
-//! these modes do not combine with `--zero`, `--jit`, `--grad-scaler`, `--load`, `--save`,
+//! with each other and with `--ddp local:D` (`D * N_pp * N_tp` threads, rank `r` on `gpu:r`)
+//! or `--ddp join:N` (the world split into replicas of `N_pp * N_tp` ranks). `--batch` is per data-parallel replica. Gradients are not clipped, and
+//! these modes do not combine with `--shard`, `--jit`, `--grad-scaler`, `--load`, `--save`,
 //! `--generate`, or `--remat` with `--tp`.
 
 mod data;
@@ -68,23 +68,22 @@ use std::time::Instant;
 
 use cetana::DType;
 use cetana::checkpoint::{load_tree, save_tree};
-use cetana::collective::{
-    DEFAULT_BUCKET_BYTES, Ddp, Mesh, ProcessGroup, ReduceOp, ShmConfig, TcpConfig, Zero,
-    clip_grad_norm_across,
-};
 use cetana::data::{DataLoader, DistributedSampler, TokenBuffer, TokenDataset, TokenWidth};
 use cetana::device::Device;
+use cetana::distributed::{
+    Config as JoinConfig, DEFAULT_BUCKET_BYTES, DEFAULT_PREFETCH, DataParallel, Group, Mesh,
+    ReduceOp, Schedule, Shard,
+};
 use cetana::optim::{
     Adam, AdamConfig, Cosine, GradScaler, Hyper, LrSchedule, Optimizer, ScalerConfig, ScalerState,
     clip_grad_norm,
 };
-use cetana::parallel::Schedule;
 use cetana::profiler;
 use cetana::tensor::{SampleConfig, Tensor};
 use cetana::trace::{jit, value_and_grad, value_and_grad_aux};
 use cetana::tree::{Tree, from_leaves, leaves, map};
 
-use model::{Config, Gpt, ShardedGpt};
+use model::{Config, Gpt, UnitGpt};
 
 pub struct Failure(pub String);
 
@@ -135,7 +134,7 @@ struct Options {
     bucket_bytes: usize,
     jit: bool,
     master_weights: bool,
-    zero: Option<u8>,
+    shard: Shard,
     prefetch: usize,
     grad_scaler: bool,
     save: Option<String>,
@@ -185,13 +184,15 @@ impl Options {
             bucket_bytes: number("--bucket-mb", DEFAULT_BUCKET_BYTES >> 20)? << 20,
             jit: env::args().any(|a| a == "--jit"),
             master_weights: env::args().any(|a| a == "--master-weights"),
-            zero: match flag("--zero").as_deref() {
-                None => None,
-                Some("2") => Some(2),
-                Some("3") => Some(3),
-                Some(other) => return Err(Failure(format!("bad --zero value {other}"))),
+            shard: match flag("--shard").as_deref() {
+                None | Some("none") => Shard::None,
+                Some("optimizer") => Shard::Optimizer,
+                Some("parameters") => Shard::Parameters {
+                    reshard_after_forward: !env::args().any(|a| a == "--keep-gathered"),
+                },
+                Some(other) => return Err(Failure(format!("bad --shard value {other}"))),
             },
-            prefetch: number("--prefetch", 2)?,
+            prefetch: number("--prefetch", DEFAULT_PREFETCH)?,
             grad_scaler: env::args().any(|a| a == "--grad-scaler"),
             save: flag("--save"),
             profile: flag("--profile"),
@@ -229,52 +230,78 @@ fn run() -> Result<(), Failure> {
     if options.tp > 1 || options.pp > 1 {
         return run_parallel(&options);
     }
-    match flag("--ddp").as_deref() {
+    match ranks(1)? {
         None => train(&options, None, &pick_device()?),
-        Some("tcp") => {
-            let group = ProcessGroup::tcp(&TcpConfig::from_env()?)?;
-            train(&options, Some(group), &pick_device()?)
-        }
-        Some("shm") => {
-            let mut config = TcpConfig::from_env()?;
-            if config.shm.is_none() {
-                config.shm = Some(ShmConfig::from_env()?);
-            }
-            let group = ProcessGroup::tcp(&config)?;
-            train(&options, Some(group), &pick_device()?)
-        }
-        Some(local) => {
-            let world = local
-                .strip_prefix("local:")
-                .and_then(|n| n.parse::<usize>().ok())
-                .filter(|&n| n >= 1)
-                .ok_or_else(|| Failure(format!("bad --ddp value {local}")))?;
-            let on_gpu = flag("--device").is_none_or(|name| name != "cpu");
-            queued_dispatch(on_gpu, world);
-            let groups = ProcessGroup::local(world)?;
-            let outcomes: Vec<Result<(), Failure>> = thread::scope(|scope| {
-                let handles: Vec<_> = groups
-                    .into_iter()
-                    .map(|group| {
-                        let options = &options;
-                        scope.spawn(move || {
-                            let device = rank_device(on_gpu, group.rank())?;
-                            train(options, Some(group), &device)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| {
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err(Failure("rank panicked".into())))
-                    })
-                    .collect()
-            });
-            outcomes.into_iter().collect()
-        }
+        Some(groups) => on_ranks(groups, |group| {
+            let device = group.device().clone();
+            train(&options, Some(group), &device)
+        }),
     }
+}
+
+/// The ranks `--ddp` asks for, `per` of them for every replica `local:N` names; `None`
+/// without `--ddp`.
+fn ranks(per: usize) -> Result<Option<Vec<Group>>, Failure> {
+    let Some(mode) = flag("--ddp") else {
+        return Ok(None);
+    };
+    if mode == "join" {
+        return Ok(Some(Group::join(
+            &JoinConfig::from_env()?,
+            &[pick_device()?],
+        )?));
+    }
+    let (join, count) = match (mode.strip_prefix("join:"), mode.strip_prefix("local:")) {
+        (Some(count), _) => (true, count),
+        (_, Some(count)) => (false, count),
+        _ => return Err(Failure(format!("bad --ddp value {mode}"))),
+    };
+    let count = count
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| Failure(format!("bad --ddp value {mode}")))?;
+    let count = if join { count } else { count * per };
+    Ok(Some(local_ranks(count, join)?))
+}
+
+/// `count` ranks on `gpu:0..count`, or all on the cpu, in this process or joined with the
+/// other processes.
+fn local_ranks(count: usize, join: bool) -> Result<Vec<Group>, Failure> {
+    let on_gpu = flag("--device").is_none_or(|name| name != "cpu");
+    queued_dispatch(on_gpu, count);
+    let devices = (0..count)
+        .map(|r| rank_device(on_gpu, r))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(match join {
+        true => Group::join(&JoinConfig::from_env()?, &devices)?,
+        false => Group::local(&devices)?,
+    })
+}
+
+/// `body` run on every group, each on a thread of its own.
+fn on_ranks(
+    groups: Vec<Group>,
+    body: impl Fn(Group) -> Result<(), Failure> + Sync,
+) -> Result<(), Failure> {
+    let outcomes: Vec<Result<(), Failure>> = thread::scope(|scope| {
+        let handles: Vec<_> = groups
+            .into_iter()
+            .map(|group| {
+                let body = &body;
+                scope.spawn(move || body(group))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(Failure("rank panicked".into())))
+            })
+            .collect()
+    });
+    outcomes.into_iter().collect()
 }
 
 #[cfg(feature = "gpu")]
@@ -322,14 +349,6 @@ fn queued_dispatch(on_gpu: bool, world: usize) {
 
 fn run_parallel(options: &Options) -> Result<(), Failure> {
     let (tp, pp) = (options.tp, options.pp);
-    let dp = match flag("--ddp").as_deref() {
-        None => 1,
-        Some(local) => local
-            .strip_prefix("local:")
-            .and_then(|n| n.parse::<usize>().ok())
-            .filter(|&n| n >= 1)
-            .ok_or_else(|| Failure(format!("--tp and --pp take --ddp local:N, not {local}")))?,
-    };
     let config = options.config;
     if tp == 0 || pp == 0 || config.heads % tp != 0 || (4 * config.embd) % tp != 0 {
         return Err(Failure("--tp must divide heads and 4 * embd".into()));
@@ -345,7 +364,7 @@ fn run_parallel(options: &Options) -> Result<(), Failure> {
     if tp > 1 && config.remat {
         return Err(Failure("--remat does not combine with --tp".into()));
     }
-    if options.zero.is_some()
+    if options.shard != Shard::None
         || options.jit
         || options.grad_scaler
         || options.master_weights
@@ -354,37 +373,21 @@ fn run_parallel(options: &Options) -> Result<(), Failure> {
         || options.generate > 0
     {
         return Err(Failure(
-            "--tp and --pp do not combine with --zero, --jit, --grad-scaler, --master-weights, --load, --save or --generate".into(),
+            "--tp and --pp do not combine with --shard, --jit, --grad-scaler, --master-weights, --load, --save or --generate".into(),
         ));
     }
-    let on_gpu = flag("--device").is_none_or(|name| name != "cpu");
-    queued_dispatch(on_gpu, dp * pp * tp);
     let parallelism = parallel::Parallelism {
         microbatches: options.microbatches,
         schedule: options.schedule,
     };
-    let meshes = Mesh::local(dp, pp, tp)?;
-    let outcomes: Vec<Result<(), Failure>> = thread::scope(|scope| {
-        let handles: Vec<_> = meshes
-            .into_iter()
-            .map(|mesh| {
-                let parallelism = &parallelism;
-                scope.spawn(move || {
-                    let device = rank_device(on_gpu, mesh.rank())?;
-                    parallel::train(options, parallelism, &mesh, &device)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|_| Err(Failure("rank panicked".into())))
-            })
-            .collect()
-    });
-    outcomes.into_iter().collect()
+    let groups = match ranks(pp * tp)? {
+        Some(groups) => groups,
+        None => local_ranks(pp * tp, false)?,
+    };
+    on_ranks(groups, |group| {
+        let mesh = Mesh::new(&group, group.size() / (pp * tp), pp, tp)?;
+        parallel::train(options, &parallelism, &mesh, group.device())
+    })
 }
 
 #[cfg(feature = "gpu")]
@@ -401,9 +404,12 @@ fn rank_device(_on_gpu: bool, _rank: usize) -> Result<Device, Failure> {
     Ok(Device::cpu())
 }
 
-fn mean_across_ranks(group: Option<&ProcessGroup>, value: &Tensor) -> Result<f32, Failure> {
+fn mean_across_ranks(group: Option<&Group>, value: &Tensor) -> Result<f32, Failure> {
     match group {
-        Some(group) => Ok(group.all_reduce(value, ReduceOp::Mean)?.item::<f32>()?),
+        Some(group) => Ok(group
+            .all_reduce(value, ReduceOp::Mean)
+            .wait()?
+            .item::<f32>()?),
         None => Ok(value.item::<f32>()?),
     }
 }
@@ -419,32 +425,9 @@ impl Model for Gpt {
     }
 }
 
-impl Model for ShardedGpt {
+impl Model for UnitGpt {
     fn loss(&self, ids: &Tensor, targets: &Tensor) -> Result<Tensor, Failure> {
-        ShardedGpt::loss(self, ids, targets)
-    }
-}
-
-/// What happens to the gradients between the backward pass and the update.
-enum GradSync {
-    /// One rank: clip.
-    Local,
-    /// Average across ranks, then clip.
-    Ddp(Ddp),
-    /// The optimizer reduces and clips them itself.
-    Zero,
-    /// Already averaged slices: clip by the norm across ranks.
-    Sharded(ProcessGroup),
-}
-
-impl GradSync {
-    fn finish<P: Tree>(&self, grads: &P) -> Result<P, Failure> {
-        Ok(match self {
-            GradSync::Local => clip_grad_norm(grads, 1.0)?.0,
-            GradSync::Ddp(ddp) => clip_grad_norm(&ddp.reduce(grads)?, 1.0)?.0,
-            GradSync::Zero => from_leaves(grads, leaves(grads))?,
-            GradSync::Sharded(group) => clip_grad_norm_across(group, grads, 1.0)?.0,
-        })
+        UnitGpt::loss(self, ids, targets)
     }
 }
 
@@ -455,11 +438,19 @@ type Batch = (Tensor, Tensor, Tensor);
 
 struct Trainer<O> {
     optimizer: O,
-    sync: GradSync,
+    /// Clip the gradients here; a [`DataParallel`] optimizer clips them itself.
+    clip: bool,
     scaler: Option<GradScaler>,
 }
 
 impl<O: Optimizer> Trainer<O> {
+    fn finish<P: Tree>(&self, grads: &P) -> Result<P, Failure> {
+        Ok(match self.clip {
+            true => clip_grad_norm(grads, 1.0)?.0,
+            false => from_leaves(grads, leaves(grads))?,
+        })
+    }
+
     /// One training step: forward, backward, gradient sync and clipping, and the update.
     fn step<M: Model>(
         &self,
@@ -480,7 +471,7 @@ impl<O: Optimizer> Trainer<O> {
                     Ok((scaler.scale(scaled, &loss)?, loss))
                 };
                 let ((_, loss), grads) = value_and_grad_aux(loss)(&model, &batch)?;
-                let (grads, found_inf) = scaler.unscale(scaled, &self.sync.finish(&grads)?)?;
+                let (grads, found_inf) = scaler.unscale(scaled, &self.finish(&grads)?)?;
                 let mut scaled = scaled.clone();
                 self.optimizer
                     .update_unless_inf(&mut state, &mut model, &grads, lr, &found_inf)?;
@@ -490,7 +481,7 @@ impl<O: Optimizer> Trainer<O> {
             _ => {
                 let loss = |m: &M, (ids, targets): &(Tensor, Tensor)| m.loss(ids, targets);
                 let (loss, grads) = value_and_grad(loss)(&model, &batch)?;
-                let grads = self.sync.finish(&grads)?;
+                let grads = self.finish(&grads)?;
                 self.optimizer.update(&mut state, &mut model, &grads, lr)?;
                 Ok(((model, state, None), loss))
             }
@@ -515,13 +506,12 @@ fn decay(_name: &str, leaf: &Tensor) -> Hyper {
     }
 }
 
-fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Result<(), Failure> {
-    let world = group.as_ref().map_or(1, ProcessGroup::world_size);
-    if options.zero.is_some() && world == 1 {
-        return Err(Failure("--zero needs --ddp with more than one rank".into()));
-    }
-    if options.zero.is_some() && options.grad_scaler {
-        return Err(Failure("--grad-scaler does not combine with --zero".into()));
+fn train(options: &Options, group: Option<Group>, device: &Device) -> Result<(), Failure> {
+    let world = group.as_ref().map_or(1, Group::size);
+    if options.shard != Shard::None && world == 1 {
+        return Err(Failure(
+            "--shard needs --ddp with more than one rank".into(),
+        ));
     }
     let mut model = Gpt::new(options.config, options.dtype, device)?;
     if let Some(path) = &options.load {
@@ -531,59 +521,40 @@ fn train(options: &Options, group: Option<ProcessGroup>, device: &Device) -> Res
         .grad_scaler
         .then(|| GradScaler::new(ScalerConfig::default()))
         .transpose()?;
-    match (options.zero, &group) {
-        (Some(3), Some(group)) => {
-            let sharded = ShardedGpt::new(group, model, options.prefetch)?;
-            let trainer = Trainer {
-                optimizer: adam(options)?,
-                sync: GradSync::Sharded(group.clone()),
-                scaler,
-            };
-            let finish = |m: &ShardedGpt| Ok(m.full()?);
-            run_steps(
-                options,
-                Some(group.clone()),
-                device,
-                trainer,
-                sharded,
-                finish,
-            )
-        }
-        (Some(_), Some(group)) => {
-            let ddp = Ddp::new(group, options.bucket_bytes);
-            let model = ddp.broadcast(&model)?;
-            let trainer = Trainer {
-                optimizer: Zero::new(group, adam(options)?, options.bucket_bytes)
-                    .max_grad_norm(1.0),
-                sync: GradSync::Zero,
-                scaler,
-            };
-            let finish = |m: &Gpt| Ok(from_leaves(m, leaves(m))?);
-            run_steps(options, Some(group.clone()), device, trainer, model, finish)
+    let whole = |m: &Gpt| Ok(from_leaves(m, leaves(m))?);
+    let Some(group) = group.filter(|_| world > 1) else {
+        let trainer = Trainer {
+            optimizer: adam(options)?,
+            clip: true,
+            scaler,
+        };
+        return run_steps(options, None, device, trainer, model, whole);
+    };
+    let dp = DataParallel::new(&group, adam(options)?, options.shard)
+        .bucket_bytes(options.bucket_bytes)
+        .prefetch(options.prefetch)
+        .max_grad_norm(1.0);
+    let trainer = Trainer {
+        optimizer: dp.clone(),
+        clip: false,
+        scaler,
+    };
+    match options.shard {
+        Shard::Parameters { .. } => {
+            let model = UnitGpt::new(&dp, model)?;
+            let full = |m: &UnitGpt| Ok(m.full()?);
+            run_steps(options, Some(group), device, trainer, model, full)
         }
         _ => {
-            let (sync, model) = match &group {
-                Some(group) if world > 1 => {
-                    let ddp = Ddp::new(group, options.bucket_bytes);
-                    let model = ddp.broadcast(&model)?;
-                    (GradSync::Ddp(ddp), model)
-                }
-                _ => (GradSync::Local, model),
-            };
-            let trainer = Trainer {
-                optimizer: adam(options)?,
-                sync,
-                scaler,
-            };
-            let finish = |m: &Gpt| Ok(from_leaves(m, leaves(m))?);
-            run_steps(options, group, device, trainer, model, finish)
+            let model = dp.replicate(&model)?;
+            run_steps(options, Some(group), device, trainer, model, whole)
         }
     }
 }
 
 fn run_steps<M, O>(
     options: &Options,
-    group: Option<ProcessGroup>,
+    group: Option<Group>,
     device: &Device,
     trainer: Trainer<O>,
     model: M,
@@ -604,9 +575,7 @@ where
         dtype,
         ..
     } = *options;
-    let (rank, world) = group
-        .as_ref()
-        .map_or((0, 1), |g| (g.rank(), g.world_size()));
+    let (rank, world) = group.as_ref().map_or((0, 1), |g| (g.rank(), g.size()));
     let lead = rank == 0;
 
     let tokens = match options.data.as_deref() {
@@ -629,7 +598,11 @@ where
             "{} bytes, {} parameters, {dtype:?} on {device:?}, {world} rank(s), global batch {}",
             tokens.len(),
             leaves(&model).iter().map(Tensor::numel).sum::<usize>()
-                * if options.zero == Some(3) { world } else { 1 },
+                * if matches!(options.shard, Shard::Parameters { .. }) {
+                    world
+                } else {
+                    1
+                },
             batch * world
         );
     }

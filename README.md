@@ -44,20 +44,19 @@ update included.
 - `optim`: pure updates over trees: SGD, Adam(W), RMSprop, Adagrad, row-wise Adagrad with sparse row steps, Lion, Adafactor, Muon, schedules, EMA, gradient scaling.
 - `trace`: `grad`, `vmap`, `jit`, `jvp`, remat, `scan`/`cond`/`while_loop`.
 - `checkpoint`: safetensors of any tree, and full training state.
-- `collective`: DDP, ZeRO, FSDP, tensor and pipeline parallel over threads, shared memory, TCP (AES-GCM) or UDP.
+- `distributed`: data parallel with optional optimizer or parameter sharding, tensor and pipeline parallel, over threads in one process or TCP (AES-GCM) between hosts.
 
 Llama and Qwen from Hugging Face weights, with LoRA fine-tuning and batched generation, are in `examples/llama`.
 
 ## Distributed
 
 ```sh
-cargo run --release --example gpt2 --features gpu -- --ddp local:2 --zero 3 --jit
+cargo run --release --example gpt2 --features gpu -- --ddp local:2 --shard parameters --jit
 CETANA_MASTER_ADDR=10.0.0.1:29500 CETANA_WORLD_SIZE=2 CETANA_RANK=0 \
-CETANA_JOIN_TOKEN=<hex> cargo run --release --example gpt2 --features gpu -- --ddp tcp
+CETANA_JOIN_TOKEN=<hex> cargo run --release --example gpt2 --features gpu -- --ddp join:2
 ```
 
 ## Limits
 
 - gpt2 6x384 bf16 on one RX 9060 XT: ~153k tokens/s with `--jit`, ~149k eager (PyTorch 2.9 ROCm ~98k, `torch.compile` ~121k).
 - HIP and Vulkan are tested on AMD. CUDA runs on an RTX 3080 Ti but about 4x slower than PyTorch. Metal is untested.
-- Tensor and pipeline parallel run in one process only.

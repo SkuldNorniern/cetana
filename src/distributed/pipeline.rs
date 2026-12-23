@@ -1,13 +1,11 @@
 use std::collections::VecDeque;
-use std::error::Error;
-use std::fmt::{Display, Formatter, Result as FmtResult};
 
-use crate::collective::{CollectiveError, ProcessGroup};
-use crate::device::Device;
+use super::error::{DistributedError, DistributedResult};
+use super::group::Group;
 use crate::nn::NnError;
-use crate::tensor::{Tensor, TensorError};
-use crate::trace::{TraceError, vjp};
-use crate::tree::{Tree, TreeError, from_leaves, leaves};
+use crate::tensor::Tensor;
+use crate::trace::vjp;
+use crate::tree::{Tree, from_leaves, leaves};
 
 /// Order in which a stage interleaves the forward and backward passes of its microbatches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,97 +18,16 @@ pub enum Schedule {
     OneFOneB,
 }
 
-/// Errors from running a [`Pipeline`].
-#[derive(Debug)]
-pub enum PipelineError {
-    Collective(CollectiveError),
-    Trace(TraceError),
-    Tensor(TensorError),
-    /// The stage function failed.
-    Stage(NnError),
-    NoMicrobatches,
-    /// The last stage's function returned something other than a single value.
-    LossNotScalar {
-        dims: Vec<usize>,
-    },
-}
-
-impl Display for PipelineError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        match self {
-            Self::Collective(error) => write!(f, "collective error: {error}"),
-            Self::Trace(error) => write!(f, "trace error: {error}"),
-            Self::Tensor(error) => write!(f, "tensor error: {error}"),
-            Self::Stage(error) => write!(f, "stage error: {error}"),
-            Self::NoMicrobatches => write!(f, "a pipeline step needs at least one microbatch"),
-            Self::LossNotScalar { dims } => {
-                write!(
-                    f,
-                    "the last stage returned shape {dims:?}, not a scalar loss"
-                )
-            }
-        }
-    }
-}
-
-impl Error for PipelineError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Collective(error) => Some(error),
-            Self::Trace(error) => Some(error),
-            Self::Tensor(error) => Some(error),
-            Self::Stage(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-impl From<CollectiveError> for PipelineError {
-    fn from(error: CollectiveError) -> Self {
-        Self::Collective(error)
-    }
-}
-
-impl From<TraceError> for PipelineError {
-    fn from(error: TraceError) -> Self {
-        match error {
-            TraceError::Tensor(error) => Self::Tensor(error),
-            error => Self::Trace(error),
-        }
-    }
-}
-
-impl From<TreeError> for PipelineError {
-    fn from(error: TreeError) -> Self {
-        Self::Trace(error.into())
-    }
-}
-
-impl From<TensorError> for PipelineError {
-    fn from(error: TensorError) -> Self {
-        Self::Tensor(error)
-    }
-}
-
-impl From<NnError> for PipelineError {
-    fn from(error: NnError) -> Self {
-        Self::Stage(error)
-    }
-}
-
-/// Result alias for [`PipelineError`].
-pub type PipelineResult<T> = Result<T, PipelineError>;
-
-/// One stage of a model split into consecutive stages, one per rank of a group of in-process
-/// ranks, stage `r` on rank `r`. Activations travel to the next stage and their gradients
-/// back through the group's point-to-point transfers.
+/// One stage of a model split into consecutive stages, one per rank of a group, stage `r` on
+/// rank `r`. Activations travel to the next stage and their gradients back through the
+/// group's point-to-point transfers, in process or over TCP.
 pub struct Pipeline {
-    group: ProcessGroup,
+    group: Group,
     schedule: Schedule,
 }
 
 impl Pipeline {
-    pub fn new(group: ProcessGroup, schedule: Schedule) -> Pipeline {
+    pub fn new(group: Group, schedule: Schedule) -> Pipeline {
         Pipeline { group, schedule }
     }
 
@@ -120,7 +37,7 @@ impl Pipeline {
     }
 
     pub fn stages(&self) -> usize {
-        self.group.world_size()
+        self.group.size()
     }
 
     pub fn is_first(&self) -> bool {
@@ -140,17 +57,15 @@ impl Pipeline {
     /// stage's output, `None` on the first stage, which reads its own data; the last stage
     /// returns the scalar loss and the others the activation for the next stage. A stage
     /// keeps only its inputs between the passes and runs `forward` again under the gradient
-    /// on the way back. Every rank must call `step` with the same `microbatches`. `device` is
-    /// where this rank's tensors live.
+    /// on the way back. Every rank must call `step` with the same `microbatches`.
     pub fn step<P: Tree>(
         &self,
         params: &P,
         microbatches: usize,
-        device: &Device,
         forward: impl Fn(&P, usize, Option<&Tensor>) -> Result<Tensor, NnError>,
-    ) -> PipelineResult<(Option<Tensor>, P)> {
+    ) -> DistributedResult<(Option<Tensor>, P)> {
         if microbatches == 0 {
-            return Err(PipelineError::NoMicrobatches);
+            return Err(DistributedError::NoMicrobatches);
         }
         let (stage, stages) = (self.stage(), self.stages());
         let warmup = match self.schedule {
@@ -160,11 +75,11 @@ impl Pipeline {
         let mut held: VecDeque<Held> = VecDeque::new();
         let mut total: Option<Tensor> = None;
         let mut grads: Option<Vec<Tensor>> = None;
-        let mut back = |held: &mut VecDeque<Held>| -> PipelineResult<()> {
+        let mut back = |held: &mut VecDeque<Held>| -> DistributedResult<()> {
             let Some(next) = held.pop_front() else {
                 return Ok(());
             };
-            let found = self.backward(params, next, microbatches, device, &forward)?;
+            let found = self.backward(params, next, microbatches, &forward)?;
             grads = Some(match grads.take() {
                 Some(sum) => sum
                     .iter()
@@ -178,13 +93,13 @@ impl Pipeline {
         for i in 0..microbatches {
             let input = match self.is_first() {
                 true => None,
-                false => Some(self.group.recv(stage - 1, device)?),
+                false => Some(self.group.recv(stage - 1).wait()?),
             };
             let out = forward(params, i, input.as_ref())?;
             if self.is_last() {
                 total = Some(self.add_loss(total, &out)?);
             } else {
-                self.group.send(&out, stage + 1)?;
+                self.group.send(&out, stage + 1).wait()?;
             }
             held.push_back(Held {
                 index: i,
@@ -213,35 +128,34 @@ impl Pipeline {
     pub fn evaluate(
         &self,
         microbatches: usize,
-        device: &Device,
         mut forward: impl FnMut(usize, Option<&Tensor>) -> Result<Tensor, NnError>,
-    ) -> PipelineResult<Option<Tensor>> {
+    ) -> DistributedResult<Option<Tensor>> {
         if microbatches == 0 {
-            return Err(PipelineError::NoMicrobatches);
+            return Err(DistributedError::NoMicrobatches);
         }
         let stage = self.stage();
         let mut total: Option<Tensor> = None;
         for i in 0..microbatches {
             let input = match self.is_first() {
                 true => None,
-                false => Some(self.group.recv(stage - 1, device)?),
+                false => Some(self.group.recv(stage - 1).wait()?),
             };
             let out = forward(i, input.as_ref())?;
             if self.is_last() {
                 total = Some(self.add_loss(total, &out)?);
             } else {
-                self.group.send(&out, stage + 1)?;
+                self.group.send(&out, stage + 1).wait()?;
             }
         }
         total
             .map(|sum| sum.div_scalar(microbatches as f64))
             .transpose()
-            .map_err(PipelineError::from)
+            .map_err(DistributedError::from)
     }
 
-    fn add_loss(&self, total: Option<Tensor>, loss: &Tensor) -> PipelineResult<Tensor> {
+    fn add_loss(&self, total: Option<Tensor>, loss: &Tensor) -> DistributedResult<Tensor> {
         if loss.numel() != 1 {
-            return Err(PipelineError::LossNotScalar {
+            return Err(DistributedError::LossNotScalar {
                 dims: loss.dims().to_vec(),
             });
         }
@@ -257,22 +171,21 @@ impl Pipeline {
         params: &P,
         held: Held,
         microbatches: usize,
-        device: &Device,
         forward: &impl Fn(&P, usize, Option<&Tensor>) -> Result<Tensor, NnError>,
-    ) -> PipelineResult<Vec<Tensor>> {
+    ) -> DistributedResult<Vec<Tensor>> {
         let cotangent = match self.is_last() {
             true => Tensor::full(
                 &held.out_dims,
                 1.0 / microbatches as f64,
                 held.out_dtype,
-                device,
+                self.group.device(),
             )?,
-            false => self.group.recv(self.stage() + 1, device)?,
+            false => self.group.recv(self.stage() + 1).wait()?,
         };
         let mut primals = leaves(params);
         let count = primals.len();
         primals.extend(held.input.iter().cloned());
-        let run = |v: &[Tensor]| -> PipelineResult<Vec<Tensor>> {
+        let run = |v: &[Tensor]| -> DistributedResult<Vec<Tensor>> {
             let rebuilt = from_leaves(params, v[..count].to_vec())?;
             Ok(vec![forward(&rebuilt, held.index, v.get(count))?])
         };
@@ -280,7 +193,7 @@ impl Pipeline {
         if held.input.is_some()
             && let Some(grad) = grads.pop()
         {
-            self.group.send(&grad, self.stage() - 1)?;
+            self.group.send(&grad, self.stage() - 1).wait()?;
         }
         Ok(grads)
     }
@@ -294,7 +207,7 @@ struct Held {
     out_dtype: numina::DType,
 }
 
-fn zeros_like(tensors: &[Tensor]) -> PipelineResult<Vec<Tensor>> {
+fn zeros_like(tensors: &[Tensor]) -> DistributedResult<Vec<Tensor>> {
     tensors
         .iter()
         .map(|t| Ok(Tensor::zeros(t.dims(), t.dtype(), &t.device())?))
@@ -302,11 +215,11 @@ fn zeros_like(tensors: &[Tensor]) -> PipelineResult<Vec<Tensor>> {
 }
 #[cfg(test)]
 mod tests {
-    use std::thread;
-
     use numina::DType;
 
+    use super::super::group::tests::{drive, run_join};
     use super::*;
+    use crate::device::Device;
     #[cfg(feature = "gpu")]
     use crate::device::devices;
     use crate::nn::{BlockNorm, Module, TransformerBlock};
@@ -342,82 +255,77 @@ mod tests {
         }
     }
 
-    fn run(devices: Vec<Device>, schedule: Schedule, microbatches: usize, tol: f32) {
-        let stages = devices.len();
-        let reference: Vec<TransformerBlock> = (0..stages).map(|s| block(s, &devices[0])).collect();
+    /// Run every stage of a pipeline of `stages` stages through `on`, which calls the body
+    /// once per rank of some group, and check it against one rank running all stages.
+    fn run(
+        stages: usize,
+        schedule: Schedule,
+        microbatches: usize,
+        tol: f32,
+        on: impl FnOnce(&(dyn Fn(Group) + Sync)),
+    ) {
+        let cpu = Device::cpu();
+        let reference: Vec<TransformerBlock> = (0..stages).map(|s| block(s, &cpu)).collect();
         let whole = |layers: &Vec<TransformerBlock>, (): &()| {
             let mut total: Option<Tensor> = None;
             for i in 0..microbatches {
-                let loss = square_mean(&layers.forward(&microbatch(i, &devices[0]))?)?;
+                let loss = square_mean(&layers.forward(&microbatch(i, &cpu))?)?;
                 total = Some(match total {
                     Some(total) => total.add(&loss)?,
                     None => loss,
                 });
             }
-            let total = total.ok_or(PipelineError::NoMicrobatches)?;
-            Ok::<_, PipelineError>(total.div_scalar(microbatches as f64)?)
+            let total = total.ok_or(DistributedError::NoMicrobatches)?;
+            Ok::<_, DistributedError>(total.div_scalar(microbatches as f64)?)
         };
         let (want_loss, want_grads) = value_and_grad(whole)(&reference, &()).unwrap();
         let want_loss = host(&want_loss)[0];
-        let want_grads = &want_grads;
-        let groups = ProcessGroup::local(stages).unwrap();
-        thread::scope(|scope| {
-            for (group, device) in groups.into_iter().zip(&devices) {
-                scope.spawn(move || {
-                    let stage = group.rank();
-                    let layer = block(stage, device);
-                    let pipeline = Pipeline::new(group, schedule);
-                    let forward = |layer: &TransformerBlock, i: usize, input: Option<&Tensor>| {
-                        let x = match input {
-                            Some(x) => x.clone(),
-                            None => microbatch(i, device),
-                        };
-                        let out = layer.forward(&x)?;
-                        if pipeline.is_last() {
-                            square_mean(&out)
-                        } else {
-                            Ok(out)
-                        }
-                    };
-                    let (loss, grads) = pipeline
-                        .step(&layer, microbatches, device, forward)
-                        .unwrap();
-                    assert_eq!(loss.is_some(), pipeline.is_last());
-                    if let Some(loss) = loss {
-                        close("loss", &host(&loss), &[want_loss], tol);
-                    }
-                    let want = leaves(&want_grads[stage]);
-                    for (got, want) in leaves(&grads).iter().zip(&want) {
-                        close("grad", &host(got), &host(want), tol);
-                    }
-                    let seen = pipeline
-                        .evaluate(microbatches, device, |i, input| {
-                            let x = match input {
-                                Some(x) => x.clone(),
-                                None => microbatch(i, device),
-                            };
-                            let out = layer.forward(&x)?;
-                            if pipeline.is_last() {
-                                square_mean(&out)
-                            } else {
-                                Ok(out)
-                            }
-                        })
-                        .unwrap();
-                    if let Some(seen) = seen {
-                        close("evaluate", &host(&seen), &[want_loss], tol);
-                    }
-                });
+        on(&|group: Group| {
+            let stage = group.rank();
+            let device = group.device().clone();
+            let layer = block(stage, &device);
+            let pipeline = Pipeline::new(group, schedule);
+            let forward = |layer: &TransformerBlock, i: usize, input: Option<&Tensor>| {
+                let x = match input {
+                    Some(x) => x.clone(),
+                    None => microbatch(i, &device),
+                };
+                let out = layer.forward(&x)?;
+                if pipeline.is_last() {
+                    square_mean(&out)
+                } else {
+                    Ok(out)
+                }
+            };
+            let (loss, grads) = pipeline.step(&layer, microbatches, forward).unwrap();
+            assert_eq!(loss.is_some(), pipeline.is_last());
+            if let Some(loss) = loss {
+                close("loss", &host(&loss), &[want_loss], tol);
+            }
+            let want = leaves(&want_grads[stage]);
+            for (got, want) in leaves(&grads).iter().zip(&want) {
+                close("grad", &host(got), &host(want), tol);
+            }
+            let seen = pipeline
+                .evaluate(microbatches, |i, input| forward(&layer, i, input))
+                .unwrap();
+            if let Some(seen) = seen {
+                close("evaluate", &host(&seen), &[want_loss], tol);
             }
         });
     }
 
     #[test]
-    fn cpu_stages_match_accumulated_single_rank_gradients() {
+    fn stages_match_accumulated_single_rank_gradients() {
         for schedule in [Schedule::GPipe, Schedule::OneFOneB] {
-            run(vec![Device::cpu(); 3], schedule, 5, 1e-4);
-            run(vec![Device::cpu(); 3], schedule, 2, 1e-4);
-            run(vec![Device::cpu(); 2], schedule, 1, 1e-4);
+            for (stages, microbatches) in [(3, 5), (3, 2), (2, 1)] {
+                run(stages, schedule, microbatches, 1e-4, |body| {
+                    drive(Group::local(&vec![Device::cpu(); stages]).unwrap(), body);
+                });
+            }
+            run(2, schedule, 3, 1e-4, |body| {
+                run_join(2, 1, 2, body);
+            });
         }
     }
 
@@ -433,22 +341,23 @@ mod tests {
             return;
         };
         for schedule in [Schedule::GPipe, Schedule::OneFOneB] {
-            run(vec![a.clone(), b.clone()], schedule, 4, 2e-3);
+            run(2, schedule, 4, 2e-3, |body| {
+                drive(Group::local(&[a.clone(), b.clone()]).unwrap(), body);
+            });
         }
     }
 
     #[test]
     fn rejects_empty_steps_and_non_scalar_losses() {
-        let cpu = Device::cpu();
-        let solo = Pipeline::new(ProcessGroup::solo().unwrap(), Schedule::GPipe);
+        let solo = Pipeline::new(Group::solo(&Device::cpu()).unwrap(), Schedule::GPipe);
         let forward = |_: &(), _: usize, _: Option<&Tensor>| Ok(microbatch(0, &Device::cpu()));
         assert!(matches!(
-            solo.step(&(), 0, &cpu, forward),
-            Err(PipelineError::NoMicrobatches)
+            solo.step(&(), 0, forward),
+            Err(DistributedError::NoMicrobatches)
         ));
         assert!(matches!(
-            solo.step(&(), 1, &cpu, forward),
-            Err(PipelineError::LossNotScalar { .. })
+            solo.step(&(), 1, forward),
+            Err(DistributedError::LossNotScalar { .. })
         ));
     }
 }

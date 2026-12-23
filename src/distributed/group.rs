@@ -692,7 +692,7 @@ fn all_gather(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::net::{SocketAddr, TcpListener};
     use std::time::Instant;
 
@@ -756,7 +756,10 @@ mod tests {
         }
     }
 
-    fn drive<T: Send>(groups: Vec<Group>, body: &(impl Fn(Group) -> T + Sync)) -> Vec<T> {
+    pub(in crate::distributed) fn drive<T: Send>(
+        groups: Vec<Group>,
+        body: &(impl Fn(Group) -> T + Sync + ?Sized),
+    ) -> Vec<T> {
         thread::scope(|scope| {
             let handles: Vec<_> = groups
                 .into_iter()
@@ -772,7 +775,7 @@ mod tests {
 
     /// `processes` processes of `per` ranks each, joined over loopback TCP; results in
     /// rank order.
-    fn run_join<T: Send>(
+    pub(in crate::distributed) fn run_join<T: Send>(
         processes: usize,
         per: usize,
         streams: usize,

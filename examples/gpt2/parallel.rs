@@ -1,18 +1,17 @@
 use std::time::Instant;
 
 use cetana::DType;
-use cetana::collective::{Ddp, Mesh, ProcessGroup, ReduceOp};
 use cetana::data::{DataLoader, DistributedSampler, TokenBuffer, TokenDataset, TokenWidth};
 use cetana::device::Device;
+use cetana::distributed::{
+    ColumnParallelLinear, DataParallel, Group, Mesh, Pipeline, ReduceOp, Schedule, Shard,
+    TensorParallel, VocabParallelEmbedding, vocab_parallel_cross_entropy,
+};
 use cetana::nn::functional::{NllConfig, cross_entropy};
 use cetana::nn::{
     BlockNorm, Embedding, LayerNorm, Linear, Module, NnError, NnResult, TransformerBlock,
 };
 use cetana::optim::{Adam, AdamConfig, Cosine, Hyper, LrSchedule, Optimizer, lr_tensor};
-use cetana::parallel::{
-    ColumnParallelLinear, Pipeline, Schedule, TensorParallel, VocabParallelEmbedding,
-    vocab_parallel_cross_entropy,
-};
 use cetana::tensor::Tensor;
 use cetana::trace::value_and_grad;
 use cetana::tree::{Tree, TreeResult, join, leaves};
@@ -221,11 +220,14 @@ fn missing_input() -> NnError {
     }
 }
 
-fn mean_loss(group: &ProcessGroup, loss: &Tensor) -> Result<f32, Failure> {
-    if group.world_size() == 1 {
+fn mean_loss(group: &Group, loss: &Tensor) -> Result<f32, Failure> {
+    if group.size() == 1 {
         return Ok(loss.item::<f32>()?);
     }
-    Ok(group.all_reduce(loss, ReduceOp::Mean)?.item::<f32>()?)
+    Ok(group
+        .all_reduce(loss, ReduceOp::Mean)
+        .wait()?
+        .item::<f32>()?)
 }
 
 pub struct Parallelism {
@@ -249,11 +251,7 @@ pub fn train(
         config,
         ..
     } = *options;
-    let (dp, pp, tp) = (
-        mesh.dp().world_size(),
-        mesh.pp().world_size(),
-        mesh.tp().world_size(),
-    );
+    let (dp, pp, tp) = (mesh.dp().size(), mesh.pp().size(), mesh.tp().size());
     let tp_handle = (tp > 1).then(|| TensorParallel::new(mesh.tp().clone()));
     let stage = StageGpt::new(
         config,
@@ -293,13 +291,14 @@ pub fn train(
         );
     }
 
-    let ddp = Ddp::new(mesh.dp(), options.bucket_bytes);
-    let mut stage = ddp.broadcast(&stage)?;
-    let optimizer = Adam::new(AdamConfig {
+    let adam = Adam::new(AdamConfig {
         beta2: 0.99,
         decoupled_weight_decay: true,
         ..AdamConfig::default()
     })?;
+    let optimizer =
+        DataParallel::new(mesh.dp(), adam, Shard::None).bucket_bytes(options.bucket_bytes);
+    let mut stage = optimizer.replicate(&stage)?;
     let mut opt_state = optimizer.init_with(&stage, |_, leaf| match leaf.rank() >= 2 {
         true => Hyper::decay(0.01),
         false => Hyper::default(),
@@ -323,7 +322,7 @@ pub fn train(
                       targets: &Tensor|
      -> Result<(Option<Tensor>, StageGpt), Failure> {
         match &pipeline {
-            Some(pipeline) => Ok(pipeline.step(stage, microbatches, device, |s, i, input| {
+            Some(pipeline) => Ok(pipeline.step(stage, microbatches, |s, i, input| {
                 micro(s, ids, targets, i, input)
             })?),
             None => {
@@ -338,7 +337,7 @@ pub fn train(
     let evaluate =
         |stage: &StageGpt, ids: &Tensor, targets: &Tensor| -> Result<Option<Tensor>, Failure> {
             match &pipeline {
-                Some(pipeline) => Ok(pipeline.evaluate(microbatches, device, |i, input| {
+                Some(pipeline) => Ok(pipeline.evaluate(microbatches, |i, input| {
                     micro(stage, ids, targets, i, input)
                 })?),
                 None => Ok(Some(micro(stage, ids, targets, 0, None)?)),
@@ -356,7 +355,6 @@ pub fn train(
             .ok_or(Failure("training data ran out".into()))??
             .into_array()?;
         let (loss, grads) = train_step(&stage, &ids, &targets)?;
-        let grads = if dp > 1 { ddp.reduce(&grads)? } else { grads };
         optimizer.update(&mut opt_state, &mut stage, &grads, &lr_tensor(rate)?)?;
 
         let logging = (step + 1) % log_every == 0 || step == 0;

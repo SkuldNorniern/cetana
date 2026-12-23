@@ -25,11 +25,14 @@ mod error;
 mod group;
 mod handshake;
 mod mailbox;
+mod mesh;
+mod pipeline;
 mod process;
 mod reduce;
 mod sha256;
 mod shard_file;
 mod tcp;
+mod tensor_parallel;
 mod unit;
 mod wire;
 mod work;
@@ -41,6 +44,12 @@ pub use error::{
     IoContext, LinkFault,
 };
 pub use group::Group;
+pub use mesh::Mesh;
+pub use pipeline::{Pipeline, Schedule};
 pub use reduce::ReduceOp;
+pub use tensor_parallel::{
+    ColumnParallelLinear, RowParallelLinear, TensorParallel, VocabParallelEmbedding,
+    vocab_parallel_cross_entropy,
+};
 pub use unit::Unit;
 pub use work::Work;

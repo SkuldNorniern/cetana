@@ -4,7 +4,6 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 use numina::DType;
 
 use crate::autodiff::AutodiffError;
-use crate::collective::CollectiveError;
 use crate::distributed::DistributedError;
 use crate::tensor::TensorError;
 use crate::trace::TraceError;
@@ -16,7 +15,6 @@ pub enum NnError {
     Autodiff(AutodiffError),
     Tensor(TensorError),
     Trace(TraceError),
-    Collective(CollectiveError),
     Distributed(Box<DistributedError>),
     MissingParameter {
         name: String,
@@ -114,7 +112,6 @@ impl Display for NnError {
             NnError::Autodiff(error) => write!(f, "autodiff error: {error}"),
             NnError::Tensor(error) => write!(f, "tensor error: {error}"),
             NnError::Trace(error) => write!(f, "trace error: {error}"),
-            NnError::Collective(error) => write!(f, "collective error: {error}"),
             NnError::Distributed(error) => write!(f, "distributed error: {error}"),
             NnError::MissingParameter { name } => write!(f, "state is missing parameter {name}"),
             NnError::UnexpectedParameter { name } => {
@@ -204,7 +201,6 @@ impl Error for NnError {
             NnError::Autodiff(error) => Some(error),
             NnError::Tensor(error) => Some(error),
             NnError::Trace(error) => Some(error),
-            NnError::Collective(error) => Some(error),
             NnError::Distributed(error) => Some(error.as_ref()),
             NnError::Tree(error) => Some(error),
             _ => None,
@@ -230,12 +226,6 @@ impl From<TreeError> for NnError {
 impl From<AutodiffError> for NnError {
     fn from(error: AutodiffError) -> Self {
         NnError::Autodiff(error)
-    }
-}
-
-impl From<CollectiveError> for NnError {
-    fn from(error: CollectiveError) -> Self {
-        NnError::Collective(error)
     }
 }
 
