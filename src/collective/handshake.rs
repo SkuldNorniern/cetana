@@ -11,17 +11,13 @@ use log::warn;
 use super::error::{CollectiveError, CollectiveResult, IoContext};
 use super::sha256::{ct_eq, hmac_sha256};
 use super::shm::ShmConfig;
-use super::udp::UdpConfig;
 use super::wire::{FrameCipher, map_io, read_exact, write_all};
 
 pub(super) const HELLO_MAGIC: [u8; 4] = *b"CTNH";
 pub(super) const PROTOCOL_VERSION: u16 = 4;
 const FRAMES_SECURED: u8 = 0x80;
-const DATA_OVER_UDP: u8 = 0x40;
 const DATA_OVER_SHM: u8 = 0x20;
 const FRAMES_CLIENT_TO_SERVER: &[u8] = b"cetana frames client to server";
-pub(super) const UDP_DATA: &[u8] = b"cetana udp data client to server";
-pub(super) const UDP_ACKS: &[u8] = b"cetana udp acks server to client";
 pub(super) const SHM_OFFER: &[u8] = b"cetana shm offer client to server";
 pub(super) const SHM_ACK: &[u8] = b"cetana shm ack server to client";
 const NONCE_LEN: usize = 16;
@@ -32,7 +28,7 @@ const REPLY_LEN: usize = 1 + 32;
 const TABLE_MAGIC: [u8; 4] = *b"CTNT";
 const ENTRY_LEN: usize = 1 + 16 + 2;
 const MAX_WORLD: usize = 1 << 16;
-/// Most TCP connections or UDP sockets per ring link.
+/// Most TCP connections per ring link.
 pub(super) const MAX_STREAMS: usize = 16;
 
 /// Settings for joining a TCP process group.
@@ -62,12 +58,8 @@ pub struct TcpConfig {
     pub secure_frames: bool,
     /// TCP connections per ring link, 1 to 16. Each chunk is split into one contiguous
     /// stripe per connection, sent and sealed on its own thread. Every rank must use the
-    /// same value. Unused when `udp` is set.
+    /// same value.
     pub streams: usize,
-    /// Carry collective data in UDP datagrams instead of the TCP streams; joining still
-    /// runs over TCP. Datagrams are always sealed, whatever `secure_frames` says. Every
-    /// rank must agree on whether this is set and on its socket count.
-    pub udp: Option<UdpConfig>,
     /// Carry collective data through shared memory instead; every rank must run on this
     /// machine. Joining still runs over TCP, and the connections stay open to notice a
     /// rank that dies. Every rank must agree on whether this is set.
@@ -91,7 +83,6 @@ impl TcpConfig {
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             secure_frames: true,
             streams: 1,
-            udp: None,
             shm: None,
         }
     }
@@ -101,7 +92,6 @@ impl TcpConfig {
     /// `CETANA_HANDSHAKE_TIMEOUT_SECS` override the timeouts;
     /// `CETANA_SECURE_FRAMES=0` (or the older `CETANA_AUTHENTICATE_FRAMES=0`) turns frame
     /// encryption off; `CETANA_TCP_STREAMS` sets [`streams`](Self::streams).
-    /// `CETANA_TRANSPORT=udp` sets [`udp`](Self::udp) from [`UdpConfig::from_env`], and
     /// `CETANA_TRANSPORT=shm` sets [`shm`](Self::shm) from [`ShmConfig::from_env`].
     pub fn from_env() -> CollectiveResult<Self> {
         let master = env_value("CETANA_MASTER_ADDR")?
@@ -129,7 +119,6 @@ impl TcpConfig {
         if let Ok(text) = var("CETANA_TRANSPORT") {
             match text.trim() {
                 "tcp" => {}
-                "udp" => config.udp = Some(UdpConfig::from_env()?),
                 "shm" => config.shm = Some(ShmConfig::from_env()?),
                 _ => {
                     return Err(CollectiveError::BadEnv {
@@ -169,20 +158,17 @@ impl TcpConfig {
                 max: MAX_STREAMS,
             });
         }
-        match (&self.udp, &self.shm) {
-            (Some(_), Some(_)) => Err(CollectiveError::TransportConflict),
-            (Some(udp), None) => udp.validate(),
-            (None, Some(shm)) => shm.validate(),
-            (None, None) => Ok(()),
+        match &self.shm {
+            Some(shm) => shm.validate(),
+            None => Ok(()),
         }
     }
 
-    /// Connections, or UDP sockets, per ring link; shared memory keeps one connection.
+    /// Connections per ring link; shared memory keeps one connection.
     pub(super) fn lanes(&self) -> usize {
-        match (self.udp, self.shm) {
-            (Some(udp), _) => udp.sockets,
-            (None, Some(_)) => 1,
-            (None, None) => self.streams,
+        match self.shm {
+            Some(_) => 1,
+            None => self.streams,
         }
     }
 }
@@ -359,11 +345,6 @@ fn fields(config: &TcpConfig, intro: Intro) -> [u8; FIELDS_LEN] {
         } else {
             0
         }
-        | if config.udp.is_some() {
-            DATA_OVER_UDP
-        } else {
-            0
-        }
         | if config.shm.is_some() {
             DATA_OVER_SHM
         } else {
@@ -516,13 +497,12 @@ pub(super) fn accept_handshake(
     if !ct_eq(mac, &expected) {
         return Err(CollectiveError::AuthFailed { peer: rank });
     }
-    let purpose = match body[4] & !(FRAMES_SECURED | DATA_OVER_UDP | DATA_OVER_SHM) {
+    let purpose = match body[4] & !(FRAMES_SECURED | DATA_OVER_SHM) {
         1 => Purpose::Join,
         2 => Purpose::Ring,
         _ => return Err(CollectiveError::AuthFailed { peer: rank }),
     };
     if (body[4] & FRAMES_SECURED != 0) != config.secure_frames
-        || (body[4] & DATA_OVER_UDP != 0) != config.udp.is_some()
         || (body[4] & DATA_OVER_SHM != 0) != config.shm.is_some()
     {
         return Err(CollectiveError::AuthFailed { peer: rank });

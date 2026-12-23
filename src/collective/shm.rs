@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use numina::DType;
 
-use super::datagram::control_open;
 use super::error::{CollectiveError, CollectiveResult, IoContext, ShmField};
 use super::handshake::{SHM_ACK, SHM_OFFER, TcpConfig, arm, env_number, link_id};
 use super::lanes::Staging;
@@ -572,6 +571,19 @@ pub(super) fn connect(config: &TcpConfig, shm: ShmConfig) -> CollectiveResult<Sh
         #[cfg(test)]
         names: [out_name, in_name],
     })
+}
+
+/// Whether the TCP connection kept beside a ring is still open; the peer never writes to
+/// it, so end of stream or a reset means the peer process is gone.
+fn control_open(control: &TcpStream) -> bool {
+    match control.peek(&mut [0u8; 1]) {
+        Ok(0) => false,
+        Ok(_) => true,
+        Err(error) => !matches!(
+            error.kind(),
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
+        ),
+    }
 }
 
 #[cfg(test)]

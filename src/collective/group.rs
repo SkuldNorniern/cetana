@@ -17,7 +17,6 @@ use super::reduce::{
 use super::ring::{self, RingLink, StagedLink};
 use super::shm::{self, ShmLink};
 use super::tcp::{self, TcpLink};
-use super::udp::{self, UdpLink};
 use super::work::Work;
 #[cfg(feature = "gpu")]
 use crate::device::CaptureFault;
@@ -41,7 +40,6 @@ enum Transport {
     Solo,
     Local(LocalLink),
     Tcp(TcpLink),
-    Udp(UdpLink),
     Shm(ShmLink),
 }
 
@@ -145,18 +143,16 @@ impl ProcessGroup {
     /// is rejected. `TcpConfig::secure_frames` turns sealing off for networks no one else
     /// can reach.
     ///
-    /// With `config.udp` set, ranks still join over TCP but collective data travels in
-    /// sealed UDP datagrams, retransmitted until acknowledged. With `config.shm` set, every
-    /// rank must be on this machine and data moves through shared-memory rings.
+    /// With `config.shm` set, every rank must be on this machine and data moves through
+    /// shared-memory rings.
     pub fn tcp(config: &TcpConfig) -> CollectiveResult<Self> {
         config.validate()?;
         if config.world_size == 1 {
             return Self::solo();
         }
-        let transport = match (config.udp, config.shm) {
-            (Some(settings), _) => Transport::Udp(udp::connect(config, settings)?),
-            (None, Some(settings)) => Transport::Shm(shm::connect(config, settings)?),
-            (None, None) => Transport::Tcp(tcp::connect(config)?),
+        let transport = match config.shm {
+            Some(settings) => Transport::Shm(shm::connect(config, settings)?),
+            None => Transport::Tcp(tcp::connect(config)?),
         };
         Self::start(config.rank, config.world_size, transport)
     }
@@ -485,7 +481,6 @@ impl Transport {
             Transport::Solo => PendingTensor::Ready(t.clone()),
             Transport::Local(link) => staged_all_reduce(link, t, read?, op)?,
             Transport::Tcp(link) => staged_all_reduce(link, t, read?, op)?,
-            Transport::Udp(link) => staged_all_reduce(link, t, read?, op)?,
             Transport::Shm(link) => staged_all_reduce(link, t, read?, op)?,
         };
         Ok((pending, t.dtype()))
@@ -508,7 +503,6 @@ impl Transport {
                 Ok((PendingTensor::Ready(link.reduce_scatter(t, op)?), t.dtype()))
             }
             Transport::Tcp(link) => staged_reduce_scatter(link, t, read()?, op),
-            Transport::Udp(link) => staged_reduce_scatter(link, t, read()?, op),
             Transport::Shm(link) => staged_reduce_scatter(link, t, read()?, op),
         }
     }
@@ -524,7 +518,6 @@ impl Transport {
             Transport::Solo => Ok((PendingTensor::Ready(t.clone()), t.dtype())),
             Transport::Local(link) => Ok((PendingTensor::Ready(link.all_gather(t)?), t.dtype())),
             Transport::Tcp(link) => staged_all_gather(link, t, read()?),
-            Transport::Udp(link) => staged_all_gather(link, t, read()?),
             Transport::Shm(link) => staged_all_gather(link, t, read()?),
         }
     }
@@ -535,7 +528,6 @@ impl Transport {
             Transport::Solo => Ok(t.clone()),
             Transport::Local(link) => link.broadcast(t, root),
             Transport::Tcp(link) => staged_broadcast(link, t, root),
-            Transport::Udp(link) => staged_broadcast(link, t, root),
             Transport::Shm(link) => staged_broadcast(link, t, root),
         }
     }
@@ -545,7 +537,6 @@ impl Transport {
             Transport::Solo => Ok(()),
             Transport::Local(link) => link.barrier(),
             Transport::Tcp(link) => ring::barrier(link),
-            Transport::Udp(link) => ring::barrier(link),
             Transport::Shm(link) => ring::barrier(link),
         }
     }
@@ -621,8 +612,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::collective::udp::Chaos;
-    use crate::collective::{ShmConfig, UdpConfig};
+    use crate::collective::ShmConfig;
     use crate::device::Device;
     #[cfg(feature = "gpu")]
     use crate::device::devices;
@@ -696,37 +686,6 @@ mod tests {
                             ..config(master, rank, world)
                         };
                         body(ProcessGroup::tcp(&config).unwrap())
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        })
-    }
-
-    fn run_udp<T: Send>(
-        world: usize,
-        settings: UdpConfig,
-        chaos: Option<Chaos>,
-        body: impl Fn(ProcessGroup) -> T + Sync,
-    ) -> Vec<T> {
-        let master = free_addr();
-        thread::scope(|scope| {
-            let handles: Vec<_> = (0..world)
-                .map(|rank| {
-                    let body = &body;
-                    scope.spawn(move || {
-                        let config = TcpConfig {
-                            udp: Some(settings),
-                            ..config(master, rank, world)
-                        };
-                        let group = match chaos {
-                            None => ProcessGroup::tcp(&config).unwrap(),
-                            Some(chaos) => {
-                                let link = udp::connect_lossy(&config, settings, chaos).unwrap();
-                                ProcessGroup::start(rank, world, Transport::Udp(link)).unwrap()
-                            }
-                        };
-                        body(group)
                     })
                 })
                 .collect();
@@ -874,30 +833,6 @@ mod tests {
             let want = run_local(world, collectives);
             for streams in [1, 4] {
                 assert!(run_tcp_streams(world, streams, collectives) == want);
-            }
-        }
-    }
-
-    #[test]
-    fn udp_matches_local_transport_even_when_lossy() {
-        let lossy = Chaos {
-            drop: 7,
-            duplicate: 11,
-            hold: 13,
-        };
-        for world in [2, 3] {
-            let want = run_local(world, collectives);
-            for (sockets, payload, chaos) in [
-                (1, 1400, None),
-                (1, 1400, Some(lossy)),
-                (3, 8900, Some(lossy)),
-            ] {
-                let settings = UdpConfig {
-                    sockets,
-                    payload,
-                    window: 64,
-                };
-                assert!(run_udp(world, settings, chaos, collectives) == want);
             }
         }
     }

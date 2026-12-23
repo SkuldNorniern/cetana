@@ -122,22 +122,10 @@ pub enum CollectiveError {
         streams: usize,
         max: usize,
     },
-    BadUdpPayload {
-        payload: usize,
-        min: usize,
-        max: usize,
-    },
-    BadUdpWindow {
-        window: usize,
-        min: usize,
-        max: usize,
-    },
     BadShmLayout {
         slots: usize,
         slot_bytes: usize,
     },
-    /// More than one data transport was asked for.
-    TransportConflict,
     /// The peer runs on another machine, so shared memory cannot reach it.
     NotSameHost {
         peer: usize,
@@ -249,20 +237,10 @@ impl Display for CollectiveError {
                     "{streams} streams per link requested, 1 to {max} allowed"
                 )
             }
-            Self::BadUdpPayload { payload, min, max } => {
-                write!(f, "udp payload of {payload} bytes, {min} to {max} allowed")
-            }
-            Self::BadUdpWindow { window, min, max } => {
-                write!(
-                    f,
-                    "udp window of {window} datagrams, {min} to {max} allowed"
-                )
-            }
             Self::BadShmLayout { slots, slot_bytes } => write!(
                 f,
                 "shared memory ring of {slots} slots of {slot_bytes} bytes; 2 to 64 slots of 4 KiB to 64 MiB in whole pages allowed"
             ),
-            Self::TransportConflict => write!(f, "udp and shared memory both requested"),
             Self::NotSameHost { peer } => {
                 write!(
                     f,

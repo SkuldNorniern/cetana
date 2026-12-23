@@ -32,10 +32,9 @@
 //! `gpu:r` (or all on cpu), and `--ddp tcp` joins a group over TCP from `CETANA_MASTER_ADDR`,
 //! `CETANA_RANK`, `CETANA_WORLD_SIZE` and `CETANA_JOIN_TOKEN` (64 hex digits), one process per
 //! rank on the device given by `--device`. `--batch` is per rank; the global batch is
-//! `batch * ranks`, so the loss curve matches one rank run with the global batch. `--ddp udp`
-//! joins the same way but carries gradients in sealed UDP datagrams (`CETANA_UDP_SOCKETS`,
-//! `CETANA_UDP_PAYLOAD`, `CETANA_UDP_WINDOW`), and `--ddp shm` through shared memory between
-//! processes on one machine (`CETANA_SHM_SLOTS`, `CETANA_SHM_SLOT_BYTES`).
+//! `batch * ranks`, so the loss curve matches one rank run with the global batch. `--ddp shm`
+//! joins the same way but carries gradients through shared memory between processes on one
+//! machine (`CETANA_SHM_SLOTS`, `CETANA_SHM_SLOT_BYTES`).
 //!
 //! `--zero 2|3` shards memory across the ranks of a `--ddp` group: 2 keeps a slice of the
 //! Adam state per rank and reduce-scatters gradients into slices, 3 also keeps parameters as
@@ -70,7 +69,7 @@ use std::time::Instant;
 use cetana::DType;
 use cetana::checkpoint::{load_tree, save_tree};
 use cetana::collective::{
-    DEFAULT_BUCKET_BYTES, Ddp, Mesh, ProcessGroup, ReduceOp, ShmConfig, TcpConfig, UdpConfig, Zero,
+    DEFAULT_BUCKET_BYTES, Ddp, Mesh, ProcessGroup, ReduceOp, ShmConfig, TcpConfig, Zero,
     clip_grad_norm_across,
 };
 use cetana::data::{DataLoader, DistributedSampler, TokenBuffer, TokenDataset, TokenWidth};
@@ -236,18 +235,9 @@ fn run() -> Result<(), Failure> {
             let group = ProcessGroup::tcp(&TcpConfig::from_env()?)?;
             train(&options, Some(group), &pick_device()?)
         }
-        Some("udp") => {
-            let mut config = TcpConfig::from_env()?;
-            if config.udp.is_none() {
-                config.udp = Some(UdpConfig::from_env()?);
-            }
-            let group = ProcessGroup::tcp(&config)?;
-            train(&options, Some(group), &pick_device()?)
-        }
         Some("shm") => {
             let mut config = TcpConfig::from_env()?;
             if config.shm.is_none() {
-                config.udp = None;
                 config.shm = Some(ShmConfig::from_env()?);
             }
             let group = ProcessGroup::tcp(&config)?;
