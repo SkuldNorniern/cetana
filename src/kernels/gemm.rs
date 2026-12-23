@@ -321,14 +321,14 @@ if gk < p.k && gc + {e}u32 < {col_limit} {{
     }
 }
 
-/// k splits that bring `blocks` up to about two per compute unit, keeping at least 4 k tiles
-/// per split. One block per SM leaves its load latency bare.
+/// k splits for grids that leave over half the compute units idle, bringing `blocks` up to about
+/// one per unit with at least 4 k tiles per split. Fuller grids do better unsplit: the partials
+/// and the last block's sum cost more than the idle units.
 fn split_count(blocks: usize, k_tiles: usize, compute_units: usize) -> usize {
-    let target = 2 * compute_units;
-    if blocks == 0 || blocks >= target {
+    if blocks == 0 || 2 * blocks >= compute_units {
         return 1;
     }
-    target.div_ceil(blocks).min(k_tiles / 4).clamp(1, 16)
+    compute_units.div_ceil(blocks).min(k_tiles / 4).clamp(1, 16)
 }
 
 /// Stores accumulator `acc` covering rows `row` and columns `col` of the wave's output through
@@ -359,6 +359,138 @@ let v = bitcast_f32({word}_{acc}.{comp})
         ));
     }
     out.push_str("}\n");
+    out
+}
+
+/// Whether [`quad_store`] writes the output: CUDA's direct stores with two accumulators across
+/// each wave.
+fn quad_stores(tile: &WmmaTile, staged: bool, cuda: bool) -> bool {
+    cuda && !staged && tile.bn == 32 * tile.waves_n
+}
+
+/// Transposes the quad's 4 by 4 matrix of `{w}0..{w}3` words (lane by word) in place: the
+/// off-diagonal 2 by 2 blocks swap, then the words within each block, so lane `t` ends with
+/// word `t` of every lane of its quad, in lane order.
+fn quad_transpose(w: &str) -> String {
+    format!(
+        "let {w}x0 = subgroup_shuffle_xor(select(q_hi, {w}0, {w}2), 2u32)
+let {w}x1 = subgroup_shuffle_xor(select(q_hi, {w}1, {w}3), 2u32)
+{w}0 = select(q_hi, {w}x0, {w}0)
+{w}1 = select(q_hi, {w}x1, {w}1)
+{w}2 = select(q_hi, {w}2, {w}x0)
+{w}3 = select(q_hi, {w}3, {w}x1)
+let {w}y0 = subgroup_shuffle_xor(select(q_odd, {w}0, {w}1), 1u32)
+let {w}y1 = subgroup_shuffle_xor(select(q_odd, {w}2, {w}3), 1u32)
+{w}0 = select(q_odd, {w}y0, {w}0)
+{w}1 = select(q_odd, {w}1, {w}y0)
+{w}2 = select(q_odd, {w}y1, {w}2)
+{w}3 = select(q_odd, {w}3, {w}y1)
+"
+    )
+}
+
+/// `f32_to_bf16` of `x` in u32 ops: round to nearest even, NaN kept quiet.
+fn bf16_bits(x: &str) -> String {
+    format!(
+        "select((bitcast_u32({x}) & 2147483647u32) > 2139095040u32, (bitcast_u32({x}) >> 16u32) | 64u32, (bitcast_u32({x}) + 32767u32 + ((bitcast_u32({x}) >> 16u32) & 1u32)) >> 16u32)"
+    )
+}
+
+/// CUDA store of `mi` by 2 accumulators per wave, as bf16 or, for split partials, `f32`. mma.sync
+/// leaves a lane column pairs spread over eight rows, so direct stores fill a quarter of each
+/// sector. Each quad of lanes trades pairs (see [`quad_transpose`]) until lane `t` holds the
+/// eight columns of group `t` of its row, then writes them as whole 16-byte stores.
+fn quad_store(mi: usize, bias: bool, f32_out: bool) -> String {
+    let per = if f32_out { 4 } else { 8 };
+    let mut out = format!(
+        "let q_lane = tid % 32u32
+let qg = q_lane / 4u32
+let qt = q_lane % 4u32
+let q_hi = qt >= 2u32
+let q_odd = qt % 2u32 == 1u32
+let c_vec = p.n & {}u32
+let qcol = block_col + wave_col + 8u32 * qt
+",
+        per - 1
+    );
+    // Group `j` is columns `8j..8j+8` of the wave; this lane holds two of them.
+    for j in 0..4 {
+        for half in 0..2 {
+            out.push_str(&format!("let qb{j}_{half}: f32 = 0.0\n"));
+            if bias {
+                out.push_str(&format!(
+                    "if block_col + wave_col + {}u32 + 2u32 * qt < p.n {{
+qb{j}_{half} = bias[p.bias_off + (block_col + wave_col + {}u32 + 2u32 * qt) * p.bias_st]
+}}
+",
+                    8 * j + half,
+                    8 * j + half
+                ));
+            }
+        }
+    }
+    for i in 0..mi {
+        for h in 0..2 {
+            // Words of this row: bf16 pairs in `w`, or the pairs' two f32 in `l` and `u`.
+            let (w, l, u) = (format!("w{i}_{h}_"), format!("l{i}_{h}_"), format!("u{i}_{h}_"));
+            for j in 0..4 {
+                let (acc, e) = (format!("acc{i}_{}", j / 2), 4 * (j % 2) + 2 * h);
+                let v0 = format!("(frag_get({acc}, {e}) + qb{j}_0)");
+                let v1 = format!("(frag_get({acc}, {}) + qb{j}_1)", e + 1);
+                out.push_str(&if f32_out {
+                    format!("let {l}{j} = bitcast_u32({v0})\nlet {u}{j} = bitcast_u32({v1})\n")
+                } else {
+                    format!(
+                        "let {w}{j} = {} | ({} << 16u32)\n",
+                        bf16_bits(&v0),
+                        bf16_bits(&v1)
+                    )
+                });
+            }
+            let (words, vector) = if f32_out {
+                (
+                    quad_transpose(&l) + &quad_transpose(&u),
+                    format!(
+                        "c4[q_at / 4u32] = u32x4({l}0, {u}0, {l}1, {u}1)
+c4[q_at / 4u32 + 1u32] = u32x4({l}2, {u}2, {l}3, {u}3)
+"
+                    ),
+                )
+            } else {
+                (
+                    quad_transpose(&w),
+                    format!("c4[q_at / 8u32] = u32x4({w}0, {w}1, {w}2, {w}3)\n"),
+                )
+            };
+            out.push_str(&format!(
+                "{words}let qrow_{i}_{h} = block_row + wave_row + {}u32 + qg
+if qrow_{i}_{h} < p.m {{
+let q_at = z * p.m * p.n + qrow_{i}_{h} * p.n + qcol
+if qcol + 8u32 <= p.n && c_vec == 0u32 {{
+{vector}}} else {{
+",
+                16 * i + 8 * h
+            ));
+            for s in 0..4 {
+                for half in 0..2 {
+                    let bits = match (f32_out, half) {
+                        (true, 0) => format!("{l}{s}"),
+                        (true, _) => format!("{u}{s}"),
+                        (false, 0) => format!("{w}{s} << 16u32"),
+                        (false, _) => format!("{w}{s} & 4294901760u32"),
+                    };
+                    out.push_str(&format!(
+                        "if qcol + {e}u32 < p.n {{
+c[q_at + {e}u32] = bitcast_f32({bits})
+}}
+",
+                        e = 2 * s + half
+                    ));
+                }
+            }
+            out.push_str("}\n}\n");
+        }
+    }
     out
 }
 
@@ -459,6 +591,12 @@ fn wmma_source(
         )
     } else {
         (bias_add, "", String::new())
+    };
+    let quad = quad_stores(tile, staged, pipelined);
+    let quad_param = if quad {
+        "c4: device mut buffer<u32x4>, "
+    } else {
+        ""
     };
     let stage = |k_tile: &str, a_off: &str, b_off: &str| {
         let a = if ta && pipelined {
@@ -575,9 +713,16 @@ fn wmma_source(
             }
         }
     }
-    let mut store = String::new();
+    let mut store = if quad {
+        quad_store(mi, bias && !split, split)
+    } else {
+        String::new()
+    };
     for i in 0..mi {
         for j in 0..ni {
+            if quad {
+                continue;
+            }
             if staged {
                 store.push_str(&staged_store(
                     &format!("acc{i}_{j}"),
@@ -665,7 +810,7 @@ barrier()
     format!(
         "push P {{ m: u32, n: u32, k: u32, n1: u32, a_off: u32, a_s0: u32, a_s1: u32, a_ld: u32, b_off: u32, b_s0: u32, b_s1: u32, b_ld: u32, splits: u32, ks: u32, bias_off: u32, bias_st: u32 }}
 {cu_mode}@workgroup_size({threads})
-kernel gemm(a: device buffer<bf16>, b: device buffer<bf16>, c: device mut buffer<{out}>, {bias_param}a4: device buffer<u32x4>, b4: device buffer<u32x4>, {split_param}p: P) {{
+kernel gemm(a: device buffer<bf16>, b: device buffer<bf16>, c: device mut buffer<{out}>, {bias_param}a4: device buffer<u32x4>, b4: device buffer<u32x4>, {quad_param}{split_param}p: P) {{
 shared a_s: array<bf16, {}>
 shared b_s: array<bf16, {}>
 {last_decl}view a_s4: array<u32x4> = a_s
@@ -976,6 +1121,9 @@ impl Gpu {
         indices.extend(bias.map(|bias| bias.buf.buf.index()));
         if wmma {
             indices.extend([a.buf.index(), b.buf.index()]);
+            if quad_stores(&layout, staged, backend == BackendPreference::Cuda) {
+                indices.push(out.buf.index());
+            }
         }
         if split {
             indices.extend([c.buf.index(), self.split_counts()?.index()]);
@@ -1057,8 +1205,9 @@ mod tests {
             (24, 130, 130, 24),
             (1, 1, 37, 64),
             (3, 5, 29, 96),
-            // Few blocks over a long k: split k on CUDA.
+            // Few blocks over a long k: split k on CUDA, ragged and whole 16-byte rows.
             (2, 37, 70, 600),
+            (1, 40, 64, 640),
         ] {
             for dtype in [DType::F32, DType::BF16] {
                 let quant = |x: &f32| {
