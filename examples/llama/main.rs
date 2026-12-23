@@ -11,15 +11,18 @@
 //! `--max-new N`, `--temperature T` (0 is greedy), `--top-p P`, `--top-k K`, `--seed S`;
 //! `--warmup` runs the prompts once first so the timings leave out kernel compilation.
 //! `--logits FILE` writes the `f32` logits of the first prompt, `[time, vocab]`, and its
-//! greedy next tokens.
+//! greedy next tokens. `--profile FILE` writes a Chrome trace of the timed run and prints
+//! where its time went.
 //!
 //! `--finetune FILE` trains LoRA adapters of `--rank` (default 8) on the query and value
 //! projections over random `--seq`-token windows (default 128) of the text in FILE for
 //! `--steps` steps at `--lr`, then generates from the adapted model.
 
+use std::cmp::Reverse;
 use std::env;
 use std::error::Error;
 use std::fs;
+use std::path::Path;
 use std::process;
 use std::str::FromStr;
 use std::time::Instant;
@@ -225,9 +228,17 @@ fn run() -> Result<(), Failure> {
     if env::args().any(|a| a == "--warmup") {
         generate_batch(&model, &rows, 2, &params, &[])?;
     }
+    let profiling = flag("--profile").is_some();
+    if profiling {
+        profiler::enable();
+    }
     let launched = profiler::launches();
+    let downloads = profiler::downloads();
+    let allocations = allocation_count(&device);
     let out = generate_batch(&model, &rows, max_new, &params, &stop)?;
     let launched = profiler::launches() - launched;
+    let downloads = profiler::downloads() - downloads;
+    let allocations = allocation_count(&device) - allocations;
     for (prompt, tokens) in prompts.iter().zip(&out.tokens) {
         let ids: Vec<u32> = tokens.iter().map(|&t| t as u32).collect();
         println!("--- {prompt}{}", tokenizer.decode(&ids, true));
@@ -247,12 +258,52 @@ fn run() -> Result<(), Failure> {
         (rows.len() * drawn.saturating_sub(1)) as f64 / decode,
     );
     if launched > 0 {
+        let per = |n: u64| n as f64 / drawn.max(1) as f64;
         println!(
-            "{:.0} kernel launches per forward pass",
-            launched as f64 / drawn.max(1) as f64
+            "per forward pass: {:.0} kernel launches, {:.1} host reads, {:.1} buffer allocations",
+            per(launched),
+            per(downloads),
+            per(allocations),
         );
     }
+    if profiling {
+        profiler::disable();
+        if let Some(path) = flag("--profile") {
+            profiler::write_trace(Path::new(&path))?;
+        }
+        report_kernels(prefill + decode);
+    }
     Ok(())
+}
+
+fn allocation_count(device: &Device) -> u64 {
+    match device {
+        #[cfg(feature = "gpu")]
+        Device::Gpu(gpu) => gpu.memory_stats().allocation_count,
+        _ => 0,
+    }
+}
+
+fn report_kernels(wall: f64) {
+    let mut stats = profiler::kernel_stats();
+    stats.sort_by_key(|stat| Reverse(stat.gpu_ns.max(stat.host_ns)));
+    let device: u64 = stats.iter().map(|s| s.gpu_ns).sum();
+    let host: u64 = stats.iter().map(|s| s.host_ns).sum();
+    println!(
+        "wall {:.1} ms, device {:.1} ms, launch host {:.1} ms",
+        wall * 1e3,
+        device as f64 / 1e6,
+        host as f64 / 1e6
+    );
+    for stat in stats.iter().take(20) {
+        println!(
+            "{:<36} {:>7} launches {:>9.3} ms host {:>9.3} ms device",
+            stat.name,
+            stat.launches,
+            stat.host_ns as f64 / 1e6,
+            stat.gpu_ns as f64 / 1e6
+        );
+    }
 }
 
 fn main() {
