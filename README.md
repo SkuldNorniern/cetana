@@ -41,7 +41,7 @@ update included.
 ## What's in it
 
 - `nn`: linear, conv, norms, attention (grouped KV, sliding window, softcap, ALiBi, packed sequences), KDA, LSTM/GRU, LoRA, KV cache, sparse or host-resident embeddings, and mixture-of-experts routing over a grouped matmul.
-- `optim`: pure updates over trees: SGD, Adam(W), RMSprop, Adagrad, row-wise Adagrad with sparse row steps, Lion, Adafactor, Muon, schedules, EMA, gradient scaling.
+- `optim`: pure updates over trees: SGD, Adam(W), RMSprop, Adagrad, row-wise Adagrad with sparse row steps, Lion, Adafactor, Muon, schedules, EMA, gradient scaling. Clipping with `max_grad_norm` scales gradients by an f32 factor inside the Adam kernel.
 - `trace`: `grad`, `vmap`, `jit`, `jvp`, remat, `scan`/`cond`/`while_loop`.
 - `checkpoint`: safetensors of any tree, and full training state.
 - `distributed`: data parallel with optional optimizer or parameter sharding, tensor and pipeline parallel, over threads in one process or TCP (AES-GCM) between hosts.
