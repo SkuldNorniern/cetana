@@ -1,7 +1,7 @@
 use numina::DType;
 
 use super::Optimizer;
-use super::clip::{CLIP_EPS, clip_grad_norm, clip_scale, joint_sum_of_squares, scale_all};
+use super::clip::{CLIP_EPS, clip_scale, joint_sum_of_squares, scale_all};
 use super::error::{OptimError, OptimResult, require};
 use super::hyper::Hyper;
 use super::state::{
@@ -9,7 +9,10 @@ use super::state::{
     zero_step,
 };
 use crate::device::Device;
-use crate::tensor::{AdamTensors, AdamUpdate, Tensor, UpdateClock, adam_update_many};
+use crate::tensor::{
+    AdamTensors, AdamUpdate, Tensor, UpdateClock, adam_update_many, clip_factor,
+    sum_of_squares_tensor,
+};
 use crate::trace::{TraceResult, host_op, recording};
 use crate::tree::{Tree, TreeError, from_leaves};
 
@@ -105,10 +108,6 @@ impl Adam {
         check_scalar("lr", lr)?;
         let (ws, gs) = leaves_of(params, grads, state.hyper.len())?;
         if let Some(device) = self.traced_device(state, &ws, &gs) {
-            let gs = match self.config.max_grad_norm {
-                Some(max) => clip_grad_norm(&gs, max)?.0,
-                None => gs,
-            };
             return self.traced(state, params, &ws, &gs, lr, flag, &device);
         }
         let eager = eager(lr, &state.step);
@@ -212,6 +211,9 @@ impl Adam {
             }
             device = Some(here);
         }
+        if self.config.max_grad_norm.is_some() && !gs.iter().all(|g| Some(g.device()) == device) {
+            return None;
+        }
         device
     }
 
@@ -261,7 +263,9 @@ impl Adam {
         }
         let head = inputs.len();
         let mut layout = Vec::with_capacity(trained.len());
+        let mut grad_at = vec![None; gs.len()];
         for &i in &trained {
+            grad_at[i] = Some(inputs.len() + 1);
             let (Some(m), Some(v)) = (&state.exp_avg[i], &state.exp_avg_sq[i]) else {
                 return Err(OptimError::SlotMissing { slot: "exp_avg" });
             };
@@ -273,6 +277,19 @@ impl Adam {
                 .unwrap_or(0);
             layout.push((group, state.master[i].is_some()));
         }
+        let mut norm_order = Vec::new();
+        if self.config.max_grad_norm.is_some() {
+            for (g, at) in gs.iter().zip(grad_at) {
+                match at {
+                    Some(at) => norm_order.push(at),
+                    None => {
+                        norm_order.push(inputs.len());
+                        inputs.push(g.clone());
+                    }
+                }
+            }
+        }
+        let clip = self.config.max_grad_norm;
         let has_flag = flag.is_some();
         let constants = 3 + usize::from(has_flag);
         let forward = move |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
@@ -287,6 +304,13 @@ impl Adam {
                     skipped.add(&flag.ne(&zero)?.where_(&one, &zero)?)?
                 }
                 None => skipped.clone(),
+            };
+            let grad_scale = match clip {
+                Some(max) => {
+                    let grads: Vec<Tensor> = norm_order.iter().map(|&k| v[k].clone()).collect();
+                    Some(clip_factor(&sum_of_squares_tensor(&grads)?, max, CLIP_EPS)?.1)
+                }
+                None => None,
             };
             let mut at = head;
             let mut leaves = Vec::with_capacity(layout.len());
@@ -314,7 +338,7 @@ impl Adam {
                     step: &step,
                     constants: &v[constants + group],
                 };
-                adam_update_many(&items, update, flag, None, Some(&clock))?;
+                adam_update_many(&items, update, flag, grad_scale.as_ref(), Some(&clock))?;
             }
             let mut outs = vec![step, skipped];
             for (_, t) in &leaves {
@@ -526,7 +550,8 @@ mod tests {
     use super::*;
     use crate::device::Device;
     use crate::nn::gpu_device;
-    use crate::optim::lr_tensor;
+    use crate::optim::{clip_grad_norm, lr_tensor};
+    use crate::trace::jit;
     use crate::tree::{self, named_leaves};
 
     fn adamw(config: AdamConfig) -> AdamConfig {
@@ -932,6 +957,69 @@ mod tests {
             ..AdamConfig::default()
         };
         assert!(Adam::new(zero).is_err());
+    }
+
+    #[test]
+    fn traced_clipping_matches_eager() {
+        let mut devices = vec![Device::cpu()];
+        devices.extend(gpu_device());
+        let sizes = [300usize, 7, 1025];
+        for device in &devices {
+            let adam = Adam::new(AdamConfig {
+                weight_decay: 0.1,
+                master_weights: true,
+                max_grad_norm: Some(1.0),
+                ..AdamConfig::default()
+            })
+            .unwrap();
+            type Args = (Vec<Tensor>, AdamState, Vec<Tensor>, Tensor);
+            let compiled = jit(move |(params, state, grads, lr): &Args| {
+                let (mut params, mut state) = (params.clone(), state.clone());
+                adam.update(&mut state, &mut params, grads, lr)?;
+                OptimResult::Ok((params, state))
+            });
+            let make = |shift: f32| -> Vec<Tensor> {
+                sizes
+                    .iter()
+                    .map(|&n| {
+                        let x: Vec<f32> = (0..n)
+                            .map(|i| ((i as f32 + shift) * 0.91).cos() * 0.7)
+                            .collect();
+                        vector(&x, device).to_dtype(DType::BF16).unwrap()
+                    })
+                    .collect()
+            };
+            let mut eager = make(0.5);
+            let mut eager_state = adam.init(&eager).unwrap();
+            let mut traced = make(0.5);
+            let to_device = |t: &Tensor| -> OptimResult<Tensor> { Ok(t.to(device)?) };
+            let mut traced_state = tree::map(&adam.init(&traced).unwrap(), to_device).unwrap();
+            for step in 0..4 {
+                let grads = make(step as f32);
+                let rate = 0.01 * (step + 1) as f64;
+                adam.update(
+                    &mut eager_state,
+                    &mut eager,
+                    &grads,
+                    &lr_tensor(rate).unwrap(),
+                )
+                .unwrap();
+                let lr = lr_tensor(rate).unwrap().to(device).unwrap();
+                (traced, traced_state) = compiled.call(&(traced, traced_state, grads, lr)).unwrap();
+            }
+            assert_eq!(compiled.compiles(), 1);
+            let mut got: Vec<Vec<f32>> = traced.iter().map(host).collect();
+            got.extend(named_leaves(&traced_state).values().map(host));
+            let mut want: Vec<Vec<f32>> = eager.iter().map(host).collect();
+            want.extend(named_leaves(&eager_state).values().map(host));
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().flatten().zip(want.iter().flatten()) {
+                assert!(
+                    (g - w).abs() <= 1e-6 * w.abs().max(1.0),
+                    "{device:?}: {g} vs {w}"
+                );
+            }
+        }
     }
 
     #[test]
