@@ -97,11 +97,12 @@ fn operand_fits(op: &GemmOperand, batch: [usize; 2], rows: usize, cols: usize, l
 }
 
 const WMMA_BK: usize = 32;
-const WMMA_PITCH: usize = WMMA_BK + 8;
 
 struct WmmaTile {
     bm: usize,
     bn: usize,
+    /// k depth of one staged tile.
+    bk: usize,
     waves_m: usize,
     waves_n: usize,
     /// Transpose a stored `[k][m]` operand four `k` rows at a time, which keeps CUDA's large
@@ -110,20 +111,26 @@ struct WmmaTile {
 }
 
 impl WmmaTile {
-    /// CUDA small grids take 32-row blocks: twice the blocks keep more of the SMs busy.
+    /// CUDA small grids take 64 by 64 blocks over 64-deep k tiles: fewer barriers per product.
     fn new(big: bool, backend: BackendPreference) -> WmmaTile {
-        let (bm, bn, waves_m, waves_n) = match (big, backend) {
-            (true, _) => (128, 128, 2, 4),
-            (false, BackendPreference::Cuda) => (32, 64, 2, 2),
-            (false, _) => (64, 64, 2, 2),
+        let (bm, bn, bk, waves_m, waves_n) = match (big, backend) {
+            (true, _) => (128, 128, WMMA_BK, 2, 4),
+            (false, BackendPreference::Cuda) => (64, 64, 64, 2, 2),
+            (false, _) => (64, 64, WMMA_BK, 2, 2),
         };
         WmmaTile {
             bm,
             bn,
+            bk,
             waves_m,
             waves_n,
             transpose_halves: big && backend == BackendPreference::Cuda,
         }
+    }
+
+    /// Row pitch of a `[row][k]` shared tile: 8 past `bk` keeps ldmatrix rows on distinct banks.
+    fn pitch(&self) -> usize {
+        self.bk + 8
     }
 
     fn threads(&self) -> usize {
@@ -138,6 +145,7 @@ struct WmmaStage<'a> {
     x: &'a str,
     dst: &'a str,
     rows: usize,
+    bk: usize,
     threads: usize,
     block: &'a str,
     row_limit: &'a str,
@@ -152,6 +160,7 @@ impl WmmaStage<'_> {
             x,
             dst,
             rows,
+            bk,
             threads,
             block,
             row_limit,
@@ -159,9 +168,10 @@ impl WmmaStage<'_> {
             off,
             copy,
         } = self;
-        let loads = rows * WMMA_BK / 8 / threads;
+        let chunks = bk / 8;
+        let loads = rows * chunks / threads;
         let base = format!("{x}_base");
-        let pitch = WMMA_PITCH;
+        let pitch = bk + 8;
         let chunk = format!("({off} + r * {pitch}u32 + k0) / 8u32");
         let global = format!("({base} + gr * p.{x}_ld + gk) / 8u32");
         let whole = if *copy {
@@ -172,10 +182,10 @@ impl WmmaStage<'_> {
         let mut out = format!(
             "for l in 0..{loads}u32 {{
 let v = tid + l * {threads}u32
-let r = v / 4u32
-let k0 = (v % 4u32) * 8u32
+let r = v / {chunks}u32
+let k0 = (v % {chunks}u32) * 8u32
 let gr = {block} + r
-let gk = {tile} * {WMMA_BK}u32 + k0
+let gk = {tile} * {bk}u32 + k0
 if gr < {row_limit} && gk + 8u32 <= p.k && {x}_vec == 0u32 {{
 {whole}
 }} else {{
@@ -199,7 +209,7 @@ if gr < {row_limit} && gk + {e}u32 < p.k {{
 fn stage_a_km(bm: usize, threads: usize, halves: bool) -> String {
     let mblocks = bm / 8;
     let blocks = WMMA_BK / 8 * mblocks;
-    let pitch = WMMA_PITCH;
+    let pitch = WMMA_BK + 8;
     let guard = if blocks < threads {
         format!("if tid < {blocks}u32 {{\n")
     } else {
@@ -263,6 +273,7 @@ struct KnStage<'a> {
     x: &'a str,
     dst: &'a str,
     cols: usize,
+    bk: usize,
     threads: usize,
     block: &'a str,
     col_limit: &'a str,
@@ -277,6 +288,7 @@ impl KnStage<'_> {
             x,
             dst,
             cols,
+            bk,
             threads,
             block,
             col_limit,
@@ -286,7 +298,7 @@ impl KnStage<'_> {
         } = self;
         let pitch = cols + 8;
         let per = cols / 8;
-        let loads = WMMA_BK * per / threads;
+        let loads = bk * per / threads;
         let chunk = format!("({off} + k * {pitch}u32 + c0) / 8u32");
         let global = format!("({x}_base + gk * p.{x}_ld + gc) / 8u32");
         let whole = if *copy {
@@ -299,7 +311,7 @@ impl KnStage<'_> {
 let v = tid + l * {threads}u32
 let k = v / {per}u32
 let c0 = (v % {per}u32) * 8u32
-let gk = {tile} * {WMMA_BK}u32 + k
+let gk = {tile} * {bk}u32 + k
 let gc = {block} + c0
 if gk < p.k && gc + 8u32 <= {col_limit} && {x}_vec == 0u32 {{
 {whole}
@@ -572,7 +584,7 @@ fn wmma_source(
     let threads = tile.threads();
     let mi = bm / (16 * tile.waves_m);
     let ni = bn / (16 * tile.waves_n);
-    let pitch = WMMA_PITCH;
+    let (bk, pitch) = (tile.bk, tile.pitch());
     let bias_param = if bias {
         "bias: device buffer<bf16>, "
     } else {
@@ -604,6 +616,7 @@ fn wmma_source(
                 x: "a",
                 dst: "a_s",
                 cols: bm,
+                bk,
                 threads,
                 block: "block_row",
                 col_limit: "p.m",
@@ -619,6 +632,7 @@ fn wmma_source(
                 x: "a",
                 dst: "a_s",
                 rows: bm,
+                bk,
                 threads,
                 block: "block_row",
                 row_limit: "p.m",
@@ -633,6 +647,7 @@ fn wmma_source(
                 x: "b",
                 dst: "b_s",
                 rows: bn,
+                bk,
                 threads,
                 block: "block_col",
                 row_limit: "p.n",
@@ -646,6 +661,7 @@ fn wmma_source(
                 x: "b",
                 dst: "b_s",
                 cols: bn,
+                bk,
                 threads,
                 block: "block_col",
                 col_limit: "p.n",
@@ -661,8 +677,8 @@ fn wmma_source(
     let a_kn = ta && pipelined;
     let pitch_a = bm + 8;
     let pitch_b = bn + 8;
-    let a_len = if a_kn { WMMA_BK * pitch_a } else { bm * pitch };
-    let b_len = if tb { bn * pitch } else { WMMA_BK * pitch_b };
+    let a_len = if a_kn { bk * pitch_a } else { bm * pitch };
+    let b_len = if tb { bn * pitch } else { bk * pitch_b };
     let stages = if pipelined { 2 } else { 1 };
     let (a_at, b_at) = if pipelined {
         ("a_cur + ", "b_cur + ")
@@ -678,7 +694,7 @@ fn wmma_source(
         }
     }
     let mut steps = String::new();
-    for kk in (0..WMMA_BK).step_by(16) {
+    for kk in (0..bk).step_by(16) {
         for i in 0..mi {
             steps.push_str(&if a_kn {
                 format!(
@@ -830,7 +846,7 @@ let b_vec = (p.b_off | p.b_s0 | p.b_s1 | p.b_ld) & 7u32
 let wave = tid / 32u32
 {lanes}let wave_row = (wave / {}u32) * {}u32
 let wave_col = (wave % {}u32) * {}u32
-{zero}let tiles = (p.k + {WMMA_BK}u32 - 1u32) / {WMMA_BK}u32
+{zero}let tiles = (p.k + {bk}u32 - 1u32) / {bk}u32
 let t0 = split * p.ks
 let t1 = t0 + p.ks
 if t1 > tiles {{
@@ -1048,7 +1064,7 @@ impl Gpu {
         } else {
             (tile, tile)
         };
-        let k_tiles = k.div_ceil(WMMA_BK);
+        let k_tiles = k.div_ceil(layout.bk);
         let splits = if wmma && !big && backend == BackendPreference::Cuda {
             let blocks = entries * m.div_ceil(tile_m) * n.div_ceil(tile_n);
             split_count(blocks, k_tiles, self.compute_units as usize)
