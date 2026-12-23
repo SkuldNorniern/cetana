@@ -74,6 +74,7 @@ use cetana::distributed::{
     Config as JoinConfig, DEFAULT_BUCKET_BYTES, DEFAULT_PREFETCH, DataParallel, Group, Mesh,
     ReduceOp, Schedule, Shard,
 };
+use cetana::nn::KvCache;
 use cetana::optim::{
     Adam, AdamConfig, Cosine, GradScaler, Hyper, LrSchedule, Optimizer, ScalerConfig, ScalerState,
 };
@@ -722,28 +723,80 @@ fn sample_text(model: &Gpt, options: &Options) -> Result<(), Failure> {
     if prompt.is_empty() {
         return Err(Failure("--prompt is empty".into()));
     }
-    let mut cache = model.new_cache(1)?;
-    let mut ids = Tensor::from_slice(&prompt, &[1, prompt.len()], &model.device())?;
-    let mut bytes = Vec::with_capacity(options.generate);
-    let started = Instant::now();
-    for step in 0..options.generate {
-        let logits = model.forward_cached(&ids, &mut cache, true)?;
-        let params = SampleConfig {
-            step: step as u64,
-            ..options.sampling
-        };
-        let vocab = logits.dims()[2];
-        ids = logits.reshape(&[1, vocab])?.sample_logits(&params)?;
-        bytes.push(ids.to(&Device::cpu())?.to_vec::<i32>()?[0] as u8);
-        ids = ids.reshape(&[1, 1])?;
-    }
-    let secs = started.elapsed().as_secs_f64();
-    println!("{}{}", options.prompt, String::from_utf8_lossy(&bytes));
-    println!(
-        "{} tokens after a {}-token prompt at {:.0} tokens/s",
-        bytes.len(),
-        prompt.len(),
-        bytes.len() as f64 / secs
+    let device = model.device();
+    let sampling = options.sampling;
+    let params = from_leaves(model, leaves(model))?;
+    let step = jit(
+        move |(cache, ids, pos): &(KvCache, Tensor, Tensor)| -> Result<_, Failure> {
+            let model = &params;
+            let mut cache = cache.clone();
+            let lengths = pos
+                .to_dtype(DType::F32)?
+                .add_scalar(1.0)?
+                .to_dtype(DType::I32)?;
+            let logits = model.forward_at(ids, &mut cache, pos, &lengths)?;
+            let vocab = logits.dims()[2];
+            let next = logits
+                .reshape(&[1, vocab])?
+                .sample_logits_at(&sampling, &lengths)?
+                .reshape(&[1, 1])?;
+            Ok((next, cache, lengths))
+        },
     );
+    let mut bytes = Vec::with_capacity(options.generate);
+    let mut timed = None;
+    for round in 0..2 {
+        let launched = profiler::launches();
+        let started = Instant::now();
+        let mut cache = model.new_cache(1)?;
+        let ids = Tensor::from_slice(&prompt, &[1, prompt.len()], &device)?;
+        let logits = model.forward_cached(&ids, &mut cache, true)?;
+        let vocab = logits.dims()[2];
+        let first = SampleConfig {
+            step: prompt.len() as u64,
+            ..sampling
+        };
+        let mut ids = logits
+            .reshape(&[1, vocab])?
+            .sample_logits(&first)?
+            .reshape(&[1, 1])?;
+        let mut pos = Tensor::from_slice(&[prompt.len() as i32], &[1], &device)?;
+        let mut drawn = ids.begin_read()?;
+        bytes.clear();
+        let mut first_token = None;
+        let room = cache.max_seq().saturating_sub(prompt.len());
+        let total = if round == 0 {
+            4
+        } else {
+            options.generate.min(room)
+        };
+        for at in 0..total {
+            let more = at + 1 < total;
+            if more {
+                (ids, cache, pos) = step.call(&(cache, ids, pos))?;
+            }
+            let token = drawn.wait()?;
+            bytes.push(token[0]);
+            first_token.get_or_insert_with(|| started.elapsed());
+            if !more {
+                break;
+            }
+            drawn = ids.begin_read()?;
+        }
+        let prefill = first_token.unwrap_or_default();
+        let launches = profiler::launches() - launched;
+        timed = Some((prefill, started.elapsed() - prefill, launches));
+    }
+    println!("{}{}", options.prompt, String::from_utf8_lossy(&bytes));
+    if let Some((prefill, decode, launches)) = timed {
+        println!(
+            "{} tokens after a {}-token prompt: first in {:.1} ms, then {:.0} tokens/s, {} launches per token",
+            bytes.len(),
+            prompt.len(),
+            prefill.as_secs_f64() * 1e3,
+            bytes.len().saturating_sub(1) as f64 / decode.as_secs_f64(),
+            launches / bytes.len().max(1) as u64
+        );
+    }
     Ok(())
 }

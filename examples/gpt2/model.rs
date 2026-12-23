@@ -157,6 +157,23 @@ impl Gpt {
         self.head.forward(&self.ln_f.forward(&x)?)
     }
 
+    /// Logits `[batch, 1, vocab]` of one id per sequence stored in `cache` at the position
+    /// held in the `I32` tensor `pos`, attending over the first `lengths` positions.
+    pub fn forward_at(
+        &self,
+        ids: &Tensor,
+        cache: &mut KvCache,
+        pos: &Tensor,
+        lengths: &Tensor,
+    ) -> NnResult<Tensor> {
+        let position = self.positions.lookup(&pos.reshape(&[1, 1])?)?;
+        let mut x = self.tokens.lookup(ids)?.add(&position)?;
+        for (layer, block) in self.blocks.iter().enumerate() {
+            x = block.forward_at(&x, cache, layer, pos, lengths, None)?;
+        }
+        self.head.forward(&self.ln_f.forward(&x)?)
+    }
+
     pub fn device(&self) -> Device {
         self.device.clone()
     }
