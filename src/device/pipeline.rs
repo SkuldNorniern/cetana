@@ -234,29 +234,20 @@ impl Gpu {
         Ok(self.wait_pending()?)
     }
 
-    /// Make queued launches safe for the host to read or write buffers they use. HIP orders
-    /// host access behind its stream; other backends refuse access to buffers in flight.
-    pub(crate) fn host_barrier(&self) -> zengpu::Result<()> {
-        if self.backend == BackendPreference::Hip {
-            self.flush()
-        } else {
-            self.wait_pending()
-        }
-    }
-
-    /// Whether host writes are queued behind launches instead of copied with the device idle:
-    /// HIP orders them on its stream, and CUDA makes later launches wait on each upload's event.
-    pub(crate) fn queues_host_writes(&self) -> bool {
+    /// Whether the device orders host reads and writes behind the launches that use the
+    /// buffer, so the host need not wait for the queue first. HIP and CUDA do; other backends
+    /// refuse access to buffers in flight.
+    pub(crate) fn orders_host_access(&self) -> bool {
         matches!(
             self.backend,
             BackendPreference::Hip | BackendPreference::Cuda
         )
     }
 
-    /// Make queued launches safe for a host write that follows. Backends that queue writes
-    /// only submit the launches; others wait for them.
-    pub(crate) fn write_barrier(&self) -> zengpu::Result<()> {
-        if self.queues_host_writes() {
+    /// Make queued launches safe for the host to read or write buffers they use: backends that
+    /// order host access only submit the launches, others wait for them.
+    pub(crate) fn host_barrier(&self) -> zengpu::Result<()> {
+        if self.orders_host_access() {
             self.flush()
         } else {
             self.wait_pending()
@@ -269,7 +260,7 @@ impl Gpu {
     pub(crate) fn host_exclusive<R>(&self, read: impl FnOnce() -> R) -> zengpu::Result<R> {
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         self.submit_queue(&mut queue)?;
-        if self.backend != BackendPreference::Hip {
+        if !self.orders_host_access() {
             let writes = wait_all(&mut self.writes.lock().unwrap_or_else(PoisonError::into_inner));
             let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             writes.and(wait_all(&mut pending))?;

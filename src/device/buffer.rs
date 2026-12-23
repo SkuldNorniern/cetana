@@ -81,7 +81,7 @@ impl Gpu {
     /// Copy `bytes` into `buf` for launches recorded later. HIP and CUDA stage them in pinned
     /// memory and queue the copy without a host wait; other backends copy before returning.
     fn write_host(&self, buf: zengpu::BufferHandle, bytes: &[u8]) -> zengpu::Result<()> {
-        if !self.queues_host_writes() {
+        if !self.orders_host_access() {
             return self.device.write_buffer(buf, 0, bytes);
         }
         let submission = self.device.submit_write_buffer(0, buf, 0, bytes)?;
@@ -113,7 +113,7 @@ impl Gpu {
             });
         }
         let tensor = self.alloc_dev_dtype(bytes.len() / width, dtype)?;
-        self.write_barrier()?;
+        self.host_barrier()?;
         self.note_host_write(tensor.buf);
         self.write_host(tensor.buf, bytes)?;
         Ok(tensor)
@@ -162,7 +162,7 @@ impl Gpu {
             return Ok((owned.buf, Some(owned)));
         }
         let buf = self.alloc(values.len() * 4)?;
-        self.write_barrier()?;
+        self.host_barrier()?;
         self.note_host_write(buf);
         let result = self.write_host(buf, as_bytes(values));
         if let Err(error) = result {
@@ -185,7 +185,7 @@ impl Gpu {
         }
         let zeros = vec![0u32; 2 * self.compute_units.max(1) as usize];
         let buf = self.alloc(zeros.len() * 4)?;
-        self.write_barrier()?;
+        self.host_barrier()?;
         self.note_host_write(buf);
         if let Err(error) = self.write_host(buf, as_bytes(&zeros)) {
             self.recycle(buf, zeros.len() * 4);
