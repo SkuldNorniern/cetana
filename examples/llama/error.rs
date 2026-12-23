@@ -7,6 +7,7 @@ use cetana::checkpoint::CheckpointError;
 use cetana::json::JsonParseError;
 use cetana::nn::NnError;
 use cetana::tensor::TensorError;
+use cetana::trace::TraceError;
 
 /// Errors from reading or running a Llama-family model.
 #[derive(Debug)]
@@ -22,6 +23,7 @@ pub enum LlamaError {
     Checkpoint(CheckpointError),
     Nn(NnError),
     Tensor(TensorError),
+    Trace(TraceError),
     MissingField {
         field: &'static str,
     },
@@ -63,6 +65,7 @@ impl Display for LlamaError {
             LlamaError::Checkpoint(error) => write!(f, "checkpoint error: {error}"),
             LlamaError::Nn(error) => write!(f, "module error: {error}"),
             LlamaError::Tensor(error) => write!(f, "tensor error: {error}"),
+            LlamaError::Trace(error) => write!(f, "trace error: {error}"),
             LlamaError::MissingField { field } => write!(f, "config has no {field}"),
             LlamaError::BadField { field } => write!(f, "config field {field} has a bad value"),
             LlamaError::UnsupportedModel { model_type } => {
@@ -97,6 +100,7 @@ impl Error for LlamaError {
             LlamaError::Checkpoint(error) => Some(error),
             LlamaError::Nn(error) => Some(error),
             LlamaError::Tensor(error) => Some(error),
+            LlamaError::Trace(error) => Some(error),
             _ => None,
         }
     }
@@ -117,6 +121,12 @@ impl From<NnError> for LlamaError {
 impl From<TensorError> for LlamaError {
     fn from(error: TensorError) -> Self {
         LlamaError::Tensor(error)
+    }
+}
+
+impl From<TraceError> for LlamaError {
+    fn from(error: TraceError) -> Self {
+        LlamaError::Trace(error)
     }
 }
 

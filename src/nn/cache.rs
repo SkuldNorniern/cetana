@@ -1,38 +1,79 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use numina::DType;
 
 use super::error::{NnError, NnResult};
 use crate::device::Device;
 use crate::tensor::Tensor;
+use crate::tree::{Tree, TreeError, TreeResult, join};
 
 const MASKED: f64 = -1e30;
 
-#[derive(Debug)]
-struct LayerKv {
-    k: Option<Tensor>,
-    v: Option<Tensor>,
-}
-
-/// Keys and values of the positions a decoder has already seen, one pair per attention
-/// layer. On a device each pair is allocated once for `max_seq` positions and new ones are
-/// copied in place, so decoding allocates nothing per token; on the host the pair grows by
-/// concatenation.
-#[derive(Debug)]
+/// Keys and values of the positions a decoder has already seen: per attention layer one
+/// key and one value tensor `[batch, heads, max_seq, head_dim]`, allocated once.
+///
+/// It is a [`Tree`] of those tensors, so a jitted decoding step can take it and give it
+/// back: [`write_at`](KvCache::write_at) stores new positions at a position held on the
+/// device, in place on a device, and attention reads the first `lengths` positions. The
+/// eager calls [`append`](KvCache::append) and [`advance`](KvCache::advance) count
+/// positions on the host instead.
+#[derive(Debug, Clone)]
 pub struct KvCache {
-    layers: Vec<LayerKv>,
+    keys: Vec<Tensor>,
+    values: Vec<Tensor>,
     len: usize,
     max_seq: usize,
     shape: [usize; 3],
     dtype: DType,
-    in_place: bool,
-    /// Additive attention bias over all positions once fixed: zero where cached.
-    bias: Option<Tensor>,
-    /// Leading positions fixed-position steps attend over.
-    window: AtomicUsize,
     device: Device,
     pad: Vec<usize>,
-    offsets: Option<(Tensor, Tensor)>,
+    /// With padding, `F32` `[batch, 1]` minus each sequence's padding and the additive
+    /// bias `[batch, 1, max_seq]` hiding it; leaves, so jitted steps read them as data.
+    padded: Option<[Tensor; 2]>,
+}
+
+impl Tree for KvCache {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        for (k, v) in self.keys.iter().zip(&self.values) {
+            out.push(k.clone());
+            out.push(v.clone());
+        }
+        if let Some(padded) = &self.padded {
+            out.extend(padded.iter().cloned());
+        }
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<KvCache> {
+        let mut take = || leaves.next().ok_or(TreeError::TooFewLeaves);
+        let mut keys = Vec::with_capacity(self.keys.len());
+        let mut values = Vec::with_capacity(self.values.len());
+        for _ in 0..self.keys.len() {
+            keys.push(take()?);
+            values.push(take()?);
+        }
+        let padded = match self.padded {
+            Some(_) => Some([take()?, take()?]),
+            None => None,
+        };
+        Ok(KvCache {
+            keys,
+            values,
+            padded,
+            pad: self.pad.clone(),
+            device: self.device.clone(),
+            ..*self
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        for layer in 0..self.keys.len() {
+            let at = join(prefix, &layer.to_string());
+            out.push(join(&at, "k"));
+            out.push(join(&at, "v"));
+        }
+        if self.padded.is_some() {
+            out.push(join(prefix, "pad_offsets"));
+            out.push(join(prefix, "pad_bias"));
+        }
+    }
 }
 
 impl KvCache {
@@ -47,41 +88,32 @@ impl KvCache {
         dtype: DType,
         device: &Device,
     ) -> NnResult<KvCache> {
-        let on_device = *device != Device::cpu();
-        let mut slots = Vec::with_capacity(layers);
+        let dims = [batch, heads, max_seq, head_dim];
+        let mut keys = Vec::with_capacity(layers);
+        let mut values = Vec::with_capacity(layers);
         for _ in 0..layers {
-            let (k, v) = if on_device {
-                let dims = [batch, heads, max_seq, head_dim];
-                (
-                    Some(Tensor::zeros(&dims, dtype, device)?),
-                    Some(Tensor::zeros(&dims, dtype, device)?),
-                )
-            } else {
-                (None, None)
-            };
-            slots.push(LayerKv { k, v });
+            keys.push(Tensor::zeros(&dims, dtype, device)?);
+            values.push(Tensor::zeros(&dims, dtype, device)?);
         }
         Ok(KvCache {
-            layers: slots,
+            keys,
+            values,
             len: 0,
             max_seq,
             shape: [batch, heads, head_dim],
             dtype,
-            in_place: on_device,
-            bias: None,
-            window: AtomicUsize::new(max_seq),
             device: device.clone(),
             pad: vec![0; batch],
-            offsets: None,
+            padded: None,
         })
     }
 
-    /// Positions held by every layer.
+    /// Positions counted by [`advance`](KvCache::advance).
     pub fn len(&self) -> usize {
         self.len
     }
 
-    /// True before the first position is cached.
+    /// True before the first position is counted.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -93,7 +125,7 @@ impl KvCache {
 
     /// Number of attention layers.
     pub fn layers(&self) -> usize {
-        self.layers.len()
+        self.keys.len()
     }
 
     /// Number of sequences.
@@ -111,7 +143,21 @@ impl KvCache {
             });
         }
         self.pad = pad.to_vec();
+        self.padded = match self.pad_mask(1, self.max_seq)? {
+            Some(bias) => {
+                let offsets: Vec<f32> = pad.iter().map(|&p| -(p as f32)).collect();
+                let offsets = Tensor::from_slice(&offsets, &[pad.len(), 1], &self.device)?;
+                Some([offsets, bias])
+            }
+            None => None,
+        };
         Ok(())
+    }
+
+    /// `F32` `[batch, 1]` to add to a cache position to count it from each sequence's
+    /// first real position, or `None` when nothing is padded.
+    pub fn position_offsets(&self) -> Option<&Tensor> {
+        self.padded.as_ref().map(|[offsets, _]| offsets)
     }
 
     /// Left padding of each sequence.
@@ -138,10 +184,23 @@ impl KvCache {
     /// Additive mask `[batch, t, len + t]` hiding the padding of each sequence from the
     /// next `t` positions, or `None` when nothing is padded.
     pub fn padding_mask(&self, t: usize) -> NnResult<Option<Tensor>> {
+        self.pad_mask(t, self.len + t)
+    }
+
+    /// Additive mask `[batch, t, max_seq]` hiding the padding of each sequence from `t`
+    /// queries over the whole cache, as steps that read [`write_at`](KvCache::write_at)
+    /// results need; `None` when nothing is padded. It is a view of a cache leaf.
+    pub fn padding_bias(&self, t: usize) -> NnResult<Option<Tensor>> {
+        let Some([_, bias]) = &self.padded else {
+            return Ok(None);
+        };
+        Ok(Some(bias.broadcast_to(&[self.batch(), t, self.max_seq])?))
+    }
+
+    fn pad_mask(&self, t: usize, keys: usize) -> NnResult<Option<Tensor>> {
         if self.pad.iter().all(|&p| p == 0) {
             return Ok(None);
         }
-        let keys = self.len + t;
         let mut mask = vec![0.0f32; self.batch() * t * keys];
         for (row, &pad) in self.pad.iter().enumerate() {
             for i in 0..t {
@@ -153,21 +212,14 @@ impl KvCache {
         Ok(Some(mask.to_dtype(self.dtype)?.to(&self.device)?))
     }
 
-    /// Forget every position and the padding; device storage is kept.
+    /// Forget every position and the padding; storage is kept.
     pub fn clear(&mut self) {
         self.len = 0;
-        self.bias = None;
-        self.offsets = None;
         self.pad.fill(0);
-        if !self.in_place {
-            for layer in &mut self.layers {
-                layer.k = None;
-                layer.v = None;
-            }
-        }
+        self.padded = None;
     }
 
-    /// Count `tokens` positions as cached, once every layer has appended them.
+    /// Count `tokens` positions as cached, once every layer has stored them.
     pub fn advance(&mut self, tokens: usize) -> NnResult<()> {
         self.check_room(tokens)?;
         self.len += tokens;
@@ -185,11 +237,7 @@ impl KvCache {
         Ok(())
     }
 
-    /// Store the `[batch, heads, t, head_dim]` keys and values of the next `t` positions of
-    /// `layer` after the cached ones; gives views of every key and value of the layer
-    /// including them. [`advance`](KvCache::advance) moves the cache past them.
-    pub fn append(&mut self, layer: usize, k: &Tensor, v: &Tensor) -> NnResult<(Tensor, Tensor)> {
-        let layers = self.layers.len();
+    fn check_new(&self, layer: usize, k: &Tensor, v: &Tensor) -> NnResult<usize> {
         let [batch, heads, dim] = self.shape;
         let adding = k.dims().get(2).copied().unwrap_or(0);
         let expected = vec![batch, heads, adding, dim];
@@ -201,147 +249,51 @@ impl KvCache {
                 });
             }
         }
-        self.check_room(adding)?;
-        let (len, end) = (self.len, self.len + adding);
-        let slot = self
-            .layers
-            .get_mut(layer)
-            .ok_or(NnError::CacheLayer { layer, layers })?;
-        if self.in_place {
-            if let (Some(held_k), Some(held_v)) = (&slot.k, &slot.v) {
-                held_k.write_slice_(k, 2, len)?;
-                held_v.write_slice_(v, 2, len)?;
-                return Ok((held_k.narrow(2, 0, end)?, held_v.narrow(2, 0, end)?));
-            }
-        }
-        let join = |held: &mut Option<Tensor>, new: &Tensor| -> NnResult<Tensor> {
-            let all = match held.take() {
-                Some(old) if len > 0 => Tensor::cat(&[old, new.clone()], 2)?,
-                _ => new.contiguous()?,
-            };
-            *held = Some(all.clone());
-            Ok(all)
-        };
-        Ok((join(&mut slot.k, k)?, join(&mut slot.v, v)?))
-    }
-
-    /// Switch to decoding at positions held on the device: from here on
-    /// [`write_at`](KvCache::write_at) and [`bias_at`](KvCache::bias_at) take the position
-    /// from a tensor, so every step has the same shapes and can be replayed. Positions the
-    /// cache already holds stay visible, apart from left padding. Only device caches can do
-    /// this.
-    pub fn fix_positions(&mut self) -> NnResult<()> {
-        if !self.in_place {
-            return Err(NnError::CacheNotFixed);
-        }
-        let Some(LayerKv { k: Some(held), .. }) = self.layers.first() else {
-            return Err(NnError::CacheNotFixed);
-        };
-        let device = held.device();
-        let padded = self.pad.iter().any(|&p| p > 0);
-        let rows = if padded { self.batch() } else { 1 };
-        let mut host = vec![MASKED as f32; rows * self.max_seq];
-        for (row, line) in host.chunks_mut(self.max_seq).enumerate() {
-            let start = if padded {
-                self.pad[row].min(self.len)
-            } else {
-                0
-            };
-            line[start..self.len].fill(0.0);
-        }
-        let bias = Tensor::from_vec(host, &[rows, self.max_seq], &Device::cpu())?;
-        self.bias = Some(bias.to_dtype(self.dtype)?.to(&device)?);
-        let pads: Vec<f32> = self.pad.iter().map(|&p| p as f32).collect();
-        let slots: Vec<f32> = (0..self.max_seq).map(|i| i as f32).collect();
-        self.offsets = Some((
-            Tensor::from_slice(&slots, &[self.max_seq], &device)?,
-            Tensor::from_slice(&pads, &[self.batch(), 1], &device)?,
-        ));
-        self.window.store(self.max_seq, Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// `F32` positions `[batch, 1]` of the cache position held in the `I32` tensor `pos`,
-    /// counted from each sequence's first real position, after
-    /// [`fix_positions`](KvCache::fix_positions).
-    pub fn positions_at(&self, pos: &Tensor) -> NnResult<Tensor> {
-        let (slots, pads) = self.offsets.as_ref().ok_or(NnError::CacheNotFixed)?;
-        let at = slots.index_select(0, pos)?.reshape(&[1, 1])?;
-        Ok(at.sub(pads)?)
-    }
-
-    /// Attend over only the first `positions` positions in fixed-position steps, which must
-    /// cover every position written so far. Steps made under different windows have
-    /// different shapes.
-    pub fn set_window(&self, positions: usize) -> NnResult<()> {
-        if positions == 0 || positions > self.max_seq {
-            return Err(NnError::SequenceTooLong {
-                len: positions,
-                max: self.max_seq,
+        if layer >= self.keys.len() {
+            return Err(NnError::CacheLayer {
+                layer,
+                layers: self.keys.len(),
             });
         }
-        self.window.store(positions, Ordering::Relaxed);
-        Ok(())
+        Ok(adding)
     }
 
-    /// Positions fixed-position steps attend over.
-    pub fn window(&self) -> usize {
-        self.window.load(Ordering::Relaxed)
+    /// Store the `[batch, heads, t, head_dim]` keys and values of the next `t` positions of
+    /// `layer` after the counted ones; gives views of every key and value of the layer
+    /// including them. [`advance`](KvCache::advance) moves the count past them.
+    pub fn append(&mut self, layer: usize, k: &Tensor, v: &Tensor) -> NnResult<(Tensor, Tensor)> {
+        let adding = self.check_new(layer, k, v)?;
+        self.check_room(adding)?;
+        let (start, end) = (self.len, self.len + adding);
+        if self.device.is_cpu() {
+            let at = Tensor::from_slice(&[start as i32], &[1], &self.device)?;
+            self.keys[layer] = self.keys[layer].write_slice_at(k, 2, &at)?;
+            self.values[layer] = self.values[layer].write_slice_at(v, 2, &at)?;
+        } else {
+            self.keys[layer].write_slice_(k, 2, start)?;
+            self.values[layer].write_slice_(v, 2, start)?;
+        }
+        Ok((
+            self.keys[layer].narrow(2, 0, end)?,
+            self.values[layer].narrow(2, 0, end)?,
+        ))
     }
 
-    /// Store the `[batch, heads, 1, head_dim]` key and value of `layer` at the position held
-    /// in the `I32` tensor `pos`; gives the keys and values of the layer over the
-    /// [`window`](KvCache::window), for attention under [`bias_at`](KvCache::bias_at).
+    /// Store the `[batch, heads, t, head_dim]` keys and values of `layer` from the position
+    /// held in the `I32` tensor `pos`, and give the layer's whole key and value tensors.
+    /// Traces record the write, so a jitted step that takes the cache and returns it
+    /// updates it in place on a device; attention reads it with `lengths` covering the
+    /// positions written. Does not move the host count.
     pub fn write_at(
-        &self,
+        &mut self,
         layer: usize,
         k: &Tensor,
         v: &Tensor,
         pos: &Tensor,
     ) -> NnResult<(Tensor, Tensor)> {
-        let [batch, heads, dim] = self.shape;
-        let expected = vec![batch, heads, 1, dim];
-        for got in [k.dims(), v.dims()] {
-            if got != expected || k.dtype() != self.dtype || v.dtype() != self.dtype {
-                return Err(NnError::CacheShape {
-                    expected,
-                    got: got.to_vec(),
-                });
-            }
-        }
-        let layers = self.layers.len();
-        let (Some(held_k), Some(held_v)) = self
-            .layers
-            .get(layer)
-            .map(|slot| (slot.k.clone(), slot.v.clone()))
-            .ok_or(NnError::CacheLayer { layer, layers })?
-        else {
-            return Err(NnError::CacheNotFixed);
-        };
-        held_k.write_slice_at_(k, 2, pos)?;
-        held_v.write_slice_at_(v, 2, pos)?;
-        let window = self.window();
-        Ok((held_k.narrow(2, 0, window)?, held_v.narrow(2, 0, window)?))
-    }
-
-    /// Make the position held in `pos` visible and give the attention bias over the
-    /// [`window`](KvCache::window), `[1, window]`: zero up to and including it, a large
-    /// negative number after. With left padding it is `[batch, 1, window]` and also hides
-    /// each sequence's padding.
-    pub fn bias_at(&self, pos: &Tensor) -> NnResult<Tensor> {
-        let bias = self.bias.as_ref().ok_or(NnError::CacheNotFixed)?;
-        let rows = bias.dims()[0];
-        let open = Tensor::zeros(&[rows, 1], self.dtype, &bias.device())?;
-        bias.write_slice_at_(&open, 1, pos)?;
-        let window = self.window();
-        let bias = if window == self.max_seq {
-            bias.clone()
-        } else {
-            bias.narrow(1, 0, window)?.copy()?
-        };
-        if rows == 1 {
-            return Ok(bias);
-        }
-        Ok(bias.reshape(&[rows, 1, window])?)
+        self.check_new(layer, k, v)?;
+        self.keys[layer] = self.keys[layer].write_slice_at(k, 2, pos)?;
+        self.values[layer] = self.values[layer].write_slice_at(v, 2, pos)?;
+        Ok((self.keys[layer].clone(), self.values[layer].clone()))
     }
 }

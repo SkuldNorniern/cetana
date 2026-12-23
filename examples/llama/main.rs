@@ -37,7 +37,7 @@ use cetana::tokenizer::Tokenizer;
 use cetana::trace::value_and_grad;
 use cetana::tree;
 
-use generate::generate_batch;
+use generate::{Generator, generate_batch};
 use model::{Adapters, Llama, LlamaOptions};
 
 mod config;
@@ -222,11 +222,12 @@ fn run() -> Result<(), Failure> {
         seed: number("--seed", 0)?,
         step: 0,
     };
+    let generator = Generator::new(params);
     let max_new: usize = number("--max-new", 32)?;
     let stop = model.config().eos_tokens.clone();
     let rows: Vec<&[i32]> = encoded.iter().map(Vec::as_slice).collect();
     if env::args().any(|a| a == "--warmup") {
-        generate_batch(&model, &rows, 2, &params, &[])?;
+        generate_batch(&model, &generator, &rows, 4, &[])?;
     }
     let profiling = flag("--profile").is_some();
     if profiling {
@@ -235,7 +236,7 @@ fn run() -> Result<(), Failure> {
     let launched = profiler::launches();
     let downloads = profiler::downloads();
     let allocations = allocation_count(&device);
-    let out = generate_batch(&model, &rows, max_new, &params, &stop)?;
+    let out = generate_batch(&model, &generator, &rows, max_new, &stop)?;
     let launched = profiler::launches() - launched;
     let downloads = profiler::downloads() - downloads;
     let allocations = allocation_count(&device) - allocations;

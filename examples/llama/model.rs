@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use cetana::DType;
 use cetana::device::Device;
-use cetana::nn::functional::{attention, linear};
+use cetana::nn::functional::{AttentionConfig, attention, attention_with, linear};
 use cetana::nn::{
     Embedding, KvCache, Linear, Lora, Module, NnError, NnResult, RMSNorm, Rope, RopeAngles, SwiGlu,
 };
@@ -113,19 +113,29 @@ impl LlamaAttention {
         let k = self.k_proj.forward(x)?;
         let k = self.split(k, self.kv_heads, self.k_norm.as_ref(), Some(pass))?;
         let v = self.split(self.v_proj.forward(x)?, self.kv_heads, None, None)?;
-        let (k, v, causal) = match &mut pass.cache {
+        let scale = 1.0 / (self.head_dim as f64).sqrt();
+        let attended = match &mut pass.cache {
             Slots::Append(cache) => {
                 let (keys, values) = cache.append(layer, &k, &v)?;
-                (keys, values, true)
+                attention(&q, &keys, &values, pass.mask.as_ref(), true, scale)?
             }
-            Slots::At(cache, pos) => {
+            Slots::At {
+                cache,
+                pos,
+                lengths,
+            } => {
                 let (keys, values) = cache.write_at(layer, &k, &v, pos)?;
-                (keys, values, false)
+                let config = AttentionConfig {
+                    causal: true,
+                    scale,
+                    mask: pass.mask.as_ref(),
+                    lengths: Some(lengths),
+                    ..AttentionConfig::default()
+                };
+                attention_with(&q, &keys, &values, &config)?
             }
-            Slots::None => (k, v, true),
+            Slots::None => attention(&q, &k, &v, pass.mask.as_ref(), true, scale)?,
         };
-        let scale = 1.0 / (self.head_dim as f64).sqrt();
-        let attended = attention(&q, &k, &v, pass.mask.as_ref(), causal, scale)?;
         let merged = attended.permute(&[0, 2, 1, 3])?.contiguous()?.reshape(&[
             dims[0],
             dims[1],
@@ -220,7 +230,11 @@ impl Tree for LlamaBlock {
 enum Slots<'c> {
     None,
     Append(&'c mut KvCache),
-    At(&'c KvCache, &'c Tensor),
+    At {
+        cache: &'c mut KvCache,
+        pos: &'c Tensor,
+        lengths: &'c Tensor,
+    },
 }
 
 struct Pass<'r, 'c> {
@@ -565,15 +579,40 @@ impl Llama {
         Ok(logits)
     }
 
-    /// Logits of one id per sequence at the position held in `pos`, from a cache after
-    /// [`KvCache::fix_positions`]. Every call has the same shapes, so it can be recorded
-    /// once and replayed. Does not advance the cache.
-    pub fn forward_at(&self, ids: &Tensor, pos: &Tensor, cache: &KvCache) -> NnResult<Tensor> {
+    /// Logits of the ids `[batch, t]` stored in `cache` from the cache position held in the
+    /// `I32` tensor `pos`, attending over the first `lengths` (`pos + t`) positions. No
+    /// shape depends on the position, so a jitted step serves every position. Does not
+    /// move the cache's host count.
+    pub fn forward_at(
+        &self,
+        ids: &Tensor,
+        cache: &mut KvCache,
+        pos: &Tensor,
+        lengths: &Tensor,
+    ) -> NnResult<Tensor> {
+        let &[batch, t] = ids.dims() else {
+            return Err(NnError::CacheShape {
+                expected: vec![0, 0],
+                got: ids.dims().to_vec(),
+            });
+        };
+        let steps: Vec<f32> = (0..t).map(|i| i as f32).collect();
+        let steps = Tensor::from_slice(&steps, &[1, t], &self.device)?;
+        let positions = pos.to_dtype(DType::F32)?.reshape(&[1, 1])?.add(&steps)?;
+        let positions = match cache.position_offsets() {
+            Some(offsets) => positions.add(offsets)?,
+            None => positions.broadcast_to(&[batch, t])?,
+        };
+        let mask = cache.padding_bias(t)?;
         let pass = Pass {
             rope: &self.rope,
-            angles: self.rope.angles_at(&cache.positions_at(pos)?)?,
-            mask: Some(cache.bias_at(pos)?),
-            cache: Slots::At(cache, pos),
+            angles: self.rope.angles_at(&positions)?,
+            mask,
+            cache: Slots::At {
+                cache,
+                pos,
+                lengths,
+            },
         };
         self.run(ids, pass, false)
     }
@@ -591,7 +630,7 @@ mod tests {
     use cetana::tree::names;
 
     use super::*;
-    use crate::generate::generate_batch;
+    use crate::generate::{Generator, generate_batch};
 
     /// Every weight a model of `config` reads, with its shape and whether it is a norm scale.
     fn weight_shapes(config: &LlamaConfig) -> Vec<(String, Vec<usize>, bool)> {
@@ -744,26 +783,26 @@ mod tests {
     fn batched_generation_matches_one_prompt_at_a_time() {
         let mut devices = vec![Device::cpu()];
         devices.extend(gpu_device());
-        let greedy = SampleConfig {
+        let generator = Generator::new(SampleConfig {
             temperature: 0.0,
             ..SampleConfig::default()
-        };
+        });
         for device in &devices {
             let model = model("qwen3", DType::F32, 11, device);
             let prompts: [&[i32]; 3] = [&[5, 17, 2, 30, 8, 1], &[12], &[7, 7, 3]];
             let alone: Vec<Vec<i32>> = prompts
                 .iter()
                 .map(|p| {
-                    generate_batch(&model, &[p], 6, &greedy, &[])
+                    generate_batch(&model, &generator, &[p], 6, &[])
                         .unwrap()
                         .tokens[0]
                         .clone()
                 })
                 .collect();
-            let batch = generate_batch(&model, &prompts, 6, &greedy, &[]).unwrap();
+            let batch = generate_batch(&model, &generator, &prompts, 6, &[]).unwrap();
             assert_eq!(batch.tokens, alone, "{device:?}");
             let stop = alone[1][2];
-            let cut = generate_batch(&model, &prompts, 6, &greedy, &[stop]).unwrap();
+            let cut = generate_batch(&model, &generator, &prompts, 6, &[stop]).unwrap();
             let end = alone[1].iter().position(|&t| t == stop).unwrap() + 1;
             assert_eq!(cut.tokens[1], alone[1][..end]);
         }

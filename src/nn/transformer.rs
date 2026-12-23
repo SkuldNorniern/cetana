@@ -10,7 +10,7 @@ use super::linear::Linear;
 use super::module::Module;
 use super::norm::{LayerNorm, RMSNorm};
 use crate::device::Device;
-use crate::tensor::Tensor;
+use crate::tensor::{AttentionConfig, Tensor};
 use crate::trace::checkpoint;
 use crate::tree::{Tree, TreeResult, join};
 
@@ -117,21 +117,30 @@ impl CausalSelfAttention {
         self.merge_heads(&attended)
     }
 
-    /// Like [`forward_cached`](Self::forward_cached) for one position per sequence, held on
-    /// the device in `pos`, attending over the whole cache under `bias` from
-    /// [`KvCache::bias_at`].
+    /// Like [`forward_cached`](Self::forward_cached) for positions stored from the one held
+    /// on the device in `pos` with [`KvCache::write_at`], attending over the first
+    /// `lengths` positions of the cache, `pos` plus the new ones, under the additive
+    /// `mask` if given, such as [`KvCache::padding_bias`]. Shapes do not depend on the
+    /// position, so one jitted step serves every position.
     pub fn forward_at(
         &self,
         x: &Tensor,
-        cache: &KvCache,
+        cache: &mut KvCache,
         layer: usize,
         pos: &Tensor,
-        bias: &Tensor,
+        lengths: &Tensor,
+        mask: Option<&Tensor>,
     ) -> NnResult<Tensor> {
         let (q, k, v) = self.split_heads(x)?;
         let (keys, values) = cache.write_at(layer, &k, &v, pos)?;
-        let scale = 1.0 / (q.dims()[3] as f64).sqrt();
-        let attended = functional::attention(&q, &keys, &values, Some(bias), false, scale)?;
+        let config = AttentionConfig {
+            causal: true,
+            scale: 1.0 / (q.dims()[3] as f64).sqrt(),
+            mask,
+            lengths: Some(lengths),
+            ..AttentionConfig::default()
+        };
+        let attended = functional::attention_with(&q, &keys, &values, &config)?;
         self.merge_heads(&attended)
     }
 
@@ -270,14 +279,15 @@ impl TransformerBlock {
     pub fn forward_at(
         &self,
         x: &Tensor,
-        cache: &KvCache,
+        cache: &mut KvCache,
         layer: usize,
         pos: &Tensor,
-        bias: &Tensor,
+        lengths: &Tensor,
+        mask: Option<&Tensor>,
     ) -> NnResult<Tensor> {
-        let attended = self
-            .attn
-            .forward_at(&self.ln1.forward(x)?, cache, layer, pos, bias)?;
+        let attended =
+            self.attn
+                .forward_at(&self.ln1.forward(x)?, cache, layer, pos, lengths, mask)?;
         self.mlp(&x.add(&attended)?)
     }
 }
@@ -515,15 +525,16 @@ mod tests {
                 let mut cache = KvCache::new(2, 2, 2, 32, 24, dtype, device).unwrap();
                 let mut at = 0;
                 let chunks = [12, 1, 1, 3, 1, 1, 1];
-                let fixed_last = *device != Device::cpu();
                 for (i, chunk) in chunks.into_iter().enumerate() {
                     let mut y = x.narrow(1, at, chunk).unwrap();
-                    if fixed_last && i + 1 == chunks.len() {
-                        cache.fix_positions().unwrap();
+                    if i >= 4 {
                         let pos = Tensor::from_slice(&[at as i32], &[1], device).unwrap();
-                        let bias = cache.bias_at(&pos).unwrap();
+                        let lengths = Tensor::from_slice(&[(at + 1) as i32], &[1], device);
+                        let lengths = lengths.unwrap();
                         for (layer, block) in blocks.iter().enumerate() {
-                            y = block.forward_at(&y, &cache, layer, &pos, &bias).unwrap();
+                            y = block
+                                .forward_at(&y, &mut cache, layer, &pos, &lengths, None)
+                                .unwrap();
                         }
                     } else {
                         for (layer, block) in blocks.iter().enumerate() {
@@ -547,11 +558,10 @@ mod tests {
                     }
                     at += chunk;
                 }
-                let held = if fixed_last { 19 } else { 20 };
-                assert_eq!(cache.len(), held);
+                assert_eq!(cache.len(), 17);
                 assert!(matches!(
-                    cache.advance(6),
-                    Err(NnError::CacheFull { len, .. }) if len == held
+                    cache.advance(8),
+                    Err(NnError::CacheFull { len: 17, .. })
                 ));
             }
         }

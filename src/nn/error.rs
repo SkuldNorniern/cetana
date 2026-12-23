@@ -53,8 +53,6 @@ pub enum NnError {
         expected: Vec<usize>,
         got: Vec<usize>,
     },
-    /// The cache was not prepared with [`KvCache::fix_positions`](super::KvCache::fix_positions).
-    CacheNotFixed,
     OddRotaryDim {
         dim: usize,
     },
@@ -145,7 +143,6 @@ impl Display for NnError {
             NnError::CacheShape { expected, got } => {
                 write!(f, "cached tensor has shape {got:?}, expected {expected:?}")
             }
-            NnError::CacheNotFixed => write!(f, "cache positions are not fixed on the device"),
             NnError::OddRotaryDim { dim } => {
                 write!(f, "rotary embedding needs an even head width, got {dim}")
             }
