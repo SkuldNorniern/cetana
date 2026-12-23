@@ -1,6 +1,7 @@
 use numina::DType;
 
 use super::Optimizer;
+use super::clip::{CLIP_EPS, clip_grad_norm, clip_scale, joint_sum_of_squares, scale_all};
 use super::error::{OptimError, OptimResult, require};
 use super::hyper::Hyper;
 use super::state::{
@@ -30,6 +31,11 @@ pub struct AdamConfig {
     /// update accumulates in it and the parameter takes its rounded value, so small steps
     /// are not lost to rounding. Costs 4 bytes per element of those parameters.
     pub master_weights: bool,
+    /// Clip the joint gradient norm to this value inside the update, like
+    /// [`clip_grad_norm`](super::clip_grad_norm) before the step, without writing scaled
+    /// gradient copies. The norm covers the gradients of this step only, so leave it `None`
+    /// under `DataParallel`, which clips itself.
+    pub max_grad_norm: Option<f64>,
 }
 
 impl Default for AdamConfig {
@@ -41,6 +47,7 @@ impl Default for AdamConfig {
             weight_decay: 0.0,
             decoupled_weight_decay: false,
             master_weights: false,
+            max_grad_norm: None,
         }
     }
 }
@@ -58,6 +65,8 @@ struct Clock<'a> {
     step: &'a Tensor,
     skipped: &'a Tensor,
     flag: Option<&'a Tensor>,
+    /// The clipping factor of the gradients, one `f32`.
+    grad_scale: Option<&'a Tensor>,
 }
 
 fn is_half(dtype: DType) -> bool {
@@ -75,6 +84,9 @@ impl Adam {
             "weight_decay",
             config.weight_decay,
         )?;
+        if let Some(max) = config.max_grad_norm {
+            require(max > 0.0, "max_grad_norm", max)?;
+        }
         Ok(Adam { config })
     }
 
@@ -93,6 +105,10 @@ impl Adam {
         check_scalar("lr", lr)?;
         let (ws, gs) = leaves_of(params, grads, state.hyper.len())?;
         if let Some(device) = self.traced_device(state, &ws, &gs) {
+            let gs = match self.config.max_grad_norm {
+                Some(max) => clip_grad_norm(&gs, max)?.0,
+                None => gs,
+            };
             return self.traced(state, params, &ws, &gs, lr, flag, &device);
         }
         let eager = eager(lr, &state.step);
@@ -113,17 +129,28 @@ impl Adam {
             Some(found) => state.skipped.to(&found.device())?.add(&hit(found)?)?,
             None => state.skipped.clone(),
         };
+        let grad_scale = match (self.config.max_grad_norm, gs.first()) {
+            (Some(max), Some(first)) => {
+                let total = joint_sum_of_squares(&gs, &first.device())?;
+                Some(clip_scale(&total, max, CLIP_EPS)?.1)
+            }
+            _ => None,
+        };
         let clock = Clock {
             lr,
             step: &step,
             skipped: &skipped,
             flag,
+            grad_scale: grad_scale.as_ref(),
         };
         let n = ws.len();
         let fused: Vec<bool> = (0..n)
             .map(|i| {
                 eager
                     && !state.hyper[i].frozen
+                    && grad_scale
+                        .as_ref()
+                        .is_none_or(|s| s.device() == ws[i].device())
                     && fusable(
                         &ws[i],
                         &gs[i],
@@ -139,11 +166,15 @@ impl Adam {
             state.exp_avg_sq.clone(),
             state.master.clone(),
         );
-        for i in 0..n {
-            if fused[i] || state.hyper[i].frozen || ws[i].numel() == 0 {
-                continue;
-            }
-            let (w, m, v, master) = self.composed(state, i, &ws[i], &gs[i], &clock)?;
+        let composed: Vec<usize> = (0..n)
+            .filter(|&i| !fused[i] && !state.hyper[i].frozen && ws[i].numel() > 0)
+            .collect();
+        let mut grads: Vec<Tensor> = composed.iter().map(|&i| gs[i].clone()).collect();
+        if let Some(scale) = &grad_scale {
+            grads = scale_all(&grads, scale)?;
+        }
+        for (i, grad) in composed.into_iter().zip(grads) {
+            let (w, m, v, master) = self.composed(state, i, &ws[i], &grad, &clock)?;
             next_ws[i] = w;
             next_m[i] = Some(m);
             next_v[i] = Some(v);
@@ -283,7 +314,7 @@ impl Adam {
                     step: &step,
                     constants: &v[constants + group],
                 };
-                adam_update_many(&items, update, flag, Some(&clock))?;
+                adam_update_many(&items, update, flag, None, Some(&clock))?;
             }
             let mut outs = vec![step, skipped];
             for (_, t) in &leaves {
@@ -411,7 +442,7 @@ impl Adam {
                     skipped: counted,
                 });
             }
-            adam_update_many(&items, &update, clock.flag, None)?;
+            adam_update_many(&items, &update, clock.flag, clock.grad_scale, None)?;
         }
         Ok(())
     }
@@ -812,6 +843,95 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn clipping_inside_the_update_matches_clipping_before_it() {
+        let mut devices = vec![Device::cpu()];
+        devices.extend(gpu_device());
+        let sizes = [37usize, 1, 300, 5, 4096, 12, 77, 3, 260, 9, 40, 2];
+        let cases = [
+            (DType::F32, false, 1e-5),
+            (DType::BF16, false, 2e-2),
+            (DType::BF16, true, 2e-2),
+        ];
+        let lr = lr_tensor(0.05).unwrap();
+        for device in &devices {
+            for (dtype, master, tol) in cases {
+                // The norm of these gradients is about 24: the first limit clips, the other not.
+                for max in [1.0, 1e3] {
+                    for flagged in [false, true] {
+                        let config = AdamConfig {
+                            weight_decay: 0.1,
+                            master_weights: master,
+                            ..AdamConfig::default()
+                        };
+                        let run = |inside: bool| {
+                            let adam = Adam::new(AdamConfig {
+                                max_grad_norm: inside.then_some(max),
+                                ..config
+                            })
+                            .unwrap();
+                            let mut params: Vec<Tensor> = sizes
+                                .iter()
+                                .map(|&n| {
+                                    let w: Vec<f32> =
+                                        (0..n).map(|i| (i as f32 * 0.37).sin()).collect();
+                                    vector(&w, device).to_dtype(dtype).unwrap()
+                                })
+                                .collect();
+                            let mut state = adam.init(&params).unwrap();
+                            for step in 0..4 {
+                                let mut grads: Vec<Tensor> = sizes
+                                    .iter()
+                                    .map(|&n| {
+                                        let g: Vec<f32> = (0..n)
+                                            .map(|i| ((i + step) as f32 * 0.91).cos() * 0.5)
+                                            .collect();
+                                        vector(&g, device).to_dtype(dtype).unwrap()
+                                    })
+                                    .collect();
+                                if !inside {
+                                    grads = clip_grad_norm(&grads, max).unwrap().0;
+                                }
+                                let before = params[0].clone();
+                                if flagged {
+                                    let found = vector(&[f32::from(step == 1)], device);
+                                    adam.update_unless_inf(
+                                        &mut state,
+                                        &mut params,
+                                        &grads,
+                                        &lr,
+                                        &found,
+                                    )
+                                    .unwrap();
+                                } else {
+                                    adam.update(&mut state, &mut params, &grads, &lr).unwrap();
+                                }
+                                let kept = !device.is_cpu() || (flagged && step == 1);
+                                assert_eq!(params[0].shares_storage(&before), kept);
+                            }
+                            let mut out: Vec<Vec<f32>> = params.iter().map(host).collect();
+                            out.extend(named_leaves(&state).values().map(host));
+                            out
+                        };
+                        let (got, want) = (run(true), run(false));
+                        assert_eq!(got.len(), want.len());
+                        for (g, w) in got.iter().flatten().zip(want.iter().flatten()) {
+                            assert!(
+                                (g - w).abs() <= tol,
+                                "{device:?} {dtype:?} master={master} max={max} flagged={flagged}: {g} vs {w}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let zero = AdamConfig {
+            max_grad_norm: Some(0.0),
+            ..AdamConfig::default()
+        };
+        assert!(Adam::new(zero).is_err());
     }
 
     #[test]

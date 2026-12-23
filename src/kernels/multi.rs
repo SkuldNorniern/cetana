@@ -41,18 +41,24 @@ const ADAM_SLOTS: usize = 5;
 const ADAM_MASTER_SLOTS: usize = 4;
 const ADAM_COUNTED_MASTER_SLOTS: usize = 3;
 
-/// Tensors one Adam launch takes; master copies, a skip flag, a skipped-step count and a
-/// clock on the device leave room for fewer.
-pub(crate) fn adam_slots(master: bool, skip: bool, counted: bool, clocked: bool) -> usize {
+/// Tensors one Adam launch takes; master copies, a skip flag, a skipped-step count, a
+/// gradient factor and a clock on the device leave room for fewer.
+pub(crate) fn adam_slots(
+    master: bool,
+    skip: bool,
+    counted: bool,
+    scaled: bool,
+    clocked: bool,
+) -> usize {
     if clocked {
         if master {
             ADAM_MASTER_SLOTS
         } else {
             ADAM_SLOTS
         }
-    } else if master && counted {
+    } else if master && (counted || (skip && scaled)) {
         ADAM_COUNTED_MASTER_SLOTS
-    } else if master || skip || counted {
+    } else if master || skip || counted || scaled {
         ADAM_MASTER_SLOTS
     } else {
         ADAM_SLOTS
@@ -167,9 +173,10 @@ fn adam_source(
     master: bool,
     skip: bool,
     counted: bool,
+    scaled: bool,
     clocked: bool,
 ) -> String {
-    let slots = adam_slots(master, skip, counted, clocked);
+    let slots = adam_slots(master, skip, counted, scaled, clocked);
     let mut s = String::from(if clocked {
         "push P { "
     } else if counted {
@@ -194,6 +201,9 @@ fn adam_source(
     }
     if counted {
         s.push_str("skipped: device buffer<f32>, ");
+    }
+    if scaled {
+        s.push_str("grad_scale: device buffer<f32>, ");
     }
     if clocked {
         s.push_str(
@@ -227,6 +237,7 @@ fn adam_source(
         }
     }
     let live = if skip { " && skip[0] == 0.0" } else { "" };
+    let factor = if scaled { " * grad_scale[0]" } else { "" };
     for k in 0..slots {
         let (read, write) = if master {
             (format!("s{k}[i]"), format!("s{k}[i] = nw\nw{k}[i] = nw"))
@@ -237,7 +248,7 @@ fn adam_source(
             s,
             "if t == {k}u32 && i < p.n{k}{live} {{
 let wv = {read} * keep
-let gv = g{k}[i] + l2 * wv
+let gv = g{k}[i]{factor} + l2 * wv
 let mn = b1 * m{k}[i] + (1.0 - b1) * gv
 let vn = b2 * v{k}[i] + (1.0 - b2) * gv * gv
 m{k}[i] = mn
@@ -435,14 +446,17 @@ impl Gpu {
     }
 
     /// One Adam step on every slot in place, doing nothing when the one-element `f32`
-    /// buffer `skip` is not zero. `slots` must hold at most [`ADAM_SLOTS`]
+    /// buffer `skip` is not zero. Every gradient element is first multiplied by the
+    /// one-element `f32` buffer `grad_scale`. `slots` must hold at most [`adam_slots`]
     /// entries that share weight and gradient dtypes and all have a master copy or none do.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn adam_group_dev(
         &self,
         slots: &[AdamSlot<'_>],
         s: AdamScalars,
         skip: Option<&DeviceBuffer>,
         skipped: Option<&DeviceBuffer>,
+        grad_scale: Option<&DeviceBuffer>,
         clock: Option<AdamClock<'_>>,
     ) -> DeviceResult<()> {
         let op = "adam_update";
@@ -451,7 +465,13 @@ impl Gpu {
             return Ok(());
         };
         let with_master = first.master.is_some();
-        let slot_count = adam_slots(with_master, skip.is_some(), counted, clock.is_some());
+        let slot_count = adam_slots(
+            with_master,
+            skip.is_some(),
+            counted,
+            grad_scale.is_some(),
+            clock.is_some(),
+        );
         let (wd, gd) = (first.weight.dtype(), first.grad.dtype());
         let wt = float_buffer(wd).ok_or(DeviceError::UnsupportedDType { dtype: wd })?;
         let gt = float_buffer(gd).ok_or(DeviceError::UnsupportedDType { dtype: gd })?;
@@ -526,6 +546,13 @@ impl Gpu {
             }
             buffers.push(count);
         }
+        if let Some(factor) = grad_scale {
+            expect_dtype(op, factor.dtype(), numina::DType::F32)?;
+            if factor.len() != 1 {
+                return Err(DeviceError::InvalidShape { op });
+            }
+            buffers.push(factor);
+        }
         if let Some(clock) = &clock {
             for (scalar, len) in [(clock.lr, 1), (clock.step, 1), (clock.hyper, ADAM_HYPER)] {
                 expect_dtype(op, scalar.dtype(), numina::DType::F32)?;
@@ -550,7 +577,8 @@ impl Gpu {
                 u64::from(with_master)
                     | (u64::from(skip.is_some()) << 1)
                     | (u64::from(counted) << 2)
-                    | (u64::from(clock.is_some()) << 3),
+                    | (u64::from(clock.is_some()) << 3)
+                    | (u64::from(grad_scale.is_some()) << 4),
             ),
             || {
                 Ok(adam_source(
@@ -559,6 +587,7 @@ impl Gpu {
                     with_master,
                     skip.is_some(),
                     counted,
+                    grad_scale.is_some(),
                     clock.is_some(),
                 ))
             },

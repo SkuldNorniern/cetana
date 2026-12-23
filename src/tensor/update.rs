@@ -209,12 +209,14 @@ impl Tensor {
 /// Update every `items` weight in place, sharing launches between tensors with equal
 /// dtypes, master copies and step counts. Moments are updated too; storage is shared with
 /// clones and views. A device `skip` tensor of one `f32` makes the kernels leave everything
-/// untouched when it is not zero, without the host reading it.
+/// untouched when it is not zero, without the host reading it. They multiply every gradient
+/// by the one-element `f32` tensor `grad_scale`.
 #[cfg(feature = "gpu")]
 pub(crate) fn adam_update_many(
     items: &[AdamTensors<'_>],
     update: &AdamUpdate,
     skip: Option<&Tensor>,
+    grad_scale: Option<&Tensor>,
     clock: Option<&UpdateClock<'_>>,
 ) -> TensorResult<()> {
     forbid("adam_update_many")?;
@@ -227,6 +229,7 @@ pub(crate) fn adam_update_many(
         dense_parts.push((dense(item.grad)?, dense(item.m)?, dense(item.v)?, master));
     }
     let skip = skip.map(dense).transpose()?;
+    let grad_scale = grad_scale.map(dense).transpose()?;
     let mut done = vec![false; items.len()];
     for first in 0..items.len() {
         if done[first] {
@@ -272,6 +275,7 @@ pub(crate) fn adam_update_many(
             dense_parts[first].3.is_some(),
             skip.is_some(),
             counted.is_some(),
+            grad_scale.is_some(),
             clock.is_some(),
         );
         for chunk in group.chunks(width) {
@@ -288,6 +292,7 @@ pub(crate) fn adam_update_many(
             }
             let flag = skip.as_ref().map(buffer).transpose()?;
             let count = counted.as_ref().map(buffer).transpose()?;
+            let factor = grad_scale.as_ref().map(buffer).transpose()?;
             let on_device = match &clock_parts {
                 Some((lr, step, constants)) => Some(AdamClock {
                     lr: buffer(lr)?,
@@ -299,7 +304,7 @@ pub(crate) fn adam_update_many(
             slots[0]
                 .weight
                 .gpu()
-                .adam_group_dev(&slots, scalars, flag, count, on_device)?;
+                .adam_group_dev(&slots, scalars, flag, count, factor, on_device)?;
         }
         for &i in &group {
             done[i] = true;
@@ -345,6 +350,7 @@ pub(crate) fn adam_update_many(
     _items: &[AdamTensors<'_>],
     _update: &AdamUpdate,
     _skip: Option<&Tensor>,
+    _grad_scale: Option<&Tensor>,
     _clock: Option<&UpdateClock<'_>>,
 ) -> TensorResult<()> {
     Err(TensorError::NotDeviceResident)

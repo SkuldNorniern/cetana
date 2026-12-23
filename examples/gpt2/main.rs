@@ -76,7 +76,6 @@ use cetana::distributed::{
 };
 use cetana::optim::{
     Adam, AdamConfig, Cosine, GradScaler, Hyper, LrSchedule, Optimizer, ScalerConfig, ScalerState,
-    clip_grad_norm,
 };
 use cetana::profiler;
 use cetana::tensor::{SampleConfig, Tensor};
@@ -437,20 +436,12 @@ type Carry<M, S> = (M, S, Option<ScalerState>);
 type Batch = (Tensor, Tensor, Tensor);
 
 struct Trainer<O> {
+    /// Clips the gradients itself.
     optimizer: O,
-    /// Clip the gradients here; a [`DataParallel`] optimizer clips them itself.
-    clip: bool,
     scaler: Option<GradScaler>,
 }
 
 impl<O: Optimizer> Trainer<O> {
-    fn finish<P: Tree>(&self, grads: &P) -> Result<P, Failure> {
-        Ok(match self.clip {
-            true => clip_grad_norm(grads, 1.0)?.0,
-            false => from_leaves(grads, leaves(grads))?,
-        })
-    }
-
     /// One training step: forward, backward, gradient sync and clipping, and the update.
     fn step<M: Model>(
         &self,
@@ -471,7 +462,7 @@ impl<O: Optimizer> Trainer<O> {
                     Ok((scaler.scale(scaled, &loss)?, loss))
                 };
                 let ((_, loss), grads) = value_and_grad_aux(loss)(&model, &batch)?;
-                let (grads, found_inf) = scaler.unscale(scaled, &self.finish(&grads)?)?;
+                let (grads, found_inf) = scaler.unscale(scaled, &grads)?;
                 let mut scaled = scaled.clone();
                 self.optimizer
                     .update_unless_inf(&mut state, &mut model, &grads, lr, &found_inf)?;
@@ -481,7 +472,6 @@ impl<O: Optimizer> Trainer<O> {
             _ => {
                 let loss = |m: &M, (ids, targets): &(Tensor, Tensor)| m.loss(ids, targets);
                 let (loss, grads) = value_and_grad(loss)(&model, &batch)?;
-                let grads = self.finish(&grads)?;
                 self.optimizer.update(&mut state, &mut model, &grads, lr)?;
                 Ok(((model, state, None), loss))
             }
@@ -489,11 +479,12 @@ impl<O: Optimizer> Trainer<O> {
     }
 }
 
-fn adam(options: &Options) -> Result<Adam, Failure> {
+fn adam(options: &Options, max_grad_norm: Option<f64>) -> Result<Adam, Failure> {
     Ok(Adam::new(AdamConfig {
         beta2: 0.99,
         decoupled_weight_decay: true,
         master_weights: options.master_weights,
+        max_grad_norm,
         ..AdamConfig::default()
     })?)
 }
@@ -524,19 +515,17 @@ fn train(options: &Options, group: Option<Group>, device: &Device) -> Result<(),
     let whole = |m: &Gpt| Ok(from_leaves(m, leaves(m))?);
     let Some(group) = group.filter(|_| world > 1) else {
         let trainer = Trainer {
-            optimizer: adam(options)?,
-            clip: true,
+            optimizer: adam(options, Some(1.0))?,
             scaler,
         };
         return run_steps(options, None, device, trainer, model, whole);
     };
-    let dp = DataParallel::new(&group, adam(options)?, options.shard)
+    let dp = DataParallel::new(&group, adam(options, None)?, options.shard)
         .bucket_bytes(options.bucket_bytes)
         .prefetch(options.prefetch)
         .max_grad_norm(1.0);
     let trainer = Trainer {
         optimizer: dp.clone(),
-        clip: false,
         scaler,
     };
     match options.shard {

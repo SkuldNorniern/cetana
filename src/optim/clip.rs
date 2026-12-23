@@ -7,6 +7,9 @@ use crate::tensor::{Tensor, clip_factor, scale_many_by, sum_of_squares_tensor};
 use crate::trace::{TraceResult, host_op, recording};
 use crate::tree::{self, Tree, TreeError};
 
+/// Added to the norm before `max_norm` is divided by it.
+pub(super) const CLIP_EPS: f64 = 1e-6;
+
 /// Indices of `tensors` per device, in order of first appearance.
 fn by_device(tensors: &[Tensor]) -> Vec<(Device, Vec<usize>)> {
     let mut groups: Vec<(Device, Vec<usize>)> = Vec::new();
@@ -147,7 +150,7 @@ pub fn clip_grad_norm_with_rows<P: Tree>(
         let count = tensors.len();
         let forward = move |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
             let total = sum_of_squares_tensor(v)?;
-            let (norm, scale) = clip_factor(&total, max_norm, 1e-6)?;
+            let (norm, scale) = clip_factor(&total, max_norm, CLIP_EPS)?;
             let mut outs = scale_many_by(v, &scale)?;
             outs.push(norm);
             Ok(outs)
@@ -159,7 +162,7 @@ pub fn clip_grad_norm_with_rows<P: Tree>(
         return Ok((tree::from_leaves(grads, outs)?, norm));
     }
     let total = joint_sum_of_squares(&tensors, &device)?;
-    let (norm, scale) = clip_scale(&total, max_norm, 1e-6)?;
+    let (norm, scale) = clip_scale(&total, max_norm, CLIP_EPS)?;
     let mut scaled = scale_all(&tensors, &scale)?;
     for (row, values) in rows.iter_mut().zip(scaled.split_off(dense)) {
         *row = row.with_values(values)?;
