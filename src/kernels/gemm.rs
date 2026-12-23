@@ -881,7 +881,12 @@ impl Gpu {
         let (ta, tb) = (shape.a.transposed, shape.b.transposed);
         let big = dtype != DType::F64
             && shape.batch[0] * shape.batch[1] * m.div_ceil(128) * n.div_ceil(128) >= 96;
-        let staged = !self.fragment_layout_known();
+        // `frag_row` and `frag_col` give real positions on HIP and CUDA (mma.sync), so their
+        // stores write fragment elements straight to `c`.
+        let staged = !matches!(
+            self.kernel_backend(),
+            BackendPreference::Hip | BackendPreference::Cuda
+        );
         let name_bits = u64::from(ta)
             | u64::from(tb) << 1
             | u64::from(big) << 2
