@@ -575,7 +575,8 @@ const CS: usize = 16 * CP;
 /// writes f32 partials to `c[z]`; the last block of a tile to finish (see [`split_fixup`]) adds
 /// them up into `y`. `staged`: the store reads no fragment element (see [`staged_store`]).
 /// `pipelined`: two shared stages, the next k tile copied in with `copy_async` while this one
-/// multiplies.
+/// multiplies. `quad`: the output goes through [`quad_store`] (see [`quad_stores`]).
+#[allow(clippy::too_many_arguments)]
 fn wmma_source(
     ta: bool,
     tb: bool,
@@ -584,6 +585,7 @@ fn wmma_source(
     split: bool,
     staged: bool,
     pipelined: bool,
+    quad: bool,
 ) -> String {
     let out = if split { "f32" } else { "bf16" };
     let (bm, bn) = (tile.bm, tile.bn);
@@ -610,7 +612,6 @@ fn wmma_source(
     } else {
         (bias_add, "", String::new())
     };
-    let quad = quad_stores(tile, staged, pipelined);
     let quad_param = if quad {
         "c4: device mut buffer<u32x4>, "
     } else {
@@ -967,6 +968,9 @@ impl Gpu {
         } else {
             name
         };
+        // Quad stores hard-code the mma.sync register layout, so only a real CUDA device
+        // takes them; CUDA kernels checked on HIP store through `frag_row`/`frag_col`.
+        let quad = wmma && quad_stores(&layout, staged, self.backend == BackendPreference::Cuda);
         let pipeline = match self.cached_pipeline(name) {
             Some(pipeline) => pipeline,
             None if wmma => self.pipeline(name, || {
@@ -978,6 +982,7 @@ impl Gpu {
                     split,
                     staged,
                     backend == BackendPreference::Cuda,
+                    quad,
                 ))
             })?,
             None => self.pipeline(name, || {
@@ -1019,7 +1024,7 @@ impl Gpu {
         }
         if wmma {
             indices.extend([a.buf.index(), b.buf.index()]);
-            if quad_stores(&layout, staged, backend == BackendPreference::Cuda) {
+            if quad {
                 indices.push(out.buf.index());
             }
         }
