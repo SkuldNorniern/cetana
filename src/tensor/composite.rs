@@ -38,6 +38,12 @@ pub(crate) trait Composite: Sized + Clone {
     fn scatter_add(&self, axis: usize, index: &Tensor, dims: &[usize])
     -> Result<Self, Self::Error>;
     fn div(&self, rhs: &Self) -> Result<Self, Self::Error>;
+    fn sub(&self, rhs: &Self) -> Result<Self, Self::Error>;
+    fn abs(&self) -> Result<Self, Self::Error>;
+    fn sqrt(&self) -> Result<Self, Self::Error>;
+    fn pow_scalar(&self, p: f64) -> Result<Self, Self::Error>;
+    fn maximum_scalar(&self, s: f64) -> Result<Self, Self::Error>;
+    fn max(&self, axes: &[usize], keepdim: bool) -> Result<Self, Self::Error>;
     fn narrow(&self, axis: usize, start: usize, len: usize) -> Result<Self, Self::Error>;
     /// Ascending values along `axis` and the `I32` position each came from.
     fn sort(&self, axis: usize) -> Result<(Self, Tensor), Self::Error>;
@@ -93,6 +99,24 @@ impl Composite for Tensor {
     }
     fn div(&self, rhs: &Self) -> TensorResult<Self> {
         Tensor::div(self, rhs)
+    }
+    fn sub(&self, rhs: &Self) -> TensorResult<Self> {
+        Tensor::sub(self, rhs)
+    }
+    fn abs(&self) -> TensorResult<Self> {
+        Tensor::abs(self)
+    }
+    fn sqrt(&self) -> TensorResult<Self> {
+        Tensor::sqrt(self)
+    }
+    fn pow_scalar(&self, p: f64) -> TensorResult<Self> {
+        Tensor::pow_scalar(self, p)
+    }
+    fn maximum_scalar(&self, s: f64) -> TensorResult<Self> {
+        Tensor::maximum_scalar(self, s)
+    }
+    fn max(&self, axes: &[usize], keepdim: bool) -> TensorResult<Self> {
+        Tensor::max(self, axes, keepdim)
     }
     fn narrow(&self, axis: usize, start: usize, len: usize) -> TensorResult<Self> {
         Tensor::narrow(self, axis, start, len)

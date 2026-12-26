@@ -4,9 +4,9 @@ use crate::autodiff::error::{AutodiffError, AutodiffResult};
 use crate::autodiff::var::Var;
 use crate::device::Device;
 use crate::tensor::{
-    Composite, PadMode, ScatterReduce, Tensor, diag, einsum, kthvalue, median, pad, quantile,
-    repeat_interleave, scatter_reduce, tile, upsample_bilinear2d, upsample_nearest2d,
-    weighted_bincount,
+    Composite, PadMode, ScatterReduce, Tensor, cdist, cosine_similarity, diag, einsum, kthvalue,
+    median, pad, pairwise_distance, quantile, repeat_interleave, scatter_reduce, tile,
+    upsample_bilinear2d, upsample_nearest2d, weighted_bincount,
 };
 
 impl Composite for Var {
@@ -55,6 +55,24 @@ impl Composite for Var {
     }
     fn div(&self, rhs: &Self) -> AutodiffResult<Self> {
         Var::div(self, rhs)
+    }
+    fn sub(&self, rhs: &Self) -> AutodiffResult<Self> {
+        Var::sub(self, rhs)
+    }
+    fn abs(&self) -> AutodiffResult<Self> {
+        Var::abs(self)
+    }
+    fn sqrt(&self) -> AutodiffResult<Self> {
+        Var::sqrt(self)
+    }
+    fn pow_scalar(&self, p: f64) -> AutodiffResult<Self> {
+        Var::pow_scalar(self, p)
+    }
+    fn maximum_scalar(&self, s: f64) -> AutodiffResult<Self> {
+        Var::maximum_scalar(self, s)
+    }
+    fn max(&self, axes: &[usize], keepdim: bool) -> AutodiffResult<Self> {
+        Var::max(self, axes, keepdim)
     }
     fn narrow(&self, axis: usize, start: usize, len: usize) -> AutodiffResult<Self> {
         Var::narrow(self, axis, start, len)
@@ -135,6 +153,27 @@ impl Var {
     /// Sum of `weights` per bin of the integer tensor `x`, as [`Tensor::bincount`].
     pub fn bincount(x: &Tensor, len: usize, weights: &Var) -> AutodiffResult<Var> {
         weighted_bincount(x, len, weights)
+    }
+
+    /// [`Tensor::cdist`].
+    pub fn cdist(&self, other: &Var, p: f64) -> AutodiffResult<Var> {
+        cdist(self, other, p)
+    }
+
+    /// [`Tensor::cosine_similarity`].
+    pub fn cosine_similarity(&self, other: &Var, axis: usize, eps: f64) -> AutodiffResult<Var> {
+        cosine_similarity(self, other, axis, eps)
+    }
+
+    /// [`Tensor::pairwise_distance`].
+    pub fn pairwise_distance(
+        &self,
+        other: &Var,
+        p: f64,
+        eps: f64,
+        keepdim: bool,
+    ) -> AutodiffResult<Var> {
+        pairwise_distance(self, other, p, eps, keepdim)
     }
 
     /// Sum of products over the labels of `equation`.

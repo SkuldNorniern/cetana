@@ -9,6 +9,7 @@ mod conv;
 mod creation;
 mod dense;
 mod deterministic;
+mod distance;
 mod error;
 mod fused;
 #[cfg(feature = "gpu")]
@@ -52,6 +53,7 @@ pub use dense::Tensor;
 pub use deterministic::{
     DeterministicGuard, deterministic_guard, is_deterministic, require_deterministic,
 };
+pub(crate) use distance::{cdist, cosine_similarity, pairwise_distance};
 pub use error::{EinsumError, TensorError, TensorResult};
 pub(crate) use fused::{clip_factor, scale_many_by, sum_of_squares_tensor};
 pub use fused::{scale_many, sum_of_squares};
