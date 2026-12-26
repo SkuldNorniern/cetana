@@ -69,16 +69,50 @@ pub fn group_norm(
             dims,
         });
     }
+    let normalised = standardise_groups(x, groups, eps)?;
+    let scaled = normalised.mul(&channel_view(weight, dims.len())?)?;
+    Ok(scaled.add(&channel_view(bias, dims.len())?)?)
+}
+
+/// Each of `groups` channel groups of each row, with its trailing axes, to zero mean and
+/// unit biased variance.
+fn standardise_groups(x: &Tensor, groups: usize, eps: f64) -> NnResult<Tensor> {
+    let dims = x.dims().to_vec();
     let per_group = dims[1..].iter().product::<usize>() / groups;
     let grouped = x.reshape(&[dims[0], groups, per_group])?;
     let mean = grouped.mean(&[2], true)?;
     let centered = grouped.sub(&mean)?;
     let var = centered.mul(&centered)?.mean(&[2], true)?;
     let normalised = centered.mul(&var.add_scalar(eps)?.rsqrt()?)?;
-    let mut view = vec![1; dims.len()];
-    view[1] = channels;
-    let scaled = normalised.reshape(&dims)?.mul(&weight.reshape(&view)?)?;
-    Ok(scaled.add(&bias.reshape(&view)?)?)
+    Ok(normalised.reshape(&dims)?)
+}
+
+/// Normalise each channel of each row of `x`, shaped `[n, c, ..]` with at least one axis
+/// after the channels, over those axes, then scale by `weight` and shift by `bias`, both
+/// `[c]`, when given.
+pub fn instance_norm(
+    x: &Tensor,
+    weight: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    eps: f64,
+) -> NnResult<Tensor> {
+    let dims = x.dims();
+    let fits = |t: Option<&Tensor>| t.is_none_or(|t| Some(&t.numel()) == dims.get(1));
+    if dims.len() < 3 || dims[1] == 0 || !fits(weight) || !fits(bias) {
+        return Err(NnError::InvalidInput {
+            module: "instance_norm",
+            dims: dims.to_vec(),
+        });
+    }
+    let rank = dims.len();
+    let mut y = standardise_groups(x, dims[1], eps)?;
+    if let Some(weight) = weight {
+        y = y.mul(&channel_view(weight, rank)?)?;
+    }
+    if let Some(bias) = bias {
+        y = y.add(&channel_view(bias, rank)?)?;
+    }
+    Ok(y)
 }
 
 /// Normalise over the last axis, then scale by `gamma` and shift by `beta`.

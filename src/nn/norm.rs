@@ -115,6 +115,74 @@ impl Module for RMSNorm {
     }
 }
 
+/// Normalisation of each channel of each row of `[n, c, ..]` over the trailing axes, with
+/// an optional learned per-channel scale and shift. Keeps no running statistics, so
+/// training and evaluation compute the same thing.
+#[derive(Debug, Clone)]
+pub struct InstanceNorm {
+    pub weight: Option<Tensor>,
+    pub bias: Option<Tensor>,
+    pub eps: f64,
+}
+
+/// [`InstanceNorm`] of `[n, c, l]`.
+pub type InstanceNorm1d = InstanceNorm;
+
+/// [`InstanceNorm`] of `[n, c, h, w]`.
+pub type InstanceNorm2d = InstanceNorm;
+
+impl InstanceNorm {
+    /// With `affine`, scale one and shift zero; otherwise no parameters.
+    pub fn new(
+        channels: usize,
+        eps: f64,
+        affine: bool,
+        dtype: DType,
+        device: &Device,
+    ) -> NnResult<InstanceNorm> {
+        let make = |init: Init| {
+            affine
+                .then(|| init.tensor(&[channels], dtype, 0, device))
+                .transpose()
+        };
+        Ok(InstanceNorm {
+            weight: make(Init::Ones)?,
+            bias: make(Init::Zeros)?,
+            eps,
+        })
+    }
+}
+
+impl Tree for InstanceNorm {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        self.weight.leaves(out);
+        self.bias.leaves(out);
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<InstanceNorm> {
+        Ok(InstanceNorm {
+            weight: self.weight.rebuild(leaves)?,
+            bias: self.bias.rebuild(leaves)?,
+            eps: self.eps,
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        self.weight.names(&join(prefix, "weight"), out);
+        self.bias.names(&join(prefix, "bias"), out);
+    }
+}
+
+impl Module for InstanceNorm {
+    fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
+        functional::instance_norm(x, self.weight.as_ref(), self.bias.as_ref(), self.eps)
+    }
+}
+
+/// [`BatchNorm2d`] under the name for `[n, c]` and `[n, c, l]` inputs; the statistics
+/// run over every axis but the channels for any rank.
+pub type BatchNorm1d = BatchNorm2d;
+
 /// Per-channel normalisation of `[n, c, ..]` over the batch and spatial axes, with
 /// running statistics that evaluation uses instead of the batch's own. The running
 /// statistics are leaves like the scale and shift; keep them out of the optimizer.
@@ -209,7 +277,9 @@ impl Tree for BatchNorm2d {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nn::check::{check_device, check_numeric, input};
     use crate::nn::gpu_device;
+    use crate::tree::names;
 
     #[test]
     fn fused_device_rms_norm_matches_the_host() {
@@ -284,6 +354,38 @@ mod tests {
             let want = (input[i] - rm[c]) / (rv[c] + 1e-5).sqrt();
             assert!((got - want).abs() < 1e-4, "{got} vs {want}");
         }
+    }
+
+    #[test]
+    fn instance_norm_matches_finite_differences_and_device() {
+        for dims in [&[2usize, 3, 4][..], &[2, 3, 2, 3]] {
+            let inputs = [
+                input(dims, 1, -1.0, 1.0),
+                input(&[3], 2, 0.5, 1.5),
+                input(&[3], 3, -0.5, 0.5),
+            ];
+            let affine =
+                |v: &[Tensor]| functional::instance_norm(&v[0], Some(&v[1]), Some(&v[2]), 1e-5);
+            check_numeric(&affine, &inputs, 1e-5);
+            check_device(&affine, &inputs, DType::F32, 2e-3);
+            let plain = |v: &[Tensor]| functional::instance_norm(&v[0], None, None, 1e-5);
+            check_numeric(&plain, &inputs[..1], 1e-5);
+        }
+        let x = Tensor::from_slice(&[1.0f32, 3.0, 10.0, 14.0], &[1, 2, 2], &Device::cpu()).unwrap();
+        let layer = InstanceNorm1d::new(2, 0.0, false, DType::F32, &Device::cpu()).unwrap();
+        assert_eq!(host(&layer.forward(&x).unwrap()), [-1.0, 1.0, -1.0, 1.0]);
+        assert!(names(&layer).is_empty());
+    }
+
+    #[test]
+    fn batch_norm_1d_moves_running_statistics_on_flat_rows() {
+        let cpu = Device::cpu();
+        let layer = BatchNorm1d::new(2, 0.0, 0.5, DType::F32, &cpu).unwrap();
+        let x = Tensor::from_slice(&[1.0f32, 3.0, 10.0, 14.0], &[2, 2], &cpu).unwrap();
+        let (y, next) = layer.forward(&x, true).unwrap();
+        assert_eq!(host(&y), [-1.0, -1.0, 1.0, 1.0]);
+        assert_eq!(host(&next.running_mean), [2.75, 4.25]);
+        assert_eq!(host(&next.running_var), [20.75, 30.75]);
     }
 
     #[test]
