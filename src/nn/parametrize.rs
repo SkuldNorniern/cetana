@@ -65,7 +65,7 @@ pub fn spectral_norm(
 }
 
 /// `x` with no gradient; a traced function computes it anew on every call.
-fn stop_gradient(x: &Tensor) -> NnResult<Tensor> {
+pub(super) fn stop_gradient(x: &Tensor) -> NnResult<Tensor> {
     let outs = host_op(
         "stop_gradient",
         from_ref(x),

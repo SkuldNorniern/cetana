@@ -6,8 +6,10 @@ use numina::DType;
 pub use super::conv_transpose::conv_transpose2d;
 use super::error::{NnError, NnResult};
 pub use super::loss::{
-    NllConfig, Reduction, bce, bce_with_logits, check_targets, cross_entropy, huber, kl_div, l1,
-    linear_cross_entropy, mse, nll, smooth_l1,
+    NllConfig, Reduction, bce, bce_with_logits, binary_focal_loss_with_logits, check_targets,
+    cosine_embedding_loss, cross_entropy, gaussian_nll_loss, hinge_embedding_loss, huber, kl_div,
+    l1, linear_cross_entropy, margin_ranking_loss, mse, multilabel_soft_margin_loss, nll,
+    poisson_nll_loss, smooth_l1, triplet_margin_loss,
 };
 pub use super::moe::{
     Dispatch, RouterConfig, RouterScore, Routing, dispatch, drop_over_capacity,

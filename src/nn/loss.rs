@@ -1,6 +1,9 @@
+use std::f64::consts::TAU;
+
 use numina::DType;
 
 use super::error::{NnError, NnResult};
+use super::parametrize::stop_gradient;
 use crate::device::Device;
 use crate::tensor::Tensor;
 use crate::trace::{TraceError, checkpoint, recording};
@@ -287,6 +290,176 @@ fn smoothed(
         Reduction::Mean => Ok(losses.sum_all()?.div(&weights.sum_all()?)?),
         other => other.apply(losses),
     }
+}
+
+/// Focal loss of logits `x` against targets `t` in `[0, 1]`: [`bce_with_logits`] scaled by
+/// `(1 - p_t)^gamma`, where `p_t = p t + (1 - p)(1 - t)` and `p = sigmoid(x)`, and by
+/// `alpha t + (1 - alpha)(1 - t)` when `alpha` is given. `gamma` must not be negative; below
+/// one the gradient diverges where `p_t` rounds to one.
+pub fn binary_focal_loss_with_logits(
+    x: &Tensor,
+    t: &Tensor,
+    alpha: Option<f64>,
+    gamma: f64,
+    reduction: Reduction,
+) -> NnResult<Tensor> {
+    if gamma.is_nan() || gamma < 0.0 {
+        return Err(NnError::InvalidConfig {
+            module: "binary_focal_loss",
+            field: "gamma",
+        });
+    }
+    let mut losses = bce_with_logits(x, t, Reduction::None)?;
+    if gamma != 0.0 {
+        let p = x.sigmoid()?;
+        let miss = p.add(t)?.sub(&p.mul(t)?.mul_scalar(2.0)?)?;
+        losses = losses.mul(&miss.pow_scalar(gamma)?)?;
+    }
+    if let Some(alpha) = alpha {
+        let weight = t.mul_scalar(2.0 * alpha - 1.0)?.add_scalar(1.0 - alpha)?;
+        losses = losses.mul(&weight)?;
+    }
+    reduction.apply(losses)
+}
+
+/// `||a - b + 1e-6||_p` over the last axis.
+fn distance(a: &Tensor, b: &Tensor, p: f64) -> NnResult<Tensor> {
+    let last = a.rank().saturating_sub(1);
+    Ok(a.sub(b)?.add_scalar(1e-6)?.norm(p, &[last], false)?)
+}
+
+/// `max(d(anchor, positive) - d(anchor, negative) + margin, 0)` with `d` the `p`-norm of
+/// the difference over the last axis.
+pub fn triplet_margin_loss(
+    anchor: &Tensor,
+    positive: &Tensor,
+    negative: &Tensor,
+    margin: f64,
+    p: f64,
+    reduction: Reduction,
+) -> NnResult<Tensor> {
+    let near = distance(anchor, positive, p)?;
+    let far = distance(anchor, negative, p)?;
+    reduction.apply(near.sub(&far)?.add_scalar(margin)?.relu()?)
+}
+
+/// `max(0, -y (x1 - x2) + margin)` for `y` of `1` to rank `x1` higher, `-1` for `x2`.
+pub fn margin_ranking_loss(
+    x1: &Tensor,
+    x2: &Tensor,
+    y: &Tensor,
+    margin: f64,
+    reduction: Reduction,
+) -> NnResult<Tensor> {
+    let losses = y.mul(&x2.sub(x1)?)?.add_scalar(margin)?.relu()?;
+    reduction.apply(losses)
+}
+
+fn equals(y: &Tensor, value: f64) -> NnResult<Tensor> {
+    Ok(y.eq(&Tensor::full(&[1], value, y.dtype(), &y.device())?)?)
+}
+
+/// Over rows of `x1` and `x2`, shaped `[n, dim]`: `1 - cos` where `y` is `1`,
+/// `max(0, cos - margin)` where `y` is `-1` and zero elsewhere.
+pub fn cosine_embedding_loss(
+    x1: &Tensor,
+    x2: &Tensor,
+    y: &Tensor,
+    margin: f64,
+    reduction: Reduction,
+) -> NnResult<Tensor> {
+    let last = x1.rank().saturating_sub(1);
+    let square = |a: &Tensor, b: &Tensor| a.mul(b)?.sum(&[last], false);
+    let scale = square(x1, x1)?
+        .add_scalar(1e-12)?
+        .mul(&square(x2, x2)?.add_scalar(1e-12)?)?
+        .sqrt()?;
+    let cos = square(x1, x2)?.div(&scale)?;
+    let zero = Tensor::zeros(cos.dims(), cos.dtype(), &cos.device())?;
+    let same = equals(y, 1.0)?.where_(&cos.neg()?.add_scalar(1.0)?, &zero)?;
+    let other = equals(y, -1.0)?.where_(&cos.add_scalar(-margin)?.relu()?, &zero)?;
+    reduction.apply(same.add(&other)?)
+}
+
+/// `x` where `y` is `1` and `max(0, margin - x)` elsewhere, for distances `x`.
+pub fn hinge_embedding_loss(
+    x: &Tensor,
+    y: &Tensor,
+    margin: f64,
+    reduction: Reduction,
+) -> NnResult<Tensor> {
+    let apart = x.neg()?.add_scalar(margin)?.relu()?;
+    reduction.apply(equals(y, 1.0)?.where_(x, &apart)?)
+}
+
+/// Negative log-likelihood of `target` under normals of mean `input` and variance `var`,
+/// shaped like `input`; `full` keeps the constant `ln(2 pi) / 2`. The variance is floored
+/// at `eps` with the gradient passing through the floor.
+pub fn gaussian_nll_loss(
+    input: &Tensor,
+    target: &Tensor,
+    var: &Tensor,
+    full: bool,
+    eps: f64,
+    reduction: Reduction,
+) -> NnResult<Tensor> {
+    let lift = stop_gradient(&var.maximum_scalar(eps)?.sub(var)?)?;
+    let var = var.add(&lift)?;
+    let diff = input.sub(target)?;
+    let mut losses = var
+        .log()?
+        .add(&diff.mul(&diff)?.div(&var)?)?
+        .mul_scalar(0.5)?;
+    if full {
+        losses = losses.add_scalar(0.5 * TAU.ln())?;
+    }
+    reduction.apply(losses)
+}
+
+/// Negative log-likelihood of counts `target` under Poisson rates `exp(input)` when
+/// `log_input`, else `input` with `eps` inside the log. `full` adds Stirling's
+/// approximation of `ln(target!)` where `target > 1`.
+pub fn poisson_nll_loss(
+    input: &Tensor,
+    target: &Tensor,
+    log_input: bool,
+    full: bool,
+    eps: f64,
+    reduction: Reduction,
+) -> NnResult<Tensor> {
+    let mut losses = if log_input {
+        input.exp()?.sub(&target.mul(input)?)?
+    } else {
+        input.sub(&target.mul(&input.add_scalar(eps)?.log()?)?)?
+    };
+    if full {
+        let one = Tensor::full(&[1], 1.0, target.dtype(), &target.device())?;
+        let large = target.gt(&one)?;
+        let t = large.where_(target, &one)?;
+        let stirling = t
+            .mul(&t.log()?)?
+            .sub(&t)?
+            .add(&t.mul_scalar(TAU)?.log()?.mul_scalar(0.5)?)?;
+        let zero = Tensor::zeros(target.dims(), target.dtype(), &target.device())?;
+        losses = losses.add(&large.where_(&stirling, &zero)?)?;
+    }
+    reduction.apply(losses)
+}
+
+/// [`bce_with_logits`] of `x` against `t`, both `[n, classes]`, times the per-class
+/// `weight` when given, averaged over the classes: one loss per row before the reduction.
+pub fn multilabel_soft_margin_loss(
+    x: &Tensor,
+    t: &Tensor,
+    weight: Option<&Tensor>,
+    reduction: Reduction,
+) -> NnResult<Tensor> {
+    let mut losses = bce_with_logits(x, t, Reduction::None)?;
+    if let Some(weight) = weight {
+        losses = losses.mul(weight)?;
+    }
+    let last = losses.rank().saturating_sub(1);
+    reduction.apply(losses.mean(&[last], false)?)
 }
 
 /// Absolute differences.
@@ -730,5 +903,139 @@ mod tests {
             };
             check_device(&on_gpu, &inputs, DType::BF16, 3e-2);
         }
+    }
+
+    fn hand(data: &[f64], dims: &[usize]) -> Tensor {
+        Tensor::from_slice(data, dims, &Device::cpu()).unwrap()
+    }
+
+    fn near(got: &Tensor, want: &[f64]) {
+        let got = got.to_vec::<f64>().unwrap();
+        assert!(
+            got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5),
+            "{got:?} vs {want:?}"
+        );
+    }
+
+    #[test]
+    fn metric_losses_match_hand_values() {
+        let none = Reduction::None;
+        let a = hand(&[0.0, 0.0, 1.0, 0.0], &[2, 2]);
+        let p = hand(&[3.0, 4.0, 1.0, 0.0], &[2, 2]);
+        let n = hand(&[0.0, 1.0, -1.0, 0.0], &[2, 2]);
+        let got = triplet_margin_loss(&a, &p, &n, 1.0, 2.0, none).unwrap();
+        near(&got, &[4.999999, 0.0]);
+        let y = hand(&[1.0, -1.0], &[2]);
+        let (x1, x2) = (hand(&[2.0, 2.0], &[2]), hand(&[1.0, 1.0], &[2]));
+        near(
+            &margin_ranking_loss(&x1, &x2, &y, 0.5, none).unwrap(),
+            &[0.0, 1.5],
+        );
+        let rows = hand(&[1.0, 0.0, 1.0, 0.0], &[2, 2]);
+        let others = hand(&[0.0, 2.0, 3.0, 0.0], &[2, 2]);
+        near(
+            &cosine_embedding_loss(&rows, &others, &y, 0.25, none).unwrap(),
+            &[1.0, 0.75],
+        );
+        let x = hand(&[0.3, 0.3], &[2]);
+        near(
+            &hinge_embedding_loss(&x, &y, 1.0, none).unwrap(),
+            &[0.3, 0.7],
+        );
+        let zero = hand(&[0.0], &[1]);
+        let one = hand(&[1.0], &[1]);
+        let got = binary_focal_loss_with_logits(&zero, &one, Some(0.25), 2.0, none).unwrap();
+        near(&got, &[0.25 * 0.25 * 2f64.ln()]);
+        let counts = hand(&[3.0], &[1]);
+        let got = poisson_nll_loss(&zero, &counts, true, true, 1e-8, none).unwrap();
+        near(
+            &got,
+            &[1.0 + 3.0 * 3f64.ln() - 3.0 + 0.5 * (TAU * 3.0).ln()],
+        );
+        let got = gaussian_nll_loss(&one, &zero, &zero, false, 0.5, none).unwrap();
+        near(&got, &[0.5 * (0.5f64.ln() + 2.0)]);
+        let logits = hand(&[0.0, 0.0], &[1, 2]);
+        let labels = hand(&[1.0, 0.0], &[1, 2]);
+        let got = multilabel_soft_margin_loss(&logits, &labels, None, none).unwrap();
+        near(&got, &[2f64.ln()]);
+    }
+
+    #[test]
+    fn metric_losses_match_finite_differences_and_device() {
+        let a = input(&[4, 3], 180, -1.0, 1.0);
+        let b = input(&[4, 3], 181, -1.0, 1.0);
+        let c = input(&[4, 3], 182, -1.0, 1.0);
+        let positive = input(&[4, 3], 183, 0.3, 4.0);
+        let unit = input(&[4, 3], 184, 0.05, 0.95);
+        let signs = |dims: &[usize], device: &Device, dtype: DType| {
+            let n = dims.iter().product::<usize>();
+            let data: Vec<f32> = (0..n).map(|i| [1.0, -1.0][i % 2]).collect();
+            let t = Tensor::from_vec(data, dims, &Device::cpu()).unwrap();
+            t.to_dtype(dtype).unwrap().to(device).unwrap()
+        };
+        let constant =
+            |i: &crate::nn::check::Input, like: &Tensor| tensor(i, like.dtype(), &like.device());
+        let both = |op: crate::nn::check::Op<'_>, inputs: &[crate::nn::check::Input]| {
+            check_numeric(op, inputs, 1e-5);
+            check_device(op, inputs, DType::F32, 2e-3);
+        };
+        both(
+            &|v| {
+                let t = constant(&unit, &v[0]);
+                binary_focal_loss_with_logits(&v[0], &t, Some(0.3), 2.0, Reduction::Mean)
+            },
+            &[a.clone()],
+        );
+        both(
+            &|v| triplet_margin_loss(&v[0], &v[1], &v[2], 1.0, 2.0, Reduction::Mean),
+            &[a.clone(), b.clone(), c.clone()],
+        );
+        both(
+            &|v| {
+                let y = signs(&[4, 3], &v[0].device(), v[0].dtype());
+                margin_ranking_loss(&v[0], &v[1], &y, 0.2, Reduction::Sum)
+            },
+            &[a.clone(), b.clone()],
+        );
+        both(
+            &|v| {
+                let y = signs(&[4], &v[0].device(), v[0].dtype());
+                cosine_embedding_loss(&v[0], &v[1], &y, 0.1, Reduction::Mean)
+            },
+            &[a.clone(), b.clone()],
+        );
+        both(
+            &|v| {
+                let y = signs(&[4, 3], &v[0].device(), v[0].dtype());
+                hinge_embedding_loss(&v[0], &y, 0.4, Reduction::Mean)
+            },
+            &[a.clone()],
+        );
+        both(
+            &|v| gaussian_nll_loss(&v[0], &v[1], &v[2], true, 1e-6, Reduction::Mean),
+            &[a.clone(), b.clone(), positive.clone()],
+        );
+        both(
+            &|v| {
+                let t = constant(&positive, &v[0]);
+                poisson_nll_loss(&v[0], &t, true, true, 1e-8, Reduction::Mean)
+            },
+            &[a.clone()],
+        );
+        both(
+            &|v| {
+                let t = constant(&positive, &v[0]);
+                poisson_nll_loss(&v[0], &t, false, false, 1e-8, Reduction::Mean)
+            },
+            &[positive.clone()],
+        );
+        both(
+            &|v| {
+                let t = constant(&unit, &v[0]);
+                let w = constant(&positive, &v[0]);
+                multilabel_soft_margin_loss(&v[0], &t, Some(&w), Reduction::Mean)
+            },
+            &[a.clone()],
+        );
     }
 }
