@@ -60,15 +60,39 @@ impl Ema {
             .add_scalar(1.0)?
             .div(&n.add_scalar(10.0)?)?
             .minimum_scalar(self.decay)?;
-        let average = tree::zip_map(&state.average, params, |avg, w| -> OptimResult<Tensor> {
-            let d = scalar_on(&decay, &avg.device())?;
-            let keep = d.mul_scalar(-1.0)?.add_scalar(1.0)?;
-            Ok(avg.mul(&d)?.add(&w.to_dtype(DType::F32)?.mul(&keep)?)?)
-        })?;
-        state.average = average;
-        state.updates = state.updates.add_scalar(1.0)?;
-        Ok(())
+        fold(state, params, &decay)
     }
+}
+
+/// Equal-weight average of the parameter values folded in, as stochastic weight averaging
+/// keeps it, in the state of [`Ema`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Swa;
+
+impl Swa {
+    /// An average of nothing yet; the values of `params` only give its shape.
+    pub fn init<P: Tree>(&self, params: &P) -> OptimResult<EmaState<P>> {
+        Ema { decay: 0.0 }.init(params)
+    }
+
+    /// Fold the current values of `params` in with weight `1 / (n + 1)` after `n` updates.
+    pub fn update<P: Tree>(&self, state: &mut EmaState<P>, params: &P) -> OptimResult<()> {
+        let n = &state.updates;
+        let decay = n.div(&n.add_scalar(1.0)?)?;
+        fold(state, params, &decay)
+    }
+}
+
+/// `average * decay + params * (1 - decay)`, counting the update.
+fn fold<P: Tree>(state: &mut EmaState<P>, params: &P, decay: &Tensor) -> OptimResult<()> {
+    let average = tree::zip_map(&state.average, params, |avg, w| -> OptimResult<Tensor> {
+        let d = scalar_on(decay, &avg.device())?;
+        let keep = d.mul_scalar(-1.0)?.add_scalar(1.0)?;
+        Ok(avg.mul(&d)?.add(&w.to_dtype(DType::F32)?.mul(&keep)?)?)
+    })?;
+    state.average = average;
+    state.updates = state.updates.add_scalar(1.0)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -78,6 +102,15 @@ mod tests {
 
     fn vector(values: &[f32]) -> Tensor {
         Tensor::from_slice(values, &[values.len()], &Device::cpu()).unwrap()
+    }
+
+    #[test]
+    fn swa_is_the_plain_mean_of_updates() {
+        let mut state = Swa.init(&vector(&[9.0])).unwrap();
+        for v in [1.0, 2.0, 6.0] {
+            Swa.update(&mut state, &vector(&[v])).unwrap();
+        }
+        assert!((state.average.to_vec::<f32>().unwrap()[0] - 3.0).abs() < 1e-6);
     }
 
     #[test]
