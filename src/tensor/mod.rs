@@ -27,6 +27,7 @@ mod reduce;
 mod row_update;
 mod sample;
 mod scan;
+mod scatter;
 mod slice_write;
 mod sort;
 mod statistics;
@@ -59,6 +60,8 @@ pub use random::RandomKind;
 pub(crate) use row_update::{RowAdagradStep, coalesce_rows};
 pub use sample::SampleConfig;
 pub use scan::ScanOp;
+pub use scatter::ScatterReduce;
+pub(crate) use scatter::scatter_reduce;
 pub(crate) use statistics::{finite_max, reduced_count, reduced_dims, variance_divisor};
 pub(crate) use storage::Storage;
 pub(crate) use update::{

@@ -35,6 +35,12 @@ pub(crate) trait Composite: Sized + Clone {
     fn add(&self, rhs: &Self) -> Result<Self, Self::Error>;
     fn mul(&self, rhs: &Self) -> Result<Self, Self::Error>;
     fn gather(&self, axis: usize, index: &Tensor) -> Result<Self, Self::Error>;
+    fn scatter_add(&self, axis: usize, index: &Tensor, dims: &[usize])
+    -> Result<Self, Self::Error>;
+    fn div(&self, rhs: &Self) -> Result<Self, Self::Error>;
+    fn narrow(&self, axis: usize, start: usize, len: usize) -> Result<Self, Self::Error>;
+    /// The current values, outside of any gradient.
+    fn values(&self) -> Tensor;
     fn cat(parts: &[Self], axis: usize) -> Result<Self, Self::Error>;
     fn choose(mask: &Tensor, on_true: &Self, on_false: &Self) -> Result<Self, Self::Error>;
 }
@@ -79,6 +85,18 @@ impl Composite for Tensor {
     }
     fn gather(&self, axis: usize, index: &Tensor) -> TensorResult<Self> {
         Tensor::gather(self, axis, index)
+    }
+    fn scatter_add(&self, axis: usize, index: &Tensor, dims: &[usize]) -> TensorResult<Self> {
+        Tensor::scatter_add(self, axis, index, dims)
+    }
+    fn div(&self, rhs: &Self) -> TensorResult<Self> {
+        Tensor::div(self, rhs)
+    }
+    fn narrow(&self, axis: usize, start: usize, len: usize) -> TensorResult<Self> {
+        Tensor::narrow(self, axis, start, len)
+    }
+    fn values(&self) -> Tensor {
+        self.clone()
     }
     fn cat(parts: &[Self], axis: usize) -> TensorResult<Self> {
         Tensor::cat(parts, axis)

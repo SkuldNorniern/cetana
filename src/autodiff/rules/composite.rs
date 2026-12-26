@@ -4,8 +4,8 @@ use crate::autodiff::error::{AutodiffError, AutodiffResult};
 use crate::autodiff::var::Var;
 use crate::device::Device;
 use crate::tensor::{
-    Composite, PadMode, Tensor, diag, einsum, pad, repeat_interleave, tile, upsample_bilinear2d,
-    upsample_nearest2d,
+    Composite, PadMode, ScatterReduce, Tensor, diag, einsum, pad, repeat_interleave,
+    scatter_reduce, tile, upsample_bilinear2d, upsample_nearest2d,
 };
 
 impl Composite for Var {
@@ -49,6 +49,18 @@ impl Composite for Var {
     fn gather(&self, axis: usize, index: &Tensor) -> AutodiffResult<Self> {
         Var::gather(self, axis, index)
     }
+    fn scatter_add(&self, axis: usize, index: &Tensor, dims: &[usize]) -> AutodiffResult<Self> {
+        Var::scatter_add(self, axis, index, dims)
+    }
+    fn div(&self, rhs: &Self) -> AutodiffResult<Self> {
+        Var::div(self, rhs)
+    }
+    fn narrow(&self, axis: usize, start: usize, len: usize) -> AutodiffResult<Self> {
+        Var::narrow(self, axis, start, len)
+    }
+    fn values(&self) -> Tensor {
+        self.value()
+    }
     fn cat(parts: &[Self], axis: usize) -> AutodiffResult<Self> {
         Var::cat(parts, axis)
     }
@@ -87,6 +99,18 @@ impl Var {
     /// `[n, c, h, w]` resized to `size` by bilinear interpolation, `align_corners = false`.
     pub fn upsample_bilinear2d(&self, size: [usize; 2]) -> AutodiffResult<Var> {
         upsample_bilinear2d(self, size)
+    }
+
+    /// [`Tensor::scatter_reduce`] with gradients for `self` and `src`.
+    pub fn scatter_reduce(
+        &self,
+        axis: usize,
+        index: &Tensor,
+        src: &Var,
+        reduce: ScatterReduce,
+        include_self: bool,
+    ) -> AutodiffResult<Var> {
+        scatter_reduce(self, axis, index, src, reduce, include_self)
     }
 
     /// Sum of products over the labels of `equation`.
