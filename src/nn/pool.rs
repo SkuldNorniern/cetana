@@ -1,6 +1,6 @@
 use super::error::NnResult;
 use super::module::Module;
-use crate::tensor::{Pool2dSpec, Tensor};
+use crate::tensor::{Pool1dSpec, Pool2dSpec, Tensor};
 use crate::tree::{Tree, TreeResult};
 
 /// Maximum over sliding windows of `[n, c, h, w]`.
@@ -24,6 +24,42 @@ pub struct AvgPool2d {
 impl AvgPool2d {
     pub fn new(spec: Pool2dSpec) -> AvgPool2d {
         AvgPool2d { spec }
+    }
+}
+
+/// Maximum over sliding windows of `[n, c, l]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaxPool1d {
+    pub spec: Pool1dSpec,
+}
+
+impl MaxPool1d {
+    pub fn new(spec: Pool1dSpec) -> MaxPool1d {
+        MaxPool1d { spec }
+    }
+}
+
+/// Mean over sliding windows of `[n, c, l]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AvgPool1d {
+    pub spec: Pool1dSpec,
+}
+
+impl AvgPool1d {
+    pub fn new(spec: Pool1dSpec) -> AvgPool1d {
+        AvgPool1d { spec }
+    }
+}
+
+/// Maximum over a fixed grid of regions, giving `[n, c, out[0], out[1]]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptiveMaxPool2d {
+    pub out: [usize; 2],
+}
+
+impl AdaptiveMaxPool2d {
+    pub fn new(out: [usize; 2]) -> AdaptiveMaxPool2d {
+        AdaptiveMaxPool2d { out }
     }
 }
 
@@ -73,6 +109,36 @@ impl Tree for AdaptiveAvgPool2d {
     fn names(&self, _: &str, _: &mut Vec<String>) {}
 }
 
+impl Tree for MaxPool1d {
+    fn leaves(&self, _: &mut Vec<Tensor>) {}
+
+    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<MaxPool1d> {
+        Ok(*self)
+    }
+
+    fn names(&self, _: &str, _: &mut Vec<String>) {}
+}
+
+impl Tree for AvgPool1d {
+    fn leaves(&self, _: &mut Vec<Tensor>) {}
+
+    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<AvgPool1d> {
+        Ok(*self)
+    }
+
+    fn names(&self, _: &str, _: &mut Vec<String>) {}
+}
+
+impl Tree for AdaptiveMaxPool2d {
+    fn leaves(&self, _: &mut Vec<Tensor>) {}
+
+    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<AdaptiveMaxPool2d> {
+        Ok(*self)
+    }
+
+    fn names(&self, _: &str, _: &mut Vec<String>) {}
+}
+
 impl Tree for Flatten {
     fn leaves(&self, _: &mut Vec<Tensor>) {}
 
@@ -92,6 +158,24 @@ impl Module for MaxPool2d {
 impl Module for AvgPool2d {
     fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
         Ok(x.avg_pool2d(&self.spec)?)
+    }
+}
+
+impl Module for MaxPool1d {
+    fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
+        Ok(x.max_pool1d(&self.spec)?.0)
+    }
+}
+
+impl Module for AvgPool1d {
+    fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
+        Ok(x.avg_pool1d(&self.spec)?)
+    }
+}
+
+impl Module for AdaptiveMaxPool2d {
+    fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
+        Ok(x.adaptive_max_pool2d(self.out)?.0)
     }
 }
 
@@ -127,5 +211,13 @@ mod tests {
         let global = AdaptiveAvgPool2d::new([1, 1]).forward(&x).unwrap();
         assert_eq!(global.to_vec::<f32>().unwrap(), [7.5, 23.5]);
         assert_eq!(Flatten.forward(&max).unwrap().dims(), [1, 8]);
+        let line = x.reshape(&[1, 2, 16]).unwrap();
+        let spec = Pool1dSpec::new(4);
+        let max = MaxPool1d::new(spec).forward(&line).unwrap();
+        assert_eq!(max.to_vec::<f32>().unwrap()[0], 3.0);
+        let avg = AvgPool1d::new(spec).forward(&line).unwrap();
+        assert_eq!(avg.to_vec::<f32>().unwrap()[0], 1.5);
+        let peak = AdaptiveMaxPool2d::new([1, 1]).forward(&x).unwrap();
+        assert_eq!(peak.to_vec::<f32>().unwrap(), [15.0, 31.0]);
     }
 }

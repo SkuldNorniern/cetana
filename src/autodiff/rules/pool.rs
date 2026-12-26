@@ -1,6 +1,6 @@
 use crate::autodiff::error::AutodiffResult;
 use crate::autodiff::var::Var;
-use crate::tensor::Pool2dSpec;
+use crate::tensor::{Pool1dSpec, Pool2dSpec, adaptive_max_pool2d, drop_line, lift_line};
 use crate::trace::Op;
 
 impl Var {
@@ -28,6 +28,21 @@ impl Var {
         )
     }
 
+    /// [`Tensor::max_pool1d`](crate::tensor::Tensor::max_pool1d) without the indices.
+    pub fn max_pool1d(&self, spec: &Pool1dSpec) -> AutodiffResult<Var> {
+        drop_line(&lift_line(self)?.max_pool2d(&spec.planar())?)
+    }
+
+    /// [`Tensor::avg_pool1d`](crate::tensor::Tensor::avg_pool1d).
+    pub fn avg_pool1d(&self, spec: &Pool1dSpec) -> AutodiffResult<Var> {
+        drop_line(&lift_line(self)?.avg_pool2d(&spec.planar())?)
+    }
+
+    /// Maximum of each adaptive region; the gradient goes to the first maximum.
+    pub fn adaptive_max_pool2d(&self, out: [usize; 2]) -> AutodiffResult<Var> {
+        Ok(adaptive_max_pool2d(self, out)?.0)
+    }
+
     /// Mean over the `out[0] x out[1]` regions that partition each image.
     pub fn adaptive_avg_pool2d(&self, out: [usize; 2]) -> AutodiffResult<Var> {
         let value = self.value().adaptive_avg_pool2d(out)?;
@@ -47,7 +62,7 @@ mod tests {
 
     use crate::autodiff::Var;
     use crate::autodiff::check::{check_device, check_numeric, input};
-    use crate::tensor::Pool2dSpec;
+    use crate::tensor::{Pool1dSpec, Pool2dSpec};
 
     #[test]
     fn pooling_matches_finite_differences() {
@@ -91,6 +106,24 @@ mod tests {
             check_numeric(&|v| v[0].max_pool2d(&spec), &x, 1e-6);
         }
         check_numeric(&|v| v[0].max_pool2d(&dilated), &x, 1e-6);
+    }
+
+    #[test]
+    fn line_and_adaptive_max_pools_match_finite_differences() {
+        let x = [input(&[2, 3, 9], 133, -1.0, 1.0)];
+        let spec = Pool1dSpec {
+            stride: 2,
+            padding: 1,
+            ..Pool1dSpec::new(3)
+        };
+        check_numeric(&|v| v[0].max_pool1d(&spec), &x, 1e-6);
+        check_numeric(&|v| v[0].avg_pool1d(&spec), &x, 1e-6);
+        check_device(&|v| v[0].max_pool1d(&spec), &x, DType::F32, 1e-4);
+        let image = [input(&[2, 3, 7, 5], 134, -1.0, 1.0)];
+        for out in [[1, 1], [3, 2], [4, 5]] {
+            check_numeric(&|v| v[0].adaptive_max_pool2d(out), &image, 1e-6);
+            check_device(&|v| v[0].adaptive_max_pool2d(out), &image, DType::F32, 1e-4);
+        }
     }
 
     #[test]

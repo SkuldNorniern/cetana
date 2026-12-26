@@ -1,5 +1,6 @@
 use numina::{DType, NuminaError};
 
+use super::composite::Composite;
 use super::conv::expect_dims;
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
@@ -35,6 +36,123 @@ impl Pool2dSpec {
             count_include_pad: true,
         }
     }
+}
+
+/// Window, stride, zero padding and rounding of a 1-D pooling; the fields are those of
+/// [`Pool2dSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pool1dSpec {
+    pub kernel: usize,
+    pub stride: usize,
+    pub padding: usize,
+    pub dilation: usize,
+    pub ceil_mode: bool,
+    pub count_include_pad: bool,
+}
+
+impl Pool1dSpec {
+    /// Window of `kernel` that moves by its own size without padding.
+    pub fn new(kernel: usize) -> Pool1dSpec {
+        Pool1dSpec {
+            kernel,
+            stride: kernel,
+            padding: 0,
+            dilation: 1,
+            ceil_mode: false,
+            count_include_pad: true,
+        }
+    }
+
+    /// The 2-D pooling of `[n, c, 1, l]` that does the same.
+    pub(crate) fn planar(&self) -> Pool2dSpec {
+        Pool2dSpec {
+            kernel: [1, self.kernel],
+            stride: [1, self.stride],
+            padding: [0, self.padding],
+            dilation: [1, self.dilation],
+            ceil_mode: self.ceil_mode,
+            count_include_pad: self.count_include_pad,
+        }
+    }
+}
+
+pub(crate) fn lift_line<T: Composite>(x: &T) -> Result<T, T::Error> {
+    let &[n, c, l] = x.extents().as_slice() else {
+        return Err(TensorError::from(NuminaError::RankMismatch {
+            expected: 3,
+            got: x.extents().len(),
+        })
+        .into());
+    };
+    x.contiguous()?.reshape(&[n, c, 1, l])
+}
+
+pub(crate) fn drop_line<T: Composite>(x: &T) -> Result<T, T::Error> {
+    let dims = x.extents();
+    x.contiguous()?.reshape(&[dims[0], dims[1], dims[3]])
+}
+
+/// The flat `h * w` position of the first maximum of each adaptive region of `x`.
+fn adaptive_argmax(x: &Tensor, out: [usize; 2]) -> TensorResult<Tensor> {
+    let geom = Geom::adaptive("adaptive_max_pool2d", x.dims(), out)?;
+    let ([n, c], [h, w]) = ([geom.n, geom.c], geom.size);
+    let region =
+        |size: usize, out: usize, o: usize| (o * size / out, ((o + 1) * size).div_ceil(out));
+    let regions: Vec<Vec<usize>> = (0..out[0])
+        .flat_map(|oy| (0..out[1]).map(move |ox| (oy, ox)))
+        .map(|(oy, ox)| {
+            let ((y0, y1), (x0, x1)) = (region(h, out[0], oy), region(w, out[1], ox));
+            (y0..y1)
+                .flat_map(|iy| (x0..x1).map(move |ix| iy * w + ix))
+                .collect()
+        })
+        .collect();
+    let taps = regions.iter().map(Vec::len).max().unwrap_or(0);
+    if taps == 0 || h * w > i32::MAX as usize {
+        return Err(TensorError::InvalidWindow {
+            op: "adaptive_max_pool2d",
+            input: x.dims().to_vec(),
+            kernel: out.to_vec(),
+        });
+    }
+    // Shorter regions repeat their last element, which never comes before the maximum.
+    let picks: Vec<i32> = regions
+        .iter()
+        .flat_map(|r| (0..taps).map(|k| r[k.min(r.len() - 1)] as i32))
+        .collect();
+    let positions = regions.len();
+    let picks = Tensor::from_vec(picks, &[positions * taps], &Device::cpu())?.to(&x.device())?;
+    let best = x
+        .contiguous()?
+        .reshape(&[n, c, h * w])?
+        .index_select(2, &picks)?
+        .reshape(&[n, c, positions, taps])?
+        .sort(3, true)?
+        .1
+        .narrow(3, 0, 1)?
+        .contiguous()?;
+    picks
+        .to_dtype(DType::F32)?
+        .reshape(&[1, 1, positions, taps])?
+        .broadcast_to(&[n, c, positions, taps])?
+        .gather(3, &best)?
+        .to_dtype(DType::I32)?
+        .reshape(&[n, c, out[0], out[1]])
+}
+
+pub(crate) fn adaptive_max_pool2d<T: Composite>(
+    x: &T,
+    out: [usize; 2],
+) -> Result<(T, Tensor), T::Error> {
+    let indices = adaptive_argmax(&x.values(), out)?;
+    let dims = x.extents();
+    let (n, c, positions) = (dims[0], dims[1], out[0] * out[1]);
+    let values = x
+        .contiguous()?
+        .reshape(&[n, c, dims[2] * dims[3]])?
+        .gather(2, &indices.reshape(&[n, c, positions])?)?
+        .reshape(&[n, c, out[0], out[1]])?;
+    Ok((values, indices))
 }
 
 fn pool_geom(op: &'static str, input: &[usize], spec: &Pool2dSpec) -> TensorResult<Geom> {
@@ -275,6 +393,24 @@ fn host_map<T: Real>(
 }
 
 impl Tensor {
+    /// Maxima over windows of `[n, c, l]`, and the position of each along `l` in an `I32`
+    /// tensor.
+    pub fn max_pool1d(&self, spec: &Pool1dSpec) -> TensorResult<(Tensor, Tensor)> {
+        let (values, indices) = lift_line(self)?.max_pool2d(&spec.planar())?;
+        Ok((drop_line(&values)?, drop_line(&indices)?))
+    }
+
+    /// Means over windows of `[n, c, l]`, as [`avg_pool2d`](Tensor::avg_pool2d).
+    pub fn avg_pool1d(&self, spec: &Pool1dSpec) -> TensorResult<Tensor> {
+        drop_line(&lift_line(self)?.avg_pool2d(&spec.planar())?)
+    }
+
+    /// Maximum of each of the `out[0] x out[1]` regions that partition each image, and its
+    /// flat `h * w` position as `I32`; the first maximum wins.
+    pub fn adaptive_max_pool2d(&self, out: [usize; 2]) -> TensorResult<(Tensor, Tensor)> {
+        adaptive_max_pool2d(self, out)
+    }
+
     /// Maxima over windows of `[n, c, h, w]`, and the flat `h * w` index of each in an
     /// `I32` tensor for the backward pass.
     pub fn max_pool2d(&self, spec: &Pool2dSpec) -> TensorResult<(Tensor, Tensor)> {
@@ -512,6 +648,33 @@ mod tests {
         let n: usize = dims.iter().product();
         let data: Vec<f32> = (0..n).map(|i| ((i * 7) % 13) as f32).collect();
         Tensor::from_vec(data, dims, &Device::cpu()).unwrap()
+    }
+
+    #[test]
+    fn adaptive_max_and_line_pools_match_hand_values() {
+        let check = |device: &Device| {
+            let data = vec![1.0f32, 9.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 2.0];
+            let x = Tensor::from_vec(data, &[1, 1, 3, 3], &Device::cpu())
+                .unwrap()
+                .to(device)
+                .unwrap();
+            let floats = |t: &Tensor| t.to_vec::<f32>().unwrap();
+            let (max, at) = x.adaptive_max_pool2d([2, 2]).unwrap();
+            assert_eq!(floats(&max), [9.0, 9.0, 8.0, 8.0]);
+            assert_eq!(at.to_vec::<i32>().unwrap(), [1, 1, 7, 7]);
+            let line = x.reshape(&[1, 1, 9]).unwrap();
+            let (max, at) = line.max_pool1d(&Pool1dSpec::new(3)).unwrap();
+            assert_eq!(max.dims(), [1, 1, 3]);
+            assert_eq!(floats(&max), [9.0, 6.0, 8.0]);
+            assert_eq!(at.to_vec::<i32>().unwrap(), [1, 5, 7]);
+            let avg = line.avg_pool1d(&Pool1dSpec::new(4)).unwrap();
+            assert_eq!(floats(&avg), [4.25, 6.5]);
+        };
+        check(&Device::cpu());
+        #[cfg(feature = "gpu")]
+        if let Ok(gpu) = Device::default_gpu() {
+            check(&gpu);
+        }
     }
 
     #[test]
