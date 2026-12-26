@@ -242,6 +242,8 @@ pub(crate) fn jvp_rule(
         | Op::ScatterAdd { .. }
         | Op::Cat0
         | Op::MaxPool2dBackward { .. }
+        | Op::Unfold2d(_)
+        | Op::Fold2d { .. }
         | Op::AvgPool2d(_)
         | Op::AvgPool2dBackward { .. }
         | Op::AdaptiveAvgPool2d(_)

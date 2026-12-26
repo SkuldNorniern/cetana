@@ -190,6 +190,8 @@ fn primitive(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
         Op::Conv2dBackwardWeight { weight_dims, spec } => {
             one(x?.conv2d_backward_weight(at(inputs, 1)?, weight_dims, spec))
         }
+        Op::Unfold2d(spec) => one(x?.unfold2d(spec)),
+        Op::Fold2d { output, spec } => one(x?.fold2d(*output, spec)),
         Op::MaxPool2d(spec) => {
             let (out, indices) = x?.max_pool2d(spec)?;
             Ok(vec![out, indices])

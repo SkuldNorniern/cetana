@@ -9,7 +9,7 @@ use super::fuse::Fused;
 use crate::device::Device;
 use crate::tensor::{
     AttentionSpec, Conv2dSpec, FloatClass, MathOp, Pool2dSpec, RandomKind, SampleConfig, ScanOp,
-    Tensor,
+    Tensor, Unfold2dSpec,
 };
 
 /// Name of one value in a [`Graph`].
@@ -191,6 +191,11 @@ pub enum Op {
         weight_dims: Vec<usize>,
         spec: Conv2dSpec,
     },
+    Unfold2d(Unfold2dSpec),
+    Fold2d {
+        output: [usize; 2],
+        spec: Unfold2dSpec,
+    },
     MaxPool2d(Pool2dSpec),
     MaxPool2dBackward {
         input_dims: Vec<usize>,
@@ -337,6 +342,8 @@ impl Op {
             Op::Conv2d(_) => "conv2d",
             Op::Conv2dBackwardInput { .. } => "conv2d_backward_input",
             Op::Conv2dBackwardWeight { .. } => "conv2d_backward_weight",
+            Op::Unfold2d(_) => "unfold2d",
+            Op::Fold2d { .. } => "fold2d",
             Op::MaxPool2d(_) => "max_pool2d",
             Op::MaxPool2dBackward { .. } => "max_pool2d_backward",
             Op::AvgPool2d(_) => "avg_pool2d",

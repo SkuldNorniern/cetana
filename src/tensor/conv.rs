@@ -75,7 +75,7 @@ pub(super) fn expect_dims(grad: &Tensor, dims: &[usize]) -> TensorResult<()> {
 }
 
 /// Host unfolding of `x` to `[c * taps, n * positions]`, images side by side.
-fn im2col(x: &Tensor, geom: &Geom) -> TensorResult<Tensor> {
+pub(super) fn im2col(x: &Tensor, geom: &Geom) -> TensorResult<Tensor> {
     let dims = [geom.c * geom.taps(), geom.n * geom.positions()];
     let cpu = Device::cpu();
     match x.dtype() {
@@ -85,7 +85,7 @@ fn im2col(x: &Tensor, geom: &Geom) -> TensorResult<Tensor> {
 }
 
 /// Host adjoint of [`im2col`].
-fn col2im(cols: &Tensor, geom: &Geom) -> TensorResult<Tensor> {
+pub(super) fn col2im(cols: &Tensor, geom: &Geom) -> TensorResult<Tensor> {
     let cpu = Device::cpu();
     match cols.dtype() {
         DType::F64 => Tensor::from_vec(

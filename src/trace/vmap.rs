@@ -283,7 +283,12 @@ fn rule(
             let refs: Vec<&Tensor> = flat.iter().collect();
             Ok(Some(unflatten(apply(&node.op, &refs)?, graph, node, size)?))
         }
-        Op::Conv2d(_) | Op::MaxPool2d(_) | Op::AvgPool2d(_) | Op::AdaptiveAvgPool2d(_)
+        Op::Conv2d(_)
+        | Op::Unfold2d(_)
+        | Op::Fold2d { .. }
+        | Op::MaxPool2d(_)
+        | Op::AvgPool2d(_)
+        | Op::AdaptiveAvgPool2d(_)
             if first_batched && rest_shared =>
         {
             let mut dims = dims_of(graph, &node.inputs, 0);

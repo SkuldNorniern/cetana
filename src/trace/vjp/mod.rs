@@ -291,6 +291,11 @@ fn primary_vjp(
             Ok(vec![Some(dx), None])
         }
         Op::Conv2d(spec) => conv2d_vjp(arg(ins, 0)?, arg(ins, 1)?, g, spec, need2(0)),
+        Op::Unfold2d(spec) => {
+            let d = arg(ins, 0)?.dims();
+            some(g.fold2d([d[2], d[3]], spec))
+        }
+        Op::Fold2d { spec, .. } => some(g.unfold2d(spec)),
         Op::MaxPool2d(spec) => {
             some(g.max_pool2d_backward(arg(outs, 1)?, arg(ins, 0)?.dims(), spec))
         }

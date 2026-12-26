@@ -1,6 +1,6 @@
 use crate::autodiff::error::AutodiffResult;
 use crate::autodiff::var::Var;
-use crate::tensor::Conv2dSpec;
+use crate::tensor::{Conv2dSpec, Unfold2dSpec};
 use crate::trace::Op;
 impl Var {
     /// Cross-correlation of `[n, c, h, w]` with `[o, c / groups, kh, kw]` weights.
@@ -14,6 +14,26 @@ impl Var {
             vec![value],
             None,
         )
+    }
+}
+
+impl Var {
+    /// [`Tensor::unfold2d`](crate::tensor::Tensor::unfold2d).
+    pub fn unfold2d(&self, spec: &Unfold2dSpec) -> AutodiffResult<Var> {
+        let x = self.value();
+        let value = x.unfold2d(spec)?;
+        Var::recorded(Op::Unfold2d(*spec), &[self], vec![x], vec![value], None)
+    }
+
+    /// [`Tensor::fold2d`](crate::tensor::Tensor::fold2d).
+    pub fn fold2d(&self, output: [usize; 2], spec: &Unfold2dSpec) -> AutodiffResult<Var> {
+        let x = self.value();
+        let value = x.fold2d(output, spec)?;
+        let op = Op::Fold2d {
+            output,
+            spec: *spec,
+        };
+        Var::recorded(op, &[self], vec![x], vec![value], None)
     }
 }
 

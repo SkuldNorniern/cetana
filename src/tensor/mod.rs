@@ -35,6 +35,7 @@ mod slice_write;
 mod sort;
 mod statistics;
 mod storage;
+mod unfold;
 mod update;
 mod view;
 mod window;
@@ -71,6 +72,7 @@ pub use scatter::ScatterReduce;
 pub(crate) use scatter::scatter_reduce;
 pub(crate) use statistics::{finite_max, reduced_count, reduced_dims, variance_divisor};
 pub(crate) use storage::Storage;
+pub use unfold::Unfold2dSpec;
 pub(crate) use update::{
     AdamTensors, AdamUpdate, RuleUpdate, SgdUpdate, UpdateClock, adam_update_many,
 };
