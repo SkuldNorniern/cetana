@@ -76,6 +76,29 @@ fn primitive(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
         }
         Op::Matmul => one(x?.matmul(at(inputs, 1)?)),
         Op::MatmulBias => one(x?.matmul_bias(at(inputs, 1)?, at(inputs, 2)?)),
+        Op::Cholesky => one(x?.cholesky()),
+        Op::TriangularSolve {
+            lower,
+            transpose,
+            unit,
+        } => one(x?.triangular_solve(at(inputs, 1)?, *lower, *transpose, *unit)),
+        Op::Solve => one(x?.solve(at(inputs, 1)?)),
+        Op::Slogdet => {
+            let (sign, logabs) = x?.slogdet()?;
+            Ok(vec![sign, logabs])
+        }
+        Op::Qr => {
+            let (q, r) = x?.qr()?;
+            Ok(vec![q, r])
+        }
+        Op::Eigh => {
+            let (w, v) = x?.eigh()?;
+            Ok(vec![w, v])
+        }
+        Op::Svd => {
+            let (u, s, vh) = x?.svd()?;
+            Ok(vec![u, s, vh])
+        }
         Op::Reshape(dims) => one(x?.reshape(dims)),
         Op::Permute(perm) => one(x?.permute(perm)),
         Op::Transpose(a, b) => one(x?.transpose(*a, *b)),

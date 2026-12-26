@@ -250,6 +250,13 @@ fn rule(
             let refs: Vec<&Tensor> = lifted.iter().collect();
             run(&node.op, &refs)
         }
+        Op::Cholesky | Op::Slogdet | Op::Qr | Op::Eigh | Op::Svd if first_batched => {
+            run(&node.op, &[&args[0].0])
+        }
+        Op::TriangularSolve { .. } | Op::Solve => {
+            let (a, b) = (expand(&args[0], size)?, expand(&args[1], size)?);
+            run(&node.op, &[&a, &b])
+        }
         Op::BroadcastTo(dims) => {
             let lifted = lift(&args[0], rank(0), dims.len())?;
             run(&Op::BroadcastTo(with_batch(size, dims)), &[&lifted])

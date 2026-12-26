@@ -344,6 +344,13 @@ fn primary_vjp(
         | Op::CustomVjp { .. }
         | Op::CustomJvp { .. }
         | Op::WriteSliceAt { .. }
+        | Op::Cholesky
+        | Op::TriangularSolve { .. }
+        | Op::Solve
+        | Op::Slogdet
+        | Op::Qr
+        | Op::Eigh
+        | Op::Svd
         | Op::Host(_) => return Ok(None),
     }
     .map(Some)?)

@@ -100,6 +100,25 @@ pub enum Op {
     },
     Matmul,
     MatmulBias,
+    /// [`cholesky`](crate::tensor::Tensor::cholesky) of the input.
+    Cholesky,
+    /// [`triangular_solve`](crate::tensor::Tensor::triangular_solve) of the first input
+    /// against the second.
+    TriangularSolve {
+        lower: bool,
+        transpose: bool,
+        unit: bool,
+    },
+    /// [`solve`](crate::tensor::Tensor::solve) of the first input against the second.
+    Solve,
+    /// [`slogdet`](crate::tensor::Tensor::slogdet): sign and log absolute determinant.
+    Slogdet,
+    /// [`qr`](crate::tensor::Tensor::qr): `q` and `r`.
+    Qr,
+    /// [`eigh`](crate::tensor::Tensor::eigh): eigenvalues and eigenvectors.
+    Eigh,
+    /// [`svd`](crate::tensor::Tensor::svd): `u`, singular values and `vh`.
+    Svd,
     Reshape(Vec<usize>),
     Permute(Vec<usize>),
     Transpose(usize, usize),
@@ -306,6 +325,13 @@ impl Op {
             Op::Sort { .. } => "sort",
             Op::Matmul => "matmul",
             Op::MatmulBias => "matmul_bias",
+            Op::Cholesky => "cholesky",
+            Op::TriangularSolve { .. } => "triangular_solve",
+            Op::Solve => "solve",
+            Op::Slogdet => "slogdet",
+            Op::Qr => "qr",
+            Op::Eigh => "eigh",
+            Op::Svd => "svd",
             Op::Reshape(_) => "reshape",
             Op::Permute(_) => "permute",
             Op::Transpose(..) => "transpose",

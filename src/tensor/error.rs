@@ -73,6 +73,17 @@ pub enum TensorError {
         after: usize,
     },
     Einsum(EinsumError),
+    /// A linear-algebra operand whose last two dimensions are not one square matrix.
+    NotSquare {
+        op: &'static str,
+        dims: Vec<usize>,
+    },
+    /// A matrix side above what the device kernel of `op` holds.
+    MatrixTooLarge {
+        op: &'static str,
+        n: usize,
+        max: usize,
+    },
     /// Sequence offsets that do not run from zero, never decreasing, to the token count.
     SeqLens {
         index: usize,
@@ -190,6 +201,18 @@ impl Display for TensorError {
                 "cannot pad axis {axis} of extent {extent} by {before} and {after}"
             ),
             TensorError::Einsum(error) => write!(f, "einsum: {error}"),
+            TensorError::NotSquare { op, dims } => {
+                write!(
+                    f,
+                    "{op} needs square matrices in the last two axes, got {dims:?}"
+                )
+            }
+            TensorError::MatrixTooLarge { op, n, max } => {
+                write!(
+                    f,
+                    "{op} on a device takes matrices up to {max} wide, got {n}"
+                )
+            }
             TensorError::SeqLens {
                 index,
                 value,

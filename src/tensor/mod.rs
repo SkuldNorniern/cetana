@@ -12,6 +12,7 @@ mod dense;
 mod deterministic;
 mod distance;
 mod error;
+mod factor;
 mod fused;
 #[cfg(feature = "gpu")]
 mod gpu;
