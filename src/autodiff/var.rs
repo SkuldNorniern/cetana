@@ -54,25 +54,22 @@ pub(super) struct Recorded {
     op: Op,
     ins: Vec<Tensor>,
     outs: Vec<Tensor>,
+    output: usize,
     need: Vec<bool>,
     epoch: u64,
 }
 
 impl Recorded {
-    /// Gradients of the operation's inputs given the gradient of its first output, `None`
-    /// for inputs that need none.
+    /// Gradients of the operation's inputs given the gradient of the output the node
+    /// stands for, `None` for inputs that need none.
     pub(super) fn backward(&self, grad: &Tensor) -> AutodiffResult<Vec<Option<Tensor>>> {
         let stale = |t: &Tensor| t.modified_after(self.epoch);
         if self.ins.iter().any(stale) || self.outs.iter().any(stale) {
             return Err(AutodiffError::SavedTensorModified { op: self.op.name() });
         }
-        Ok(vjp_rule(
-            &self.op,
-            &self.ins,
-            &self.outs,
-            &[Some(grad.clone())],
-            &self.need,
-        )?)
+        let mut gs = vec![None; self.output + 1];
+        gs[self.output] = Some(grad.clone());
+        Ok(vjp_rule(&self.op, &self.ins, &self.outs, &gs, &self.need)?)
     }
 }
 
@@ -203,6 +200,23 @@ impl Var {
         Ok(Var::recorded_unchecked(op, inputs, ins, outs, window))
     }
 
+    /// One [`Var`] per result of `op`, each differentiated through its own output.
+    pub(super) fn recorded_each(
+        op: Op,
+        inputs: &[&Var],
+        ins: Vec<Tensor>,
+        outs: Vec<Tensor>,
+    ) -> AutodiffResult<Vec<Var>> {
+        for out in &outs {
+            check(op.name(), AnomalyPhase::Forward, out)?;
+        }
+        Ok((0..outs.len())
+            .map(|output| {
+                Var::recorded_at(op.clone(), inputs, ins.clone(), outs.clone(), output, None)
+            })
+            .collect())
+    }
+
     /// [`Var::recorded`] without the anomaly check.
     pub(super) fn recorded_unchecked(
         op: Op,
@@ -211,7 +225,18 @@ impl Var {
         outs: Vec<Tensor>,
         window: Option<Window>,
     ) -> Var {
-        let value = outs[0].clone();
+        Var::recorded_at(op, inputs, ins, outs, 0, window)
+    }
+
+    fn recorded_at(
+        op: Op,
+        inputs: &[&Var],
+        ins: Vec<Tensor>,
+        outs: Vec<Tensor>,
+        output: usize,
+        window: Option<Window>,
+    ) -> Var {
+        let value = outs[output].clone();
         if !is_grad_enabled() || !inputs.iter().any(|input| input.requires_grad()) {
             return Var::new(value);
         }
@@ -223,6 +248,7 @@ impl Var {
                 op,
                 ins,
                 outs,
+                output,
                 need,
                 epoch,
             }),

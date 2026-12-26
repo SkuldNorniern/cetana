@@ -9,8 +9,8 @@ use super::forward::push;
 use super::grad::is_float;
 use super::graph::{Op, ReduceOp};
 use super::vjp::{
-    atan2_vjp, binary_scalar_vjp, binary_vjp, expand_reduced, math_vjp, reduce_vjp, scalar_like,
-    unary_vjp,
+    atan2_vjp, binary_scalar_vjp, binary_vjp, diag_embed, diagonal, expand_reduced, gaps, math_vjp,
+    reduce_vjp, scalar_like, symmetric, unary_vjp,
 };
 use crate::tensor::ScanOp;
 use crate::tensor::{Tensor, TensorError, TensorResult};
@@ -75,6 +75,60 @@ fn bilinear(
         .map(|tb| f(&ins[0], &tb))
         .transpose()?;
     Ok(vec![plus(left, right)?])
+}
+
+fn swap_last(t: &Tensor) -> TensorResult<Tensor> {
+    t.transpose(t.rank() - 2, t.rank() - 1)
+}
+
+/// Tangent of `cholesky(a) = l` for the symmetric part of the tangent `ta`.
+fn cholesky_jvp(l: &Tensor, ta: &Tensor) -> TensorResult<Tensor> {
+    let x = l.triangular_solve(&symmetric(ta)?, true, false, false)?;
+    let m = swap_last(&l.triangular_solve(&swap_last(&x)?, true, false, false)?)?;
+    let phi = m
+        .tril(0)?
+        .sub(&diag_embed(&diagonal(&m)?)?.mul_scalar(0.5)?)?;
+    l.matmul(&phi)
+}
+
+/// Tangent of `x = op(a)^-1 b` from tangents of `a` and `b`.
+fn triangular_solve_jvp(
+    a: &Tensor,
+    x: &Tensor,
+    ta: Option<Tensor>,
+    tb: Option<Tensor>,
+    [lower, transpose, unit]: [bool; 3],
+) -> TensorResult<Option<Tensor>> {
+    let mut rhs = tb;
+    if let Some(ta) = ta {
+        let edge = isize::from(unit);
+        let part = if lower {
+            ta.tril(-edge)?
+        } else {
+            ta.triu(edge)?
+        };
+        let part = if transpose { swap_last(&part)? } else { part };
+        let term = part.matmul(x)?.neg()?;
+        rhs = plus(rhs, Some(term))?;
+    }
+    rhs.map(|r| a.triangular_solve(&r, lower, transpose, unit))
+        .transpose()
+}
+
+fn solve_jvp(
+    a: &Tensor,
+    x: &Tensor,
+    ta: Option<Tensor>,
+    tb: Option<Tensor>,
+) -> TensorResult<Option<Tensor>> {
+    let term = ta.map(|ta| ta.matmul(x)?.neg()).transpose()?;
+    plus(tb, term)?.map(|r| a.solve(&r)).transpose()
+}
+
+fn eigh_jvp(w: &Tensor, v: &Tensor, ta: &Tensor) -> TensorResult<Vec<Option<Tensor>>> {
+    let m = swap_last(v)?.matmul(&symmetric(ta)?)?.matmul(v)?;
+    let dv = v.matmul(&gaps(w)?.mul(&m)?)?;
+    Ok(vec![Some(diagonal(&m)?), Some(dv)])
 }
 
 fn decomposed(op: &Op, ins: &[Tensor], ts: &[Option<Tensor>]) -> TraceResult<Vec<Option<Tensor>>> {
@@ -205,6 +259,35 @@ pub(crate) fn jvp_rule(
             let mut product = bilinear(ts, ins, |a, b| a.matmul(b))?;
             vec![plus(product.remove(0), t(2))?]
         }
+        Op::Cholesky => match t(0) {
+            Some(ta) => one(cholesky_jvp(arg(outs, 0)?, &ta))?,
+            None => vec![None],
+        },
+        Op::TriangularSolve {
+            lower,
+            transpose,
+            unit,
+        } => vec![triangular_solve_jvp(
+            arg(ins, 0)?,
+            arg(outs, 0)?,
+            t(0),
+            t(1),
+            [*lower, *transpose, *unit],
+        )?],
+        Op::Solve => vec![solve_jvp(arg(ins, 0)?, arg(outs, 0)?, t(0), t(1))?],
+        Op::Slogdet => match t(0) {
+            Some(ta) => {
+                let a = arg(ins, 0)?;
+                let r = a.rank();
+                let inv_t = swap_last(&a.inverse()?)?;
+                vec![None, Some(inv_t.mul(&ta)?.sum(&[r - 2, r - 1], false)?)]
+            }
+            None => vec![None, None],
+        },
+        Op::Eigh => match t(0) {
+            Some(ta) => eigh_jvp(arg(outs, 0)?, arg(outs, 1)?, &ta)?,
+            None => vec![None, None],
+        },
         Op::Conv2d(spec) => bilinear(ts, ins, |x, w| x.conv2d(w, spec))?,
         Op::Conv2dBackwardInput { input_dims, spec } => {
             bilinear(ts, ins, |g, w| g.conv2d_backward_input(w, input_dims, spec))?
@@ -265,16 +348,7 @@ pub(crate) fn jvp_rule(
         Op::ScanLoop { .. } => return scan_loop_jvp(op, ins, ts),
         Op::Cond { .. } => return cond_jvp(op, ins, ts),
         Op::CustomVjp { .. } | Op::CustomJvp { .. } => return custom_jvp_rule(op, ins, outs, ts),
-        Op::While { .. }
-        | Op::GroupedMatmul
-        | Op::GroupedMatmulWeight
-        | Op::Cholesky
-        | Op::TriangularSolve { .. }
-        | Op::Solve
-        | Op::Slogdet
-        | Op::Qr
-        | Op::Eigh
-        | Op::Svd => {
+        Op::While { .. } | Op::GroupedMatmul | Op::GroupedMatmulWeight | Op::Qr | Op::Svd => {
             return Err(TensorError::NotDifferentiable { op: op.name() }.into());
         }
     })

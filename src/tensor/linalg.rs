@@ -168,7 +168,7 @@ fn svd_host<T: Real + Element>(
 }
 
 /// Identity matrices shaped like the square matrices of `t`.
-fn identity_like(t: &Tensor) -> TensorResult<Tensor> {
+pub(crate) fn identity_like(t: &Tensor) -> TensorResult<Tensor> {
     let n = t.dims()[t.rank() - 1];
     let eye: Vec<f64> = (0..n * n)
         .map(|i| if i / n == i % n { 1.0 } else { 0.0 })

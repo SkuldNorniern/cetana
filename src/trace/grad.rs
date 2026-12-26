@@ -687,6 +687,15 @@ mod tests {
             ),
             ("matmul", Box::new(|v| v[0].matmul(&v[1])), mm),
             (
+                "linalg",
+                Box::new(|v| {
+                    let (q, r) = v[0].qr()?;
+                    let (u, s, vh) = v[0].svd()?;
+                    q.add(&u)?.mul(&s.unsqueeze(1)?)?.matmul(&r.add(&vh)?)
+                }),
+                vec![input(&[2, 4, 3], 93, -1.0, 1.0)],
+            ),
+            (
                 "views",
                 Box::new(|v| {
                     v[0].reshape(&[6, 4])?

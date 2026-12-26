@@ -64,6 +64,7 @@ pub(crate) use fused::{clip_factor, scale_many_by, sum_of_squares_tensor};
 pub use fused::{scale_many, sum_of_squares};
 pub(crate) use index::{along_axis_dims, select_index};
 pub(crate) use kda::{kda, kda_backward};
+pub(crate) use linalg::identity_like;
 pub use math::{FloatClass, MathOp};
 pub(crate) use order::{kthvalue, median, quantile};
 pub use pool::{Pool1dSpec, Pool2dSpec};

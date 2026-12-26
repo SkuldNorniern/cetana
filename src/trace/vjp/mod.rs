@@ -20,7 +20,11 @@ pub(crate) use activation::{atan2_vjp, math_vjp, unary_vjp};
 use conv::conv2d_vjp;
 use elementwise::where_vjp;
 pub(crate) use elementwise::{binary_scalar_vjp, binary_vjp};
-use linalg::matmul_vjp;
+use linalg::{
+    cholesky_vjp, eigh_vjp, matmul_vjp, qr_vjp, slogdet_vjp, solve_vjp, svd_vjp,
+    triangular_solve_vjp,
+};
+pub(crate) use linalg::{diag_embed, diagonal, gaps, symmetric};
 pub(crate) use reduce::expand_reduced;
 pub(crate) use reduce::reduce_vjp;
 use reduce::{scan_vjp, softmax_vjp};
@@ -113,6 +117,7 @@ pub(crate) fn vjp_rule(
         }
         Op::While { .. } => return Err(TensorError::NotDifferentiable { op: op.name() }.into()),
         Op::Host(rule) => return (rule.backward)(ins, outs, gs),
+        Op::Slogdet | Op::Qr | Op::Eigh | Op::Svd => return Ok(factor_vjp(op, ins, outs, gs)?),
         _ => {}
     }
     let secondary = gs.iter().skip(1).any(Option::is_some);
@@ -130,6 +135,34 @@ pub(crate) fn vjp_rule(
         Some(grads) => Ok(grads),
         None => decomposed(op, ins, gs, need),
     }
+}
+
+/// Gradients of the several-output factorizations from any subset of output cotangents.
+fn factor_vjp(
+    op: &Op,
+    ins: &[Tensor],
+    outs: &[Tensor],
+    gs: &[Option<Tensor>],
+) -> TensorResult<Vec<Option<Tensor>>> {
+    let g = |at: usize| gs.get(at).and_then(Option::as_ref);
+    let a = arg(ins, 0)?;
+    let grad = match op {
+        Op::Slogdet => g(1).map(|g| slogdet_vjp(a, g)).transpose()?,
+        Op::Qr if g(0).is_some() || g(1).is_some() => {
+            Some(qr_vjp(a, arg(outs, 0)?, arg(outs, 1)?, g(0), g(1))?)
+        }
+        Op::Eigh if g(0).is_some() || g(1).is_some() => {
+            Some(eigh_vjp(arg(outs, 0)?, arg(outs, 1)?, g(0), g(1))?)
+        }
+        Op::Svd if (0..3).any(|i| g(i).is_some()) => Some(svd_vjp(
+            [arg(outs, 0)?, arg(outs, 1)?, arg(outs, 2)?],
+            g(0),
+            g(1),
+            g(2),
+        )?),
+        _ => None,
+    };
+    Ok(vec![grad])
 }
 
 fn primary_vjp(
@@ -195,6 +228,19 @@ fn primary_vjp(
             grads.push(Some(g.clone()));
             Ok(grads)
         }
+        Op::Cholesky => some(cholesky_vjp(arg(outs, 0)?, g)),
+        Op::TriangularSolve {
+            lower,
+            transpose,
+            unit,
+        } => triangular_solve_vjp(
+            arg(ins, 0)?,
+            arg(outs, 0)?,
+            g,
+            [*lower, *transpose, *unit],
+            need2(0),
+        ),
+        Op::Solve => solve_vjp(arg(ins, 0)?, arg(outs, 0)?, g, need2(0)),
         Op::Reshape(_) => some(reshape_vjp(g, arg(ins, 0)?.dims())),
         Op::Permute(perm) => some(permute_vjp(g, perm)),
         Op::Transpose(a, b) => some(g.transpose(*a, *b)),
@@ -344,9 +390,6 @@ fn primary_vjp(
         | Op::CustomVjp { .. }
         | Op::CustomJvp { .. }
         | Op::WriteSliceAt { .. }
-        | Op::Cholesky
-        | Op::TriangularSolve { .. }
-        | Op::Solve
         | Op::Slogdet
         | Op::Qr
         | Op::Eigh

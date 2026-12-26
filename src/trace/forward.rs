@@ -194,7 +194,7 @@ mod tests {
     use super::*;
     use crate::autodiff::check::{Input, input, tensor};
     use crate::device::Device;
-    use crate::tensor::{Conv2dSpec, Pool2dSpec, TensorResult};
+    use crate::tensor::{Conv2dSpec, Pool2dSpec, TensorResult, identity_like};
     use crate::trace::check::assert_close;
     use crate::trace::{flat_grad, jacfwd, jacrev};
 
@@ -214,6 +214,33 @@ mod tests {
         };
         let mask = tensor(&input(&[2, 3], 90, -0.5, 0.5), DType::F64, &cpu);
         vec![
+            (
+                "linalg",
+                Box::new(|v| {
+                    let eye = identity_like(&v[0])?;
+                    let a = v[0]
+                        .add(&v[0].transpose(1, 2)?)?
+                        .add(&eye.mul_scalar(4.0)?)?;
+                    let g = v[0].add(&eye.mul_scalar(3.0)?)?;
+                    let l = a.cholesky()?;
+                    let (sign, logabs) = g.slogdet()?;
+                    let (w, vecs) = a.eigh()?;
+                    Ok(vec![
+                        l.triangular_solve(&v[1], true, false, false)?,
+                        g.triangular_solve(&v[1], false, true, true)?,
+                        g.solve(&v[1])?,
+                        l,
+                        sign,
+                        logabs,
+                        w,
+                        vecs,
+                    ])
+                }),
+                vec![
+                    input(&[2, 3, 3], 91, -1.0, 1.0),
+                    input(&[2, 3, 2], 92, -1.0, 1.0),
+                ],
+            ),
             (
                 "elementwise",
                 Box::new(|v| {
