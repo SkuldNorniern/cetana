@@ -24,6 +24,34 @@ out[i] = {load}
     )
 }
 
+/// `i64` buffers are `u32` word pairs, low word first: narrowing keeps the low word, widening
+/// sign-extends.
+const NARROW_I64: &str = "push P { n: u32 }
+@workgroup_size(256)
+kernel narrow_i64(x: device buffer<u32>, out: device mut buffer<i32>, p: P, id: global_id) {
+let i = id.x
+if i < p.n {
+out[i] = bitcast_i32(x[2u32 * i])
+}
+}
+";
+
+const WIDEN_I32: &str = "push P { n: u32 }
+@workgroup_size(256)
+kernel widen_i32(x: device buffer<i32>, out: device mut buffer<u32>, p: P, id: global_id) {
+let i = id.x
+if i < p.n {
+let v = x[i]
+out[2u32 * i] = bitcast_u32(v)
+let hi = 0u32
+if v < 0 {
+hi = 4294967295u32
+}
+out[2u32 * i + 1u32] = hi
+}
+}
+";
+
 const HALF_PROBE: &str = "push P { n: u32 }
 @workgroup_size(256)
 kernel half_probe(x: device mut buffer<f16>, p: P, id: global_id) {
@@ -74,6 +102,24 @@ impl Gpu {
             self.require_double()?;
         }
         let op = "cast_dev";
+        let index_cast = match (x.dtype, to) {
+            (DType::I64, DType::I32) => Some(("narrow_i64", NARROW_I64)),
+            (DType::I32, DType::I64) => Some(("widen_i32", WIDEN_I32)),
+            _ => None,
+        };
+        if let Some((name, source)) = index_cast {
+            let out = self.alloc_dev_dtype(x.len, to)?;
+            if x.len > 0 {
+                self.launch_groups(
+                    Kernel::new(name, "i32"),
+                    || Ok(source.to_owned()),
+                    &[x, &out],
+                    &[count(op, x.len)?],
+                    groups_for(op, x.len)?,
+                )?;
+            }
+            return Ok(out);
+        }
         let ty = |dtype| match dtype {
             DType::I32 => Some("i32"),
             other => compute_buffer(other),

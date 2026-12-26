@@ -167,7 +167,11 @@ pub(in crate::tensor) fn atan2(y: &Tensor, x: &Tensor) -> TensorResult<Tensor> {
 
 pub(in crate::tensor) fn cast(a: &Tensor, to: DType) -> TensorResult<Tensor> {
     let known = [DType::F32, DType::BF16, DType::F16, DType::F64, DType::I32];
-    if !known.contains(&a.dtype) || !known.contains(&to) {
+    let index_cast = matches!(
+        (a.dtype, to),
+        (DType::I64, DType::I32) | (DType::I32, DType::I64)
+    );
+    if !index_cast && (!known.contains(&a.dtype) || !known.contains(&to)) {
         return Err(unsupported("to_dtype", to));
     }
     let a_dense = dense(a)?;
@@ -234,6 +238,16 @@ mod tests {
             .unwrap();
         let got = floats.to(&device).unwrap().to_dtype(DType::I32).unwrap();
         assert_eq!(got.to(&cpu).unwrap().to_vec::<i32>().unwrap(), want);
+        let wide = ints.to(&device).unwrap().to_dtype(DType::I64).unwrap();
+        assert_eq!(
+            wide.to(&cpu).unwrap().to_vec::<i64>().unwrap(),
+            [-7i64, 0, 3, 1 << 20, 12345]
+        );
+        let narrow = wide.to_dtype(DType::I32).unwrap().to(&cpu).unwrap();
+        assert_eq!(
+            narrow.to_vec::<i32>().unwrap(),
+            ints.to_vec::<i32>().unwrap()
+        );
     }
 
     #[test]
