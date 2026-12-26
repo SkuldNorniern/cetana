@@ -6,6 +6,7 @@ use crate::device::Device;
 use crate::tensor::{
     Composite, PadMode, ScatterReduce, Tensor, diag, einsum, kthvalue, median, pad, quantile,
     repeat_interleave, scatter_reduce, tile, upsample_bilinear2d, upsample_nearest2d,
+    weighted_bincount,
 };
 
 impl Composite for Var {
@@ -129,6 +130,11 @@ impl Var {
     /// [`Tensor::quantile`]; the gradient flows to the two interpolated positions.
     pub fn quantile(&self, q: f64, axis: usize, keepdim: bool) -> AutodiffResult<Var> {
         quantile(self, q, axis, keepdim)
+    }
+
+    /// Sum of `weights` per bin of the integer tensor `x`, as [`Tensor::bincount`].
+    pub fn bincount(x: &Tensor, len: usize, weights: &Var) -> AutodiffResult<Var> {
+        weighted_bincount(x, len, weights)
     }
 
     /// Sum of products over the labels of `equation`.
