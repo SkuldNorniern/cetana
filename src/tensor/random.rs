@@ -188,6 +188,20 @@ impl Tensor {
     }
 }
 
+impl Tensor {
+    /// 0 or 1 per element, 1 with the probability that element of this float tensor holds,
+    /// drawn from the stream of `key`; see [`Tensor::random_key`]. The draws have `f32`
+    /// resolution, and the result has the dtype of `self`.
+    pub fn bernoulli(&self, key: &Tensor) -> TensorResult<Tensor> {
+        check_float(self.dtype())?;
+        let draws = Tensor::random(RandomKind::Uniform, self.dims(), DType::F32, key)?;
+        let full = |v: f64| Tensor::full(&[1], v, self.dtype(), &self.device());
+        draws
+            .lt(&self.to_dtype(DType::F32)?)?
+            .where_(&full(1.0)?, &full(0.0)?)
+    }
+}
+
 /// `x` with the low 16 bits of its pattern raised by the low 16 bits of `word` and cleared.
 fn dither_bf16(x: f32, word: u32) -> f32 {
     f32::from_bits(x.to_bits().wrapping_add(word & 0xFFFF) & 0xFFFF_0000)
@@ -241,6 +255,29 @@ mod tests {
             philox4x32_10([u32::MAX; 4], [u32::MAX; 2]),
             [0x408f_276d, 0x41c8_3b0e, 0xa20b_c7c6, 0x6d54_51fd]
         );
+    }
+
+    #[test]
+    fn bernoulli_follows_probabilities_and_key() {
+        let check = |device: &Device| {
+            let p = Tensor::from_slice(&[0.0f32, 1.0, 0.25], &[3, 1], device)
+                .unwrap()
+                .broadcast_to(&[3, 4000])
+                .unwrap();
+            let key = Tensor::random_key(9, 0, device).unwrap();
+            let draw = p.bernoulli(&key).unwrap().to_vec::<f32>().unwrap();
+            assert!(draw[..4000].iter().all(|&v| v == 0.0));
+            assert!(draw[4000..8000].iter().all(|&v| v == 1.0));
+            let ones = draw[8000..].iter().filter(|&&v| v == 1.0).count();
+            assert!(draw[8000..].iter().all(|&v| v == 0.0 || v == 1.0));
+            assert!(ones.abs_diff(1000) < 150, "{ones}");
+            draw
+        };
+        let _host = check(&Device::cpu());
+        #[cfg(feature = "gpu")]
+        if let Some(device) = gpu() {
+            assert_eq!(check(&device), _host);
+        }
     }
 
     #[test]
