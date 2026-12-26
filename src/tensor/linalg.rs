@@ -4,7 +4,7 @@ use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
 use super::factor::{self, Real};
 #[cfg(feature = "gpu")]
-use super::gpu::{buffer, dense, unsupported, wrap};
+use super::gpu::{buffer, dense, wrap};
 use crate::device::Device;
 #[cfg(feature = "gpu")]
 use crate::kernels::FACTOR_MAX_DIM;
@@ -375,7 +375,7 @@ impl Tensor {
 
     /// Reduced QR of each `m x n` matrix by Householder reflections: `q`, `m x k`, with
     /// orthonormal columns and upper triangular `r`, `k x n`, with a non-negative
-    /// diagonal, `k = min(m, n)`. Host only.
+    /// diagonal, `k = min(m, n)`.
     pub fn qr(&self) -> TensorResult<(Tensor, Tensor)> {
         pair(record_many(
             || Op::Qr,
@@ -389,11 +389,18 @@ impl Tensor {
 
     fn qr_run(&self) -> TensorResult<(Tensor, Tensor)> {
         let op = "qr";
-        let (_, m, n) = matrices(op, self)?;
+        let (lead, m, n) = matrices(op, self)?;
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return Err(unsupported(op, self.dtype()));
+            fits(op, m.max(n))?;
+            let a = dense(self)?;
+            let ab = buffer(&a)?;
+            let (q, r) = ab.gpu().qr_dev(ab, lead.iter().product(), m, n)?;
+            let k = m.min(n);
+            let with = |r: usize, c: usize| [&lead[..], &[r, c]].concat();
+            return Ok((wrap(q, &with(m, k))?, wrap(r, &with(k, n))?));
         }
+        let _ = lead;
         match self.dtype() {
             DType::F64 => qr_host::<f64>(self, m, n),
             _ => qr_host::<f32>(self, m, n),
@@ -402,7 +409,7 @@ impl Tensor {
 
     /// Eigenvalues in ascending order and orthonormal eigenvector columns of each
     /// symmetric matrix, read from its lower triangle, by cyclic Jacobi rotations; each
-    /// eigenvector has its largest-magnitude entry positive. Host only.
+    /// eigenvector has its largest-magnitude entry positive.
     pub fn eigh(&self) -> TensorResult<(Tensor, Tensor)> {
         pair(record_many(
             || Op::Eigh,
@@ -416,11 +423,17 @@ impl Tensor {
 
     fn eigh_run(&self) -> TensorResult<(Tensor, Tensor)> {
         let op = "eigh";
-        let (_, n) = square(op, self)?;
+        let (batch, n) = square(op, self)?;
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return Err(unsupported(op, self.dtype()));
+            fits(op, n)?;
+            let a = dense(self)?;
+            let ab = buffer(&a)?;
+            let (w, v) = ab.gpu().eigh_dev(ab, batch, n)?;
+            let lead = &self.dims()[..self.rank() - 2];
+            return Ok((wrap(w, &[lead, &[n]].concat())?, wrap(v, self.dims())?));
         }
+        let _ = batch;
         match self.dtype() {
             DType::F64 => eigh_host::<f64>(self, n),
             _ => eigh_host::<f32>(self, n),
@@ -429,7 +442,8 @@ impl Tensor {
 
     /// Reduced SVD of each `m x n` matrix by one-sided Jacobi: `u`, `m x k`, the singular
     /// values in descending order, `k`, and `vh`, `k x n`, with `a = u diag(s) vh` and
-    /// `k = min(m, n)`. Host only.
+    /// `k = min(m, n)`; each column of `u` has its largest-magnitude entry positive
+    /// when `m >= n`, else each row of `vh`.
     pub fn svd(&self) -> TensorResult<(Tensor, Tensor, Tensor)> {
         triple(record_many(
             || Op::Svd,
@@ -443,11 +457,32 @@ impl Tensor {
 
     fn svd_run(&self) -> TensorResult<(Tensor, Tensor, Tensor)> {
         let op = "svd";
-        let (_, m, n) = matrices(op, self)?;
+        let (lead, m, n) = matrices(op, self)?;
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
-            return Err(unsupported(op, self.dtype()));
+            fits(op, m.max(n))?;
+            let batch = lead.iter().product();
+            let tall = |a: &Tensor, m: usize, n: usize| -> TensorResult<[Tensor; 3]> {
+                let a = dense(a)?;
+                let ab = buffer(&a)?;
+                let (u, s, vh) = ab.gpu().svd_dev(ab, batch, m, n)?;
+                let with = |tail: &[usize]| [&lead[..], tail].concat();
+                Ok([
+                    wrap(u, &with(&[m, n]))?,
+                    wrap(s, &with(&[n]))?,
+                    wrap(vh, &with(&[n, n]))?,
+                ])
+            };
+            if m >= n {
+                let [u, s, vh] = tall(self, m, n)?;
+                return Ok((u, s, vh));
+            }
+            let flipped = self.transpose(self.rank() - 2, self.rank() - 1)?;
+            let [u, s, vh] = tall(&flipped, n, m)?;
+            let swap = |t: &Tensor| t.transpose(t.rank() - 2, t.rank() - 1)?.contiguous();
+            return Ok((swap(&vh)?, s, swap(&u)?));
         }
+        let _ = lead;
         match self.dtype() {
             DType::F64 => svd_host::<f64>(self, m, n),
             _ => svd_host::<f32>(self, m, n),
@@ -653,11 +688,26 @@ mod tests {
                 big.cholesky(),
                 Err(TensorError::MatrixTooLarge { .. })
             ));
-            let small = Tensor::zeros(&[3, 3], dtype, &device).unwrap();
-            assert!(matches!(
-                small.qr(),
-                Err(TensorError::UnsupportedOnDevice { .. })
-            ));
+            for dims in [[2, 6, 4], [2, 4, 6], [1, 64, 64]] {
+                let x = rand(&dims, 14, dtype);
+                let dx = x.to(&device).unwrap();
+                let (q, r) = x.qr().unwrap();
+                let (dq, dr) = dx.qr().unwrap();
+                near(&dq, &q, tol);
+                near(&dr, &r, tol);
+                let (u, s, vh) = x.svd().unwrap();
+                let (du, ds, dvh) = dx.svd().unwrap();
+                near(&ds, &s, tol);
+                near(&du, &u, tol);
+                near(&dvh, &vh, tol);
+            }
+            for n in [1, 6, 64] {
+                let a = spd(&[2, n, n], 15, dtype);
+                let (w, v) = a.eigh().unwrap();
+                let (dw, dv) = a.to(&device).unwrap().eigh().unwrap();
+                near(&dw, &w, tol);
+                near(&dv, &v, tol);
+            }
         }
     }
 

@@ -253,6 +253,10 @@ mod tests {
         );
         check_device(&|v| shifted(&v[0], 3.0)?.solve(&v[1]), &pair, f32, 1e-3);
         check_device(&|v| shifted(&v[0], 3.0)?.det(), &square, f32, 1e-3);
+        let tall = [input(&[2, 6, 4], 78, -1.0, 1.0)];
+        check_device(&|v| Ok(v[0].qr()?.0), &tall, f32, 1e-3);
+        check_device(&|v| Ok(v[0].svd()?.2), &tall, f32, 1e-3);
+        check_device(&|v| Ok(spd(&v[0])?.eigh()?.1), &square, f32, 1e-3);
     }
 
     #[test]
