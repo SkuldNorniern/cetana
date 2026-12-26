@@ -101,6 +101,12 @@ pub enum NnError {
         target: i32,
         classes: usize,
     },
+    /// A CTC length or label of one batch item is out of bounds.
+    CtcTarget {
+        item: usize,
+        field: &'static str,
+        value: i32,
+    },
     Tree(TreeError),
 }
 
@@ -172,6 +178,9 @@ impl Display for NnError {
                 target,
                 classes,
             } => write!(f, "target {target} at {at} is outside {classes} classes"),
+            NnError::CtcTarget { item, field, value } => {
+                write!(f, "ctc item {item} has {field} {value} out of bounds")
+            }
             NnError::Tree(error) => write!(f, "tree error: {error}"),
             NnError::InvalidConfig { module, field } => {
                 write!(f, "{module} has an invalid {field}")

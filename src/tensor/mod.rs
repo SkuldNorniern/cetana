@@ -7,6 +7,7 @@ mod composite;
 mod concat;
 mod conv;
 mod creation;
+mod ctc;
 mod dense;
 mod deterministic;
 mod distance;
@@ -51,6 +52,7 @@ pub(crate) use composite::{
 };
 pub(crate) use concat::chunk_sizes;
 pub use conv::Conv2dSpec;
+pub(crate) use ctc::CtcItems;
 pub use dense::Tensor;
 pub use deterministic::{
     DeterministicGuard, deterministic_guard, is_deterministic, require_deterministic,

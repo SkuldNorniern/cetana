@@ -4,6 +4,7 @@
 use numina::DType;
 
 pub use super::conv_transpose::conv_transpose2d;
+pub use super::ctc::{CtcConfig, ctc_loss};
 use super::error::{NnError, NnResult};
 pub use super::loss::{
     NllConfig, Reduction, bce, bce_with_logits, binary_focal_loss_with_logits, check_targets,
