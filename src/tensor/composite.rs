@@ -39,6 +39,8 @@ pub(crate) trait Composite: Sized + Clone {
     -> Result<Self, Self::Error>;
     fn div(&self, rhs: &Self) -> Result<Self, Self::Error>;
     fn narrow(&self, axis: usize, start: usize, len: usize) -> Result<Self, Self::Error>;
+    /// Ascending values along `axis` and the `I32` position each came from.
+    fn sort(&self, axis: usize) -> Result<(Self, Tensor), Self::Error>;
     /// The current values, outside of any gradient.
     fn values(&self) -> Tensor;
     fn cat(parts: &[Self], axis: usize) -> Result<Self, Self::Error>;
@@ -94,6 +96,9 @@ impl Composite for Tensor {
     }
     fn narrow(&self, axis: usize, start: usize, len: usize) -> TensorResult<Self> {
         Tensor::narrow(self, axis, start, len)
+    }
+    fn sort(&self, axis: usize) -> TensorResult<(Self, Tensor)> {
+        Tensor::sort(self, axis, false)
     }
     fn values(&self) -> Tensor {
         self.clone()

@@ -4,8 +4,8 @@ use crate::autodiff::error::{AutodiffError, AutodiffResult};
 use crate::autodiff::var::Var;
 use crate::device::Device;
 use crate::tensor::{
-    Composite, PadMode, ScatterReduce, Tensor, diag, einsum, pad, repeat_interleave,
-    scatter_reduce, tile, upsample_bilinear2d, upsample_nearest2d,
+    Composite, PadMode, ScatterReduce, Tensor, diag, einsum, kthvalue, median, pad, quantile,
+    repeat_interleave, scatter_reduce, tile, upsample_bilinear2d, upsample_nearest2d,
 };
 
 impl Composite for Var {
@@ -57,6 +57,9 @@ impl Composite for Var {
     }
     fn narrow(&self, axis: usize, start: usize, len: usize) -> AutodiffResult<Self> {
         Var::narrow(self, axis, start, len)
+    }
+    fn sort(&self, axis: usize) -> AutodiffResult<(Self, Tensor)> {
+        Var::sort(self, axis, false)
     }
     fn values(&self) -> Tensor {
         self.value()
@@ -111,6 +114,21 @@ impl Var {
         include_self: bool,
     ) -> AutodiffResult<Var> {
         scatter_reduce(self, axis, index, src, reduce, include_self)
+    }
+
+    /// [`Tensor::kthvalue`]; the gradient flows to the picked position.
+    pub fn kthvalue(&self, k: usize, axis: usize, keepdim: bool) -> AutodiffResult<(Var, Tensor)> {
+        kthvalue(self, k, axis, keepdim)
+    }
+
+    /// [`Tensor::median`]; the gradient flows to the picked position.
+    pub fn median(&self, axis: usize, keepdim: bool) -> AutodiffResult<(Var, Tensor)> {
+        median(self, axis, keepdim)
+    }
+
+    /// [`Tensor::quantile`]; the gradient flows to the two interpolated positions.
+    pub fn quantile(&self, q: f64, axis: usize, keepdim: bool) -> AutodiffResult<Var> {
+        quantile(self, q, axis, keepdim)
     }
 
     /// Sum of products over the labels of `equation`.

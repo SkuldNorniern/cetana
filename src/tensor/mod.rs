@@ -19,6 +19,7 @@ mod linalg;
 mod mask;
 mod math;
 mod ops;
+mod order;
 #[cfg(feature = "gpu")]
 mod peer;
 mod pool;
@@ -55,6 +56,7 @@ pub use fused::{scale_many, sum_of_squares};
 pub(crate) use index::{along_axis_dims, select_index};
 pub(crate) use kda::{kda, kda_backward};
 pub use math::{FloatClass, MathOp};
+pub(crate) use order::{kthvalue, median, quantile};
 pub use pool::Pool2dSpec;
 pub use random::RandomKind;
 pub(crate) use row_update::{RowAdagradStep, coalesce_rows};
