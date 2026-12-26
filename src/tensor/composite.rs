@@ -371,6 +371,69 @@ pub(crate) fn upsample_bilinear2d<T: Composite>(x: &T, size: [usize; 2]) -> Resu
     Ok(y)
 }
 
+/// The leading dims and the last three of `x`, checking that `factor` divides the one
+/// `split` positions from the end.
+fn shuffle_parts(
+    op: &'static str,
+    x: &[usize],
+    factor: usize,
+) -> TensorResult<(Vec<usize>, [usize; 3])> {
+    let lead = x.len().checked_sub(3).ok_or(NuminaError::RankMismatch {
+        expected: 3,
+        got: x.len(),
+    })?;
+    if factor == 0 {
+        return Err(NuminaError::InvalidOperand { op }.into());
+    }
+    Ok((x[..lead].to_vec(), [x[lead], x[lead + 1], x[lead + 2]]))
+}
+
+/// The order that keeps `lead` axes first and takes the last five in `tail` order.
+fn tail_order(lead: usize, tail: [usize; 5]) -> Vec<usize> {
+    (0..lead).chain(tail.map(|i| lead + i)).collect()
+}
+
+pub(crate) fn pixel_shuffle<T: Composite>(x: &T, factor: usize) -> Result<T, T::Error> {
+    let dims = x.extents();
+    let (lead, [c, h, w]) = shuffle_parts("pixel_shuffle", &dims, factor)?;
+    let square = factor.saturating_mul(factor);
+    if c % square != 0 {
+        return Err(TensorError::from(NuminaError::InvalidOperand {
+            op: "pixel_shuffle",
+        })
+        .into());
+    }
+    let mut split = lead.clone();
+    split.extend([c / square, factor, factor, h, w]);
+    let mut out = lead.clone();
+    out.extend([c / square, h * factor, w * factor]);
+    x.contiguous()?
+        .reshape(&split)?
+        .permute(&tail_order(lead.len(), [0, 3, 1, 4, 2]))?
+        .contiguous()?
+        .reshape(&out)
+}
+
+pub(crate) fn pixel_unshuffle<T: Composite>(x: &T, factor: usize) -> Result<T, T::Error> {
+    let dims = x.extents();
+    let (lead, [c, h, w]) = shuffle_parts("pixel_unshuffle", &dims, factor)?;
+    if h % factor != 0 || w % factor != 0 {
+        return Err(TensorError::from(NuminaError::InvalidOperand {
+            op: "pixel_unshuffle",
+        })
+        .into());
+    }
+    let mut split = lead.clone();
+    split.extend([c, h / factor, factor, w / factor, factor]);
+    let mut out = lead.clone();
+    out.extend([c * factor * factor, h / factor, w / factor]);
+    x.contiguous()?
+        .reshape(&split)?
+        .permute(&tail_order(lead.len(), [0, 2, 4, 1, 3]))?
+        .contiguous()?
+        .reshape(&out)
+}
+
 type Labels = Vec<char>;
 
 fn parse_einsum(equation: &str, operands: usize) -> Result<(Vec<Labels>, Labels), EinsumError> {
@@ -571,6 +634,17 @@ impl Tensor {
     /// centers, as `align_corners = false`.
     pub fn upsample_bilinear2d(&self, size: [usize; 2]) -> TensorResult<Tensor> {
         upsample_bilinear2d(self, size)
+    }
+
+    /// `[.., c * r * r, h, w]` rearranged to `[.., c, h * r, w * r]`, as PyTorch's
+    /// `pixel_shuffle`.
+    pub fn pixel_shuffle(&self, factor: usize) -> TensorResult<Tensor> {
+        pixel_shuffle(self, factor)
+    }
+
+    /// The inverse of [`pixel_shuffle`](Tensor::pixel_shuffle).
+    pub fn pixel_unshuffle(&self, factor: usize) -> TensorResult<Tensor> {
+        pixel_unshuffle(self, factor)
     }
 
     /// Sum of products over the labels of `equation`, such as `"bij,bjk->bik"`; pairs of

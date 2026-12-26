@@ -45,7 +45,8 @@ pub(crate) use bincount::weighted_bincount;
 pub use bytes::{PendingRead, PendingTensor, StagedBytes};
 pub use composite::PadMode;
 pub(crate) use composite::{
-    Composite, diag, einsum, pad, repeat_interleave, tile, upsample_bilinear2d, upsample_nearest2d,
+    Composite, diag, einsum, pad, pixel_shuffle, pixel_unshuffle, repeat_interleave, tile,
+    upsample_bilinear2d, upsample_nearest2d,
 };
 pub(crate) use concat::chunk_sizes;
 pub use conv::Conv2dSpec;

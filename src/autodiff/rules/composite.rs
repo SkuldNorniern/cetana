@@ -5,8 +5,8 @@ use crate::autodiff::var::Var;
 use crate::device::Device;
 use crate::tensor::{
     Composite, PadMode, ScatterReduce, Tensor, cdist, cosine_similarity, diag, einsum, kthvalue,
-    median, pad, pairwise_distance, quantile, repeat_interleave, scatter_reduce, tile,
-    upsample_bilinear2d, upsample_nearest2d, weighted_bincount,
+    median, pad, pairwise_distance, pixel_shuffle, pixel_unshuffle, quantile, repeat_interleave,
+    scatter_reduce, tile, upsample_bilinear2d, upsample_nearest2d, weighted_bincount,
 };
 
 impl Composite for Var {
@@ -176,6 +176,16 @@ impl Var {
         pairwise_distance(self, other, p, eps, keepdim)
     }
 
+    /// [`Tensor::pixel_shuffle`].
+    pub fn pixel_shuffle(&self, factor: usize) -> AutodiffResult<Var> {
+        pixel_shuffle(self, factor)
+    }
+
+    /// [`Tensor::pixel_unshuffle`].
+    pub fn pixel_unshuffle(&self, factor: usize) -> AutodiffResult<Var> {
+        pixel_unshuffle(self, factor)
+    }
+
     /// Sum of products over the labels of `equation`.
     pub fn einsum(equation: &str, operands: &[Var]) -> AutodiffResult<Var> {
         einsum(equation, operands)
@@ -275,6 +285,22 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn pixel_shuffle_interleaves_channels_and_inverts() {
+        let x = iota(&[1, 4, 2, 2]);
+        let up = x.pixel_shuffle(2).unwrap();
+        assert_eq!(up.dims(), [1, 1, 4, 4]);
+        assert_eq!(values(up.clone())[..8], [0., 4., 1., 5., 8., 12., 9., 13.]);
+        assert_eq!(up.pixel_unshuffle(2).unwrap().dims(), x.dims());
+        assert_eq!(values(up.pixel_unshuffle(2).unwrap()), values(x.clone()));
+        assert!(x.pixel_shuffle(3).is_err());
+        assert!(x.pixel_unshuffle(0).is_err());
+        let input = [input(&[2, 8, 3, 4], 56, -1.0, 1.0)];
+        let op = |v: &[Var]| v[0].pixel_shuffle(2)?.exp()?.pixel_unshuffle(2);
+        check_numeric(&op, &input, 1e-6);
+        check_device(&op, &input, DType::F32, 1e-4);
     }
 
     #[test]
