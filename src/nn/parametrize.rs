@@ -81,7 +81,7 @@ mod tests {
 
     use super::*;
     use crate::device::Device;
-    use crate::nn::check::{check_device, check_numeric, input};
+    use crate::nn::check::{check_device, check_numeric, input, tensor};
     use crate::trace::jit;
 
     #[test]
@@ -123,10 +123,10 @@ mod tests {
             let u = u.to(&t[0].device())?.to_dtype(t[0].dtype())?;
             Ok(spectral_norm(&t[0], &u, 60, 1e-12)?.0)
         };
-        check_numeric(&at_fixed_point, std::slice::from_ref(&w), 1e-5);
-        check_device(&at_fixed_point, std::slice::from_ref(&w), DType::F32, 1e-3);
+        check_numeric(&at_fixed_point, from_ref(&w), 1e-5);
+        check_device(&at_fixed_point, from_ref(&w), DType::F32, 1e-3);
         let compiled = jit(|(w, u): &(Tensor, Tensor)| spectral_norm(w, u, 1, 1e-12));
-        let w = crate::nn::check::tensor(&w, DType::F64, &cpu);
+        let w = tensor(&w, DType::F64, &cpu);
         for scale in [1.0, 2.0] {
             let w = w.mul_scalar(scale).unwrap();
             let u = u.mul_scalar(scale - 1.5).unwrap();

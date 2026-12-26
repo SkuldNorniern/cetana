@@ -543,7 +543,7 @@ mod tests {
 
     use super::*;
     use crate::device::Device;
-    use crate::nn::check::{check_device, check_numeric, grads, input, tensor};
+    use crate::nn::check::{Input, Op, check_device, check_numeric, grads, input, tensor};
 
     const REDUCTIONS: [Reduction; 3] = [Reduction::Mean, Reduction::Sum, Reduction::None];
 
@@ -973,9 +973,8 @@ mod tests {
             let t = Tensor::from_vec(data, dims, &Device::cpu()).unwrap();
             t.to_dtype(dtype).unwrap().to(device).unwrap()
         };
-        let constant =
-            |i: &crate::nn::check::Input, like: &Tensor| tensor(i, like.dtype(), &like.device());
-        let both = |op: crate::nn::check::Op<'_>, inputs: &[crate::nn::check::Input]| {
+        let constant = |i: &Input, like: &Tensor| tensor(i, like.dtype(), &like.device());
+        let both = |op: Op<'_>, inputs: &[Input]| {
             check_numeric(op, inputs, 1e-5);
             check_device(op, inputs, DType::F32, 2e-3);
         };
@@ -984,7 +983,7 @@ mod tests {
                 let t = constant(&unit, &v[0]);
                 binary_focal_loss_with_logits(&v[0], &t, Some(0.3), 2.0, Reduction::Mean)
             },
-            &[a.clone()],
+            from_ref(&a),
         );
         both(
             &|v| triplet_margin_loss(&v[0], &v[1], &v[2], 1.0, 2.0, Reduction::Mean),
@@ -1009,7 +1008,7 @@ mod tests {
                 let y = signs(&[4, 3], &v[0].device(), v[0].dtype());
                 hinge_embedding_loss(&v[0], &y, 0.4, Reduction::Mean)
             },
-            &[a.clone()],
+            from_ref(&a),
         );
         both(
             &|v| gaussian_nll_loss(&v[0], &v[1], &v[2], true, 1e-6, Reduction::Mean),
@@ -1020,14 +1019,14 @@ mod tests {
                 let t = constant(&positive, &v[0]);
                 poisson_nll_loss(&v[0], &t, true, true, 1e-8, Reduction::Mean)
             },
-            &[a.clone()],
+            from_ref(&a),
         );
         both(
             &|v| {
                 let t = constant(&positive, &v[0]);
                 poisson_nll_loss(&v[0], &t, false, false, 1e-8, Reduction::Mean)
             },
-            &[positive.clone()],
+            from_ref(&positive),
         );
         both(
             &|v| {
@@ -1035,7 +1034,7 @@ mod tests {
                 let w = constant(&positive, &v[0]);
                 multilabel_soft_margin_loss(&v[0], &t, Some(&w), Reduction::Mean)
             },
-            &[a.clone()],
+            from_ref(&a),
         );
     }
 }
