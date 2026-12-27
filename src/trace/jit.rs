@@ -61,6 +61,9 @@ where
     }
 }
 
+/// Compiles of one function past which each further compile logs a warning.
+const MANY_COMPILES: usize = 8;
+
 /// Hash of the dims, dtype and device of every input, the key of a compiled graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Signature(u64);
@@ -130,7 +133,18 @@ where
         }
         let (traced, outputs) = trace(|v: &[Tensor]| (self.f)(&key.0, v), inputs)?;
         let graph = Arc::new(compile(&traced)?);
-        self.compiles.fetch_add(1, Ordering::Relaxed);
+        let count = self.compiles.fetch_add(1, Ordering::Relaxed) + 1;
+        log::debug!(
+            "jit compiled graph {count}: {} inputs, {} nodes",
+            inputs.len(),
+            graph.compute_nodes()
+        );
+        if count > MANY_COMPILES {
+            log::warn!(
+                "jit compiled {count} graphs for one function; inputs whose shapes, dtypes, \
+                 devices or non-leaf parts change between calls compile again each time"
+            );
+        }
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         Ok((Arc::clone(cache.entry(key).or_insert(graph)), Some(outputs)))
     }
