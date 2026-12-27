@@ -446,15 +446,11 @@ impl<O: Optimizer> Trainer<O> {
     /// One training step: forward, backward, gradient sync and clipping, and the update.
     fn step<M: Model>(
         &self,
-        (model, state, scaled): &Carry<M, O::State>,
+        (mut model, mut state, scaled): Carry<M, O::State>,
         (ids, targets, lr): &Batch,
     ) -> Result<(Carry<M, O::State>, Tensor), Failure> {
         let batch = (ids.clone(), targets.clone());
-        let (mut model, mut state) = (
-            from_leaves(model, leaves(model))?,
-            from_leaves(state, leaves(state))?,
-        );
-        match (&self.scaler, scaled) {
+        match (&self.scaler, &scaled) {
             (Some(scaler), Some(scaled)) => {
                 let loss = |m: &M,
                             (ids, targets): &(Tensor, Tensor)|
@@ -617,7 +613,13 @@ where
     let trainer = Arc::new(trainer);
     let compiled = jitted.then(|| {
         let trainer = Arc::clone(&trainer);
-        jit(move |(carry, batch): &(Carry<M, O::State>, Batch)| trainer.step(carry, batch))
+        jit(
+            move |((model, state, scaled), batch): &(Carry<M, O::State>, Batch)| {
+                let model = from_leaves(model, leaves(model))?;
+                let state = from_leaves(state, leaves(state))?;
+                trainer.step((model, state, scaled.clone()), batch)
+            },
+        )
     });
 
     let tokens_per_step = batch * world * config.block;
@@ -640,7 +642,7 @@ where
         let lr_now = on_step_device(&Tensor::full(&[1], rate, DType::F32, &Device::cpu())?)?;
         let (next, loss) = match &compiled {
             Some(compiled) => compiled.call(&(carry, (ids, targets, lr_now)))?,
-            None => trainer.step(&carry, &(ids, targets, lr_now))?,
+            None => trainer.step(carry, &(ids, targets, lr_now))?,
         };
         carry = next;
         if step == 0 {
