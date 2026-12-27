@@ -3,7 +3,7 @@ use std::slice::from_ref;
 use super::error::{TraceError, TraceResult};
 use super::forward::flat_jvp;
 use super::grad::flat_vjp;
-use super::vmap::vmap;
+use super::vmap::flat_vmap;
 use crate::device::Device;
 use crate::tensor::Tensor;
 
@@ -51,7 +51,7 @@ pub fn jacfwd<E: From<TraceError>>(
         };
         let n = x.numel();
         let probe = f(inputs)?;
-        let columns = vmap(along, &[Some(0)], &vec![0; probe.len()])(&[basis(n, x)?])?;
+        let columns = flat_vmap(along, &[Some(0)], &vec![0; probe.len()])(&[basis(n, x)?])?;
         Ok(columns
             .iter()
             .zip(&probe)
@@ -92,7 +92,7 @@ pub fn jacrev<E: From<TraceError>>(
                 }
                 Ok(flat_vjp(at, from_ref(x), &cotangents)?.1)
             };
-            let rows = vmap(row, &[Some(0)], &[0])(&[basis(out.numel(), out)?])?;
+            let rows = flat_vmap(row, &[Some(0)], &[0])(&[basis(out.numel(), out)?])?;
             let mut dims = out.dims().to_vec();
             dims.extend_from_slice(x.dims());
             jacobians.push(rows[0].reshape(&dims).map_err(TraceError::from)?);

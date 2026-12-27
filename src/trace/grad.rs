@@ -1203,7 +1203,7 @@ mod tests {
 
     #[test]
     fn transforms_carry_the_function_error_type() {
-        use crate::trace::{flat_jit, vmap};
+        use crate::trace::{flat_jit, flat_vmap};
 
         let cpu = Device::cpu();
         let x = tensor(&input(&[2, 3], 1, -1.0, 1.0), DType::F64, &cpu);
@@ -1225,7 +1225,7 @@ mod tests {
             Err(ModelError::EmptyBatch)
         ));
         assert!(matches!(
-            vmap(f, &[Some(1)], &[0])(from_ref(&empty)),
+            flat_vmap(f, &[Some(1)], &[0])(from_ref(&empty)),
             Err(ModelError::EmptyBatch)
         ));
         assert!(matches!(

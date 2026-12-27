@@ -630,7 +630,7 @@ mod tests {
     use super::*;
     use crate::autodiff::check::{input, tensor};
     use crate::trace::check::assert_near;
-    use crate::trace::{flat_grad, flat_jit, flat_jvp, trace, vmap};
+    use crate::trace::{flat_grad, flat_jit, flat_jvp, flat_vmap, trace};
 
     fn data(dims: &[usize], seed: u64) -> Tensor {
         tensor(&input(dims, seed, -1.0, 1.0), DType::F64, &Device::cpu())
@@ -734,8 +734,8 @@ mod tests {
         ];
         let axes = [Some(0), Some(1), None];
         assert_near(
-            &vmap(scanned, &axes, &[0, 1])(&batch).unwrap(),
-            &vmap(unrolled, &axes, &[0, 1])(&batch).unwrap(),
+            &flat_vmap(scanned, &axes, &[0, 1])(&batch).unwrap(),
+            &flat_vmap(unrolled, &axes, &[0, 1])(&batch).unwrap(),
             1e-12,
         );
         assert!(matches!(
@@ -823,7 +823,7 @@ mod tests {
         assert_eq!((compiled.compiles(), compiled.hits()), (1, 1));
         let mixed =
             Tensor::cat0(&[up[0].unsqueeze(0).unwrap(), down[0].unsqueeze(0).unwrap()]).unwrap();
-        let mapped = vmap(branchy, &[Some(0), None], &[0])(&[mixed, up[1].clone()]).unwrap();
+        let mapped = flat_vmap(branchy, &[Some(0), None], &[0])(&[mixed, up[1].clone()]).unwrap();
         let rows = [
             taken(&[up[0].clone(), up[1].clone()]).unwrap(),
             taken(&[down[0].clone(), up[1].clone()]).unwrap(),

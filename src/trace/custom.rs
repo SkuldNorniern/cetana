@@ -274,7 +274,7 @@ mod tests {
     use crate::autodiff::check::{input, tensor};
     use crate::device::Device;
     use crate::trace::check::assert_near;
-    use crate::trace::{flat_grad, flat_jit, flat_jvp, trace, vmap};
+    use crate::trace::{flat_grad, flat_jit, flat_jvp, flat_vmap, trace};
 
     fn data(dims: &[usize], seed: u64) -> Tensor {
         tensor(&input(dims, seed, -2.0, 2.0), DType::F64, &Device::cpu())
@@ -358,7 +358,7 @@ mod tests {
             1e-12,
         );
         let batch = data(&[2, 4], 6);
-        let mapped = vmap(softplus, &[Some(0)], &[0])(from_ref(&batch)).unwrap();
+        let mapped = flat_vmap(softplus, &[Some(0)], &[0])(from_ref(&batch)).unwrap();
         assert_near(
             &mapped,
             &[batch.exp().unwrap().add_scalar(1.0).unwrap().log().unwrap()],

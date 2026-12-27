@@ -83,7 +83,7 @@ pub(super) fn signature(inputs: &[Tensor]) -> Signature {
 }
 
 /// Hash of what [`Tree::statics`] feeds for `tree`.
-fn statics_of<T: Tree>(tree: &T) -> u64 {
+pub(super) fn statics_of<T: Tree>(tree: &T) -> u64 {
     let mut state = DefaultHasher::new();
     tree.statics(&mut state);
     state.finish()

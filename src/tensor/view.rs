@@ -410,7 +410,6 @@ mod tests {
     use crate::device::Device;
     use crate::trace::{TraceResult, grad, jit, jvp, vmap};
     use numina::DType;
-    use std::slice::from_ref;
 
     fn iota(dims: &[usize]) -> Tensor {
         let n: usize = dims.iter().product();
@@ -514,14 +513,12 @@ mod tests {
             let total: f32 = want.iter().sum();
             assert_eq!(host(&tangent), [total]);
             let rows = vmap(
-                |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
-                    Ok(vec![grad(|x: &Tensor, (): &()| half(x))(&v[0], &())?])
-                },
-                &[Some(0)],
-                &[0],
-            )(from_ref(&x))
+                |x: &Tensor| grad(|x: &Tensor, (): &()| half(x))(x, &()),
+                |_| Some(0),
+                |_| 0,
+            )(&x)
             .unwrap();
-            assert_eq!(host(&rows[0]), want);
+            assert_eq!(host(&rows), want);
         }
     }
 }

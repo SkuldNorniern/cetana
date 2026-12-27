@@ -24,6 +24,14 @@ impl<T: Tree> Shape<T> {
         leaves
     }
 
+    /// The kept tree.
+    pub(crate) fn take(self) -> TraceResult<T> {
+        self.0.into_inner().ok_or(TraceError::Arity {
+            expected: 1,
+            got: 0,
+        })
+    }
+
     /// The kept tree rebuilt from `leaves`.
     pub(crate) fn rebuild(&self, leaves: Vec<Tensor>) -> TraceResult<T> {
         let kept = self.0.borrow();

@@ -6,10 +6,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use super::apply::apply;
 use super::error::{TraceError, TraceResult};
+use super::flatten::{Shape, rebuild};
 use super::graph::{Graph, Node, Op};
 use super::interpret::trace;
+use super::jit::{Signature, hollow, signature, statics_of};
 use super::record::unrecorded;
 use crate::tensor::{Tensor, TensorError, TensorResult};
+use crate::tree::{self, Tree, from_leaves};
 
 type Batched = (Tensor, bool);
 
@@ -424,128 +427,180 @@ fn move_from_front(t: &Tensor, axis: usize) -> TraceResult<Tensor> {
     Ok(t.permute(&perm)?)
 }
 
-struct Vmapped<F, E> {
-    f: F,
-    in_axes: Vec<Option<usize>>,
+/// The batched form of one traced example signature: its graph, the shape of its
+/// result and the batch axis of every output leaf.
+struct Mapped<O> {
+    graph: Graph,
+    out: O,
     out_axes: Vec<usize>,
-    cache: Mutex<HashMap<String, Arc<Graph>>>,
-    error: PhantomData<fn() -> E>,
 }
 
-impl<F, E> Vmapped<F, E>
+type Cache<O> = Mutex<HashMap<(u64, Signature), Arc<Mapped<O>>>>;
+
+struct Vmapped<F, A, O, E> {
+    f: F,
+    cache: Cache<O>,
+    types: PhantomData<fn(&A, &O, &E)>,
+}
+
+impl<F, A, O, E> Vmapped<F, A, O, E>
 where
-    F: Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
+    F: Fn(&A) -> Result<O, E>,
+    A: Tree,
+    O: Tree,
     E: From<TraceError>,
 {
-    fn graph_for(&self, examples: &[Tensor]) -> Result<Arc<Graph>, E> {
-        let key = format!(
-            "{:?}",
-            examples
-                .iter()
-                .map(|e| (e.dims().to_vec(), e.dtype(), e.device().location()))
-                .collect::<Vec<_>>()
-        );
+    fn new(f: F) -> Self {
+        Vmapped {
+            f,
+            cache: Mutex::new(HashMap::new()),
+            types: PhantomData,
+        }
+    }
+
+    fn mapped(
+        &self,
+        args: &A,
+        examples: &[Tensor],
+        out_axes: &dyn Fn(&O) -> Vec<usize>,
+    ) -> Result<Arc<Mapped<O>>, E> {
+        let key = (statics_of(args), signature(examples));
         let cached = self
             .cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&key)
             .cloned();
-        if let Some(graph) = cached {
-            return Ok(graph);
+        if let Some(mapped) = cached {
+            return Ok(mapped);
         }
-        let (graph, _) = trace(&self.f, examples)?;
+        let shape = Shape::new();
+        let (graph, _) = trace(
+            |v: &[Tensor]| Ok::<_, E>(shape.keep((self.f)(&rebuild(args, v)?)?)),
+            examples,
+        )?;
+        let out = hollow(&shape.take()?)?;
+        let mapped = Mapped {
+            graph,
+            out_axes: out_axes(&out),
+            out,
+        };
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(Arc::clone(cache.entry(key).or_insert(Arc::new(graph))))
+        Ok(Arc::clone(cache.entry(key).or_insert(Arc::new(mapped))))
     }
 
-    fn call(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>, E> {
-        let (moved, size, examples) = self.split(inputs)?;
-        let graph = self.graph_for(&examples)?;
-        Ok(self.join(&graph, &moved, size)?)
+    fn call(
+        &self,
+        args: &A,
+        in_axes: &[Option<usize>],
+        out_axes: &dyn Fn(&O) -> Vec<usize>,
+    ) -> Result<O, E> {
+        let (moved, size, examples) = split(&tree::leaves(args), in_axes)?;
+        let mapped = self.mapped(args, &examples, out_axes)?;
+        let outs = join(&mapped.graph, &mapped.out_axes, &moved, size)?;
+        Ok(from_leaves(&mapped.out, outs).map_err(TraceError::from)?)
     }
+}
 
-    fn split(&self, inputs: &[Tensor]) -> TraceResult<(Vec<Batched>, usize, Vec<Tensor>)> {
-        if inputs.len() != self.in_axes.len() {
-            return Err(TraceError::Arity {
-                expected: self.in_axes.len(),
-                got: inputs.len(),
-            });
-        }
-        let mut size = None;
-        let mut moved = Vec::with_capacity(inputs.len());
-        for (t, axis) in inputs.iter().zip(&self.in_axes) {
-            let Some(axis) = *axis else {
-                moved.push((t.clone(), false));
-                continue;
-            };
-            let front = move_to_front(t, axis)?;
-            let got = front.dims()[0];
-            let expected = *size.get_or_insert(got);
-            if expected != got {
-                return Err(TraceError::BatchSize { expected, got });
-            }
-            moved.push((front, true));
-        }
-        let size = size.ok_or(TraceError::NoBatchedInput)?;
-        let examples = unrecorded(|| {
-            moved
-                .iter()
-                .map(|(t, batched)| {
-                    if *batched {
-                        t.narrow(0, 1, 0)?.squeeze(0)
-                    } else {
-                        Ok(t.clone())
-                    }
-                })
-                .collect::<TensorResult<Vec<_>>>()
-        })?;
-        Ok((moved, size, examples))
+fn split(
+    inputs: &[Tensor],
+    in_axes: &[Option<usize>],
+) -> TraceResult<(Vec<Batched>, usize, Vec<Tensor>)> {
+    if inputs.len() != in_axes.len() {
+        return Err(TraceError::Arity {
+            expected: in_axes.len(),
+            got: inputs.len(),
+        });
     }
-
-    fn join(&self, graph: &Graph, moved: &[Batched], size: usize) -> TraceResult<Vec<Tensor>> {
-        if self.out_axes.len() != graph.outputs.len() {
-            return Err(TraceError::OutputAxes {
-                expected: graph.outputs.len(),
-                got: self.out_axes.len(),
-            });
+    let mut size = None;
+    let mut moved = Vec::with_capacity(inputs.len());
+    for (t, axis) in inputs.iter().zip(in_axes) {
+        let Some(axis) = *axis else {
+            moved.push((t.clone(), false));
+            continue;
+        };
+        let front = move_to_front(t, axis)?;
+        let got = front.dims()[0];
+        let expected = *size.get_or_insert(got);
+        if expected != got {
+            return Err(TraceError::BatchSize { expected, got });
         }
-        batch_graph(graph, moved, size)?
-            .into_iter()
-            .zip(&self.out_axes)
-            .map(|((t, batched), &axis)| {
-                if batched {
-                    return move_from_front(&t, axis);
+        moved.push((front, true));
+    }
+    let size = size.ok_or(TraceError::NoBatchedInput)?;
+    let examples = unrecorded(|| {
+        moved
+            .iter()
+            .map(|(t, batched)| {
+                if *batched {
+                    t.narrow(0, 1, 0)?.squeeze(0)
+                } else {
+                    Ok(t.clone())
                 }
-                check_axis(axis, t.rank() + 1)?;
-                let mut dims = t.dims().to_vec();
-                dims.insert(axis, size);
-                Ok(t.unsqueeze(axis)?.broadcast_to(&dims)?.contiguous()?)
             })
-            .collect()
+            .collect::<TensorResult<Vec<_>>>()
+    })?;
+    Ok((moved, size, examples))
+}
+
+fn join(
+    graph: &Graph,
+    out_axes: &[usize],
+    moved: &[Batched],
+    size: usize,
+) -> TraceResult<Vec<Tensor>> {
+    if out_axes.len() != graph.outputs.len() {
+        return Err(TraceError::OutputAxes {
+            expected: graph.outputs.len(),
+            got: out_axes.len(),
+        });
     }
+    batch_graph(graph, moved, size)?
+        .into_iter()
+        .zip(out_axes)
+        .map(|((t, batched), &axis)| {
+            if batched {
+                return move_from_front(&t, axis);
+            }
+            check_axis(axis, t.rank() + 1)?;
+            let mut dims = t.dims().to_vec();
+            dims.insert(axis, size);
+            Ok(t.unsqueeze(axis)?.broadcast_to(&dims)?.contiguous()?)
+        })
+        .collect()
 }
 
 /// Map `f`, written for one example, over a batch.
 ///
-/// `in_axes` gives for each input the axis that holds the batch, or `None` to share the
-/// input between examples; `out_axes` gives the batch axis of each output. `f` is traced
-/// once per example signature and replayed with per-operation batching rules;
-/// operations without a rule run once per example and are stacked, which is correct but
-/// slow.
-pub fn vmap<E: From<TraceError>>(
+/// `in_axes` gives, for the name of each leaf of the argument as
+/// [`names`](crate::tree::names) lists it, the axis that holds the batch, or `None` to
+/// share that leaf between examples; a lone tensor's name is empty. `out_axes` gives
+/// the batch axis of each leaf of the result by name. `f` is traced once per example
+/// signature and replayed with per-operation batching rules; operations without a rule
+/// run once per example and are stacked, which is correct but slow.
+pub fn vmap<A: Tree, O: Tree, E: From<TraceError>>(
+    f: impl Fn(&A) -> Result<O, E>,
+    in_axes: impl Fn(&str) -> Option<usize>,
+    out_axes: impl Fn(&str) -> usize,
+) -> impl Fn(&A) -> Result<O, E> {
+    let mapped = Vmapped::new(f);
+    let out_axes = move |out: &O| tree::names(out).iter().map(|n| out_axes(n)).collect();
+    move |args| {
+        let axes: Vec<_> = tree::names(args).iter().map(|n| in_axes(n)).collect();
+        mapped.call(args, &axes, &out_axes)
+    }
+}
+
+/// [`vmap`] over a flat list, with one input axis per input and one output axis per
+/// output.
+pub(crate) fn flat_vmap<E: From<TraceError>>(
     f: impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
     in_axes: &[Option<usize>],
     out_axes: &[usize],
 ) -> impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E> {
-    let mapped = Vmapped {
-        f,
-        in_axes: in_axes.to_vec(),
-        out_axes: out_axes.to_vec(),
-        cache: Mutex::new(HashMap::new()),
-        error: PhantomData,
-    };
-    move |inputs| mapped.call(inputs)
+    let mapped = Vmapped::new(move |v: &Vec<Tensor>| f(v));
+    let (in_axes, out_axes) = (in_axes.to_vec(), out_axes.to_vec());
+    move |inputs| mapped.call(&inputs.to_vec(), &in_axes, &|_| out_axes.clone())
 }
 
 #[cfg(test)]
@@ -566,7 +621,7 @@ mod tests {
         let size = inputs
             .iter()
             .zip(in_axes)
-            .find_map(|(t, a)| a.map(|a| t.dims()[a]))
+            .find_map(|(t, a)| (*a).map(|a| t.dims()[a]))
             .unwrap();
         let mut stacks: Vec<Vec<Tensor>> = Vec::new();
         for b in 0..size {
@@ -626,9 +681,15 @@ mod tests {
                 rand(&[3], 4, &device),
             ];
             let want = stacked(&rich, &inputs, &in_axes);
-            let got = vmap(rich, &in_axes, &[0; 5])(&inputs).unwrap();
+            let got = flat_vmap(rich, &in_axes, &[0; 5])(&inputs).unwrap();
             assert_close(&got, &want, tol);
-            let moved = vmap(rich, &in_axes, &out_axes)(&inputs).unwrap();
+            let at = |n: &str| n.parse::<usize>().unwrap();
+            let moved = vmap(
+                |v: &Vec<Tensor>| rich(v),
+                |n| in_axes[at(n)],
+                |n| out_axes[at(n)],
+            )(&inputs)
+            .unwrap();
             assert_eq!(moved[1].dims(), [2, 2, 4]);
             assert_eq!(moved[2].dims(), [2, 4, 3]);
             assert_close(
@@ -665,7 +726,7 @@ mod tests {
         ];
         let in_axes = [Some(0), None, Some(0), None, None];
         let want = stacked(&f, &inputs, &in_axes);
-        let got = vmap(f, &in_axes, &[0; 4])(&inputs).unwrap();
+        let got = flat_vmap(f, &in_axes, &[0; 4])(&inputs).unwrap();
         assert_close(&got, &want, 0.0);
     }
 
@@ -675,27 +736,29 @@ mod tests {
         let f = |v: &[Tensor]| Ok(vec![v[0].exp()?]);
         let a = rand(&[3, 2], 1, &cpu);
         assert!(matches!(
-            vmap(f, &[None], &[0])(from_ref(&a)),
+            flat_vmap(f, &[None], &[0])(from_ref(&a)),
             Err(TraceError::NoBatchedInput)
         ));
         let g = |v: &[Tensor]| Ok(vec![v[0].add(&v[1])?]);
         assert!(matches!(
-            vmap(g, &[Some(0), Some(0)], &[0])(&[a.clone(), rand(&[4, 2], 2, &cpu)]),
+            flat_vmap(g, &[Some(0), Some(0)], &[0])(&[a.clone(), rand(&[4, 2], 2, &cpu)]),
             Err(TraceError::BatchSize { .. })
         ));
         assert!(matches!(
-            vmap(f, &[Some(2)], &[0])(from_ref(&a)),
+            flat_vmap(f, &[Some(2)], &[0])(from_ref(&a)),
             Err(TraceError::AxisOutOfRange { .. })
         ));
         assert!(matches!(
-            vmap(f, &[Some(0)], &[0, 0])(from_ref(&a)),
+            flat_vmap(f, &[Some(0)], &[0, 0])(from_ref(&a)),
             Err(TraceError::OutputAxes { .. })
         ));
         assert!(matches!(
-            vmap(f, &[Some(0)], &[0])(&[]),
+            flat_vmap(f, &[Some(0)], &[0])(&[]),
             Err(TraceError::Arity { .. })
         ));
-        let traced = trace(vmap(f, &[Some(0)], &[0]), from_ref(&a)).unwrap().0;
+        let traced = trace(flat_vmap(f, &[Some(0)], &[0]), from_ref(&a))
+            .unwrap()
+            .0;
         let fresh = rand(&[3, 2], 9, &cpu);
         assert_close(
             &traced.run(from_ref(&fresh)).unwrap(),

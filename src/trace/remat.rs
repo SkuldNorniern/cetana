@@ -58,7 +58,7 @@ mod tests {
     use crate::autodiff::check::{input, tensor};
     use crate::device::Device;
     use crate::trace::check::{assert_near as assert_close, gpu};
-    use crate::trace::{TraceResult, flat_grad, flat_jit, flat_jvp, trace, vmap};
+    use crate::trace::{TraceResult, flat_grad, flat_jit, flat_jvp, flat_vmap, trace};
 
     #[test]
     fn remat_keeps_values_and_derivatives() {
@@ -146,7 +146,8 @@ mod tests {
         }
         let batch = tensor(&input(&[4, 2, 3], 4, -1.0, 1.0), DType::F64, &cpu);
         let mapped = |rematerialize: bool| {
-            vmap(model(rematerialize), &[Some(0), None], &[0])(&[batch.clone(), w.clone()]).unwrap()
+            flat_vmap(model(rematerialize), &[Some(0), None], &[0])(&[batch.clone(), w.clone()])
+                .unwrap()
         };
         assert_close(&mapped(true), &mapped(false), 1e-12);
     }

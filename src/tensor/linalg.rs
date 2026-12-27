@@ -498,7 +498,7 @@ mod tests {
     use crate::autodiff::check::{gpu, values};
     use crate::device::Device;
     use crate::trace::check::{assert_near, host64};
-    use crate::trace::{TraceResult, vmap};
+    use crate::trace::{TraceResult, flat_vmap};
     use numina::DType;
 
     fn rand(dims: &[usize], seed: u64, dtype: DType) -> Tensor {
@@ -641,7 +641,7 @@ mod tests {
             let (_, logabs) = v[0].slogdet()?;
             Ok(vec![l.cholesky_solve(&v[1])?, v[0].solve(&v[1])?, logabs])
         };
-        let mapped = vmap(f, &[Some(0), Some(0)], &[0, 0, 0]);
+        let mapped = flat_vmap(f, &[Some(0), Some(0)], &[0, 0, 0]);
         let got = mapped(&[a.clone(), b.clone()]).unwrap();
         let want = f(&[a, b]).unwrap();
         assert_near(&got, &want, 1e-10);
