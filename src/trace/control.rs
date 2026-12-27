@@ -6,6 +6,7 @@ use numina::DType;
 
 use super::apply::apply;
 use super::error::{TraceError, TraceResult};
+use super::flatten::{Shape, rebuild};
 use super::forward::push;
 use super::grad::{is_float, pull};
 use super::graph::{Body, Graph, Op, ValueInfo};
@@ -13,6 +14,7 @@ use super::record::{recording, unrecorded};
 use super::remat::trace_closed;
 use crate::device::Device;
 use crate::tensor::{Tensor, TensorError};
+use crate::tree::{self, Tree};
 
 fn read_predicate(pred: &Tensor) -> TraceResult<bool> {
     check_predicate(&ValueInfo::of(pred))?;
@@ -188,14 +190,30 @@ pub(crate) fn run_body(op: &Op, args: &[Tensor]) -> TraceResult<Vec<Tensor>> {
     }
 }
 
-/// Loop `body` over the leading axis of `xs`, threading `init` through every step.
+/// Loop `body` over the leading axis of every leaf of `xs`, threading `init` through
+/// every step.
 ///
-/// `body(carry, x)` takes the carry and one slice of each scanned input and gives the
+/// `body(carry, x)` takes the carry and one slice of each scanned leaf and gives the
 /// next carry, shaped like `init`, and the step's outputs. Returns the final carry and
-/// each step output stacked along a new leading axis. Inside a traced transform the
-/// loop is one node, traced once whatever its length; gradients and tangents flow
-/// through the carry, the scanned inputs and anything `body` captures.
-pub fn scan<E: From<TraceError>>(
+/// the step outputs with each leaf stacked along a new leading axis. Inside a traced
+/// transform the loop is one node, traced once whatever its length; gradients and
+/// tangents flow through the carry, the scanned inputs and anything `body` captures.
+pub fn scan<C: Tree, X: Tree, Y: Tree, E: From<TraceError>>(
+    body: impl Fn(&C, &X) -> Result<(C, Y), E>,
+    init: &C,
+    xs: &X,
+) -> Result<(C, Y), E> {
+    let shape = Shape::new();
+    let step = |c: &[Tensor], x: &[Tensor]| -> Result<(Vec<Tensor>, Vec<Tensor>), E> {
+        let (next, ys) = body(&rebuild(init, c)?, &rebuild(xs, x)?)?;
+        Ok((tree::leaves(&next), shape.keep(ys)))
+    };
+    let (last, ys) = flat_scan(step, &tree::leaves(init), &tree::leaves(xs))?;
+    Ok((rebuild(init, &last)?, shape.rebuild(ys)?))
+}
+
+/// [`scan`] over flat lists of carries, scanned inputs and step outputs.
+fn flat_scan<E: From<TraceError>>(
     body: impl Fn(&[Tensor], &[Tensor]) -> Result<(Vec<Tensor>, Vec<Tensor>), E>,
     init: &[Tensor],
     xs: &[Tensor],
@@ -248,9 +266,29 @@ pub fn scan<E: From<TraceError>>(
 /// `on_true(operands)` when the one-element bool `pred` holds, else `on_false(operands)`.
 ///
 /// When `pred` is a traced value both branches are traced into one node that picks a
-/// branch each time it runs; their outputs must agree in shape and dtype. Gradients and
-/// tangents go through the branch taken.
-pub fn cond<E: From<TraceError>>(
+/// branch each time it runs; their results must agree in leaves, shapes and dtypes.
+/// Gradients and tangents go through the branch taken.
+pub fn cond<A: Tree, O: Tree, E: From<TraceError>>(
+    pred: &Tensor,
+    on_true: impl Fn(&A) -> Result<O, E>,
+    on_false: impl Fn(&A) -> Result<O, E>,
+    operands: &A,
+) -> Result<O, E> {
+    let shape = Shape::new();
+    let branch = |f: &dyn Fn(&A) -> Result<O, E>, v: &[Tensor]| -> Result<Vec<Tensor>, E> {
+        Ok(shape.keep(f(&rebuild(operands, v)?)?))
+    };
+    let outs = flat_cond(
+        pred,
+        |v: &[Tensor]| branch(&on_true, v),
+        |v: &[Tensor]| branch(&on_false, v),
+        &tree::leaves(operands),
+    )?;
+    Ok(shape.rebuild(outs)?)
+}
+
+/// [`cond`] over flat lists of operands and outputs.
+fn flat_cond<E: From<TraceError>>(
     pred: &Tensor,
     on_true: impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
     on_false: impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
@@ -302,7 +340,21 @@ pub fn cond<E: From<TraceError>>(
 /// `cond` gives a one-element bool and `body` a carry shaped like `init`. Inside a
 /// traced transform the loop is one node that reads the predicate on the host each
 /// step. It has no derivative.
-pub fn while_loop<E: From<TraceError>>(
+pub fn while_loop<C: Tree, E: From<TraceError>>(
+    cond: impl Fn(&C) -> Result<Tensor, E>,
+    body: impl Fn(&C) -> Result<C, E>,
+    init: &C,
+) -> Result<C, E> {
+    let last = flat_while_loop(
+        |c: &[Tensor]| cond(&rebuild(init, c)?),
+        |c: &[Tensor]| Ok(tree::leaves(&body(&rebuild(init, c)?)?)),
+        &tree::leaves(init),
+    )?;
+    Ok(rebuild(init, &last)?)
+}
+
+/// [`while_loop`] over a flat list of carries.
+fn flat_while_loop<E: From<TraceError>>(
     cond: impl Fn(&[Tensor]) -> Result<Tensor, E>,
     body: impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
     init: &[Tensor],
@@ -625,8 +677,6 @@ pub(crate) fn cond_jvp(
 
 #[cfg(test)]
 mod tests {
-    use std::slice::from_ref;
-
     use super::*;
     use crate::autodiff::check::{input, tensor};
     use crate::trace::check::assert_near;
@@ -643,13 +693,8 @@ mod tests {
     }
 
     fn scanned(v: &[Tensor]) -> TraceResult<Vec<Tensor>> {
-        let w = v[2].clone();
-        let step = |c: &[Tensor], x: &[Tensor]| -> TraceResult<(Vec<Tensor>, Vec<Tensor>)> {
-            let (next, out) = cell(&c[0], &x[0], &w)?;
-            Ok((vec![next], vec![out]))
-        };
-        let (last, ys) = scan(step, &v[..1], &v[1..2])?;
-        Ok(vec![last[0].clone(), ys[0].clone()])
+        let (last, ys) = scan(|h: &Tensor, x: &Tensor| cell(h, x, &v[2]), &v[0], &v[1])?;
+        Ok(vec![last, ys])
     }
 
     fn unrolled(v: &[Tensor]) -> TraceResult<Vec<Tensor>> {
@@ -740,20 +785,17 @@ mod tests {
         );
         assert!(matches!(
             scan(
-                |c: &[Tensor], _: &[Tensor]| Ok::<_, TraceError>((
-                    vec![c[0].sum(&[1], true)?],
-                    vec![]
-                )),
-                &inputs[..1],
-                &inputs[1..2]
+                |c: &Tensor, _: &Tensor| Ok::<_, TraceError>((c.sum(&[1], true)?, ())),
+                &inputs[0],
+                &inputs[1]
             ),
             Err(TraceError::CarryMismatch { index: 0, .. })
         ));
         assert!(matches!(
             scan(
-                |c: &[Tensor], _: &[Tensor]| Ok::<_, TraceError>((c.to_vec(), vec![])),
-                &inputs[..1],
-                &[]
+                |c: &Tensor, (): &()| Ok::<_, TraceError>((c.clone(), ())),
+                &inputs[0],
+                &()
             ),
             Err(TraceError::NothingToScan)
         ));
@@ -762,13 +804,14 @@ mod tests {
     fn branchy(v: &[Tensor]) -> TraceResult<Vec<Tensor>> {
         let zero = Tensor::zeros(&[1], DType::F64, &v[0].device())?;
         let pred = v[0].sum(&[0], true)?.gt(&zero)?;
-        let w = v[1].clone();
-        cond(
+        let w = &v[1];
+        let y = cond(
             &pred,
-            |o: &[Tensor]| Ok(vec![o[0].exp()?.mul(&w)?]),
-            |o: &[Tensor]| Ok(vec![o[0].sin()?.sub(&w)?]),
-            from_ref(&v[0]),
-        )
+            |o: &Tensor| -> TraceResult<Tensor> { Ok(o.exp()?.mul(w)?) },
+            |o: &Tensor| -> TraceResult<Tensor> { Ok(o.sin()?.sub(w)?) },
+            &v[0],
+        )?;
+        Ok(vec![y])
     }
 
     fn yes(v: &[Tensor]) -> TraceResult<Vec<Tensor>> {
@@ -836,12 +879,13 @@ mod tests {
         assert_near(&mapped, &[want], 1e-12);
         let wrong = |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
             let pred = v[0].sum(&[0], true)?.gt(&v[0].narrow(0, 1, 0)?)?;
-            cond(
+            let y = cond(
                 &pred,
-                |o: &[Tensor]| Ok(o.to_vec()),
-                |o: &[Tensor]| Ok(vec![o[0].sum(&[0], true)?]),
-                &v[..1],
-            )
+                |o: &Tensor| -> TraceResult<Tensor> { Ok(o.clone()) },
+                |o: &Tensor| -> TraceResult<Tensor> { Ok(o.sum(&[0], true)?) },
+                &v[0],
+            )?;
+            Ok(vec![y])
         };
         assert!(matches!(
             trace(wrong, &up),
@@ -850,12 +894,15 @@ mod tests {
     }
 
     fn doubling(v: &[Tensor]) -> TraceResult<Vec<Tensor>> {
-        let limit = v[1].clone();
-        while_loop(
-            |c: &[Tensor]| Ok(c[0].sum(&[0], true)?.lt(&limit)?),
-            |c: &[Tensor]| Ok(vec![c[0].mul_scalar(2.0)?, c[1].add_scalar(1.0)?]),
-            &[v[0].clone(), v[0].sum(&[0], true)?.mul_scalar(0.0)?],
-        )
+        let limit = &v[1];
+        let (x, steps) = while_loop(
+            |(x, _): &(Tensor, Tensor)| -> TraceResult<Tensor> {
+                Ok(x.sum(&[0], true)?.lt(limit)?)
+            },
+            |(x, n): &(Tensor, Tensor)| Ok((x.mul_scalar(2.0)?, n.add_scalar(1.0)?)),
+            &(v[0].clone(), v[0].sum(&[0], true)?.mul_scalar(0.0)?),
+        )?;
+        Ok(vec![x, steps])
     }
 
     #[test]
