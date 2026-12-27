@@ -6,7 +6,7 @@ use super::init::{Init, fold_seed};
 use super::module::Module;
 use crate::device::Device;
 use crate::tensor::Tensor;
-use crate::tree::{Tree, TreeResult, join};
+use crate::tree::{Mapper, Tree, TreeResult};
 
 /// Lookup table of `num_embeddings` rows of width `dim`. A table kept in host memory
 /// serves ids on a device by uploading only the rows they select; see
@@ -41,18 +41,10 @@ impl Embedding {
 }
 
 impl Tree for Embedding {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        out.push(self.weight.clone());
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Embedding> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Embedding> {
         Ok(Embedding {
-            weight: self.weight.rebuild(leaves)?,
+            weight: m.field("weight", &self.weight)?,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        out.push(join(prefix, "weight"));
     }
 }
 

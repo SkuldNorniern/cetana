@@ -1,7 +1,7 @@
 use super::error::{NnError, NnResult};
 use super::functional;
 use crate::tensor::Tensor;
-use crate::tree::{Tree, TreeResult};
+use crate::tree::{Mapper, Tree, TreeResult};
 use std::hash::{Hash, Hasher};
 
 /// Zeroes elements with probability `p` and scales the rest by `1 / (1 - p)`. The mask
@@ -31,13 +31,9 @@ impl Dropout {
 }
 
 impl Tree for Dropout {
-    fn leaves(&self, _: &mut Vec<Tensor>) {}
-
-    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Dropout> {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<Dropout> {
         Ok(*self)
     }
-
-    fn names(&self, _: &str, _: &mut Vec<String>) {}
 
     fn statics(&self, mut state: &mut dyn Hasher) {
         self.p.to_bits().hash(&mut state);

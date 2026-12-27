@@ -7,7 +7,7 @@ use super::init::Init;
 use super::module::Module;
 use crate::device::Device;
 use crate::tensor::Tensor;
-use crate::tree::{Tree, TreeResult, join};
+use crate::tree::{Mapper, Tree, TreeResult};
 
 /// Normalisation of `[n, c, ..]` over each of `groups` channel groups and the spatial
 /// axes, with a learned per-channel scale and shift.
@@ -41,23 +41,13 @@ impl GroupNorm {
 }
 
 impl Tree for GroupNorm {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        out.push(self.weight.clone());
-        out.push(self.bias.clone());
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<GroupNorm> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<GroupNorm> {
         Ok(GroupNorm {
-            weight: self.weight.rebuild(leaves)?,
-            bias: self.bias.rebuild(leaves)?,
+            weight: m.field("weight", &self.weight)?,
+            bias: m.field("bias", &self.bias)?,
             groups: self.groups,
             eps: self.eps,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        out.push(join(prefix, "weight"));
-        out.push(join(prefix, "bias"));
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {

@@ -5,7 +5,7 @@ use super::hyper::Hyper;
 use crate::device::Device;
 use crate::tensor::Tensor;
 use crate::trace::recording;
-use crate::tree::{self, Tree, TreeError};
+use crate::tree::{self, Mapper, Tree, TreeError, TreeResult};
 
 /// The leaves of a parameter tree with their names and how each trains.
 pub(super) struct Params {
@@ -38,26 +38,14 @@ impl Params {
     }
 }
 
-/// `kind.name`, or `kind` for an unnamed single tensor, under `prefix`.
-pub(super) fn key(prefix: &str, kind: &str, name: &str) -> String {
-    let local = if name.is_empty() {
-        kind.to_string()
-    } else {
-        format!("{kind}.{name}")
-    };
-    tree::join(prefix, &local)
-}
-
-pub(super) fn next_leaf(leaves: &mut dyn Iterator<Item = Tensor>) -> Result<Tensor, TreeError> {
-    leaves.next().ok_or(TreeError::TooFewLeaves)
-}
-
-/// `slot` with its tensor, if it has one, taken from `leaves`.
-pub(super) fn rebuild_slot(
+/// `slot` passed through `m` as `kind.name`, or `kind` for an unnamed single tensor.
+pub(super) fn map_slot(
+    m: &mut Mapper<'_>,
+    kind: &str,
+    name: &str,
     slot: &Option<Tensor>,
-    leaves: &mut dyn Iterator<Item = Tensor>,
-) -> Result<Option<Tensor>, TreeError> {
-    slot.as_ref().map(|_| next_leaf(leaves)).transpose()
+) -> TreeResult<Option<Tensor>> {
+    m.scope(kind, |m| m.field(name, slot))
 }
 
 /// A new step count: one `f32` zero in host memory.

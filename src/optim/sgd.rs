@@ -180,8 +180,8 @@ impl Optimizer for Sgd {
         Ok(SgdState {
             momentum_buffer,
             step: zero_step()?,
-            names,
-            hyper,
+            names: names.into(),
+            hyper: hyper.into(),
         })
     }
 

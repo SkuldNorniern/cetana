@@ -4,7 +4,7 @@ use std::hash::{Hash, Hasher};
 use super::error::{NnError, NnResult};
 use crate::device::Device;
 use crate::tensor::Tensor;
-use crate::tree::{Tree, TreeError, TreeResult, join};
+use crate::tree::{Mapper, Tree, TreeResult};
 
 const MASKED: f64 = -1e30;
 
@@ -32,26 +32,20 @@ pub struct KvCache {
 }
 
 impl Tree for KvCache {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        for (k, v) in self.keys.iter().zip(&self.values) {
-            out.push(k.clone());
-            out.push(v.clone());
-        }
-        if let Some(padded) = &self.padded {
-            out.extend(padded.iter().cloned());
-        }
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<KvCache> {
-        let mut take = || leaves.next().ok_or(TreeError::TooFewLeaves);
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<KvCache> {
         let mut keys = Vec::with_capacity(self.keys.len());
         let mut values = Vec::with_capacity(self.values.len());
-        for _ in 0..self.keys.len() {
-            keys.push(take()?);
-            values.push(take()?);
+        for (layer, (k, v)) in self.keys.iter().zip(&self.values).enumerate() {
+            m.scope(layer, |m| {
+                keys.push(m.field("k", k)?);
+                values.push(m.field("v", v)?);
+                Ok(())
+            })?;
         }
-        let padded = match self.padded {
-            Some(_) => Some([take()?, take()?]),
+        let padded = match &self.padded {
+            Some([offsets, bias]) => {
+                Some([m.field("pad_offsets", offsets)?, m.field("pad_bias", bias)?])
+            }
             None => None,
         };
         Ok(KvCache {
@@ -62,18 +56,6 @@ impl Tree for KvCache {
             device: self.device.clone(),
             ..*self
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        for layer in 0..self.keys.len() {
-            let at = join(prefix, &layer.to_string());
-            out.push(join(&at, "k"));
-            out.push(join(&at, "v"));
-        }
-        if self.padded.is_some() {
-            out.push(join(prefix, "pad_offsets"));
-            out.push(join(prefix, "pad_bias"));
-        }
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {

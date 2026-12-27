@@ -17,7 +17,7 @@ use cetana::optim::{Adam, AdamConfig, Optimizer, lr_tensor};
 use cetana::prelude::*;
 use cetana::tensor::Pool2dSpec;
 use cetana::trace::value_and_grad_aux;
-use cetana::tree::{TreeResult, join};
+use cetana::tree::{Mapper, Tree, TreeResult};
 
 struct Failure(String);
 
@@ -168,21 +168,11 @@ impl Cnn {
 }
 
 impl Tree for Cnn {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.stages.leaves(out);
-        self.head.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Cnn> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Cnn> {
         Ok(Cnn {
-            stages: self.stages.rebuild(leaves)?,
-            head: self.head.rebuild(leaves)?,
+            stages: m.field("stages", &self.stages)?,
+            head: m.field("head", &self.head)?,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        self.stages.names(&join(prefix, "stages"), out);
-        self.head.names(&join(prefix, "head"), out);
     }
 
     fn statics(&self, state: &mut dyn Hasher) {

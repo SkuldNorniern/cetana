@@ -7,7 +7,7 @@ use super::init::Init;
 use super::module::Module;
 use crate::device::Device;
 use crate::tensor::Tensor;
-use crate::tree::{Tree, TreeResult, join};
+use crate::tree::{Mapper, Tree, TreeResult};
 
 /// Normalisation over the last axis with learned scale and shift.
 #[derive(Debug, Clone)]
@@ -29,22 +29,12 @@ impl LayerNorm {
 }
 
 impl Tree for LayerNorm {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        out.push(self.weight.clone());
-        out.push(self.bias.clone());
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<LayerNorm> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<LayerNorm> {
         Ok(LayerNorm {
-            weight: self.weight.rebuild(leaves)?,
-            bias: self.bias.rebuild(leaves)?,
+            weight: m.field("weight", &self.weight)?,
+            bias: m.field("bias", &self.bias)?,
             eps: self.eps,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        out.push(join(prefix, "weight"));
-        out.push(join(prefix, "bias"));
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {
@@ -82,20 +72,12 @@ impl RmsNorm {
 }
 
 impl Tree for RmsNorm {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        out.push(self.weight.clone());
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<RmsNorm> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<RmsNorm> {
         Ok(RmsNorm {
-            weight: self.weight.rebuild(leaves)?,
+            weight: m.field("weight", &self.weight)?,
             eps: self.eps,
             f32_statistics: self.f32_statistics,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        out.push(join(prefix, "weight"));
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {
@@ -164,22 +146,12 @@ impl InstanceNorm {
 }
 
 impl Tree for InstanceNorm {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.weight.leaves(out);
-        self.bias.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<InstanceNorm> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<InstanceNorm> {
         Ok(InstanceNorm {
-            weight: self.weight.rebuild(leaves)?,
-            bias: self.bias.rebuild(leaves)?,
+            weight: m.field("weight", &self.weight)?,
+            bias: m.field("bias", &self.bias)?,
             eps: self.eps,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        self.weight.names(&join(prefix, "weight"), out);
-        self.bias.names(&join(prefix, "bias"), out);
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {
@@ -219,21 +191,11 @@ impl BatchStats {
 }
 
 impl Tree for BatchStats {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        out.push(self.mean.clone());
-        out.push(self.var.clone());
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<BatchStats> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<BatchStats> {
         Ok(BatchStats {
-            mean: self.mean.rebuild(leaves)?,
-            var: self.var.rebuild(leaves)?,
+            mean: m.field("running_mean", &self.mean)?,
+            var: m.field("running_var", &self.var)?,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        out.push(join(prefix, "running_mean"));
-        out.push(join(prefix, "running_var"));
     }
 }
 
@@ -302,23 +264,13 @@ impl BatchNorm2d {
 }
 
 impl Tree for BatchNorm2d {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        out.push(self.weight.clone());
-        out.push(self.bias.clone());
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<BatchNorm2d> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<BatchNorm2d> {
         Ok(BatchNorm2d {
-            weight: self.weight.rebuild(leaves)?,
-            bias: self.bias.rebuild(leaves)?,
+            weight: m.field("weight", &self.weight)?,
+            bias: m.field("bias", &self.bias)?,
             eps: self.eps,
             momentum: self.momentum,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        out.push(join(prefix, "weight"));
-        out.push(join(prefix, "bias"));
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {

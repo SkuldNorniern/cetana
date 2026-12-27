@@ -441,7 +441,7 @@ pub fn value_and_grad_aux<P: Tree, A: Tree, X: Tree, E: From<TraceError>>(
     move |params, args| {
         let mut inputs = tree::leaves(params);
         let n = inputs.len();
-        args.leaves(&mut inputs);
+        inputs.extend(tree::leaves(args));
         let wrt: Vec<bool> = inputs
             .iter()
             .enumerate()
@@ -453,7 +453,7 @@ pub fn value_and_grad_aux<P: Tree, A: Tree, X: Tree, E: From<TraceError>>(
             let a = from_leaves(args, v[n..].to_vec()).map_err(TraceError::from)?;
             let (loss, extra) = f(&p, &a)?;
             let mut outs = vec![loss];
-            extra.leaves(&mut outs);
+            outs.extend(tree::leaves(&extra));
             aux = Some(extra);
             Ok(outs)
         };

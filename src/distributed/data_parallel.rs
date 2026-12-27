@@ -14,7 +14,7 @@ use crate::device::Device;
 use crate::optim::{Hyper, OptimResult, Optimizer, clip_grad_norm};
 use crate::tensor::Tensor;
 use crate::trace::{TraceError, TraceResult, host_op};
-use crate::tree::{self, Tree, TreeError, TreeResult, join};
+use crate::tree::{self, Mapper, Tree, TreeError, TreeResult};
 
 /// Default bucket size: gradients are reduced in groups of about this many bytes.
 pub const DEFAULT_BUCKET_BYTES: usize = 4 << 20;
@@ -108,27 +108,16 @@ impl<S> DpState<S> {
 }
 
 impl<S: Tree> Tree for DpState<S> {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.shards.leaves(out);
-        self.inner.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Self> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
+        let (shard, optimizer) = match self.layout {
+            Some(_) => ("shard", "optimizer"),
+            None => ("", ""),
+        };
         Ok(DpState {
             layout: self.layout.clone(),
-            shards: self.shards.rebuild(leaves)?,
-            inner: self.inner.rebuild(leaves)?,
+            shards: m.field(shard, &self.shards)?,
+            inner: m.field(optimizer, &self.inner)?,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        match self.layout {
-            Some(_) => {
-                self.shards.names(&join(prefix, "shard"), out);
-                self.inner.names(&join(prefix, "optimizer"), out);
-            }
-            None => self.inner.names(prefix, out),
-        }
     }
 }
 

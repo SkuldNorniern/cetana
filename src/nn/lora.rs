@@ -7,7 +7,7 @@ use super::init::{Init, fold_seed};
 use super::linear::Linear;
 use super::module::Module;
 use crate::tensor::Tensor;
-use crate::tree::{Tree, TreeResult, join};
+use crate::tree::{Mapper, Tree, TreeResult};
 
 /// Low-rank adapter around a [`Linear`]: `base(x) + scale * B(A(x))` with `a` shaped
 /// `[rank, in]` and `b` `[out, rank]`. `b` starts at zero, so a new adapter leaves the
@@ -60,25 +60,13 @@ impl Lora {
 }
 
 impl Tree for Lora {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.base.leaves(out);
-        out.push(self.a.clone());
-        out.push(self.b.clone());
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Lora> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Lora> {
         Ok(Lora {
-            base: self.base.rebuild(leaves)?,
-            a: self.a.rebuild(leaves)?,
-            b: self.b.rebuild(leaves)?,
+            base: m.field("", &self.base)?,
+            a: m.field("lora_A.weight", &self.a)?,
+            b: m.field("lora_B.weight", &self.b)?,
             scale: self.scale,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        self.base.names(prefix, out);
-        out.push(join(prefix, "lora_A.weight"));
-        out.push(join(prefix, "lora_B.weight"));
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {

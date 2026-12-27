@@ -1,61 +1,122 @@
 //! Values made of tensors.
 //!
-//! A [`Tree`] lists its tensors in a fixed order and rebuilds itself from a new list, so
-//! a model, its gradients and its optimizer state can pass through
+//! A [`Tree`] lists its tensors once, each under a name, through a [`Mapper`], so a
+//! model, its gradients and its optimizer state can pass through
 //! [`value_and_grad`](crate::trace::value_and_grad) and [`jit`](crate::trace::jit) and be
 //! saved by name. Everything that is not a tensor, such as sizes and flags, is copied
-//! from the value `rebuild` is called on.
+//! from the value being rebuilt.
 
 mod error;
 
 use std::collections::BTreeMap;
+use std::fmt::{Display, Write};
 use std::hash::{Hash, Hasher};
 
+use numina::DType;
+
+use crate::device::Device;
 use crate::tensor::Tensor;
 
 pub use error::{TreeError, TreeResult};
 
 /// A value whose tensors are its leaves.
 ///
-/// A model implements it by hand, listing its fields in one order in all three methods:
+/// A model implements it by hand, passing every field through the mapper once, in a
+/// fixed order:
 ///
 /// ```ignore
 /// impl Tree for Mlp {
-///     fn leaves(&self, out: &mut Vec<Tensor>) {
-///         self.hidden.leaves(out);
-///         self.out.leaves(out);
-///     }
-///     fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Mlp> {
-///         Ok(Mlp { hidden: self.hidden.rebuild(leaves)?, out: self.out.rebuild(leaves)? })
-///     }
-///     fn names(&self, prefix: &str, out: &mut Vec<String>) {
-///         self.hidden.names(&join(prefix, "hidden"), out);
-///         self.out.names(&join(prefix, "out"), out);
+///     fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Mlp> {
+///         Ok(Mlp {
+///             hidden: m.field("hidden", &self.hidden)?,
+///             out: m.field("out", &self.out)?,
+///             act: self.act,
+///         })
 ///     }
 /// }
 /// ```
 pub trait Tree {
-    /// Append every leaf to `out`, always in the same order.
-    fn leaves(&self, out: &mut Vec<Tensor>);
-
-    /// A copy of `self` whose leaves are taken from `leaves` in the order of
-    /// [`leaves`](Tree::leaves).
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Self>
+    /// A copy of `self` with every leaf passed through `m`, in the same order every call.
+    /// When `m` only collects leaves or names the copy is thrown away, so its leaves and
+    /// containers may be placeholders.
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self>
     where
         Self: Sized;
-
-    /// Append a dotted name for every leaf, in the order of [`leaves`](Tree::leaves), each
-    /// under `prefix`. By default leaves are named by position.
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        for index in 0..leaf_count(self) {
-            out.push(join(prefix, &index.to_string()));
-        }
-    }
 
     /// Feed `state` every part of `self` that is not a leaf and changes what a function
     /// of it computes, such as sizes and flags; [`jit`](crate::trace::jit) compiles again
     /// when it changes. By default nothing.
     fn statics(&self, _state: &mut dyn Hasher) {}
+}
+
+enum Mode<'a> {
+    Leaves(&'a mut Vec<Tensor>),
+    Names {
+        path: String,
+        out: &'a mut Vec<String>,
+    },
+    Rebuild(&'a mut dyn Iterator<Item = Tensor>),
+}
+
+/// What [`Tree::map`] does with each leaf: collect it, collect its dotted name, or
+/// replace it with the next of a list of tensors.
+pub struct Mapper<'a> {
+    mode: Mode<'a>,
+    /// What leaves come back as while collecting: an empty tensor, cheaper to copy.
+    hollow: Option<Tensor>,
+}
+
+impl<'a> Mapper<'a> {
+    /// `value`, a field named `name`, such as a field name or an index, passed through.
+    /// A `name` that prints as nothing adds no part to the names under it.
+    pub fn field<T: Tree>(&mut self, name: impl Display, value: &T) -> TreeResult<T> {
+        self.scope(name, |m| value.map(m))
+    }
+
+    /// `f` run with the leaves it passes through named under `name`.
+    pub fn scope<R>(
+        &mut self,
+        name: impl Display,
+        f: impl FnOnce(&mut Self) -> TreeResult<R>,
+    ) -> TreeResult<R> {
+        let Mode::Names { path, .. } = &mut self.mode else {
+            return f(self);
+        };
+        let len = path.len();
+        if len > 0 {
+            path.push('.');
+        }
+        let _ = write!(path, "{name}");
+        if path.len() == len + usize::from(len > 0) {
+            path.truncate(len);
+        }
+        let out = f(self);
+        if let Mode::Names { path, .. } = &mut self.mode {
+            path.truncate(len);
+        }
+        out
+    }
+
+    /// Whether the value [`Tree::map`] returns is thrown away.
+    pub(crate) fn collecting(&self) -> bool {
+        !matches!(self.mode, Mode::Rebuild(_))
+    }
+
+    fn collect(mode: Mode<'a>) -> Mapper<'a> {
+        Mapper {
+            mode,
+            hollow: Tensor::zeros(&[], DType::F32, &Device::cpu()).ok(),
+        }
+    }
+
+    fn leaf(&mut self, value: &Tensor) -> TreeResult<Tensor> {
+        match &mut self.mode {
+            Mode::Leaves(out) => out.push(value.clone()),
+            Mode::Names { path, out } => out.push(path.clone()),
+            Mode::Rebuild(leaves) => return leaves.next().ok_or(TreeError::TooFewLeaves),
+        }
+        Ok(self.hollow.as_ref().unwrap_or(value).clone())
+    }
 }
 
 /// `prefix.name`, or `name` when `prefix` is empty.
@@ -68,34 +129,48 @@ pub fn join(prefix: &str, name: &str) -> String {
 }
 
 /// The leaves of `tree`.
-pub fn leaves<T: Tree + ?Sized>(tree: &T) -> Vec<Tensor> {
+pub fn leaves<T: Tree>(tree: &T) -> Vec<Tensor> {
     let mut out = Vec::new();
-    tree.leaves(&mut out);
+    let _ = tree.map(&mut Mapper::collect(Mode::Leaves(&mut out)));
     out
 }
 
 /// The number of leaves of `tree`.
-pub fn leaf_count<T: Tree + ?Sized>(tree: &T) -> usize {
+pub fn leaf_count<T: Tree>(tree: &T) -> usize {
     leaves(tree).len()
 }
 
 /// The leaf names of `tree`.
-pub fn names<T: Tree + ?Sized>(tree: &T) -> Vec<String> {
+pub fn names<T: Tree>(tree: &T) -> Vec<String> {
     let mut out = Vec::new();
-    tree.names("", &mut out);
+    let _ = tree.map(&mut Mapper::collect(Mode::Names {
+        path: String::new(),
+        out: &mut out,
+    }));
     out
 }
 
 /// `like` rebuilt from exactly `leaves`.
 pub fn from_leaves<T: Tree>(like: &T, leaves: Vec<Tensor>) -> TreeResult<T> {
-    let expected = leaf_count(like);
-    if leaves.len() != expected {
-        return Err(TreeError::LeafCount {
-            expected,
-            got: leaves.len(),
-        });
+    let got = leaves.len();
+    let mut rest = leaves.into_iter();
+    let rebuilt = like.map(&mut Mapper {
+        mode: Mode::Rebuild(&mut rest),
+        hollow: None,
+    });
+    let left = rest.len();
+    match rebuilt {
+        Ok(tree) if left == 0 => Ok(tree),
+        Ok(_) => Err(TreeError::LeafCount {
+            expected: got - left,
+            got,
+        }),
+        Err(TreeError::TooFewLeaves) => Err(TreeError::LeafCount {
+            expected: leaf_count(like),
+            got,
+        }),
+        Err(error) => Err(error),
     }
-    like.rebuild(&mut leaves.into_iter())
 }
 
 /// `tree` with `f` applied to every leaf.
@@ -108,7 +183,7 @@ pub fn map<T: Tree, E: From<TreeError>>(
 }
 
 /// `a` with `f` applied to every pair of leaves of `a` and `b`, which must have as many.
-pub fn zip_map<T: Tree, U: Tree + ?Sized, E: From<TreeError>>(
+pub fn zip_map<T: Tree, U: Tree, E: From<TreeError>>(
     a: &T,
     b: &U,
     mut f: impl FnMut(&Tensor, &Tensor) -> Result<Tensor, E>,
@@ -130,36 +205,20 @@ pub fn zip_map<T: Tree, U: Tree + ?Sized, E: From<TreeError>>(
 }
 
 /// Leaves of `tree` by name.
-pub fn named_leaves<T: Tree + ?Sized>(tree: &T) -> BTreeMap<String, Tensor> {
+pub fn named_leaves<T: Tree>(tree: &T) -> BTreeMap<String, Tensor> {
     names(tree).into_iter().zip(leaves(tree)).collect()
 }
 
-fn next(leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Tensor> {
-    leaves.next().ok_or(TreeError::TooFewLeaves)
-}
-
 impl Tree for Tensor {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        out.push(self.clone());
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Tensor> {
-        next(leaves)
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        out.push(prefix.to_string());
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Tensor> {
+        m.leaf(self)
     }
 }
 
 impl Tree for () {
-    fn leaves(&self, _: &mut Vec<Tensor>) {}
-
-    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<()> {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<()> {
         Ok(())
     }
-
-    fn names(&self, _: &str, _: &mut Vec<String>) {}
 }
 
 fn statics_of_value(value: impl Hash, mut state: &mut dyn Hasher) {
@@ -168,9 +227,7 @@ fn statics_of_value(value: impl Hash, mut state: &mut dyn Hasher) {
 
 /// A plain value that is not a leaf; [`jit`](crate::trace::jit) compiles once per value.
 impl Tree for bool {
-    fn leaves(&self, _: &mut Vec<Tensor>) {}
-
-    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<bool> {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<bool> {
         Ok(*self)
     }
 
@@ -180,9 +237,7 @@ impl Tree for bool {
 }
 
 impl Tree for usize {
-    fn leaves(&self, _: &mut Vec<Tensor>) {}
-
-    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<usize> {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<usize> {
         Ok(*self)
     }
 
@@ -192,9 +247,7 @@ impl Tree for usize {
 }
 
 impl Tree for u32 {
-    fn leaves(&self, _: &mut Vec<Tensor>) {}
-
-    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<u32> {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<u32> {
         Ok(*self)
     }
 
@@ -204,9 +257,7 @@ impl Tree for u32 {
 }
 
 impl Tree for u64 {
-    fn leaves(&self, _: &mut Vec<Tensor>) {}
-
-    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<u64> {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<u64> {
         Ok(*self)
     }
 
@@ -216,9 +267,7 @@ impl Tree for u64 {
 }
 
 impl Tree for i32 {
-    fn leaves(&self, _: &mut Vec<Tensor>) {}
-
-    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<i32> {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<i32> {
         Ok(*self)
     }
 
@@ -228,9 +277,7 @@ impl Tree for i32 {
 }
 
 impl Tree for i64 {
-    fn leaves(&self, _: &mut Vec<Tensor>) {}
-
-    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<i64> {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<i64> {
         Ok(*self)
     }
 
@@ -240,9 +287,7 @@ impl Tree for i64 {
 }
 
 impl Tree for f32 {
-    fn leaves(&self, _: &mut Vec<Tensor>) {}
-
-    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<f32> {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<f32> {
         Ok(*self)
     }
 
@@ -252,9 +297,7 @@ impl Tree for f32 {
 }
 
 impl Tree for f64 {
-    fn leaves(&self, _: &mut Vec<Tensor>) {}
-
-    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<f64> {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<f64> {
         Ok(*self)
     }
 
@@ -263,21 +306,10 @@ impl Tree for f64 {
     }
 }
 
+/// `None` adds no leaves; `Some` adds the leaves of its value under the same name.
 impl<T: Tree> Tree for Option<T> {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        if let Some(inner) = self {
-            inner.leaves(out);
-        }
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Option<T>> {
-        self.as_ref().map(|inner| inner.rebuild(leaves)).transpose()
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        if let Some(inner) = self {
-            inner.names(prefix, out);
-        }
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Option<T>> {
+        self.as_ref().map(|inner| inner.map(m)).transpose()
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {
@@ -289,16 +321,8 @@ impl<T: Tree> Tree for Option<T> {
 }
 
 impl<T: Tree> Tree for Box<T> {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        (**self).leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Box<T>> {
-        Ok(Box::new((**self).rebuild(leaves)?))
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        (**self).names(prefix, out);
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Box<T>> {
+        Ok(Box::new((**self).map(m)?))
     }
 
     fn statics(&self, state: &mut dyn Hasher) {
@@ -306,21 +330,19 @@ impl<T: Tree> Tree for Box<T> {
     }
 }
 
+/// Items are named by position.
 impl<T: Tree> Tree for Vec<T> {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        for item in self {
-            item.leaves(out);
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Vec<T>> {
+        if m.collecting() {
+            for (index, item) in self.iter().enumerate() {
+                m.field(index, item)?;
+            }
+            return Ok(Vec::new());
         }
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Vec<T>> {
-        self.iter().map(|item| item.rebuild(leaves)).collect()
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        for (index, item) in self.iter().enumerate() {
-            item.names(&join(prefix, &index.to_string()), out);
-        }
+        self.iter()
+            .enumerate()
+            .map(|(index, item)| m.field(index, item))
+            .collect()
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {
@@ -332,24 +354,13 @@ impl<T: Tree> Tree for Vec<T> {
 }
 
 impl<T: Tree, const N: usize> Tree for [T; N] {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        for item in self {
-            item.leaves(out);
-        }
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<[T; N]> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<[T; N]> {
         let items = self
             .iter()
-            .map(|item| item.rebuild(leaves))
+            .enumerate()
+            .map(|(index, item)| m.field(index, item))
             .collect::<TreeResult<Vec<T>>>()?;
         items.try_into().map_err(|_| TreeError::TooFewLeaves)
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        for (index, item) in self.iter().enumerate() {
-            item.names(&join(prefix, &index.to_string()), out);
-        }
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {
@@ -360,23 +371,18 @@ impl<T: Tree, const N: usize> Tree for [T; N] {
     }
 }
 
+/// Items are named by key.
 impl<T: Tree> Tree for BTreeMap<String, T> {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        for item in self.values() {
-            item.leaves(out);
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<BTreeMap<String, T>> {
+        if m.collecting() {
+            for (name, item) in self {
+                m.field(name, item)?;
+            }
+            return Ok(BTreeMap::new());
         }
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<BTreeMap<String, T>> {
         self.iter()
-            .map(|(name, item)| Ok((name.clone(), item.rebuild(leaves)?)))
+            .map(|(name, item)| Ok((name.clone(), m.field(name, item)?)))
             .collect()
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        for (name, item) in self {
-            item.names(&join(prefix, name), out);
-        }
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {
@@ -388,20 +394,12 @@ impl<T: Tree> Tree for BTreeMap<String, T> {
     }
 }
 
+/// Items are named by position.
 impl<A: Tree, B: Tree> Tree for (A, B) {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.0.leaves(out);
-        self.1.leaves(out);
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<(A, B)> {
+        Ok((m.field(0, &self.0)?, m.field(1, &self.1)?))
     }
 
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<(A, B)> {
-        Ok((self.0.rebuild(leaves)?, self.1.rebuild(leaves)?))
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        self.0.names(&join(prefix, "0"), out);
-        self.1.names(&join(prefix, "1"), out);
-    }
     fn statics(&self, state: &mut dyn Hasher) {
         self.0.statics(state);
         self.1.statics(state);
@@ -409,25 +407,14 @@ impl<A: Tree, B: Tree> Tree for (A, B) {
 }
 
 impl<A: Tree, B: Tree, C: Tree> Tree for (A, B, C) {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.0.leaves(out);
-        self.1.leaves(out);
-        self.2.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<(A, B, C)> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<(A, B, C)> {
         Ok((
-            self.0.rebuild(leaves)?,
-            self.1.rebuild(leaves)?,
-            self.2.rebuild(leaves)?,
+            m.field(0, &self.0)?,
+            m.field(1, &self.1)?,
+            m.field(2, &self.2)?,
         ))
     }
 
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        self.0.names(&join(prefix, "0"), out);
-        self.1.names(&join(prefix, "1"), out);
-        self.2.names(&join(prefix, "2"), out);
-    }
     fn statics(&self, state: &mut dyn Hasher) {
         self.0.statics(state);
         self.1.statics(state);
@@ -436,28 +423,15 @@ impl<A: Tree, B: Tree, C: Tree> Tree for (A, B, C) {
 }
 
 impl<A: Tree, B: Tree, C: Tree, D: Tree> Tree for (A, B, C, D) {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.0.leaves(out);
-        self.1.leaves(out);
-        self.2.leaves(out);
-        self.3.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<(A, B, C, D)> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<(A, B, C, D)> {
         Ok((
-            self.0.rebuild(leaves)?,
-            self.1.rebuild(leaves)?,
-            self.2.rebuild(leaves)?,
-            self.3.rebuild(leaves)?,
+            m.field(0, &self.0)?,
+            m.field(1, &self.1)?,
+            m.field(2, &self.2)?,
+            m.field(3, &self.3)?,
         ))
     }
 
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        self.0.names(&join(prefix, "0"), out);
-        self.1.names(&join(prefix, "1"), out);
-        self.2.names(&join(prefix, "2"), out);
-        self.3.names(&join(prefix, "3"), out);
-    }
     fn statics(&self, state: &mut dyn Hasher) {
         self.0.statics(state);
         self.1.statics(state);
@@ -472,6 +446,7 @@ mod tests {
 
     use super::*;
     use crate::device::Device;
+    use crate::nn::{BlockNorm, Linear, Lstm, RecurrentConfig, TransformerBlock};
     use crate::trace::check::{assert_near, gpu, host64, rand};
     use crate::trace::{TraceError, TraceResult, jit, value_and_grad};
 
@@ -482,22 +457,12 @@ mod tests {
     }
 
     impl Tree for Affine {
-        fn leaves(&self, out: &mut Vec<Tensor>) {
-            self.w.leaves(out);
-            self.b.leaves(out);
-        }
-
-        fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Affine> {
+        fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Affine> {
             Ok(Affine {
-                w: self.w.rebuild(leaves)?,
-                b: self.b.rebuild(leaves)?,
+                w: m.field("w", &self.w)?,
+                b: m.field("b", &self.b)?,
                 scale: self.scale,
             })
-        }
-
-        fn names(&self, prefix: &str, out: &mut Vec<String>) {
-            self.w.names(&join(prefix, "w"), out);
-            self.b.names(&join(prefix, "b"), out);
         }
 
         fn statics(&self, state: &mut dyn Hasher) {
@@ -605,5 +570,58 @@ mod tests {
                 .unwrap();
             assert_eq!(out.keys().collect::<Vec<_>>(), [key]);
         }
+    }
+
+    #[test]
+    fn nested_names_keep_their_paths_and_rebuild_takes_exactly_as_many_leaves() {
+        let cpu = Device::cpu();
+        let f32 = DType::F32;
+        let norm = BlockNorm::Layer(1e-5);
+        let block = TransformerBlock::new(8, 2, 16, norm, 1, f32, &cpu).unwrap();
+        let both = RecurrentConfig {
+            bidirectional: true,
+            dropout: 0.0,
+        };
+        let lstm = Lstm::with_config(3, 4, 1, both, 2, f32, &cpu).unwrap();
+        let head = Linear::new(2, 2, false, 3, f32, &cpu).unwrap();
+        let model = (
+            vec![block],
+            lstm,
+            BTreeMap::from([("cls".to_string(), head)]),
+        );
+        let want = [
+            "0.0.ln1.weight",
+            "0.0.ln1.bias",
+            "0.0.attn.qkv.weight",
+            "0.0.attn.qkv.bias",
+            "0.0.attn.proj.weight",
+            "0.0.attn.proj.bias",
+            "0.0.ln2.weight",
+            "0.0.ln2.bias",
+            "0.0.up.weight",
+            "0.0.up.bias",
+            "0.0.down.weight",
+            "0.0.down.bias",
+            "1.weight_ih_l0",
+            "1.weight_hh_l0",
+            "1.bias_ih_l0",
+            "1.bias_hh_l0",
+            "1.weight_ih_l0_reverse",
+            "1.weight_hh_l0_reverse",
+            "1.bias_ih_l0_reverse",
+            "1.bias_hh_l0_reverse",
+            "2.cls.weight",
+        ];
+        assert_eq!(names(&model), want);
+        let flat = leaves(&model);
+        let n = want.len();
+        assert_eq!(flat.len(), n);
+        let mut extra = flat.clone();
+        extra.push(flat[0].clone());
+        let count = |got| Some(TreeError::LeafCount { expected: n, got });
+        assert_eq!(from_leaves(&model, extra).err(), count(n + 1));
+        assert_eq!(from_leaves(&model, flat[1..].to_vec()).err(), count(n - 1));
+        let rebuilt = from_leaves(&model, flat.clone()).unwrap();
+        assert_eq!(names(&rebuilt), want);
     }
 }

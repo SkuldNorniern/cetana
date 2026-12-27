@@ -1,7 +1,7 @@
 use super::error::NnResult;
 use super::module::Module;
 use crate::tensor::{Pool1dSpec, Pool2dSpec, Tensor};
-use crate::tree::{Tree, TreeResult};
+use crate::tree::{Mapper, Tree, TreeResult};
 use std::hash::{Hash, Hasher};
 
 /// Maximum over sliding windows of `[n, c, h, w]`.
@@ -81,13 +81,9 @@ impl AdaptiveAvgPool2d {
 pub struct Flatten;
 
 impl Tree for MaxPool2d {
-    fn leaves(&self, _: &mut Vec<Tensor>) {}
-
-    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<MaxPool2d> {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<MaxPool2d> {
         Ok(*self)
     }
-
-    fn names(&self, _: &str, _: &mut Vec<String>) {}
 
     fn statics(&self, mut state: &mut dyn Hasher) {
         let s = self.spec;
@@ -97,13 +93,9 @@ impl Tree for MaxPool2d {
 }
 
 impl Tree for AvgPool2d {
-    fn leaves(&self, _: &mut Vec<Tensor>) {}
-
-    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<AvgPool2d> {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<AvgPool2d> {
         Ok(*self)
     }
-
-    fn names(&self, _: &str, _: &mut Vec<String>) {}
 
     fn statics(&self, mut state: &mut dyn Hasher) {
         let s = self.spec;
@@ -113,13 +105,9 @@ impl Tree for AvgPool2d {
 }
 
 impl Tree for AdaptiveAvgPool2d {
-    fn leaves(&self, _: &mut Vec<Tensor>) {}
-
-    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<AdaptiveAvgPool2d> {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<AdaptiveAvgPool2d> {
         Ok(*self)
     }
-
-    fn names(&self, _: &str, _: &mut Vec<String>) {}
 
     fn statics(&self, mut state: &mut dyn Hasher) {
         self.out.hash(&mut state);
@@ -127,13 +115,9 @@ impl Tree for AdaptiveAvgPool2d {
 }
 
 impl Tree for MaxPool1d {
-    fn leaves(&self, _: &mut Vec<Tensor>) {}
-
-    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<MaxPool1d> {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<MaxPool1d> {
         Ok(*self)
     }
-
-    fn names(&self, _: &str, _: &mut Vec<String>) {}
 
     fn statics(&self, mut state: &mut dyn Hasher) {
         let s = self.spec;
@@ -143,13 +127,9 @@ impl Tree for MaxPool1d {
 }
 
 impl Tree for AvgPool1d {
-    fn leaves(&self, _: &mut Vec<Tensor>) {}
-
-    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<AvgPool1d> {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<AvgPool1d> {
         Ok(*self)
     }
-
-    fn names(&self, _: &str, _: &mut Vec<String>) {}
 
     fn statics(&self, mut state: &mut dyn Hasher) {
         let s = self.spec;
@@ -159,13 +139,9 @@ impl Tree for AvgPool1d {
 }
 
 impl Tree for AdaptiveMaxPool2d {
-    fn leaves(&self, _: &mut Vec<Tensor>) {}
-
-    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<AdaptiveMaxPool2d> {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<AdaptiveMaxPool2d> {
         Ok(*self)
     }
-
-    fn names(&self, _: &str, _: &mut Vec<String>) {}
 
     fn statics(&self, mut state: &mut dyn Hasher) {
         self.out.hash(&mut state);
@@ -173,13 +149,9 @@ impl Tree for AdaptiveMaxPool2d {
 }
 
 impl Tree for Flatten {
-    fn leaves(&self, _: &mut Vec<Tensor>) {}
-
-    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Flatten> {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<Flatten> {
         Ok(Flatten)
     }
-
-    fn names(&self, _: &str, _: &mut Vec<String>) {}
 }
 
 impl Module for MaxPool2d {

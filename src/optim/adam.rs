@@ -514,8 +514,8 @@ impl Optimizer for Adam {
             master,
             step: zero_step()?,
             skipped: zero_step()?,
-            names,
-            hyper,
+            names: names.into(),
+            hyper: hyper.into(),
         })
     }
 

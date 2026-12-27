@@ -8,7 +8,7 @@ use super::linear::Linear;
 use super::module::Module;
 use crate::device::Device;
 use crate::tensor::Tensor;
-use crate::tree::{Tree, TreeResult, join};
+use crate::tree::{Mapper, Tree, TreeResult};
 
 /// Gated feed-forward block of Llama: `down(silu(gate(x)) * up(x))`, all three
 /// projections without bias.
@@ -38,24 +38,12 @@ impl SwiGlu {
 }
 
 impl Tree for SwiGlu {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.gate.leaves(out);
-        self.up.leaves(out);
-        self.down.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<SwiGlu> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<SwiGlu> {
         Ok(SwiGlu {
-            gate: self.gate.rebuild(leaves)?,
-            up: self.up.rebuild(leaves)?,
-            down: self.down.rebuild(leaves)?,
+            gate: m.field("gate_proj", &self.gate)?,
+            up: m.field("up_proj", &self.up)?,
+            down: m.field("down_proj", &self.down)?,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        self.gate.names(&join(prefix, "gate_proj"), out);
-        self.up.names(&join(prefix, "up_proj"), out);
-        self.down.names(&join(prefix, "down_proj"), out);
     }
 
     fn statics(&self, state: &mut dyn Hasher) {

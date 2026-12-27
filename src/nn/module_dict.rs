@@ -1,7 +1,7 @@
 use super::error::{NnError, NnResult};
 use super::module::Module;
 use crate::tensor::Tensor;
-use crate::tree::{Tree, TreeResult, join};
+use crate::tree::{Mapper, Tree, TreeResult};
 use std::hash::{Hash, Hasher};
 
 /// Modules of one type held by name, such as the heads of a multi-task model. Parameters
@@ -69,25 +69,19 @@ impl<M> ModuleDict<M> {
 }
 
 impl<M: Tree> Tree for ModuleDict<M> {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        for (_, item) in &self.items {
-            item.leaves(out);
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<ModuleDict<M>> {
+        if m.collecting() {
+            for (name, item) in &self.items {
+                m.field(name, item)?;
+            }
+            return Ok(ModuleDict::new());
         }
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<ModuleDict<M>> {
         let items = self
             .items
             .iter()
-            .map(|(name, item)| Ok((name.clone(), item.rebuild(leaves)?)))
+            .map(|(name, item)| Ok((name.clone(), m.field(name, item)?)))
             .collect::<TreeResult<_>>()?;
         Ok(ModuleDict { items })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        for (name, item) in &self.items {
-            item.names(&join(prefix, name), out);
-        }
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {

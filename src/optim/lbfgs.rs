@@ -1,16 +1,15 @@
 use std::hash::Hasher;
+use std::sync::Arc;
 
 use numina::DType;
 
 use super::Optimizer;
 use super::error::{OptimError, OptimResult, require};
 use super::hyper::{Hyper, feed_hyper};
-use super::state::{
-    Params, check_scalar, guard, key, leaves_of, next_leaf, next_step, scalar_on, zero_step,
-};
+use super::state::{Params, check_scalar, guard, leaves_of, next_step, scalar_on, zero_step};
 use crate::device::Device;
 use crate::tensor::Tensor;
-use crate::tree::{Tree, TreeError, from_leaves};
+use crate::tree::{Mapper, Tree, TreeResult, from_leaves};
 
 /// Smallest `y . s` of a gradient change and step that enters the history.
 const CURVATURE: f64 = 1e-10;
@@ -54,7 +53,7 @@ pub struct LbfgsState {
     prev_grad: Tensor,
     prev_step: Tensor,
     step: Tensor,
-    hyper: Vec<Hyper>,
+    hyper: Arc<[Hyper]>,
 }
 
 impl LbfgsState {
@@ -70,43 +69,17 @@ impl LbfgsState {
 }
 
 impl Tree for LbfgsState {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        for slots in [&self.s, &self.y, &self.rho] {
-            out.extend_from_slice(slots);
-        }
-        out.extend(
-            [&self.gamma, &self.prev_grad, &self.prev_step, &self.step]
-                .into_iter()
-                .cloned(),
-        );
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> Result<LbfgsState, TreeError> {
-        let mut many = |n: usize| {
-            (0..n)
-                .map(|_| next_leaf(leaves))
-                .collect::<Result<Vec<_>, _>>()
-        };
-        let n = self.s.len();
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<LbfgsState> {
         Ok(LbfgsState {
-            s: many(n)?,
-            y: many(n)?,
-            rho: many(n)?,
-            gamma: next_leaf(leaves)?,
-            prev_grad: next_leaf(leaves)?,
-            prev_step: next_leaf(leaves)?,
-            step: next_leaf(leaves)?,
+            s: m.field("s", &self.s)?,
+            y: m.field("y", &self.y)?,
+            rho: m.field("rho", &self.rho)?,
+            gamma: m.field("gamma", &self.gamma)?,
+            prev_grad: m.field("prev_grad", &self.prev_grad)?,
+            prev_step: m.field("prev_step", &self.prev_step)?,
+            step: m.field("step", &self.step)?,
             hyper: self.hyper.clone(),
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        for kind in ["s", "y", "rho"] {
-            out.extend((0..self.s.len()).map(|i| key(prefix, kind, &i.to_string())));
-        }
-        for name in ["gamma", "prev_grad", "prev_step", "step"] {
-            out.push(key(prefix, name, ""));
-        }
     }
 
     fn statics(&self, state: &mut dyn Hasher) {
@@ -289,7 +262,7 @@ impl Optimizer for Lbfgs {
             prev_grad: vector()?,
             prev_step: vector()?,
             step: zero_step()?,
-            hyper,
+            hyper: hyper.into(),
         })
     }
 

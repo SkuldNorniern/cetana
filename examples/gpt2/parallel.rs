@@ -16,7 +16,7 @@ use cetana::nn::{
 use cetana::optim::{Adam, AdamConfig, Cosine, Hyper, LrSchedule, Optimizer, lr_tensor};
 use cetana::tensor::Tensor;
 use cetana::trace::value_and_grad;
-use cetana::tree::{Tree, TreeResult, join, leaves};
+use cetana::tree::{Mapper, Tree, TreeResult, leaves};
 
 use crate::error::Gpt2Error;
 use crate::model::Config;
@@ -39,25 +39,11 @@ impl Table {
 }
 
 impl Tree for Table {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        match self {
-            Table::Whole(table) => table.leaves(out),
-            Table::Split(table) => table.leaves(out),
-        }
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Self> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
         Ok(match self {
-            Table::Whole(table) => Table::Whole(table.rebuild(leaves)?),
-            Table::Split(table) => Table::Split(table.rebuild(leaves)?),
+            Table::Whole(table) => Table::Whole(table.map(m)?),
+            Table::Split(table) => Table::Split(table.map(m)?),
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        match self {
-            Table::Whole(table) => table.names(prefix, out),
-            Table::Split(table) => table.names(prefix, out),
-        }
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {
@@ -83,32 +69,16 @@ pub struct StageGpt {
 }
 
 impl Tree for StageGpt {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.tokens.leaves(out);
-        self.positions.leaves(out);
-        self.blocks.leaves(out);
-        self.ln_f.leaves(out);
-        self.head.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Self> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
         Ok(StageGpt {
-            tokens: self.tokens.rebuild(leaves)?,
-            positions: self.positions.rebuild(leaves)?,
-            blocks: self.blocks.rebuild(leaves)?,
-            ln_f: self.ln_f.rebuild(leaves)?,
-            head: self.head.rebuild(leaves)?,
+            tokens: m.field("tokens", &self.tokens)?,
+            positions: m.field("positions", &self.positions)?,
+            blocks: m.field("blocks", &self.blocks)?,
+            ln_f: m.field("ln_f", &self.ln_f)?,
+            head: m.field("head", &self.head)?,
             tp: self.tp.clone(),
             device: self.device.clone(),
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        self.tokens.names(&join(prefix, "tokens"), out);
-        self.positions.names(&join(prefix, "positions"), out);
-        self.blocks.names(&join(prefix, "blocks"), out);
-        self.ln_f.names(&join(prefix, "ln_f"), out);
-        self.head.names(&join(prefix, "head"), out);
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {

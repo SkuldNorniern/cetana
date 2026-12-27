@@ -8,7 +8,7 @@ use super::linear::Linear;
 use super::module::Module;
 use crate::device::Device;
 use crate::tensor::{AttentionConfig, AttentionPath, Tensor};
-use crate::tree::{Tree, TreeResult, join};
+use crate::tree::{Mapper, Tree, TreeResult};
 
 const MASKED: f64 = -1e9;
 
@@ -254,29 +254,15 @@ impl MultiheadAttention {
 }
 
 impl Tree for MultiheadAttention {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.q_proj.leaves(out);
-        self.k_proj.leaves(out);
-        self.v_proj.leaves(out);
-        self.out_proj.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<MultiheadAttention> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<MultiheadAttention> {
         Ok(MultiheadAttention {
-            q_proj: self.q_proj.rebuild(leaves)?,
-            k_proj: self.k_proj.rebuild(leaves)?,
-            v_proj: self.v_proj.rebuild(leaves)?,
-            out_proj: self.out_proj.rebuild(leaves)?,
+            q_proj: m.field("q_proj", &self.q_proj)?,
+            k_proj: m.field("k_proj", &self.k_proj)?,
+            v_proj: m.field("v_proj", &self.v_proj)?,
+            out_proj: m.field("out_proj", &self.out_proj)?,
             heads: self.heads,
             path: self.path,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        self.q_proj.names(&join(prefix, "q_proj"), out);
-        self.k_proj.names(&join(prefix, "k_proj"), out);
-        self.v_proj.names(&join(prefix, "v_proj"), out);
-        self.out_proj.names(&join(prefix, "out_proj"), out);
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {

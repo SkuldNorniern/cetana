@@ -7,7 +7,7 @@ use super::functional;
 use super::module::Module;
 use crate::device::Device;
 use crate::tensor::Tensor;
-use crate::tree::{Tree, TreeResult, join};
+use crate::tree::{Mapper, Tree, TreeResult};
 
 /// How an [`EmbeddingBag`] combines the rows of one bag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -171,20 +171,12 @@ impl EmbeddingBag {
 }
 
 impl Tree for EmbeddingBag {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        out.push(self.weight.clone());
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<EmbeddingBag> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<EmbeddingBag> {
         Ok(EmbeddingBag {
-            weight: self.weight.rebuild(leaves)?,
+            weight: m.field("weight", &self.weight)?,
             mode: self.mode,
             padding_idx: self.padding_idx,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        out.push(join(prefix, "weight"));
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {

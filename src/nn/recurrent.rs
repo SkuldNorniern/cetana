@@ -6,7 +6,7 @@ use super::functional;
 use super::init::{Init, fold_seed};
 use crate::device::Device;
 use crate::tensor::{RandomKind, Tensor};
-use crate::tree::{Tree, TreeResult, join};
+use crate::tree::{Mapper, Tree, TreeResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cell {
@@ -61,21 +61,11 @@ pub struct LstmState {
 }
 
 impl Tree for LstmState {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.h.leaves(out);
-        self.c.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<LstmState> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<LstmState> {
         Ok(LstmState {
-            h: self.h.rebuild(leaves)?,
-            c: self.c.rebuild(leaves)?,
+            h: m.field("h", &self.h)?,
+            c: m.field("c", &self.c)?,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        self.h.names(&join(prefix, "h"), out);
-        self.c.names(&join(prefix, "c"), out);
     }
 }
 
@@ -130,19 +120,25 @@ fn new_layers(
         .collect()
 }
 
-fn layer_names(
+fn map_layers(
     layers: &[RecurrentWeights],
     directions: usize,
-    prefix: &str,
-    out: &mut Vec<String>,
-) {
-    for index in 0..layers.len() {
+    m: &mut Mapper<'_>,
+) -> TreeResult<Vec<RecurrentWeights>> {
+    let mut out = Vec::with_capacity(layers.len());
+    for (index, layer) in layers.iter().enumerate() {
         let (depth, direction) = (index / directions, index % directions);
         let suffix = if direction == 1 { "_reverse" } else { "" };
-        for name in ["weight_ih", "weight_hh", "bias_ih", "bias_hh"] {
-            out.push(join(prefix, &format!("{name}_l{depth}{suffix}")));
-        }
+        let mut weight =
+            |kind: &str, at: usize| m.field(format_args!("{kind}_l{depth}{suffix}"), &layer[at]);
+        out.push([
+            weight("weight_ih", 0)?,
+            weight("weight_hh", 1)?,
+            weight("bias_ih", 2)?,
+            weight("bias_hh", 3)?,
+        ]);
     }
+    Ok(out)
 }
 
 fn step(
@@ -349,19 +345,11 @@ impl Lstm {
 }
 
 impl Tree for Lstm {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.layers.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Lstm> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Lstm> {
         Ok(Lstm {
-            layers: self.layers.rebuild(leaves)?,
+            layers: map_layers(&self.layers, self.config.directions(), m)?,
             config: self.config,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        layer_names(&self.layers, self.config.directions(), prefix, out);
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {
@@ -439,19 +427,11 @@ impl Gru {
 }
 
 impl Tree for Gru {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.layers.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Gru> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Gru> {
         Ok(Gru {
-            layers: self.layers.rebuild(leaves)?,
+            layers: map_layers(&self.layers, self.config.directions(), m)?,
             config: self.config,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        layer_names(&self.layers, self.config.directions(), prefix, out);
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {

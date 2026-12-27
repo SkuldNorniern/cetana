@@ -11,7 +11,7 @@ use crate::nn::{
 };
 use crate::tensor::{AttentionPath, Tensor};
 use crate::trace::{TraceResult, host_op};
-use crate::tree::{Tree, TreeResult, join};
+use crate::tree::{Mapper, Tree, TreeResult};
 
 /// A tensor-parallel group together with the differentiable collectives the layers of this
 /// module are built from. Every rank of the group must run the same layers on the same
@@ -156,18 +156,6 @@ fn shard_ids(ids: &Tensor, start: usize, rows: usize) -> NnResult<(Tensor, Tenso
     }
 }
 
-fn weight_and_bias(weight: &Tensor, bias: Option<&Tensor>, out: &mut Vec<Tensor>) {
-    out.push(weight.clone());
-    out.extend(bias.cloned());
-}
-
-fn weight_and_bias_names(prefix: &str, bias: bool, out: &mut Vec<String>) {
-    out.push(join(prefix, "weight"));
-    if bias {
-        out.push(join(prefix, "bias"));
-    }
-}
-
 /// A [`Linear`] whose output features are split across the group: each rank holds
 /// `out / size` rows of the weight and the matching bias entries, and its output is the
 /// matching slice of the full output. Feed it activations every rank holds; the backward
@@ -203,20 +191,12 @@ impl ColumnParallelLinear {
 }
 
 impl Tree for ColumnParallelLinear {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        weight_and_bias(&self.weight, self.bias.as_ref(), out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Self> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
         Ok(ColumnParallelLinear {
-            weight: self.weight.rebuild(leaves)?,
-            bias: self.bias.rebuild(leaves)?,
+            weight: m.field("weight", &self.weight)?,
+            bias: m.field("bias", &self.bias)?,
             tp: self.tp.clone(),
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        weight_and_bias_names(prefix, self.bias.is_some(), out);
     }
 }
 
@@ -250,20 +230,12 @@ impl RowParallelLinear {
 }
 
 impl Tree for RowParallelLinear {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        weight_and_bias(&self.weight, self.bias.as_ref(), out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Self> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
         Ok(RowParallelLinear {
-            weight: self.weight.rebuild(leaves)?,
-            bias: self.bias.rebuild(leaves)?,
+            weight: m.field("weight", &self.weight)?,
+            bias: m.field("bias", &self.bias)?,
             tp: self.tp.clone(),
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        weight_and_bias_names(prefix, self.bias.is_some(), out);
     }
 }
 
@@ -307,19 +279,11 @@ impl VocabParallelEmbedding {
 }
 
 impl Tree for VocabParallelEmbedding {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        out.push(self.weight.clone());
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Self> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
         Ok(VocabParallelEmbedding {
-            weight: self.weight.rebuild(leaves)?,
+            weight: m.field("weight", &self.weight)?,
             tp: self.tp.clone(),
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        out.push(join(prefix, "weight"));
     }
 }
 
@@ -431,24 +395,12 @@ mod tests {
     }
 
     impl<E: Tree, B: Tree, H: Tree> Tree for Tiny<E, B, H> {
-        fn leaves(&self, out: &mut Vec<Tensor>) {
-            self.embed.leaves(out);
-            self.block.leaves(out);
-            self.head.leaves(out);
-        }
-
-        fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Self> {
+        fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
             Ok(Tiny {
-                embed: self.embed.rebuild(leaves)?,
-                block: self.block.rebuild(leaves)?,
-                head: self.head.rebuild(leaves)?,
+                embed: m.field("embed", &self.embed)?,
+                block: m.field("block", &self.block)?,
+                head: m.field("head", &self.head)?,
             })
-        }
-
-        fn names(&self, prefix: &str, out: &mut Vec<String>) {
-            self.embed.names(&join(prefix, "embed"), out);
-            self.block.names(&join(prefix, "block"), out);
-            self.head.names(&join(prefix, "head"), out);
         }
     }
 

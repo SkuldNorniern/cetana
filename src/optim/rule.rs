@@ -1,4 +1,5 @@
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use numina::DType;
 
@@ -7,12 +8,12 @@ use super::error::{OptimError, OptimResult};
 use super::hyper::{Hyper, feed_hyper};
 use super::row_grad::RowGrad;
 use super::state::{
-    Params, check_scalar, eager, fusable, guard, host_skip, key, leaves_of, next_leaf, next_step,
-    read, rebuild_slot, scalar_on, unshared, zero_step,
+    Params, check_scalar, eager, fusable, guard, host_skip, leaves_of, map_slot, next_step, read,
+    scalar_on, unshared, zero_step,
 };
 use crate::device::Device;
 use crate::tensor::Tensor;
-use crate::tree::{Tree, TreeError, from_leaves};
+use crate::tree::{Mapper, Tree, TreeError, TreeResult, from_leaves};
 
 /// What one step does to one parameter: a per-parameter update in `f32` over tensors of the
 /// parameter's device, with state slots the optimizer creates at `init` and keeps in its
@@ -113,8 +114,8 @@ pub struct RuleState {
     slots: Vec<Vec<Option<Tensor>>>,
     kinds: &'static [&'static str],
     step: Tensor,
-    names: Vec<String>,
-    hyper: Vec<Hyper>,
+    names: Arc<[String]>,
+    hyper: Arc<[Hyper]>,
 }
 
 impl RuleState {
@@ -130,42 +131,26 @@ impl RuleState {
 }
 
 impl Tree for RuleState {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        for slots in &self.slots {
-            out.extend(slots.iter().flatten().cloned());
-        }
-        out.push(self.step.clone());
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> Result<RuleState, TreeError> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<RuleState> {
         let slots = self
-            .slots
+            .names
             .iter()
-            .map(|slots| {
-                slots
+            .zip(&self.slots)
+            .map(|(name, slots)| {
+                self.kinds
                     .iter()
-                    .map(|slot| rebuild_slot(slot, leaves))
-                    .collect::<Result<Vec<_>, _>>()
+                    .zip(slots)
+                    .map(|(kind, slot)| map_slot(m, kind, name, slot))
+                    .collect::<TreeResult<Vec<_>>>()
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<TreeResult<Vec<_>>>()?;
         Ok(RuleState {
             slots,
             kinds: self.kinds,
-            step: next_leaf(leaves)?,
+            step: m.field("step", &self.step)?,
             names: self.names.clone(),
             hyper: self.hyper.clone(),
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        for (name, slots) in self.names.iter().zip(&self.slots) {
-            for (kind, slot) in self.kinds.iter().zip(slots) {
-                if slot.is_some() {
-                    out.push(key(prefix, kind, name));
-                }
-            }
-        }
-        out.push(key(prefix, "step", ""));
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {
@@ -350,8 +335,8 @@ impl<R: UpdateRule> Optimizer for RuleOptimizer<R> {
             slots,
             kinds,
             step: zero_step()?,
-            names,
-            hyper,
+            names: names.into(),
+            hyper: hyper.into(),
         })
     }
 

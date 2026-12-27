@@ -5,7 +5,7 @@ use super::error::{OptimResult, require};
 use super::row_grad::RowGrad;
 use crate::device::Device;
 use crate::tensor::Tensor;
-use crate::tree::{self, Tree, TreeError, join};
+use crate::tree::{self, Mapper, Tree, TreeResult};
 
 /// Hyperparameters of a [`GradScaler`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,21 +56,11 @@ pub struct ScalerState {
 }
 
 impl Tree for ScalerState {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        out.push(self.scale.clone());
-        out.push(self.growth_tracker.clone());
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> Result<ScalerState, TreeError> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<ScalerState> {
         Ok(ScalerState {
-            scale: leaves.next().ok_or(TreeError::TooFewLeaves)?,
-            growth_tracker: leaves.next().ok_or(TreeError::TooFewLeaves)?,
+            scale: m.field("scale", &self.scale)?,
+            growth_tracker: m.field("growth_tracker", &self.growth_tracker)?,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        out.push(join(prefix, "scale"));
-        out.push(join(prefix, "growth_tracker"));
     }
 }
 

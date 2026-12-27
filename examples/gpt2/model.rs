@@ -10,7 +10,7 @@ use cetana::nn::{
 };
 use cetana::optim::Adam;
 use cetana::tensor::Tensor;
-use cetana::tree::{Tree, TreeResult, join};
+use cetana::tree::{Mapper, Tree, TreeResult};
 
 #[derive(Clone, Copy, Hash)]
 pub struct Config {
@@ -37,34 +37,18 @@ pub struct Gpt {
 }
 
 impl Tree for Gpt {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.tokens.leaves(out);
-        self.positions.leaves(out);
-        self.blocks.leaves(out);
-        self.ln_f.leaves(out);
-        self.head.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Self> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
         Ok(Gpt {
-            tokens: self.tokens.rebuild(leaves)?,
-            positions: self.positions.rebuild(leaves)?,
-            blocks: self.blocks.rebuild(leaves)?,
-            ln_f: self.ln_f.rebuild(leaves)?,
-            head: self.head.rebuild(leaves)?,
+            tokens: m.field("tokens", &self.tokens)?,
+            positions: m.field("positions", &self.positions)?,
+            blocks: m.field("blocks", &self.blocks)?,
+            ln_f: m.field("ln_f", &self.ln_f)?,
+            head: m.field("head", &self.head)?,
             positions_index: self.positions_index.clone(),
             config: self.config,
             dtype: self.dtype,
             device: self.device.clone(),
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        self.tokens.names(&join(prefix, "tokens"), out);
-        self.positions.names(&join(prefix, "positions"), out);
-        self.blocks.names(&join(prefix, "blocks"), out);
-        self.ln_f.names(&join(prefix, "ln_f"), out);
-        self.head.names(&join(prefix, "head"), out);
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {
@@ -222,29 +206,17 @@ pub struct UnitGpt {
 }
 
 impl Tree for UnitGpt {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.embed.leaves(out);
-        self.blocks.leaves(out);
-        self.top.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Self> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
         Ok(UnitGpt {
-            embed: self.embed.rebuild(leaves)?,
-            blocks: self.blocks.rebuild(leaves)?,
-            top: self.top.rebuild(leaves)?,
+            embed: m.field("embed", &self.embed)?,
+            blocks: m.field("blocks", &self.blocks)?,
+            top: m.field("top", &self.top)?,
             dp: self.dp.clone(),
             positions_index: self.positions_index.clone(),
             config: self.config,
             dtype: self.dtype,
             device: self.device.clone(),
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        self.embed.names(&join(prefix, "embed"), out);
-        self.blocks.names(&join(prefix, "blocks"), out);
-        self.top.names(&join(prefix, "top"), out);
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {

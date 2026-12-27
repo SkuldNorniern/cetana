@@ -1,9 +1,10 @@
 use std::hash::Hasher;
+use std::sync::Arc;
 
 use crate::optim::hyper::{Hyper, feed_hyper};
-use crate::optim::state::{key, next_leaf, rebuild_slot};
+use crate::optim::state::map_slot;
 use crate::tensor::Tensor;
-use crate::tree::{Tree, TreeError};
+use crate::tree::{Mapper, Tree, TreeResult};
 
 /// [`Sgd`](super::Sgd) state for one parameter tree, a tree whose leaves are named
 /// `momentum_buffer.<param>` for every trained parameter when there is momentum, then
@@ -12,8 +13,8 @@ use crate::tree::{Tree, TreeError};
 pub struct SgdState {
     pub(super) momentum_buffer: Vec<Option<Tensor>>,
     pub(super) step: Tensor,
-    pub(super) names: Vec<String>,
-    pub(super) hyper: Vec<Hyper>,
+    pub(super) names: Arc<[String]>,
+    pub(super) hyper: Arc<[Hyper]>,
 }
 
 impl SgdState {
@@ -29,32 +30,19 @@ impl SgdState {
 }
 
 impl Tree for SgdState {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        out.extend(self.momentum_buffer.iter().flatten().cloned());
-        out.push(self.step.clone());
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> Result<SgdState, TreeError> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<SgdState> {
         let momentum_buffer = self
-            .momentum_buffer
+            .names
             .iter()
-            .map(|slot| rebuild_slot(slot, leaves))
-            .collect::<Result<_, _>>()?;
+            .zip(&self.momentum_buffer)
+            .map(|(name, slot)| map_slot(m, "momentum_buffer", name, slot))
+            .collect::<TreeResult<_>>()?;
         Ok(SgdState {
             momentum_buffer,
-            step: next_leaf(leaves)?,
+            step: m.field("step", &self.step)?,
             names: self.names.clone(),
             hyper: self.hyper.clone(),
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        for (name, slot) in self.names.iter().zip(&self.momentum_buffer) {
-            if slot.is_some() {
-                out.push(key(prefix, "momentum_buffer", name));
-            }
-        }
-        out.push(key(prefix, "step", ""));
     }
 
     fn statics(&self, state: &mut dyn Hasher) {

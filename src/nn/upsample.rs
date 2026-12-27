@@ -1,7 +1,7 @@
 use super::error::{NnError, NnResult};
 use super::module::Module;
 use crate::tensor::Tensor;
-use crate::tree::{Tree, TreeResult};
+use crate::tree::{Mapper, Tree, TreeResult};
 use std::hash::{Hash, Hasher};
 
 /// How [`Upsample`] fills new positions.
@@ -38,13 +38,9 @@ impl Upsample {
 }
 
 impl Tree for Upsample {
-    fn leaves(&self, _: &mut Vec<Tensor>) {}
-
-    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Upsample> {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<Upsample> {
         Ok(*self)
     }
-
-    fn names(&self, _: &str, _: &mut Vec<String>) {}
 
     fn statics(&self, mut state: &mut dyn Hasher) {
         match self.size {

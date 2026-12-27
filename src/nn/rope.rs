@@ -8,7 +8,7 @@ use super::error::{NnError, NnResult};
 use super::functional;
 use crate::device::Device;
 use crate::tensor::Tensor;
-use crate::tree::{Tree, TreeResult, join};
+use crate::tree::{Mapper, Tree, TreeResult};
 
 /// How rotary frequencies are stretched for contexts longer than the model was trained on.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -162,13 +162,9 @@ impl Rope {
 }
 
 impl Tree for Rope {
-    fn leaves(&self, _: &mut Vec<Tensor>) {}
-
-    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Rope> {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<Rope> {
         Ok(self.clone())
     }
-
-    fn names(&self, _: &str, _: &mut Vec<String>) {}
 
     fn statics(&self, mut state: &mut dyn Hasher) {
         self.theta.to_bits().hash(&mut state);
@@ -195,21 +191,11 @@ impl Tree for Rope {
 }
 
 impl Tree for RopeAngles {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        out.push(self.cos.clone());
-        out.push(self.sin.clone());
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<RopeAngles> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<RopeAngles> {
         Ok(RopeAngles {
-            cos: self.cos.rebuild(leaves)?,
-            sin: self.sin.rebuild(leaves)?,
+            cos: m.field("cos", &self.cos)?,
+            sin: m.field("sin", &self.sin)?,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        out.push(join(prefix, "cos"));
-        out.push(join(prefix, "sin"));
     }
 }
 

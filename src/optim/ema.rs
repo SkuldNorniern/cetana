@@ -5,7 +5,7 @@ use numina::DType;
 use super::error::{OptimResult, require};
 use super::state::{scalar_on, zero_step};
 use crate::tensor::Tensor;
-use crate::tree::{self, Tree, TreeError, join};
+use crate::tree::{self, Mapper, Tree, TreeResult};
 
 /// Exponential moving average of parameter values.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -23,21 +23,11 @@ pub struct EmaState<P> {
 }
 
 impl<P: Tree> Tree for EmaState<P> {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.average.leaves(out);
-        out.push(self.updates.clone());
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> Result<EmaState<P>, TreeError> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<EmaState<P>> {
         Ok(EmaState {
-            average: self.average.rebuild(leaves)?,
-            updates: leaves.next().ok_or(TreeError::TooFewLeaves)?,
+            average: m.field("ema", &self.average)?,
+            updates: m.field("ema_updates", &self.updates)?,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        self.average.names(&join(prefix, "ema"), out);
-        out.push(join(prefix, "ema_updates"));
     }
 
     fn statics(&self, state: &mut dyn Hasher) {

@@ -5,7 +5,7 @@ use std::slice::from_ref;
 use super::error::NnResult;
 use crate::tensor::Tensor;
 use crate::trace::remat;
-use crate::tree::{Tree, TreeResult};
+use crate::tree::{Mapper, Tree, TreeResult};
 
 /// A layer: a [`Tree`] of parameters with a function of one tensor.
 ///
@@ -19,22 +19,20 @@ pub trait Module: Tree + ModuleBox + Send + Sync {
 
 /// Rebuilding of a boxed [`Module`], implemented for every module.
 pub trait ModuleBox {
-    /// [`Tree::rebuild`] into a box.
-    fn rebuild_boxed(
-        &self,
-        leaves: &mut dyn Iterator<Item = Tensor>,
-    ) -> TreeResult<Box<dyn Module>>;
+    /// [`Tree::map`] into a box.
+    fn map_boxed(&self, m: &mut Mapper<'_>) -> TreeResult<Box<dyn Module>>;
 
     /// The concrete type behind the box.
     fn type_id_boxed(&self) -> TypeId;
 }
 
 impl<M: Module + 'static> ModuleBox for M {
-    fn rebuild_boxed(
-        &self,
-        leaves: &mut dyn Iterator<Item = Tensor>,
-    ) -> TreeResult<Box<dyn Module>> {
-        Ok(Box::new(self.rebuild(leaves)?))
+    fn map_boxed(&self, m: &mut Mapper<'_>) -> TreeResult<Box<dyn Module>> {
+        let mapped = self.map(m)?;
+        if m.collecting() {
+            return Ok(Box::new(Hollow));
+        }
+        Ok(Box::new(mapped))
     }
 
     fn type_id_boxed(&self) -> TypeId {
@@ -42,17 +40,25 @@ impl<M: Module + 'static> ModuleBox for M {
     }
 }
 
+/// What a boxed module comes back as while a mapper only collects, boxed without
+/// allocating.
+struct Hollow;
+
+impl Tree for Hollow {
+    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<Hollow> {
+        Ok(Hollow)
+    }
+}
+
+impl Module for Hollow {
+    fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
+        Ok(x.clone())
+    }
+}
+
 impl Tree for Box<dyn Module> {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        (**self).leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Box<dyn Module>> {
-        (**self).rebuild_boxed(leaves)
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        (**self).names(prefix, out);
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Box<dyn Module>> {
+        (**self).map_boxed(m)
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {

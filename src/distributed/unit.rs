@@ -12,7 +12,7 @@ use super::work::Work;
 use crate::device::Device;
 use crate::tensor::{Tensor, TensorResult};
 use crate::trace::{TraceError, TraceResult, host_op, recording, remat as traced_remat};
-use crate::tree::{self, Tree, TreeResult, join};
+use crate::tree::{self, Mapper, Tree, TreeResult};
 
 struct Leaf {
     dims: Vec<usize>,
@@ -49,7 +49,7 @@ struct Layout {
 /// whole tree's leaves, so an optimizer trains them like any parameters.
 pub struct Unit<P> {
     group: Group,
-    skeleton: P,
+    skeleton: Arc<P>,
     layout: Option<Arc<Layout>>,
     names: Arc<[String]>,
     leaves: Vec<Tensor>,
@@ -67,7 +67,7 @@ impl<P: Tree> Unit<P> {
             .iter()
             .map(|leaf| Tensor::zeros(&[0], leaf.dtype(), &Device::cpu()))
             .collect::<TensorResult<Vec<_>>>()?;
-        let skeleton = tree::from_leaves(full, placeholders)?;
+        let skeleton = Arc::new(tree::from_leaves(full, placeholders)?);
         let names: Arc<[String]> = tree::names(full).into();
         if !sliced {
             return Ok(Unit {
@@ -148,7 +148,7 @@ impl<P: Tree> Unit<P> {
                 gather_op(&self.group, layout, indices, &self.leaves)?
             }
         };
-        Ok(tree::from_leaves(&self.skeleton, full)?)
+        Ok(tree::from_leaves(&*self.skeleton, full)?)
     }
 
     /// The whole tree gathered eagerly with no gradient, for evaluation or saving.
@@ -160,7 +160,7 @@ impl<P: Tree> Unit<P> {
                 gather_slices(&self.group, layout, &indices, &self.leaves)?
             }
         };
-        Ok(tree::from_leaves(&self.skeleton, full)?)
+        Ok(tree::from_leaves(&*self.skeleton, full)?)
     }
 
     /// Elements this rank holds, padding included.
@@ -170,29 +170,20 @@ impl<P: Tree> Unit<P> {
 }
 
 impl<P: Tree> Tree for Unit<P> {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        out.extend(self.leaves.iter().cloned());
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Unit<P>> {
-        let placeholders = tree::leaves(&self.skeleton);
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Unit<P>> {
+        let leaves = self
+            .names
+            .iter()
+            .zip(&self.leaves)
+            .map(|(name, leaf)| m.field(name, leaf))
+            .collect::<TreeResult<Vec<_>>>()?;
         Ok(Unit {
             group: self.group.clone(),
-            skeleton: self.skeleton.rebuild(&mut placeholders.into_iter())?,
+            skeleton: Arc::clone(&self.skeleton),
             layout: self.layout.clone(),
             names: Arc::clone(&self.names),
-            leaves: self.leaves.rebuild(leaves)?,
+            leaves,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        for name in self.names.iter() {
-            out.push(if name.is_empty() {
-                prefix.to_string()
-            } else {
-                join(prefix, name)
-            });
-        }
     }
 }
 
@@ -254,7 +245,7 @@ pub(super) fn chain<P: Tree, E: From<TraceError>>(
 fn gather_in<P: Tree>(units: &[Unit<P>], at: usize, prefetch: &Arc<Prefetch>) -> TraceResult<P> {
     let unit = &units[at];
     let Some(layout) = &unit.layout else {
-        return Ok(tree::from_leaves(&unit.skeleton, unit.leaves.clone())?);
+        return Ok(tree::from_leaves(&*unit.skeleton, unit.leaves.clone())?);
     };
     let depth = if layout.world > 1 { prefetch.depth } else { 0 };
     let near: Vec<usize> = (1..=depth)
@@ -308,7 +299,7 @@ fn gather_in<P: Tree>(units: &[Unit<P>], at: usize, prefetch: &Arc<Prefetch>) ->
         finish_gather(&own_layout, &indices, gathering)
     };
     let full = gather_node(&unit.group, layout, own, &inputs, forward)?;
-    Ok(tree::from_leaves(&unit.skeleton, full)?)
+    Ok(tree::from_leaves(&*unit.skeleton, full)?)
 }
 
 /// Positions into `indices`, grouped by the packed vector their leaves belong to, each

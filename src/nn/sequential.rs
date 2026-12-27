@@ -1,7 +1,7 @@
 use super::error::NnResult;
 use super::module::Module;
 use crate::tensor::Tensor;
-use crate::tree::{Tree, TreeResult};
+use crate::tree::{Mapper, Tree, TreeResult};
 use std::hash::Hasher;
 
 /// Layers applied one after another; leaves are named by position, as `0.weight`.
@@ -22,18 +22,10 @@ impl Sequential {
 }
 
 impl Tree for Sequential {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.layers.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Sequential> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Sequential> {
         Ok(Sequential {
-            layers: self.layers.rebuild(leaves)?,
+            layers: m.field("", &self.layers)?,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        self.layers.names(prefix, out);
     }
 
     fn statics(&self, state: &mut dyn Hasher) {

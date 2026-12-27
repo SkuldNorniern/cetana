@@ -10,7 +10,7 @@ use cetana::nn::{
     fold_seed,
 };
 use cetana::tensor::Tensor;
-use cetana::tree::{Tree, TreeResult, join};
+use cetana::tree::{Mapper, Tree, TreeResult};
 
 use super::config::LlamaConfig;
 use super::error::{LlamaError, LlamaResult};
@@ -51,25 +51,11 @@ impl Projection {
 }
 
 impl Tree for Projection {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        match self {
-            Projection::Plain(linear) => linear.leaves(out),
-            Projection::Adapted(lora) => lora.leaves(out),
-        }
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Projection> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Projection> {
         Ok(match self {
-            Projection::Plain(linear) => Projection::Plain(linear.rebuild(leaves)?),
-            Projection::Adapted(lora) => Projection::Adapted(lora.rebuild(leaves)?),
+            Projection::Plain(linear) => Projection::Plain(linear.map(m)?),
+            Projection::Adapted(lora) => Projection::Adapted(lora.map(m)?),
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        match self {
-            Projection::Plain(linear) => linear.names(prefix, out),
-            Projection::Adapted(lora) => lora.names(prefix, out),
-        }
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {
@@ -158,34 +144,16 @@ impl LlamaAttention {
 }
 
 impl Tree for LlamaAttention {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.q_proj.leaves(out);
-        self.k_proj.leaves(out);
-        self.v_proj.leaves(out);
-        self.o_proj.leaves(out);
-        self.q_norm.leaves(out);
-        self.k_norm.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<LlamaAttention> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<LlamaAttention> {
         Ok(LlamaAttention {
-            q_proj: self.q_proj.rebuild(leaves)?,
-            k_proj: self.k_proj.rebuild(leaves)?,
-            v_proj: self.v_proj.rebuild(leaves)?,
-            o_proj: self.o_proj.rebuild(leaves)?,
-            q_norm: self.q_norm.rebuild(leaves)?,
-            k_norm: self.k_norm.rebuild(leaves)?,
+            q_proj: m.field("q_proj", &self.q_proj)?,
+            k_proj: m.field("k_proj", &self.k_proj)?,
+            v_proj: m.field("v_proj", &self.v_proj)?,
+            o_proj: m.field("o_proj", &self.o_proj)?,
+            q_norm: m.field("q_norm", &self.q_norm)?,
+            k_norm: m.field("k_norm", &self.k_norm)?,
             ..*self
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        self.q_proj.names(&join(prefix, "q_proj"), out);
-        self.k_proj.names(&join(prefix, "k_proj"), out);
-        self.v_proj.names(&join(prefix, "v_proj"), out);
-        self.o_proj.names(&join(prefix, "o_proj"), out);
-        self.q_norm.names(&join(prefix, "q_norm"), out);
-        self.k_norm.names(&join(prefix, "k_norm"), out);
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {
@@ -224,30 +192,14 @@ impl LlamaBlock {
 }
 
 impl Tree for LlamaBlock {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.input_layernorm.leaves(out);
-        self.self_attn.leaves(out);
-        self.post_attention_layernorm.leaves(out);
-        self.mlp.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<LlamaBlock> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<LlamaBlock> {
         Ok(LlamaBlock {
-            input_layernorm: self.input_layernorm.rebuild(leaves)?,
-            self_attn: self.self_attn.rebuild(leaves)?,
-            post_attention_layernorm: self.post_attention_layernorm.rebuild(leaves)?,
-            mlp: self.mlp.rebuild(leaves)?,
+            input_layernorm: m.field("input_layernorm", &self.input_layernorm)?,
+            self_attn: m.field("self_attn", &self.self_attn)?,
+            post_attention_layernorm: m
+                .field("post_attention_layernorm", &self.post_attention_layernorm)?,
+            mlp: m.field("mlp", &self.mlp)?,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        let post = "post_attention_layernorm";
-        self.input_layernorm
-            .names(&join(prefix, "input_layernorm"), out);
-        self.self_attn.names(&join(prefix, "self_attn"), out);
-        self.post_attention_layernorm
-            .names(&join(prefix, post), out);
-        self.mlp.names(&join(prefix, "mlp"), out);
     }
 
     fn statics(&self, state: &mut dyn Hasher) {
@@ -290,32 +242,24 @@ pub struct Llama {
 }
 
 impl Tree for Llama {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.embed_tokens.leaves(out);
-        self.layers.leaves(out);
-        self.norm.leaves(out);
-        self.lm_head.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Llama> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Llama> {
+        let (embed_tokens, layers, norm) = m.scope("model", |m| {
+            Ok((
+                m.field("embed_tokens", &self.embed_tokens)?,
+                m.field("layers", &self.layers)?,
+                m.field("norm", &self.norm)?,
+            ))
+        })?;
         Ok(Llama {
-            embed_tokens: self.embed_tokens.rebuild(leaves)?,
-            layers: self.layers.rebuild(leaves)?,
-            norm: self.norm.rebuild(leaves)?,
-            lm_head: self.lm_head.rebuild(leaves)?,
+            embed_tokens,
+            layers,
+            norm,
+            lm_head: m.field("lm_head", &self.lm_head)?,
             rope: self.rope.clone(),
             config: self.config.clone(),
             options: self.options,
             device: self.device.clone(),
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        let model = join(prefix, "model");
-        self.embed_tokens.names(&join(&model, "embed_tokens"), out);
-        self.layers.names(&join(&model, "layers"), out);
-        self.norm.names(&join(&model, "norm"), out);
-        self.lm_head.names(&join(prefix, "lm_head"), out);
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {

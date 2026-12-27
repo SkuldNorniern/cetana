@@ -7,7 +7,7 @@ use super::init::{Init, fold_seed};
 use super::module::Module;
 use crate::device::Device;
 use crate::tensor::Tensor;
-use crate::tree::{Tree, TreeResult, join};
+use crate::tree::{Mapper, Tree, TreeResult};
 
 /// `x @ weight^T + bias` with `weight` shaped `[out, in]`.
 #[derive(Debug, Clone)]
@@ -47,21 +47,11 @@ impl Linear {
 }
 
 impl Tree for Linear {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.weight.leaves(out);
-        self.bias.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<Linear> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Linear> {
         Ok(Linear {
-            weight: self.weight.rebuild(leaves)?,
-            bias: self.bias.rebuild(leaves)?,
+            weight: m.field("weight", &self.weight)?,
+            bias: m.field("bias", &self.bias)?,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        self.weight.names(&join(prefix, "weight"), out);
-        self.bias.names(&join(prefix, "bias"), out);
     }
 
     fn statics(&self, state: &mut dyn Hasher) {

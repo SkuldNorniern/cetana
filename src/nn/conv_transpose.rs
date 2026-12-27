@@ -7,7 +7,7 @@ use super::init::{Init, fold_seed};
 use super::module::Module;
 use crate::device::Device;
 use crate::tensor::{Conv2dSpec, PadMode, Tensor};
-use crate::tree::{Tree, TreeResult, join};
+use crate::tree::{Mapper, Tree, TreeResult};
 
 /// Shape and options of a [`ConvTranspose2d`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -184,22 +184,12 @@ impl ConvTranspose2d {
 }
 
 impl Tree for ConvTranspose2d {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        out.push(self.weight.clone());
-        self.bias.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<ConvTranspose2d> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<ConvTranspose2d> {
         Ok(ConvTranspose2d {
-            weight: self.weight.rebuild(leaves)?,
-            bias: self.bias.rebuild(leaves)?,
+            weight: m.field("weight", &self.weight)?,
+            bias: m.field("bias", &self.bias)?,
             config: self.config,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        out.push(join(prefix, "weight"));
-        self.bias.names(&join(prefix, "bias"), out);
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {
@@ -270,22 +260,12 @@ impl ConvTranspose1d {
 }
 
 impl Tree for ConvTranspose1d {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        out.push(self.weight.clone());
-        self.bias.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<ConvTranspose1d> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<ConvTranspose1d> {
         Ok(ConvTranspose1d {
-            weight: self.weight.rebuild(leaves)?,
-            bias: self.bias.rebuild(leaves)?,
+            weight: m.field("weight", &self.weight)?,
+            bias: m.field("bias", &self.bias)?,
             config: self.config,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        out.push(join(prefix, "weight"));
-        self.bias.names(&join(prefix, "bias"), out);
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {

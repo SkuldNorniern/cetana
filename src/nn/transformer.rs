@@ -14,7 +14,7 @@ use super::norm::{LayerNorm, RmsNorm};
 use crate::device::Device;
 use crate::tensor::{AttentionConfig, AttentionPath, Tensor};
 use crate::trace::remat;
-use crate::tree::{Tree, TreeResult, join};
+use crate::tree::{Mapper, Tree, TreeResult};
 
 /// Multi-head scaled dot-product self-attention over `[batch, time, embd]` with one fused
 /// query-key-value projection. [`forward`](Module::forward) lets each position attend to
@@ -202,25 +202,15 @@ impl CausalSelfAttention {
 }
 
 impl Tree for CausalSelfAttention {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.qkv.leaves(out);
-        self.proj.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<CausalSelfAttention> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<CausalSelfAttention> {
         Ok(CausalSelfAttention {
-            qkv: self.qkv.rebuild(leaves)?,
-            proj: self.proj.rebuild(leaves)?,
+            qkv: m.field("qkv", &self.qkv)?,
+            proj: m.field("proj", &self.proj)?,
             heads: self.heads,
             head_dim: self.head_dim,
             max_seq: self.max_seq,
             path: self.path,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        self.qkv.names(&join(prefix, "qkv"), out);
-        self.proj.names(&join(prefix, "proj"), out);
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {
@@ -358,31 +348,15 @@ impl TransformerBlock {
 }
 
 impl Tree for TransformerBlock {
-    fn leaves(&self, out: &mut Vec<Tensor>) {
-        self.ln1.leaves(out);
-        self.attn.leaves(out);
-        self.ln2.leaves(out);
-        self.up.leaves(out);
-        self.down.leaves(out);
-    }
-
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<TransformerBlock> {
+    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<TransformerBlock> {
         Ok(TransformerBlock {
-            ln1: self.ln1.rebuild(leaves)?,
-            attn: self.attn.rebuild(leaves)?,
-            ln2: self.ln2.rebuild(leaves)?,
-            up: self.up.rebuild(leaves)?,
-            down: self.down.rebuild(leaves)?,
+            ln1: m.field("ln1", &self.ln1)?,
+            attn: m.field("attn", &self.attn)?,
+            ln2: m.field("ln2", &self.ln2)?,
+            up: m.field("up", &self.up)?,
+            down: m.field("down", &self.down)?,
             remat: self.remat,
         })
-    }
-
-    fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        self.ln1.names(&join(prefix, "ln1"), out);
-        self.attn.names(&join(prefix, "attn"), out);
-        self.ln2.names(&join(prefix, "ln2"), out);
-        self.up.names(&join(prefix, "up"), out);
-        self.down.names(&join(prefix, "down"), out);
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {
