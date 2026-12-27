@@ -1,6 +1,4 @@
-use aporia::{RandomBackend, Rng};
 use numina::{Array, DType, Element, Shape};
-use std::f64::consts::TAU;
 
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
@@ -93,19 +91,6 @@ impl Tensor {
         Tensor::random_seeded(RandomKind::Uniform, shape, dtype, seed, 0, device)
     }
 
-    /// Uniform samples in `[0, 1)` drawn from `rng`.
-    pub fn rand_uniform_with<B: RandomBackend>(
-        shape: &[usize],
-        dtype: DType,
-        rng: &mut Rng<B>,
-        device: &Device,
-    ) -> TensorResult<Tensor> {
-        let shape = Shape::try_from(shape)?;
-        let data: Vec<f64> = (0..shape.numel()).map(|_| rng.next_f64()).collect();
-        let array = Array::from_vec(shape, data)?.to_dtype(dtype)?;
-        Tensor::from_array(array).to(device)
-    }
-
     /// Standard normal samples from the Philox stream of `seed`, drawn on `device`.
     pub fn randn(
         shape: &[usize],
@@ -114,27 +99,6 @@ impl Tensor {
         device: &Device,
     ) -> TensorResult<Tensor> {
         Tensor::random_seeded(RandomKind::Normal, shape, dtype, seed, 0, device)
-    }
-
-    /// Standard normal samples drawn from `rng` with the Box-Muller transform.
-    pub fn randn_with<B: RandomBackend>(
-        shape: &[usize],
-        dtype: DType,
-        rng: &mut Rng<B>,
-        device: &Device,
-    ) -> TensorResult<Tensor> {
-        let shape = Shape::try_from(shape)?;
-        let numel = shape.numel();
-        let mut data = Vec::with_capacity(numel + 1);
-        while data.len() < numel {
-            let radius = (-2.0 * (1.0 - rng.next_f64()).ln()).sqrt();
-            let angle = TAU * rng.next_f64();
-            data.push(radius * angle.cos());
-            data.push(radius * angle.sin());
-        }
-        data.truncate(numel);
-        let array = Array::from_vec(shape, data)?.to_dtype(dtype)?;
-        Tensor::from_array(array).to(device)
     }
 }
 

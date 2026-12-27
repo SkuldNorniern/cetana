@@ -23,7 +23,6 @@ cuda = ["gpu", "zengpu/cuda"]
 
 [dependencies]
 aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
-aporia = "0.2.0"
 log = "0.4"
 numina = "0.1.0"
 zengpu = { git = "https://github.com/SkuldNorniern/ZenGPU", branch = "dev", default-features = false, optional = true }
