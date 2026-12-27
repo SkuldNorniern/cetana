@@ -141,11 +141,6 @@ impl Var {
     pub fn round(&self) -> AutodiffResult<Var> {
         self.math(MathOp::Round)
     }
-
-    /// Each element limited to the matching elements of `low` and `high`.
-    pub fn clamp_tensor(&self, low: &Var, high: &Var) -> AutodiffResult<Var> {
-        self.maximum(low)?.minimum(high)
-    }
 }
 
 #[cfg(test)]

@@ -273,11 +273,6 @@ impl Tensor {
     pub fn isfinite(&self) -> TensorResult<Tensor> {
         self.classify(FloatClass::Finite)
     }
-
-    /// Each element limited to the matching elements of `low` and `high`.
-    pub fn clamp_tensor(&self, low: &Tensor, high: &Tensor) -> TensorResult<Tensor> {
-        self.maximum(low)?.minimum(high)
-    }
 }
 
 #[cfg(test)]
