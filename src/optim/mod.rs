@@ -10,7 +10,8 @@
 //!
 //! Outside a trace, with parameters on a device and the learning rate and step count in
 //! host memory, an update runs fused kernels that write the parameters and state in
-//! place. Otherwise (host parameters, inside [`jit`](crate::trace::jit) or a gradient, or a
+//! place. A leaf whose storage something else also holds, such as a clone, takes the
+//! composed update instead, so the clone keeps its values. Otherwise (host parameters, inside [`jit`](crate::trace::jit) or a gradient, or a
 //! learning rate on a device) it is composed of tensor ops that a trace records, and the
 //! changed leaves are replaced in the trees.
 //!
@@ -253,6 +254,71 @@ mod tests {
             assert_eq!(host(state.skipped()), [1.0]);
             assert_eq!(compiled.compiles(), 1);
         }
+    }
+
+    fn keeps_clones<O: Optimizer>(optimizer: &O, device: &Device)
+    where
+        O::State: Clone,
+    {
+        let mut params = init(device);
+        let grads = tree::map(&params, |t| -> OptimResult<Tensor> {
+            Ok(t.mul_scalar(0.5)?)
+        })
+        .unwrap();
+        let mut state = optimizer.init(&params).unwrap();
+        let lr = lr_tensor(0.1).unwrap();
+        optimizer
+            .update(&mut state, &mut params, &grads, &lr)
+            .unwrap();
+        let keys: Vec<usize> = tree::leaves(&params)
+            .iter()
+            .map(|t| t.storage_key())
+            .collect();
+        optimizer
+            .update(&mut state, &mut params, &grads, &lr)
+            .unwrap();
+        let after: Vec<usize> = tree::leaves(&params)
+            .iter()
+            .map(|t| t.storage_key())
+            .collect();
+        assert_eq!(keys, after, "unshared parameters update in place");
+        let (old, old_state) = (params.clone(), state.clone());
+        let before: Vec<Vec<f32>> = tree::leaves(&old).iter().map(host).collect();
+        let state_before: Vec<Vec<f32>> = tree::leaves(&old_state).iter().map(host).collect();
+        optimizer
+            .update(&mut state, &mut params, &grads, &lr)
+            .unwrap();
+        let kept: Vec<Vec<f32>> = tree::leaves(&old).iter().map(host).collect();
+        let state_kept: Vec<Vec<f32>> = tree::leaves(&old_state).iter().map(host).collect();
+        assert_eq!(before, kept);
+        assert_eq!(state_before, state_kept);
+        let moved: Vec<Vec<f32>> = tree::leaves(&params).iter().map(host).collect();
+        assert_ne!(before, moved);
+    }
+
+    #[test]
+    fn fused_updates_leave_clones_alone() {
+        let Some(device) = gpu_device() else { return };
+        keeps_clones(&Adam::new(AdamConfig::default()).unwrap(), &device);
+        let sgd = SgdConfig {
+            momentum: 0.9,
+            ..SgdConfig::default()
+        };
+        keeps_clones(&Sgd::new(sgd).unwrap(), &device);
+        keeps_clones(&Adagrad::new(AdagradConfig::default()).unwrap(), &device);
+        keeps_clones(&Lion::new(LionConfig::default()).unwrap(), &device);
+        let optimizer = RowAdagrad::new(RowAdagradConfig::default()).unwrap();
+        let mut table = rand(&[8, 3], 1, &device);
+        let mut state = optimizer.init(&table).unwrap();
+        let old = table.clone();
+        let before = host(&old);
+        let rows = Tensor::from_slice(&[1i32, 5], &[2], &device).unwrap();
+        let grad = crate::autodiff::RowGrad::new(rows, rand(&[2, 3], 2, &device)).unwrap();
+        optimizer
+            .update_rows(&mut state, &mut table, &grad, &lr_tensor(0.1).unwrap())
+            .unwrap();
+        assert_eq!(host(&old), before);
+        assert_ne!(host(&table), before);
     }
 
     fn host(t: &Tensor) -> Vec<f32> {

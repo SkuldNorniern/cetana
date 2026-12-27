@@ -115,6 +115,19 @@ pub(super) fn leaves_of<P: Tree>(
     Ok((ws, gs))
 }
 
+/// True when nothing but the parameter tree whose leaves are `ws` holds the storage of
+/// `ws[i]`, and nothing but the optimizer state holds `slots`, so writing them in place
+/// changes no clone. Call it before the update clones either.
+pub(super) fn unshared<'a>(
+    ws: &[Tensor],
+    i: usize,
+    slots: impl IntoIterator<Item = &'a Tensor>,
+) -> bool {
+    let w = &ws[i];
+    let held = ws.iter().filter(|t| t.shares_storage(w)).count();
+    w.storage_holders() == 2 * held && slots.into_iter().all(|t| t.storage_holders() == 1)
+}
+
 /// True when a fused kernel can update `w` in place from `grad` and `state`.
 pub(super) fn fusable<'a>(
     w: &Tensor,

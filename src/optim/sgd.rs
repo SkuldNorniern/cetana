@@ -5,7 +5,7 @@ use super::error::{OptimError, OptimResult, require};
 use super::hyper::Hyper;
 use super::state::{
     Params, check_scalar, eager, fusable, guard, host_skip, leaves_of, next_step, read, scalar_on,
-    zero_step,
+    unshared, zero_step,
 };
 use crate::tensor::{SgdUpdate, Tensor};
 use crate::tree::{Tree, from_leaves};
@@ -83,6 +83,9 @@ impl Sgd {
             }
         }
         let c = self.config;
+        let owned: Vec<bool> = (0..ws.len())
+            .map(|i| unshared(&ws, i, state.momentum_buffer[i].iter()))
+            .collect();
         let mut next_ws = ws.clone();
         let mut buffers = state.momentum_buffer.clone();
         let mut in_place = Vec::new();
@@ -94,6 +97,7 @@ impl Sgd {
             let (w, grad) = (&ws[i], &gs[i]);
             if let Some(buf) = &buffers[i]
                 && eager
+                && owned[i]
                 && fusable(w, grad, [buf])
             {
                 in_place.push(i);
@@ -391,15 +395,18 @@ mod tests {
                         lr = lr.to(&device).unwrap();
                         state.step = state.step.to(&device).unwrap();
                     }
-                    let start = w.clone();
+                    let mut kept = Vec::new();
                     for step in 0..6 {
                         let g: Vec<f32> = (0..37)
                             .map(|i| ((i + step) as f32 * 0.91).cos() * 0.5)
                             .collect();
                         let g = vector(&g, dtype, &device);
+                        let before = w.storage_key();
                         sgd.update(&mut state, &mut w, &g, &lr).unwrap();
+                        kept.push(w.storage_key() == before);
                     }
-                    assert_eq!(w.shares_storage(&start), !on_device && !device.is_cpu());
+                    let fused = !on_device && !device.is_cpu();
+                    assert!(kept.iter().all(|&same| same == fused));
                     runs.push(read(&w));
                 }
                 let tol = if dtype == DType::F32 { 1e-5 } else { 2e-2 };

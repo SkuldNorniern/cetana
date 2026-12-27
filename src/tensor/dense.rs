@@ -163,6 +163,11 @@ impl Tensor {
         self.layout.is_contiguous()
     }
 
+    /// Number of tensors holding this tensor's storage, this one included.
+    pub(crate) fn storage_holders(&self) -> usize {
+        Arc::strong_count(&self.storage)
+    }
+
     /// True when both tensors view the same storage.
     pub fn shares_storage(&self, other: &Tensor) -> bool {
         Arc::ptr_eq(&self.storage, &other.storage)

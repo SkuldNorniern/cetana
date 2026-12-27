@@ -6,7 +6,7 @@ use super::error::{OptimError, OptimResult, require};
 use super::hyper::Hyper;
 use super::state::{
     Params, check_scalar, eager, fusable, guard, hit, leaves_of, on_host, read, scalar_on,
-    zero_step,
+    unshared, zero_step,
 };
 use crate::device::Device;
 use crate::tensor::{
@@ -145,18 +145,14 @@ impl Adam {
         let n = ws.len();
         let fused: Vec<bool> = (0..n)
             .map(|i| {
+                let slots = [&state.exp_avg[i], &state.exp_avg_sq[i], &state.master[i]];
                 eager
                     && !state.hyper[i].frozen
+                    && unshared(&ws, i, slots.into_iter().flatten())
                     && grad_scale
                         .as_ref()
                         .is_none_or(|s| s.device() == ws[i].device())
-                    && fusable(
-                        &ws[i],
-                        &gs[i],
-                        [&state.exp_avg[i], &state.exp_avg_sq[i], &state.master[i]]
-                            .into_iter()
-                            .flatten(),
-                    )
+                    && fusable(&ws[i], &gs[i], slots.into_iter().flatten())
             })
             .collect();
         let mut next_ws = ws.clone();
@@ -850,9 +846,9 @@ mod tests {
                                 vector(&g, &device).to_dtype(dtype).unwrap()
                             })
                             .collect();
-                        let before = params[0].clone();
+                        let before = params[0].storage_key();
                         adam.update(&mut state, &mut params, &grads, &lr).unwrap();
-                        stored.push(params[0].shares_storage(&before));
+                        stored.push(params[0].storage_key() == before);
                     }
                     let fused = !on_device && !device.is_cpu();
                     assert!(stored.iter().all(|&same| same == fused));
@@ -919,7 +915,7 @@ mod tests {
                                 if !inside {
                                     grads = clip_grad_norm(&grads, max).unwrap().0;
                                 }
-                                let before = params[0].clone();
+                                let before = params[0].storage_key();
                                 if flagged {
                                     let found = vector(&[f32::from(step == 1)], device);
                                     adam.update_unless_inf(
@@ -934,7 +930,7 @@ mod tests {
                                     adam.update(&mut state, &mut params, &grads, &lr).unwrap();
                                 }
                                 let kept = !device.is_cpu() || (flagged && step == 1);
-                                assert_eq!(params[0].shares_storage(&before), kept);
+                                assert_eq!(params[0].storage_key() == before, kept);
                             }
                             let mut out: Vec<Vec<f32>> = params.iter().map(host).collect();
                             out.extend(named_leaves(&state).values().map(host));
@@ -1120,6 +1116,7 @@ mod tests {
                 .collect::<OptimResult<Vec<_>>>()
                 .unwrap();
             let mut b_state = from_leaves(&fresh, copies).unwrap();
+            drop(saved);
             for round in 3..6 {
                 adam.update(&mut a_state, &mut a, &feed(round), &lr)
                     .unwrap();

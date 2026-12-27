@@ -6,7 +6,7 @@ use super::hyper::Hyper;
 use super::row_grad::RowGrad;
 use super::state::{
     Params, check_scalar, eager, fusable, guard, host_skip, key, leaves_of, next_leaf, next_step,
-    read, rebuild_slot, scalar_on, zero_step,
+    read, rebuild_slot, scalar_on, unshared, zero_step,
 };
 use crate::device::Device;
 use crate::tensor::Tensor;
@@ -251,6 +251,9 @@ impl<R: UpdateRule> RuleOptimizer<R> {
             (0.0, None)
         };
         let step = state.step.add_scalar(1.0)?;
+        let owned: Vec<bool> = (0..ws.len())
+            .map(|i| unshared(&ws, i, state.slots[i].iter().flatten()))
+            .collect();
         let mut next_ws = ws.clone();
         let mut next_slots = state.slots.clone();
         for i in 0..ws.len() {
@@ -260,6 +263,7 @@ impl<R: UpdateRule> RuleOptimizer<R> {
             }
             let (w, grad, slots) = (&ws[i], &gs[i], &state.slots[i]);
             if let Some(count) = host_step
+                && owned[i]
                 && fusable(w, grad, slots.iter().flatten())
             {
                 let host = HostStep {

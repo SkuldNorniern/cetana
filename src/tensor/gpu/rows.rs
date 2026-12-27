@@ -3,9 +3,9 @@ use crate::kernels::RowAdagradScalars;
 use crate::tensor::row_update::RowAdagradStep;
 use crate::tensor::{Tensor, TensorResult};
 
-/// Writable dense storage for `t`, copying a view first.
+/// Writable dense storage for `t`, copying a view or storage another tensor holds first.
 fn owned(t: &mut Tensor) -> TensorResult<()> {
-    if !is_dense(t, buffer(t)?) {
+    if !is_dense(t, buffer(t)?) || t.storage_holders() > 1 {
         *t = t.copy()?;
     }
     Ok(())
