@@ -1,8 +1,10 @@
+use std::hash::Hasher;
+
 use numina::DType;
 
 use super::Optimizer;
 use super::error::{OptimError, OptimResult, require};
-use super::hyper::Hyper;
+use super::hyper::{Hyper, feed_hyper};
 use super::state::{
     Params, check_scalar, guard, key, leaves_of, next_leaf, next_step, scalar_on, zero_step,
 };
@@ -105,6 +107,10 @@ impl Tree for LbfgsState {
         for name in ["gamma", "prev_grad", "prev_step", "step"] {
             out.push(key(prefix, name, ""));
         }
+    }
+
+    fn statics(&self, state: &mut dyn Hasher) {
+        feed_hyper(&[], &self.hyper, state);
     }
 }
 

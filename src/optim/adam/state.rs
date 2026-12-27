@@ -1,4 +1,6 @@
-use crate::optim::hyper::Hyper;
+use std::hash::Hasher;
+
+use crate::optim::hyper::{Hyper, feed_hyper};
 use crate::optim::state::{key, next_leaf, rebuild_slot};
 use crate::tensor::Tensor;
 use crate::tree::{Tree, TreeError};
@@ -87,5 +89,12 @@ impl Tree for AdamState {
         }
         out.push(key(prefix, "step", ""));
         out.push(key(prefix, "skipped", ""));
+    }
+
+    fn statics(&self, state: &mut dyn Hasher) {
+        feed_hyper(&self.names, &self.hyper, state);
+        self.exp_avg.statics(state);
+        self.exp_avg_sq.statics(state);
+        self.master.statics(state);
     }
 }

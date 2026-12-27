@@ -1,4 +1,6 @@
-use crate::optim::hyper::Hyper;
+use std::hash::Hasher;
+
+use crate::optim::hyper::{Hyper, feed_hyper};
 use crate::optim::state::{key, next_leaf, rebuild_slot};
 use crate::tensor::Tensor;
 use crate::tree::{Tree, TreeError};
@@ -53,5 +55,10 @@ impl Tree for SgdState {
             }
         }
         out.push(key(prefix, "step", ""));
+    }
+
+    fn statics(&self, state: &mut dyn Hasher) {
+        feed_hyper(&self.names, &self.hyper, state);
+        self.momentum_buffer.statics(state);
     }
 }

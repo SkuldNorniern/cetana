@@ -1,3 +1,5 @@
+use std::hash::{Hash, Hasher};
+
 use super::error::{OptimResult, require};
 
 /// How one parameter trains, given per leaf to [`Optimizer::init_with`]: for example no
@@ -53,5 +55,15 @@ impl Hyper {
             "lr_scale",
             self.lr_scale,
         )
+    }
+}
+
+/// Feed `state` the parameter names and hyperparameters an optimizer state was built for.
+pub(super) fn feed_hyper(names: &[String], hyper: &[Hyper], mut state: &mut dyn Hasher) {
+    names.hash(&mut state);
+    for h in hyper {
+        h.lr_scale.to_bits().hash(&mut state);
+        h.weight_decay.to_bits().hash(&mut state);
+        h.frozen.hash(&mut state);
     }
 }

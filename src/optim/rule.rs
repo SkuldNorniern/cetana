@@ -1,8 +1,10 @@
+use std::hash::{Hash, Hasher};
+
 use numina::DType;
 
 use super::Optimizer;
 use super::error::{OptimError, OptimResult};
-use super::hyper::Hyper;
+use super::hyper::{Hyper, feed_hyper};
 use super::row_grad::RowGrad;
 use super::state::{
     Params, check_scalar, eager, fusable, guard, host_skip, key, leaves_of, next_leaf, next_step,
@@ -164,6 +166,12 @@ impl Tree for RuleState {
             }
         }
         out.push(key(prefix, "step", ""));
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.kinds.hash(&mut state);
+        feed_hyper(&self.names, &self.hyper, state);
+        self.slots.statics(state);
     }
 }
 

@@ -1,3 +1,5 @@
+use std::hash::Hasher;
+
 use numina::DType;
 
 use super::error::{OptimResult, require};
@@ -36,6 +38,10 @@ impl<P: Tree> Tree for EmaState<P> {
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
         self.average.names(&join(prefix, "ema"), out);
         out.push(join(prefix, "ema_updates"));
+    }
+
+    fn statics(&self, state: &mut dyn Hasher) {
+        self.average.statics(state);
     }
 }
 
