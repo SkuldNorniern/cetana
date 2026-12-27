@@ -219,7 +219,7 @@ impl Gpu {
         let submission = if self.times_launches() {
             self.submit_timed(queued, &ops)?
         } else {
-            self.device.submit_batch(0, &ops)?
+            self.device.submit_batch(&ops)?
         };
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         pending.push(submission);

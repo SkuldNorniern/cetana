@@ -105,10 +105,11 @@ fn build_instance() -> zengpu::Result<(Instance, BackendPreference)> {
     let wanted = env::var("CETANA_BACKEND").ok();
     let allowed = |name: &str| wanted.as_deref().is_none_or(|w| w == name);
 
-    if allowed("hip")
-        && let Ok(b) = Instance::builder().try_hip()
-    {
-        return Ok((b.build(), BackendPreference::Hip));
+    if allowed("hip") {
+        let instance = Instance::builder().hip().build();
+        if instance.unavailable().is_empty() {
+            return Ok((instance, BackendPreference::Hip));
+        }
     }
 
     #[cfg(feature = "cuda")]
@@ -126,10 +127,11 @@ fn build_instance() -> zengpu::Result<(Instance, BackendPreference)> {
         }
     }
 
-    if allowed("vulkan")
-        && let Ok(b) = Instance::builder().try_vulkan()
-    {
-        return Ok((b.build(), BackendPreference::Vulkan));
+    if allowed("vulkan") {
+        let instance = Instance::builder().vulkan().build();
+        if instance.unavailable().is_empty() {
+            return Ok((instance, BackendPreference::Vulkan));
+        }
     }
 
     Ok((Instance::builder().build(), BackendPreference::Auto))

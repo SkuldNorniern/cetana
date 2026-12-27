@@ -88,7 +88,7 @@ impl Gpu {
             pool,
             index: dispatches.len() as u32,
         });
-        let submission = self.device.submit_compute_ops(0, &ops)?;
+        let submission = self.device.submit_compute_ops(&ops)?;
         let launches = queued
             .iter()
             .map(|q| (q.trace, self.pipeline_name(q.pipeline)))

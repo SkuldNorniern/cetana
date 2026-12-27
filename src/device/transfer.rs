@@ -131,7 +131,7 @@ impl Gpu {
         let buf = host.buf.take().ok_or(DeviceError::Released)?;
         self.host_barrier()?;
         self.note_fault(CaptureFault::HostRead);
-        let transfer = self.device.download(0, t.buf, byte_offset as u64, buf)?;
+        let transfer = self.device.download(t.buf, byte_offset as u64, buf)?;
         Ok(PendingDownload {
             transfer,
             gpu: self.handle()?,
@@ -158,7 +158,7 @@ impl Gpu {
         let buf = bytes.buf.take().ok_or(DeviceError::Released)?;
         self.host_barrier()?;
         self.note_host_write(target.buf);
-        let transfer = self.device.upload(0, target.buf, 0, buf)?;
+        let transfer = self.device.upload(target.buf, 0, buf)?;
         Ok(PendingUpload {
             transfer,
             gpu: self.handle()?,

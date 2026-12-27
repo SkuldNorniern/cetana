@@ -84,7 +84,7 @@ impl Gpu {
         if !self.orders_host_access() {
             return self.device.write_buffer(buf, 0, bytes);
         }
-        let submission = self.device.submit_write_buffer(0, buf, 0, bytes)?;
+        let submission = self.device.submit_write_buffer(buf, 0, bytes)?;
         let mut writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
         writes.retain(|w| !matches!(w.poll(), Ok(SubmissionStatus::Complete)));
         if writes.len() >= MAX_WRITES {
