@@ -43,6 +43,7 @@ pub use graph::{Graph, Node, ReduceOp, ValueId, ValueInfo};
 pub use interpret::trace;
 pub use jacobian::{jacfwd, jacrev};
 #[cfg(test)]
+#[cfg(test)]
 pub(crate) use jit::flat_jit;
 pub use jit::{Jit, jit};
 pub use remat::checkpoint;

@@ -25,10 +25,12 @@ type Function<S, E> = dyn Fn(&S, &[Tensor]) -> Result<Vec<Tensor>, E> + Send + S
 ///
 /// On a device the launches of the first run of each graph are recorded and later calls
 /// with the same input layouts replay them, as [`capture`](super::capture) does.
+#[cfg(test)]
 pub(crate) struct FlatJit<E = TraceError>(JitStatic<(), E>);
 
-/// Like [`FlatJit`] for a function that also reads a plain value `S`, such as a flag or a
-/// size, that steers the trace: each distinct value compiles graphs of its own.
+/// Jit over a flat list of tensors for a function that also reads a plain value `S`, such
+/// as a flag or a size, that steers the trace: each distinct value compiles graphs of its
+/// own.
 pub(crate) struct JitStatic<S, E = TraceError> {
     f: Box<Function<S, E>>,
     cache: Mutex<HashMap<(S, Signature), Arc<Graph>>>,
@@ -38,6 +40,7 @@ pub(crate) struct JitStatic<S, E = TraceError> {
 }
 
 /// Compile `f` for repeated calls.
+#[cfg(test)]
 pub(crate) fn flat_jit<E: From<TraceError>>(
     f: impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E> + Send + Sync + 'static,
 ) -> FlatJit<E> {
@@ -197,6 +200,7 @@ where
     }
 }
 
+#[cfg(test)]
 impl<E: From<TraceError>> FlatJit<E> {
     /// The optimised graph for the signature of `inputs`, compiling it on first use.
     pub fn graph(&self, inputs: &[Tensor]) -> Result<Arc<Graph>, E> {

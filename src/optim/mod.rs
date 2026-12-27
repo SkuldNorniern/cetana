@@ -122,6 +122,7 @@ mod tests {
     use super::*;
     use crate::device::Device;
     use crate::nn::gpu_device;
+    use crate::optim::RowGrad;
     use crate::tensor::Tensor;
     use crate::trace::check::rand;
     use crate::trace::{jit, value_and_grad};
@@ -313,7 +314,7 @@ mod tests {
         let old = table.clone();
         let before = host(&old);
         let rows = Tensor::from_slice(&[1i32, 5], &[2], &device).unwrap();
-        let grad = crate::autodiff::RowGrad::new(rows, rand(&[2, 3], 2, &device)).unwrap();
+        let grad = RowGrad::new(rows, rand(&[2, 3], 2, &device)).unwrap();
         optimizer
             .update_rows(&mut state, &mut table, &grad, &lr_tensor(0.1).unwrap())
             .unwrap();
