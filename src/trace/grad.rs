@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use numina::DType;
 
+use super::anomaly;
 use super::apply::apply;
 use super::error::{TraceError, TraceResult};
 use super::graph::{Node, Op, ValueId};
@@ -270,6 +271,9 @@ fn backward(
         tape.outs[at] = Vec::new();
         let need: Vec<bool> = node.inputs.iter().map(|id| requires.contains(id)).collect();
         let input_grads = vjp_rule(&node.op, &ins, &outs, &gs, &need)?;
+        for grad in input_grads.iter().flatten() {
+            anomaly::check_grad(&node.op, grad)?;
+        }
         for ((id, input), grad) in node.inputs.iter().zip(&ins).zip(input_grads) {
             let Some(grad) = grad.filter(|_| requires.contains(id)) else {
                 continue;
@@ -317,7 +321,11 @@ pub(crate) fn pull<E: From<TraceError>>(
     };
     let start = with_session(|s| s.graph.nodes.len()).unwrap_or(0);
     let pinned = if own { pin() } else { pin_remat() };
+    let outer = anomaly::take();
     let outs = f(&placeholders)?;
+    let found = anomaly::take();
+    anomaly::restore(outer);
+    anomaly::forward_error(found)?;
     let seeds = seeds(&outs)?;
     let targets: Vec<Tensor> = placeholders
         .iter()
@@ -326,7 +334,9 @@ pub(crate) fn pull<E: From<TraceError>>(
         .map(|(t, _)| t.clone())
         .collect();
     let sweep = || backward(start, &outs, &seeds, &targets, pinned);
-    let found = if own { unrecorded(sweep)? } else { sweep()? };
+    let found = if own { unrecorded(sweep) } else { sweep() };
+    anomaly::restore(outer);
+    let found = found?;
     let mut found = found.into_iter();
     let grads: Vec<Option<Tensor>> = wrt
         .iter()

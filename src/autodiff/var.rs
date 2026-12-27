@@ -5,8 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use numina::{DType, NdArray};
 
-use super::anomaly::check;
-use super::error::{AnomalyPhase, AutodiffError, AutodiffResult};
+use super::error::{AutodiffError, AutodiffResult};
 use super::row_grad::RowGrad;
 use crate::device::Device;
 use crate::tensor::Storage;
@@ -86,13 +85,6 @@ pub(super) enum Rule {
 }
 
 impl Rule {
-    pub(super) fn name(&self) -> &'static str {
-        match self {
-            Rule::Recorded(recorded) => recorded.op.name(),
-            Rule::Custom(_) => "custom",
-        }
-    }
-
     pub(super) fn backward(&self, grad: &Tensor) -> AutodiffResult<Vec<Option<Tensor>>> {
         match self {
             Rule::Recorded(recorded) => recorded.backward(grad),
@@ -194,9 +186,6 @@ impl Var {
         outs: Vec<Tensor>,
         window: Option<Window>,
     ) -> AutodiffResult<Var> {
-        for out in &outs {
-            check(op.name(), AnomalyPhase::Forward, out)?;
-        }
         Ok(Var::recorded_unchecked(op, inputs, ins, outs, window))
     }
 
@@ -207,9 +196,6 @@ impl Var {
         ins: Vec<Tensor>,
         outs: Vec<Tensor>,
     ) -> AutodiffResult<Vec<Var>> {
-        for out in &outs {
-            check(op.name(), AnomalyPhase::Forward, out)?;
-        }
         Ok((0..outs.len())
             .map(|output| {
                 Var::recorded_at(op.clone(), inputs, ins.clone(), outs.clone(), output, None)

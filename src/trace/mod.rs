@@ -3,6 +3,7 @@
 //! [`trace`] runs a function once on example inputs while every eager primitive records
 //! itself; the resulting [`Graph`] replays on any device with [`Graph::run`].
 
+mod anomaly;
 mod apply;
 mod capture;
 #[cfg(test)]
@@ -25,10 +26,11 @@ mod remat;
 mod vjp;
 mod vmap;
 
+pub use anomaly::{AnomalyGuard, detect_anomaly, detect_anomaly_guard};
 pub use capture::{Capture, capture};
 pub use control::{cond, scan, while_loop};
 pub use custom::{custom_jvp, custom_vjp};
-pub use error::{TraceError, TraceResult};
+pub use error::{AnomalyPhase, NonFinite, TraceError, TraceResult};
 pub use forward::{Linearized, jvp, linearize};
 pub(crate) use fuse::Fused;
 #[cfg(feature = "gpu")]
@@ -48,8 +50,8 @@ pub use vmap::vmap;
 
 pub(crate) use custom::host_op;
 pub(crate) use record::forbid;
-pub(crate) use record::{
-    Tag, forbid_read, pair, record, record_many, recording, triple, unrecorded,
-};
+#[cfg(any(test, feature = "gpu"))]
+pub(crate) use record::unrecorded;
+pub(crate) use record::{Tag, forbid_read, pair, record, record_many, recording, triple};
 pub(crate) use remat::{record_node, trace_closed};
 pub(crate) use vjp::{scalar_like, sum_to_dims, vjp_rule};

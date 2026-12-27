@@ -7,6 +7,22 @@ use crate::distributed::DistributedError;
 use crate::tensor::TensorError;
 use crate::tree::TreeError;
 
+/// Where an anomaly was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AnomalyPhase {
+    Forward,
+    Backward,
+}
+
+/// What a non-finite value is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NonFinite {
+    Nan,
+    Inf,
+}
+
 /// Errors from tracing, transforming or running a [`Graph`](super::Graph).
 #[derive(Debug)]
 #[non_exhaustive]
@@ -78,6 +94,12 @@ pub enum TraceError {
         index: usize,
         expected: Vec<usize>,
         got: Vec<usize>,
+    },
+    /// Found by [`detect_anomaly_guard`](super::detect_anomaly_guard).
+    NonFiniteValue {
+        op: &'static str,
+        phase: AnomalyPhase,
+        kind: NonFinite,
     },
 }
 
@@ -152,6 +174,17 @@ impl Display for TraceError {
                 f,
                 "custom rule gradient {index} has shape {got:?}, its input {expected:?}"
             ),
+            TraceError::NonFiniteValue { op, phase, kind } => {
+                let phase = match phase {
+                    AnomalyPhase::Forward => "forward",
+                    AnomalyPhase::Backward => "backward",
+                };
+                let kind = match kind {
+                    NonFinite::Nan => "NaN",
+                    NonFinite::Inf => "infinity",
+                };
+                write!(f, "{phase} of {op} produced {kind}")
+            }
         }
     }
 }

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use numina::Layout;
 
+use super::anomaly;
 use super::graph::{Graph, Op, ValueId, ValueInfo};
 use crate::tensor::{Tensor, TensorError, TensorResult};
 
@@ -177,7 +178,9 @@ pub(crate) fn record(
         return run();
     }
     let out = unrecorded(run)?;
-    let mut outs = push(op(), inputs, vec![out]);
+    let op = op();
+    anomaly::note(&op, from_ref(&out))?;
+    let mut outs = push(op, inputs, vec![out]);
     Ok(outs.remove(0))
 }
 
@@ -191,7 +194,7 @@ pub(crate) fn record_many(
 }
 
 /// Like [`record_many`] for a run that can fail with any error.
-pub(crate) fn record_node_with<E>(
+pub(crate) fn record_node_with<E: From<TensorError>>(
     op: impl FnOnce() -> Op,
     inputs: &[&Tensor],
     run: impl FnOnce() -> Result<Vec<Tensor>, E>,
@@ -200,7 +203,9 @@ pub(crate) fn record_node_with<E>(
         return run();
     }
     let outs = unrecorded(run)?;
-    Ok(push(op(), inputs, outs))
+    let op = op();
+    anomaly::note(&op, &outs)?;
+    Ok(push(op, inputs, outs))
 }
 
 fn push(op: Op, inputs: &[&Tensor], outs: Vec<Tensor>) -> Vec<Tensor> {

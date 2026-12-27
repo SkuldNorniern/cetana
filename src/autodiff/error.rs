@@ -4,22 +4,6 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 use crate::tensor::TensorError;
 use crate::trace::TraceError;
 
-/// Where an anomaly was found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum AnomalyPhase {
-    Forward,
-    Backward,
-}
-
-/// What a non-finite value is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum NonFinite {
-    Nan,
-    Inf,
-}
-
 /// Errors from building or differentiating a [`Var`](super::Var) graph.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -30,11 +14,6 @@ pub enum AutodiffError {
         dims: Vec<usize>,
     },
     NoGrad,
-    NonFiniteValue {
-        op: &'static str,
-        phase: AnomalyPhase,
-        kind: NonFinite,
-    },
     SavedTensorModified {
         op: &'static str,
     },
@@ -72,17 +51,6 @@ impl Display for AutodiffError {
             AutodiffError::Trace(error) => write!(f, "transform error: {error}"),
             AutodiffError::NonScalarRoot { dims } => {
                 write!(f, "backward from shape {dims:?} needs a seed gradient")
-            }
-            AutodiffError::NonFiniteValue { op, phase, kind } => {
-                let phase = match phase {
-                    AnomalyPhase::Forward => "forward",
-                    AnomalyPhase::Backward => "backward",
-                };
-                let kind = match kind {
-                    NonFinite::Nan => "NaN",
-                    NonFinite::Inf => "infinity",
-                };
-                write!(f, "{phase} of {op} produced {kind}")
             }
             AutodiffError::NoGrad => write!(f, "backward from a value that does not require grad"),
             AutodiffError::SavedTensorModified { op } => write!(

@@ -2,8 +2,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use numina::DType;
 
-use super::anomaly::check;
-use super::error::{AnomalyPhase, AutodiffError, AutodiffResult};
+use super::error::{AutodiffError, AutodiffResult};
 use super::row_grad::RowGrad;
 use super::var::{Var, with_no_grad};
 use crate::device::Device;
@@ -194,7 +193,6 @@ pub(crate) fn embedding_rows(weight: &Var, ids: &Tensor, skip: Option<i32>) -> A
                 .reshape(&[n, dim])?
                 .to_dtype(DType::F32)?
                 .to(&target.device())?;
-            check("embedding_sparse", AnomalyPhase::Backward, &values)?;
             target.accumulate_row_grad(RowGrad::new(rows.clone(), values)?)?;
             Ok(vec![None])
         },
