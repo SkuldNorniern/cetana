@@ -274,7 +274,7 @@ mod tests {
     use crate::autodiff::check::{input, tensor};
     use crate::device::Device;
     use crate::trace::check::assert_near;
-    use crate::trace::{flat_grad, flat_jit, jvp, trace, vmap};
+    use crate::trace::{flat_grad, flat_jit, flat_jvp, trace, vmap};
 
     fn data(dims: &[usize], seed: u64) -> Tensor {
         tensor(&input(dims, seed, -2.0, 2.0), DType::F64, &Device::cpu())
@@ -353,7 +353,7 @@ mod tests {
         let t = [data(&[3], 4), data(&[3], 5)];
         let tangent = t[0].mul_scalar(0.5).unwrap().sub(&t[1]).unwrap();
         assert_near(
-            &jvp(halved, &pair, &t).unwrap().1,
+            &flat_jvp(halved, &pair, &t).unwrap().1,
             from_ref(&tangent),
             1e-12,
         );
@@ -392,7 +392,7 @@ mod tests {
             0.0,
         );
         assert_near(
-            &jvp(doubled_sin, from_ref(&x), from_ref(&t)).unwrap().1,
+            &flat_jvp(doubled_sin, from_ref(&x), from_ref(&t)).unwrap().1,
             &[twice.mul(&t).unwrap()],
             1e-12,
         );

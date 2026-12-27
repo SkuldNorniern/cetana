@@ -1,7 +1,7 @@
 use std::slice::from_ref;
 
 use super::error::{TraceError, TraceResult};
-use super::forward::jvp;
+use super::forward::flat_jvp;
 use super::grad::flat_vjp;
 use super::vmap::vmap;
 use crate::device::Device;
@@ -47,7 +47,7 @@ pub fn jacfwd<E: From<TraceError>>(
         let x = &inputs[argnum];
         let along = |t: &[Tensor]| -> Result<Vec<Tensor>, E> {
             let at = |xs: &[Tensor]| f(&with_arg(inputs, argnum, &xs[0]));
-            Ok(jvp(at, from_ref(x), t)?.1)
+            Ok(flat_jvp(at, from_ref(x), t)?.1)
         };
         let n = x.numel();
         let probe = f(inputs)?;

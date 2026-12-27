@@ -58,7 +58,7 @@ mod tests {
     use crate::autodiff::check::{input, tensor};
     use crate::device::Device;
     use crate::trace::check::{assert_near as assert_close, gpu};
-    use crate::trace::{TraceResult, flat_grad, flat_jit, jvp, trace, vmap};
+    use crate::trace::{TraceResult, flat_grad, flat_jit, flat_jvp, trace, vmap};
 
     #[test]
     fn remat_keeps_values_and_derivatives() {
@@ -124,8 +124,8 @@ mod tests {
             w.mul_scalar(0.5).unwrap(),
         ];
         assert_close(
-            &jvp(model(true), &inputs, &t).unwrap().1,
-            &jvp(model(false), &inputs, &t).unwrap().1,
+            &flat_jvp(model(true), &inputs, &t).unwrap().1,
+            &flat_jvp(model(false), &inputs, &t).unwrap().1,
             1e-12,
         );
         if let Some(device) = gpu() {

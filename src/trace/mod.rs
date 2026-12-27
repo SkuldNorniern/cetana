@@ -32,6 +32,8 @@ pub use capture::{Capture, capture};
 pub use control::{cond, scan, while_loop};
 pub use custom::{custom_jvp, custom_vjp};
 pub use error::{AnomalyPhase, CollectiveFault, NonFinite, TraceError, TraceResult};
+#[cfg(test)]
+pub(crate) use forward::flat_jvp;
 pub use forward::{Linearized, jvp, linearize};
 pub(crate) use fuse::Fused;
 #[cfg(feature = "gpu")]

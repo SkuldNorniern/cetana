@@ -1,12 +1,16 @@
 use std::collections::HashMap;
+use std::marker::PhantomData;
 
 use super::error::{TraceError, TraceResult};
+use super::flatten::{Shape, flat, rebuild};
 use super::grad::{all, capture, ids_of, is_float};
 use super::graph::{Graph, ValueId};
 use super::interpret::trace;
+use super::jit::hollow;
 use super::jvp::jvp_rule;
 use super::record::{Pin, Recording, pin, recording, unrecorded, with_session};
 use crate::tensor::Tensor;
+use crate::tree::{self, Tree, from_leaves};
 
 /// Outputs of a function together with their tangents.
 type OutsAndTangents = (Vec<Tensor>, Vec<Tensor>);
@@ -130,12 +134,27 @@ fn zeros_for(tangents: Vec<Option<Tensor>>, outs: &[Tensor]) -> TraceResult<Vec<
         .collect()
 }
 
-/// Outputs of `f` at `primals` and the Jacobian-vector product of `tangents`, one per
-/// primal and shaped like it, giving one tangent per output.
+/// Output of `f` at `primals` and the Jacobian-vector product of `tangents`, shaped like
+/// `primals`, giving a tangent shaped like the output.
 ///
 /// Forward mode costs one pass whatever the number of outputs; it nests with
 /// [`grad`](super::grad) and [`vmap`](super::vmap) in either order.
-pub fn jvp<E: From<TraceError>>(
+pub fn jvp<P: Tree, O: Tree, E: From<TraceError>>(
+    f: impl FnOnce(&P) -> Result<O, E>,
+    primals: &P,
+    tangents: &P,
+) -> Result<(O, O), E> {
+    let shape = Shape::new();
+    let (outs, found) = flat_jvp(
+        flat(primals, &shape, f),
+        &tree::leaves(primals),
+        &tree::leaves(tangents),
+    )?;
+    Ok((shape.rebuild(outs)?, shape.rebuild(found)?))
+}
+
+/// [`jvp`] over flat lists: one tangent per primal and one per output.
+pub(crate) fn flat_jvp<E: From<TraceError>>(
     f: impl FnOnce(&[Tensor]) -> Result<Vec<Tensor>, E>,
     primals: &[Tensor],
     tangents: &[Tensor],
@@ -150,14 +169,17 @@ pub fn jvp<E: From<TraceError>>(
 /// The linear map `tangents -> J tangents` of a function at fixed primals, as a graph
 /// with the primal work already done.
 #[derive(Debug, Clone)]
-pub struct Linearized {
+pub struct Linearized<P, O> {
     graph: Graph,
+    out: O,
+    primals: PhantomData<fn(&P)>,
 }
 
-impl Linearized {
-    /// The Jacobian-vector product with `tangents`, one per primal.
-    pub fn call(&self, tangents: &[Tensor]) -> TraceResult<Vec<Tensor>> {
-        self.graph.run(tangents)
+impl<P: Tree, O: Tree> Linearized<P, O> {
+    /// The Jacobian-vector product with `tangents`, shaped like the primals.
+    pub fn call(&self, tangents: &P) -> TraceResult<O> {
+        let found = self.graph.run(&tree::leaves(tangents))?;
+        Ok(from_leaves(&self.out, found)?)
     }
 
     /// The graph run by [`call`](Linearized::call).
@@ -166,14 +188,32 @@ impl Linearized {
     }
 }
 
-/// Outputs of `f` at `primals` and its linearization there, which evaluates
+/// Output of `f` at `primals` and its linearization there, which evaluates
 /// Jacobian-vector products without repeating the primal computation.
-pub fn linearize<E: From<TraceError>>(
+pub fn linearize<P: Tree, O: Tree, E: From<TraceError>>(
+    f: impl Fn(&P) -> Result<O, E>,
+    primals: &P,
+) -> Result<(O, Linearized<P, O>), E> {
+    let shape = Shape::new();
+    let flat_f =
+        |v: &[Tensor]| -> Result<Vec<Tensor>, E> { Ok(shape.keep(f(&rebuild(primals, v)?)?)) };
+    let (values, graph) = flat_linearize(flat_f, &tree::leaves(primals))?;
+    let out = shape.rebuild(values)?;
+    let linear = Linearized {
+        graph,
+        out: hollow(&out)?,
+        primals: PhantomData,
+    };
+    Ok((out, linear))
+}
+
+/// [`linearize`] over a flat list: the outputs and the graph from tangents to tangents.
+fn flat_linearize<E: From<TraceError>>(
     f: impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
     primals: &[Tensor],
-) -> Result<(Vec<Tensor>, Linearized), E> {
+) -> Result<(Vec<Tensor>, Graph), E> {
     let both = |tangents: &[Tensor]| -> Result<Vec<Tensor>, E> {
-        let (mut outs, found) = jvp(&f, primals, tangents)?;
+        let (mut outs, found) = flat_jvp(&f, primals, tangents)?;
         outs.extend(found);
         Ok(outs)
     };
@@ -184,7 +224,7 @@ pub fn linearize<E: From<TraceError>>(
         .fold_up_to(usize::MAX)?
         .eliminate_dead_code()
         .eliminate_common_subexpressions();
-    Ok((values, Linearized { graph }))
+    Ok((values, graph))
 }
 
 #[cfg(test)]
@@ -196,7 +236,7 @@ mod tests {
     use crate::device::Device;
     use crate::tensor::{Conv2dSpec, Pool2dSpec, TensorResult, identity_like};
     use crate::trace::check::assert_close;
-    use crate::trace::{flat_grad, jacfwd, jacrev};
+    use crate::trace::{flat_grad, grad, jacfwd, jacrev};
 
     type Map = Box<dyn Fn(&[Tensor]) -> TensorResult<Vec<Tensor>>>;
 
@@ -401,7 +441,7 @@ mod tests {
     fn tangents_match_finite_differences_and_reverse_mode() {
         let cpu = Device::cpu();
         for (name, f, inputs) in cases() {
-            let f = |v: &[Tensor]| -> TraceResult<Vec<Tensor>> { Ok(f(v)?) };
+            let f = |v: &Vec<Tensor>| -> TraceResult<Vec<Tensor>> { Ok(f(v)?) };
             let xs: Vec<Tensor> = inputs.iter().map(|i| tensor(i, DType::F64, &cpu)).collect();
             let dirs: Vec<Input> = inputs
                 .iter()
@@ -447,12 +487,16 @@ mod tests {
                 1e-9,
                 &format!("{name} linearized"),
             );
-            let (graph, _) =
-                trace(|v: &[Tensor]| Ok::<_, TraceError>(jvp(f, &xs, v)?.1), &ts).unwrap();
+            let (graph, _) = trace(
+                |v: &[Tensor]| Ok::<_, TraceError>(jvp(f, &xs, &v.to_vec())?.1),
+                &ts,
+            )
+            .unwrap();
             all_close(&graph.run(&ts).unwrap(), &tangents, 1e-9, name);
             for argnum in 0..xs.len() {
-                let forward = jacfwd(f, argnum)(&xs).unwrap();
-                let reverse = jacrev(f, argnum)(&xs).unwrap();
+                let flat_f = |v: &[Tensor]| f(&v.to_vec());
+                let forward = jacfwd(flat_f, argnum)(&xs).unwrap();
+                let reverse = jacrev(flat_f, argnum)(&xs).unwrap();
                 all_close(
                     &forward,
                     &reverse,
@@ -474,11 +518,14 @@ mod tests {
         let x = tensor(&input(&[2, 3], 1, -1.0, 1.0), DType::F64, &cpu);
         let w = tensor(&input(&[3, 3], 2, -1.0, 1.0), DType::F64, &cpu);
         let v = tensor(&input(&[2, 3], 3, -1.0, 1.0), DType::F64, &cpu);
-        let loss = |xs: &[Tensor]| -> TraceResult<Vec<Tensor>> {
-            let h = xs[0].matmul(&w)?.tanh()?.softmax(1)?;
-            Ok(vec![h.mul(&h)?.sum(&[0, 1], false)?])
+        let tree_loss = |x: &Tensor, (): &()| -> TraceResult<Tensor> {
+            let h = x.matmul(&w)?.tanh()?.softmax(1)?;
+            Ok(h.mul(&h)?.sum(&[0, 1], false)?)
         };
-        let (_, hvp) = jvp(flat_grad(loss, &[0]), from_ref(&x), from_ref(&v)).unwrap();
+        let loss =
+            |xs: &[Tensor]| -> TraceResult<Vec<Tensor>> { Ok(vec![tree_loss(&xs[0], &())?]) };
+        let (_, hvp) = jvp(|x: &Tensor| grad(tree_loss)(x, &()), &x, &v).unwrap();
+        let hvp = [hvp];
         let along = |xs: &[Tensor]| -> TraceResult<Vec<Tensor>> {
             let g = flat_grad(loss, &[0])(xs)?;
             Ok(vec![g[0].mul(&v)?.sum(&[0, 1], false)?])

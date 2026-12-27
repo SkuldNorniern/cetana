@@ -282,7 +282,7 @@ where
 
 /// `tree` with every leaf replaced by an empty host tensor, kept to rebuild results
 /// without holding their memory.
-fn hollow<T: Tree>(tree: &T) -> TraceResult<T> {
+pub(super) fn hollow<T: Tree>(tree: &T) -> TraceResult<T> {
     let empty = Tensor::zeros(&[0], DType::F32, &Device::cpu())?;
     let count = tree::leaf_count(tree);
     Ok(from_leaves(tree, vec![empty; count])?)

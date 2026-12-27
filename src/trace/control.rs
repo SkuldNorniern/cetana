@@ -630,7 +630,7 @@ mod tests {
     use super::*;
     use crate::autodiff::check::{input, tensor};
     use crate::trace::check::assert_near;
-    use crate::trace::{flat_grad, flat_jit, jvp, trace, vmap};
+    use crate::trace::{flat_grad, flat_jit, flat_jvp, trace, vmap};
 
     fn data(dims: &[usize], seed: u64) -> Tensor {
         tensor(&input(dims, seed, -1.0, 1.0), DType::F64, &Device::cpu())
@@ -712,8 +712,8 @@ mod tests {
         );
         let tangents = [data(&[1, 3], 7), data(&[5, 3], 8), data(&[3, 3], 9)];
         assert_near(
-            &jvp(scanned, &inputs, &tangents).unwrap().1,
-            &jvp(unrolled, &inputs, &tangents).unwrap().1,
+            &flat_jvp(scanned, &inputs, &tangents).unwrap().1,
+            &flat_jvp(unrolled, &inputs, &tangents).unwrap().1,
             1e-12,
         );
         let second = |f: fn(&[Tensor]) -> TraceResult<Vec<Tensor>>| {
@@ -815,8 +815,8 @@ mod tests {
             assert_near(&compiled.call(inputs).unwrap(), &want, 1e-12);
             let t = [data(&[3], 5), data(&[3], 6)];
             assert_near(
-                &jvp(branchy, inputs, &t).unwrap().1,
-                &jvp(branch_of(inputs), inputs, &t).unwrap().1,
+                &flat_jvp(branchy, inputs, &t).unwrap().1,
+                &flat_jvp(branch_of(inputs), inputs, &t).unwrap().1,
                 1e-12,
             );
         }

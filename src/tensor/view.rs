@@ -510,14 +510,9 @@ mod tests {
             let jitted = jit(move |x: &Tensor| grad(|x: &Tensor, (): &()| half(x))(x, &()));
             assert_eq!(host(&jitted.call(&x).unwrap()), want);
             let ones = Tensor::ones(&[2, 3], DType::F32, &device).unwrap();
-            let (_, tangents) = jvp(
-                |v: &[Tensor]| -> TraceResult<Vec<Tensor>> { Ok(vec![half(&v[0])?]) },
-                from_ref(&x),
-                from_ref(&ones),
-            )
-            .unwrap();
+            let (_, tangent) = jvp(half, &x, &ones).unwrap();
             let total: f32 = want.iter().sum();
-            assert_eq!(host(&tangents[0]), [total]);
+            assert_eq!(host(&tangent), [total]);
             let rows = vmap(
                 |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
                     Ok(vec![grad(|x: &Tensor, (): &()| half(x))(&v[0], &())?])
