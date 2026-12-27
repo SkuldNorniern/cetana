@@ -153,6 +153,7 @@ pub(crate) fn jvp_rule(
         Op::Input(_)
         | Op::Const(_)
         | Op::Random { .. }
+        | Op::FoldIn { .. }
         | Op::SampleLogits(_)
         | Op::Compare(_)
         | Op::Classify(_)

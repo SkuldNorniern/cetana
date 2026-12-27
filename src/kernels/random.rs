@@ -45,7 +45,15 @@ fn mul_hi(out: &mut String, name: &str, a: &str, m: u32) {
 
 /// Philox4x32-10 of counter `[t, 0, c2, c3]` and key `[k0, k1]` into `w0..w3`.
 pub(super) fn philox_rounds(s: &mut String) {
-    s.push_str("let c0: u32 = t\nlet c1: u32 = 0u32\nfor r in 0..10 {\n");
+    philox_rounds_at(s, "t", "0u32");
+}
+
+/// [`philox_rounds`] with the first two counter words given as expressions.
+fn philox_rounds_at(s: &mut String, first: &str, second: &str) {
+    let _ = write!(
+        s,
+        "let c0: u32 = {first}\nlet c1: u32 = {second}\nfor r in 0..10 {{\n"
+    );
     mul_hi(s, "h0", "c0", M0);
     mul_hi(s, "h1", "c2", M1);
     let _ = write!(s, "let l0 = c0 * {M0}u32\nlet l1 = c2 * {M1}u32\n");
@@ -79,6 +87,24 @@ let c3: u32 = p.o1
         );
     }
     s.push_str("}\n}\n");
+    s
+}
+
+/// The block of counter `[data, tag, key[2], key[3]]` as the four words of a new key.
+fn fold_source() -> String {
+    let mut s = String::from(
+        "push P { data: u32, tag: u32 }
+@workgroup_size(256)
+kernel fold_key(key: device buffer<i32>, out: device mut buffer<i32>, p: P, id: global_id) {
+if id.x == 0u32 {
+let k0: u32 = u32(key[0])
+let k1: u32 = u32(key[1])
+let c2: u32 = u32(key[2])
+let c3: u32 = u32(key[3])
+",
+    );
+    philox_rounds_at(&mut s, "p.data", "p.tag");
+    s.push_str("out[0] = i32(w0)\nout[1] = i32(w1)\nout[2] = i32(w2)\nout[3] = i32(w3)\n}\n}\n");
     s
 }
 
@@ -181,6 +207,27 @@ impl Gpu {
             &[x, &out],
             &scalars,
             groups_for(op, len.div_ceil(4))?,
+        )?;
+        Ok(out)
+    }
+
+    /// The key at counter `[data, tag]` of the stream of `key`, four `i32` words.
+    pub(crate) fn fold_key_dev(
+        &self,
+        key: &DeviceBuffer,
+        data: u32,
+        tag: u32,
+    ) -> DeviceResult<DeviceBuffer> {
+        if key.dtype() != DType::I32 || key.len() != 4 {
+            return Err(DeviceError::InvalidShape { op: "fold_in" });
+        }
+        let out = self.alloc_dev_dtype(4, DType::I32)?;
+        self.launch_groups(
+            Kernel::new("fold_key", "i32"),
+            || Ok(fold_source()),
+            &[key, &out],
+            &[Scalar::U32(data), Scalar::U32(tag)],
+            1,
         )?;
         Ok(out)
     }

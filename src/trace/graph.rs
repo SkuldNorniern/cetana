@@ -235,6 +235,10 @@ pub enum Op {
         dims: Vec<usize>,
         dtype: DType,
     },
+    /// The key derived from the input key and `data`; see [`Tensor::random_fold_in`].
+    FoldIn {
+        data: u32,
+    },
     /// One `I32` token per row of logits drawn as the config says, with the step read from
     /// the second input; see [`Tensor::sample_logits_at`].
     SampleLogits(SampleConfig),
@@ -377,6 +381,7 @@ impl Op {
             Op::AdaptiveAvgPool2d(_) => "adaptive_avg_pool2d",
             Op::AdaptiveAvgPool2dBackward { .. } => "adaptive_avg_pool2d_backward",
             Op::Random { .. } => "random",
+            Op::FoldIn { .. } => "fold_in",
             Op::SampleLogits(_) => "sample_logits",
             Op::Fused(_) => "fused",
             Op::Remat(_) => "remat",

@@ -31,6 +31,13 @@ pub(in crate::tensor) fn random(
     wrap(out, dims)
 }
 
+pub(in crate::tensor) fn fold_in(key: &Tensor, data: u32, tag: u32) -> TensorResult<Tensor> {
+    let key = dense(key)?;
+    let buf = buffer(&key)?;
+    let out = buf.gpu().fold_key_dev(buf, data, tag)?;
+    wrap(out, &[4])
+}
+
 pub(in crate::tensor) fn random_seeded(
     gpu: &Gpu,
     kind: RandomKind,

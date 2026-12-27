@@ -23,6 +23,8 @@ const M1: u32 = 0xCD9E_8D57;
 const W0: u32 = 0x9E37_79B9;
 const W1: u32 = 0xBB67_AE85;
 const UNIT: f32 = 1.0 / 16_777_216.0;
+/// Second counter word of key derivation; draws keep it zero.
+const FOLD_TAG: u32 = 0x464F_4C44;
 
 fn mul_hi_lo(a: u32, b: u32) -> (u32, u32) {
     let product = u64::from(a) * u64::from(b);
@@ -41,6 +43,13 @@ pub(crate) fn philox4x32_10(counter: [u32; 4], key: [u32; 2]) -> [u32; 4] {
         k1 = k1.wrapping_add(W1);
     }
     [c0, c1, c2, c3]
+}
+
+/// The words `[seed_lo, seed_hi, offset_lo, offset_hi]` of the key that folding `data`
+/// into the key of `words` gives.
+pub(crate) fn fold_words(words: [u32; 4], data: u32) -> [u32; 4] {
+    let [s0, s1, o0, o1] = words;
+    philox4x32_10([data, FOLD_TAG, o0, o1], [s0, s1])
 }
 
 pub(crate) fn mask_scale(p: f32) -> f32 {
@@ -131,6 +140,30 @@ impl Tensor {
             (offset >> 32) as u32 as i32,
         ];
         Tensor::from_slice(&words, &[4], device)
+    }
+
+    /// A new key that depends on `key` and `data` alone, on the device of `key`. Its
+    /// stream is separate from the one of `key` and from those of other `data`, so one
+    /// key serves a whole tree of consumers without counting seeds.
+    pub fn random_fold_in(key: &Tensor, data: u32) -> TensorResult<Tensor> {
+        record(
+            || Op::FoldIn { data },
+            &[key],
+            || {
+                #[cfg(feature = "gpu")]
+                if key.on_gpu() {
+                    return super::gpu::fold_in(key, data, FOLD_TAG);
+                }
+                let words = fold_words(key_words(key)?, data).map(|w| w as i32);
+                Tensor::from_slice(&words, &[4], &key.device())
+            },
+        )
+    }
+
+    /// `n` separate keys derived from `key`; key `i` is
+    /// [`random_fold_in(key, i)`](Tensor::random_fold_in).
+    pub fn random_split(key: &Tensor, n: u32) -> TensorResult<Vec<Tensor>> {
+        (0..n).map(|i| Tensor::random_fold_in(key, i)).collect()
     }
 
     /// Draws of `kind` from the Philox4x32-10 stream named by `key`, on the device of `key`.
@@ -301,6 +334,39 @@ mod tests {
             Tensor::random_seeded(RandomKind::Mask { p: 0.5 }, &[64], DType::F32, 1, 0, &cpu);
         assert_eq!(a, eager.unwrap().to_vec::<f32>().unwrap());
         assert_eq!(masked.compiles(), 1);
+    }
+
+    #[test]
+    fn folded_keys_are_distinct_and_traceable() {
+        let check = |device: &Device| {
+            let words = |key: &Tensor| key.to_vec::<i32>().unwrap();
+            let key = Tensor::random_key(5, 7, device).unwrap();
+            let mut keys = vec![words(&key)];
+            for child in Tensor::random_split(&key, 3).unwrap() {
+                keys.push(words(&child));
+                keys.push(words(&Tensor::random_fold_in(&child, 0).unwrap()));
+            }
+            let mut sorted = keys.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(sorted.len(), keys.len());
+            let draws = |key: &Tensor| {
+                let t = Tensor::random(RandomKind::Uniform, &[16], DType::F32, key);
+                t.unwrap().to_vec::<f32>().unwrap()
+            };
+            let folded = Tensor::random_fold_in(&key, 0).unwrap();
+            assert_ne!(draws(&key), draws(&folded));
+            let traced = flat_jit(|inputs| {
+                Ok::<_, TraceError>(vec![Tensor::random_fold_in(&inputs[0], 2)?])
+            });
+            assert_eq!(words(&traced.call(&[key]).unwrap()[0]), keys[5]);
+            keys
+        };
+        let _host = check(&Device::cpu());
+        #[cfg(feature = "gpu")]
+        if let Some(device) = gpu() {
+            assert_eq!(check(&device), _host);
+        }
     }
 
     #[test]

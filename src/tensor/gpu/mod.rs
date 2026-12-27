@@ -26,7 +26,7 @@ pub(super) use matmul::{matmul, matmul_bias};
 pub(super) use pool::{
     adaptive_pool, adaptive_pool_backward, avg_pool, avg_pool_backward, max_pool, max_pool_backward,
 };
-pub(super) use random::{random, random_seeded, stochastic_round_bf16};
+pub(super) use random::{fold_in, random, random_seeded, stochastic_round_bf16};
 pub(super) use reduce::{arg_reduce, prod, reduce, scan, softmax, sort};
 pub(super) use rows::{coalesce_rows, row_adagrad};
 pub(super) use window::{col2im, im2col};

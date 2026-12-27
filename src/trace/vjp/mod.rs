@@ -183,6 +183,7 @@ fn primary_vjp(
         Op::Input(_)
         | Op::Const(_)
         | Op::Random { .. }
+        | Op::FoldIn { .. }
         | Op::SampleLogits(_)
         | Op::Compare(_)
         | Op::Classify(_)
