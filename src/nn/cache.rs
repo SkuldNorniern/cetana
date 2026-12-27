@@ -275,14 +275,8 @@ impl KvCache {
         let adding = self.check_new(layer, k, v)?;
         self.check_room(adding)?;
         let (start, end) = (self.len, self.len + adding);
-        if self.device.is_cpu() {
-            let at = Tensor::from_slice(&[start as i32], &[1], &self.device)?;
-            self.keys[layer] = self.keys[layer].write_slice_at(k, 2, &at)?;
-            self.values[layer] = self.values[layer].write_slice_at(v, 2, &at)?;
-        } else {
-            self.keys[layer].write_slice_(k, 2, start)?;
-            self.values[layer].write_slice_(v, 2, start)?;
-        }
+        self.keys[layer].write_slice_(k, 2, start)?;
+        self.values[layer].write_slice_(v, 2, start)?;
         Ok((
             self.keys[layer].narrow(2, 0, end)?,
             self.values[layer].narrow(2, 0, end)?,
