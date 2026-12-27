@@ -6,7 +6,7 @@ use cetana::DType;
 use cetana::device::Device;
 use cetana::nn::functional::{AttentionConfig, attention, attention_with, linear};
 use cetana::nn::{
-    Embedding, KvCache, Linear, Lora, Module, NnError, NnResult, RMSNorm, Rope, RopeAngles, SwiGlu,
+    Embedding, KvCache, Linear, Lora, Module, NnError, NnResult, RmsNorm, Rope, RopeAngles, SwiGlu,
     fold_seed,
 };
 use cetana::tensor::Tensor;
@@ -89,8 +89,8 @@ struct LlamaAttention {
     k_proj: Linear,
     v_proj: Projection,
     o_proj: Linear,
-    q_norm: Option<RMSNorm>,
-    k_norm: Option<RMSNorm>,
+    q_norm: Option<RmsNorm>,
+    k_norm: Option<RmsNorm>,
     heads: usize,
     kv_heads: usize,
     head_dim: usize,
@@ -101,7 +101,7 @@ impl LlamaAttention {
         &self,
         y: Tensor,
         heads: usize,
-        norm: Option<&RMSNorm>,
+        norm: Option<&RmsNorm>,
         rope: Option<&Pass<'_, '_>>,
     ) -> NnResult<Tensor> {
         let dims = y.dims();
@@ -203,9 +203,9 @@ impl Tree for LlamaAttention {
 /// One decoder layer: `x + attn(norm(x))`, then `x + mlp(norm(x))`.
 #[derive(Clone)]
 struct LlamaBlock {
-    input_layernorm: RMSNorm,
+    input_layernorm: RmsNorm,
     self_attn: LlamaAttention,
-    post_attention_layernorm: RMSNorm,
+    post_attention_layernorm: RmsNorm,
     mlp: SwiGlu,
 }
 
@@ -280,7 +280,7 @@ struct Pass<'r, 'c> {
 pub struct Llama {
     embed_tokens: Embedding,
     layers: Vec<LlamaBlock>,
-    norm: RMSNorm,
+    norm: RmsNorm,
     lm_head: Option<Linear>,
     rope: Rope,
     config: LlamaConfig,
@@ -369,8 +369,8 @@ impl Weights {
         Ok(Linear { weight, bias })
     }
 
-    fn norm(&mut self, name: &str, dim: usize, eps: f64) -> LlamaResult<RMSNorm> {
-        Ok(RMSNorm {
+    fn norm(&mut self, name: &str, dim: usize, eps: f64) -> LlamaResult<RmsNorm> {
+        Ok(RmsNorm {
             weight: self.take(&format!("{name}.weight"), &[dim])?,
             eps,
             f32_statistics: true,

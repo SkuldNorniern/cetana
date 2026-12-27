@@ -51,7 +51,7 @@ pub use module::{Module, ModuleBox, forward_remat};
 pub use module_dict::ModuleDict;
 pub use norm::{
     BatchNorm1d, BatchNorm2d, BatchStats, InstanceNorm, InstanceNorm1d, InstanceNorm2d, LayerNorm,
-    RMSNorm,
+    RmsNorm,
 };
 pub use parametrize::{spectral_norm, weight_norm};
 pub use pool::{

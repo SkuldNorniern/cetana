@@ -10,7 +10,7 @@ use super::functional;
 use super::init::fold_seed;
 use super::linear::Linear;
 use super::module::Module;
-use super::norm::{LayerNorm, RMSNorm};
+use super::norm::{LayerNorm, RmsNorm};
 use crate::device::Device;
 use crate::tensor::{AttentionConfig, Tensor};
 use crate::trace::remat;
@@ -226,7 +226,7 @@ impl Module for CausalSelfAttention {
 pub enum BlockNorm {
     /// [`LayerNorm`] with the given epsilon.
     Layer(f64),
-    /// [`RMSNorm`] with the given epsilon.
+    /// [`RmsNorm`] with the given epsilon.
     Rms(f64),
 }
 
@@ -235,7 +235,7 @@ impl BlockNorm {
     pub fn build(self, dim: usize, dtype: DType, device: &Device) -> NnResult<Box<dyn Module>> {
         Ok(match self {
             BlockNorm::Layer(eps) => Box::new(LayerNorm::new(dim, eps, dtype, device)?),
-            BlockNorm::Rms(eps) => Box::new(RMSNorm::new(dim, eps, dtype, device)?),
+            BlockNorm::Rms(eps) => Box::new(RmsNorm::new(dim, eps, dtype, device)?),
         })
     }
 }
@@ -625,7 +625,7 @@ mod tests {
     #[test]
     fn rms_norm_matches_the_formula() {
         let cpu = Device::cpu();
-        let norm = RMSNorm::new(4, 1e-6, DType::F32, &cpu).unwrap();
+        let norm = RmsNorm::new(4, 1e-6, DType::F32, &cpu).unwrap();
         let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], &[1, 4], &cpu).unwrap();
         let scale = (7.5f32 + 1e-6).sqrt().recip();
         let want: Vec<f32> = [1.0f32, 2.0, 3.0, 4.0].iter().map(|v| v * scale).collect();

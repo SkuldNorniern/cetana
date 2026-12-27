@@ -61,7 +61,7 @@ impl Module for LayerNorm {
 /// Root-mean-square normalisation over the last axis with a learned scale, computed in the
 /// dtype of the input.
 #[derive(Debug, Clone)]
-pub struct RMSNorm {
+pub struct RmsNorm {
     pub weight: Tensor,
     pub eps: f64,
     /// Mixed precision: normalise in `f32` and cast back to the input dtype before the
@@ -70,10 +70,10 @@ pub struct RMSNorm {
     pub f32_statistics: bool,
 }
 
-impl RMSNorm {
+impl RmsNorm {
     /// Scale one.
-    pub fn new(dim: usize, eps: f64, dtype: DType, device: &Device) -> NnResult<RMSNorm> {
-        Ok(RMSNorm {
+    pub fn new(dim: usize, eps: f64, dtype: DType, device: &Device) -> NnResult<RmsNorm> {
+        Ok(RmsNorm {
             weight: Init::Ones.tensor(&[dim], dtype, 0, device)?,
             eps,
             f32_statistics: false,
@@ -81,13 +81,13 @@ impl RMSNorm {
     }
 }
 
-impl Tree for RMSNorm {
+impl Tree for RmsNorm {
     fn leaves(&self, out: &mut Vec<Tensor>) {
         out.push(self.weight.clone());
     }
 
-    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<RMSNorm> {
-        Ok(RMSNorm {
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<RmsNorm> {
+        Ok(RmsNorm {
             weight: self.weight.rebuild(leaves)?,
             eps: self.eps,
             f32_statistics: self.f32_statistics,
@@ -104,7 +104,7 @@ impl Tree for RMSNorm {
     }
 }
 
-impl Module for RMSNorm {
+impl Module for RmsNorm {
     fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
         if self.f32_statistics && x.device() != Device::cpu() {
             return Ok(x.rms_norm(&self.weight, self.eps)?);
@@ -347,7 +347,7 @@ mod tests {
                 t.to_dtype(dtype).unwrap().to(device).unwrap()
             };
             let run = |device: &Device| {
-                let norm = RMSNorm {
+                let norm = RmsNorm {
                     weight: make(&scale, &[n], device),
                     eps: 1e-6,
                     f32_statistics: true,
