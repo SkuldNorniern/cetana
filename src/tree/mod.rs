@@ -9,6 +9,7 @@
 mod error;
 
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 
 use crate::tensor::Tensor;
 
@@ -50,6 +51,11 @@ pub trait Tree {
             out.push(join(prefix, &index.to_string()));
         }
     }
+
+    /// Feed `state` every part of `self` that is not a leaf and changes what a function
+    /// of it computes, such as sizes and flags; [`jit`](crate::trace::jit) compiles again
+    /// when it changes. By default nothing.
+    fn statics(&self, _state: &mut dyn Hasher) {}
 }
 
 /// `prefix.name`, or `name` when `prefix` is empty.
@@ -156,6 +162,107 @@ impl Tree for () {
     fn names(&self, _: &str, _: &mut Vec<String>) {}
 }
 
+fn statics_of_value(value: impl Hash, mut state: &mut dyn Hasher) {
+    value.hash(&mut state);
+}
+
+/// A plain value that is not a leaf; [`jit`](crate::trace::jit) compiles once per value.
+impl Tree for bool {
+    fn leaves(&self, _: &mut Vec<Tensor>) {}
+
+    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<bool> {
+        Ok(*self)
+    }
+
+    fn statics(&self, state: &mut dyn Hasher) {
+        statics_of_value(self, state);
+    }
+}
+
+impl Tree for usize {
+    fn leaves(&self, _: &mut Vec<Tensor>) {}
+
+    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<usize> {
+        Ok(*self)
+    }
+
+    fn statics(&self, state: &mut dyn Hasher) {
+        statics_of_value(self, state);
+    }
+}
+
+impl Tree for u32 {
+    fn leaves(&self, _: &mut Vec<Tensor>) {}
+
+    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<u32> {
+        Ok(*self)
+    }
+
+    fn statics(&self, state: &mut dyn Hasher) {
+        statics_of_value(self, state);
+    }
+}
+
+impl Tree for u64 {
+    fn leaves(&self, _: &mut Vec<Tensor>) {}
+
+    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<u64> {
+        Ok(*self)
+    }
+
+    fn statics(&self, state: &mut dyn Hasher) {
+        statics_of_value(self, state);
+    }
+}
+
+impl Tree for i32 {
+    fn leaves(&self, _: &mut Vec<Tensor>) {}
+
+    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<i32> {
+        Ok(*self)
+    }
+
+    fn statics(&self, state: &mut dyn Hasher) {
+        statics_of_value(self, state);
+    }
+}
+
+impl Tree for i64 {
+    fn leaves(&self, _: &mut Vec<Tensor>) {}
+
+    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<i64> {
+        Ok(*self)
+    }
+
+    fn statics(&self, state: &mut dyn Hasher) {
+        statics_of_value(self, state);
+    }
+}
+
+impl Tree for f32 {
+    fn leaves(&self, _: &mut Vec<Tensor>) {}
+
+    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<f32> {
+        Ok(*self)
+    }
+
+    fn statics(&self, state: &mut dyn Hasher) {
+        statics_of_value(self.to_bits(), state);
+    }
+}
+
+impl Tree for f64 {
+    fn leaves(&self, _: &mut Vec<Tensor>) {}
+
+    fn rebuild(&self, _: &mut dyn Iterator<Item = Tensor>) -> TreeResult<f64> {
+        Ok(*self)
+    }
+
+    fn statics(&self, state: &mut dyn Hasher) {
+        statics_of_value(self.to_bits(), state);
+    }
+}
+
 impl<T: Tree> Tree for Option<T> {
     fn leaves(&self, out: &mut Vec<Tensor>) {
         if let Some(inner) = self {
@@ -172,6 +279,13 @@ impl<T: Tree> Tree for Option<T> {
             inner.names(prefix, out);
         }
     }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.is_some().hash(&mut state);
+        if let Some(inner) = self {
+            inner.statics(state);
+        }
+    }
 }
 
 impl<T: Tree> Tree for Box<T> {
@@ -185,6 +299,10 @@ impl<T: Tree> Tree for Box<T> {
 
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
         (**self).names(prefix, out);
+    }
+
+    fn statics(&self, state: &mut dyn Hasher) {
+        (**self).statics(state);
     }
 }
 
@@ -202,6 +320,13 @@ impl<T: Tree> Tree for Vec<T> {
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
         for (index, item) in self.iter().enumerate() {
             item.names(&join(prefix, &index.to_string()), out);
+        }
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.len().hash(&mut state);
+        for item in self {
+            item.statics(state);
         }
     }
 }
@@ -226,6 +351,13 @@ impl<T: Tree, const N: usize> Tree for [T; N] {
             item.names(&join(prefix, &index.to_string()), out);
         }
     }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.len().hash(&mut state);
+        for item in self {
+            item.statics(state);
+        }
+    }
 }
 
 impl<T: Tree> Tree for BTreeMap<String, T> {
@@ -246,6 +378,14 @@ impl<T: Tree> Tree for BTreeMap<String, T> {
             item.names(&join(prefix, name), out);
         }
     }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.len().hash(&mut state);
+        for (name, item) in self {
+            name.hash(&mut state);
+            item.statics(state);
+        }
+    }
 }
 
 impl<A: Tree, B: Tree> Tree for (A, B) {
@@ -261,6 +401,10 @@ impl<A: Tree, B: Tree> Tree for (A, B) {
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
         self.0.names(&join(prefix, "0"), out);
         self.1.names(&join(prefix, "1"), out);
+    }
+    fn statics(&self, state: &mut dyn Hasher) {
+        self.0.statics(state);
+        self.1.statics(state);
     }
 }
 
@@ -283,6 +427,11 @@ impl<A: Tree, B: Tree, C: Tree> Tree for (A, B, C) {
         self.0.names(&join(prefix, "0"), out);
         self.1.names(&join(prefix, "1"), out);
         self.2.names(&join(prefix, "2"), out);
+    }
+    fn statics(&self, state: &mut dyn Hasher) {
+        self.0.statics(state);
+        self.1.statics(state);
+        self.2.statics(state);
     }
 }
 
@@ -308,6 +457,12 @@ impl<A: Tree, B: Tree, C: Tree, D: Tree> Tree for (A, B, C, D) {
         self.1.names(&join(prefix, "1"), out);
         self.2.names(&join(prefix, "2"), out);
         self.3.names(&join(prefix, "3"), out);
+    }
+    fn statics(&self, state: &mut dyn Hasher) {
+        self.0.statics(state);
+        self.1.statics(state);
+        self.2.statics(state);
+        self.3.statics(state);
     }
 }
 
@@ -343,6 +498,11 @@ mod tests {
         fn names(&self, prefix: &str, out: &mut Vec<String>) {
             self.w.names(&join(prefix, "w"), out);
             self.b.names(&join(prefix, "b"), out);
+        }
+
+        fn statics(&self, state: &mut dyn Hasher) {
+            self.b.statics(state);
+            self.scale.statics(state);
         }
     }
 
@@ -422,6 +582,28 @@ mod tests {
                 (params, eager) = (next, after);
             }
             assert_eq!((compiled.compiles(), compiled.hits()), (1, 2));
+        }
+    }
+
+    #[test]
+    fn jit_recompiles_when_non_leaf_parts_change() {
+        let cpu = Device::cpu();
+        let x = rand(&[4, 3], 4, &cpu).to_dtype(DType::F64).unwrap();
+        let compiled = jit(|(params, x): &(Model, Tensor)| loss(params, x));
+        for scale in [1.5, 3.0, 1.5] {
+            let mut params = model(&cpu);
+            params.0.scale = scale;
+            let want = loss(&params, &x).unwrap();
+            let got = compiled.call(&(params, x.clone())).unwrap();
+            assert_near(&[got], &[want], 1e-12);
+        }
+        assert_eq!(compiled.compiles(), 2);
+        let renamed = jit(|m: &BTreeMap<String, Tensor>| Ok::<_, TraceError>(m.clone()));
+        for key in ["a", "b"] {
+            let out = renamed
+                .call(&BTreeMap::from([(key.to_string(), x.clone())]))
+                .unwrap();
+            assert_eq!(out.keys().collect::<Vec<_>>(), [key]);
         }
     }
 }
