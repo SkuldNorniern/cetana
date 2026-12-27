@@ -113,7 +113,7 @@ pub fn dispatch(experts: &Tensor, num_experts: usize) -> NnResult<Dispatch> {
     let ids = keys.to_dtype(DType::I32)?;
     let ones = Tensor::ones(&[slots], DType::F32, &device)?;
     let counts = ones
-        .scatter_add(0, &ids, &[num_experts + 1])?
+        .scatter_add(&ids, &[num_experts + 1], 0)?
         .narrow(0, num_experts, 0)?;
     let zero = Tensor::zeros(&[1], DType::F32, &device)?;
     let offsets = Tensor::cat(&[zero, counts.cumsum(0)?], 0)?.to_dtype(DType::I32)?;
@@ -185,7 +185,7 @@ pub fn load_balancing(scores: &Tensor, experts: &Tensor) -> NnResult<Tensor> {
         .minimum_scalar(n as f64)?
         .to_dtype(DType::I32)?;
     let counts = Tensor::ones(&[tokens * k], DType::F32, &device)?
-        .scatter_add(0, &flat, &[n + 1])?
+        .scatter_add(&flat, &[n + 1], 0)?
         .narrow(0, n, 0)?
         .div_scalar((tokens * k).max(1) as f64)?;
     let mean = scores.mean(&[0], false)?;

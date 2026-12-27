@@ -647,7 +647,7 @@ mod tests {
     fn index_add_matches_differences_and_device() {
         let add = |v: &[Tensor]| {
             let at = ids(&[2, 0, 2], &[3], &v[0].device());
-            Ok(v[0].index_add(1, &at, &v[1])?.tanh()?)
+            Ok(v[0].index_add(&at, &v[1], 1)?.tanh()?)
         };
         let parts = [
             input(&[2, 4], 162, -1.0, 1.0),
@@ -658,7 +658,7 @@ mod tests {
         let cpu = Device::cpu();
         let x = Tensor::zeros(&[2, 4], DType::F32, &cpu).unwrap();
         let src = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], &cpu).unwrap();
-        let got = x.index_add(1, &ids(&[2, 0, 2], &[3], &cpu), &src).unwrap();
+        let got = x.index_add(&ids(&[2, 0, 2], &[3], &cpu), &src, 1).unwrap();
         assert_eq!(
             got.to_vec::<f32>().unwrap(),
             [2.0, 0.0, 4.0, 0.0, 5.0, 0.0, 10.0, 0.0]

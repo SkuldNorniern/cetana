@@ -130,7 +130,7 @@ fn primitive(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
         Op::ToDType(dtype) => one(x?.to_dtype(*dtype)),
         Op::ToDevice(device) => one(x?.to(device)),
         Op::Gather(axis) => one(x?.gather(at(inputs, 1)?, *axis)),
-        Op::ScatterAdd { axis, dims } => one(x?.scatter_add(*axis, at(inputs, 1)?, dims)),
+        Op::ScatterAdd { axis, dims } => one(x?.scatter_add(at(inputs, 1)?, dims, *axis)),
         Op::Cat0 => {
             let parts: Vec<Tensor> = inputs.iter().map(|&t| t.clone()).collect();
             one(Tensor::cat0(&parts))

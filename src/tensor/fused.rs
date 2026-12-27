@@ -658,9 +658,9 @@ impl Tensor {
             .sub(&lse.to_dtype(self.dtype())?.reshape(&[rows, 1])?)?
             .exp()?;
         let hits = Tensor::ones(&[rows, 1], self.dtype(), &self.device())?.scatter_add(
-            1,
             &targets.reshape(&[rows, 1])?,
             &[rows, classes],
+            1,
         )?;
         probs.sub(&hits)?.mul(&g.reshape(&[rows, 1])?)
     }

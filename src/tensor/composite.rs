@@ -36,7 +36,7 @@ pub(crate) trait Composite: Sized + Clone {
     fn add(&self, rhs: &Self) -> Result<Self, Self::Error>;
     fn mul(&self, rhs: &Self) -> Result<Self, Self::Error>;
     fn gather(&self, index: &Tensor, axis: usize) -> Result<Self, Self::Error>;
-    fn scatter_add(&self, axis: usize, index: &Tensor, dims: &[usize])
+    fn scatter_add(&self, index: &Tensor, dims: &[usize], axis: usize)
     -> Result<Self, Self::Error>;
     fn div(&self, rhs: &Self) -> Result<Self, Self::Error>;
     fn sub(&self, rhs: &Self) -> Result<Self, Self::Error>;
@@ -95,8 +95,8 @@ impl Composite for Tensor {
     fn gather(&self, index: &Tensor, axis: usize) -> TensorResult<Self> {
         Tensor::gather(self, index, axis)
     }
-    fn scatter_add(&self, axis: usize, index: &Tensor, dims: &[usize]) -> TensorResult<Self> {
-        Tensor::scatter_add(self, axis, index, dims)
+    fn scatter_add(&self, index: &Tensor, dims: &[usize], axis: usize) -> TensorResult<Self> {
+        Tensor::scatter_add(self, index, dims, axis)
     }
     fn div(&self, rhs: &Self) -> TensorResult<Self> {
         Tensor::div(self, rhs)

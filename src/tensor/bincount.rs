@@ -55,7 +55,7 @@ pub(crate) fn weighted_bincount<T: Composite>(
     if len == 0 {
         return Ok(T::lift(zero.narrow(0, 0, 0)?));
     }
-    T::choose(&inside, weights, &T::lift(zero))?.scatter_add(0, &index, &[len])
+    T::choose(&inside, weights, &T::lift(zero))?.scatter_add(&index, &[len], 0)
 }
 
 impl Tensor {

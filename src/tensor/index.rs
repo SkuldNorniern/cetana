@@ -173,7 +173,7 @@ impl Tensor {
     /// The inverse of [`gather`](Tensor::gather): `self` has the shape of `index`.
     /// Index handling and dtypes follow `gather`; on a device the sum is accumulated in
     /// `f32` with unspecified order.
-    pub fn scatter_add(&self, axis: usize, index: &Tensor, dims: &[usize]) -> TensorResult<Tensor> {
+    pub fn scatter_add(&self, index: &Tensor, dims: &[usize], axis: usize) -> TensorResult<Tensor> {
         record(
             || Op::ScatterAdd {
                 axis,
@@ -279,24 +279,24 @@ impl Tensor {
 
     /// `self` with the elements of `src` written at `index` along `axis`; `src` has the
     /// shape of `index`. A position named more than once gets the sum of its sources.
-    pub fn scatter(&self, axis: usize, index: &Tensor, src: &Tensor) -> TensorResult<Tensor> {
+    pub fn scatter(&self, index: &Tensor, src: &Tensor, axis: usize) -> TensorResult<Tensor> {
         let dims = self.dims();
         let ones = Tensor::full(&[1], 1.0, src.dtype(), &src.device())?.broadcast_to(src.dims())?;
-        let hit = ones.scatter_add(axis, index, dims)?.gt(&Tensor::full(
+        let hit = ones.scatter_add(index, dims, axis)?.gt(&Tensor::full(
             &[1],
             0.5,
             src.dtype(),
             &src.device(),
         )?)?;
-        hit.select(&src.scatter_add(axis, index, dims)?, self)
+        hit.select(&src.scatter_add(index, dims, axis)?, self)
     }
 
     /// `self` plus the slices of `src` added along `axis` at the positions in the rank-1
     /// `index`; `src` is shaped like `self` but with `index.numel()` slices along `axis`.
     /// A position named more than once gets every slice added.
-    pub fn index_add(&self, axis: usize, index: &Tensor, src: &Tensor) -> TensorResult<Tensor> {
+    pub fn index_add(&self, index: &Tensor, src: &Tensor, axis: usize) -> TensorResult<Tensor> {
         let spread = select_index(src.dims(), axis, index)?;
-        self.add(&src.scatter_add(axis, &spread, self.dims())?)
+        self.add(&src.scatter_add(&spread, self.dims(), axis)?)
     }
 
     /// `1` at each class in the integer tensor `self` along a new last axis of `classes`.
@@ -307,7 +307,7 @@ impl Tensor {
         let index = self.unsqueeze(last)?;
         Tensor::full(&[1], 1.0, dtype, &self.device())?
             .broadcast_to(index.dims())?
-            .scatter_add(last, &index, &dims)
+            .scatter_add(&index, &dims, last)
     }
 }
 
@@ -397,13 +397,13 @@ mod tests {
         };
         let (cv, ci) = on(&cpu);
         let expected = cv
-            .scatter_add(0, &ci, &[5])
+            .scatter_add(&ci, &[5], 0)
             .unwrap()
             .to_vec::<f32>()
             .unwrap();
         let (gv, gi) = on(&gpu);
         for _ in 0..3 {
-            let got = gv.scatter_add(0, &gi, &[5]).unwrap();
+            let got = gv.scatter_add(&gi, &[5], 0).unwrap();
             assert_eq!(got.to_vec::<f32>().unwrap(), expected);
         }
     }
@@ -413,16 +413,16 @@ mod tests {
         let cpu = Device::cpu();
         let src = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], &cpu).unwrap();
         let index = Tensor::from_slice(&[0i32, 2, 0, 1, 1, 1], &[2, 3], &cpu).unwrap();
-        let out = src.scatter_add(1, &index, &[2, 4]).unwrap();
+        let out = src.scatter_add(&index, &[2, 4], 1).unwrap();
         assert_eq!(
             out.to_vec::<f32>().unwrap(),
             [4.0, 0.0, 2.0, 0.0, 0.0, 15.0, 0.0, 0.0]
         );
         let rows = Tensor::from_slice(&[1i32, 1], &[2, 1], &cpu).unwrap();
         let column = Tensor::from_slice(&[1.0f32, 2.0], &[2, 1], &cpu).unwrap();
-        let out = column.scatter_add(0, &rows, &[3, 1]).unwrap();
+        let out = column.scatter_add(&rows, &[3, 1], 0).unwrap();
         assert_eq!(out.to_vec::<f32>().unwrap(), [0.0, 3.0, 0.0]);
-        assert!(src.scatter_add(1, &index, &[2, 2]).is_err());
-        assert!(column.scatter_add(1, &index, &[2, 4]).is_err());
+        assert!(src.scatter_add(&index, &[2, 2], 1).is_err());
+        assert!(column.scatter_add(&index, &[2, 4], 1).is_err());
     }
 }

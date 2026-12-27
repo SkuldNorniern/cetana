@@ -168,9 +168,9 @@ fn cross_entropy_backward(ins: &[Tensor]) -> TensorResult<Vec<Tensor>> {
         .sub(&lse.to_dtype(x.dtype())?.reshape(&[rows, 1])?)?
         .exp()?;
     let hits = Tensor::ones(&[rows, 1], x.dtype(), &x.device())?.scatter_add(
-        1,
         &targets.reshape(&[rows, 1])?,
         &[rows, classes],
+        1,
     )?;
     Ok(vec![probs.sub(&hits)?.mul(&g.reshape(&[rows, 1])?)?])
 }

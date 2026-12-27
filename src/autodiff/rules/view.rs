@@ -231,8 +231,8 @@ impl Var {
     }
 
     /// Zero tensor of `dims` with each element added at `index` along `axis`.
-    pub fn scatter_add(&self, axis: usize, index: &Tensor, dims: &[usize]) -> AutodiffResult<Var> {
-        let value = self.value().scatter_add(axis, index, dims)?;
+    pub fn scatter_add(&self, index: &Tensor, dims: &[usize], axis: usize) -> AutodiffResult<Var> {
+        let value = self.value().scatter_add(index, dims, axis)?;
         let index_var = Var::new(index.clone());
         Var::recorded(
             Op::ScatterAdd {
@@ -259,14 +259,14 @@ impl Var {
 
     /// `self` with `src` written at `index` along `axis`; overwritten elements get no
     /// gradient and a position named more than once gets the sum of its sources.
-    pub fn scatter(&self, axis: usize, index: &Tensor, src: &Var) -> AutodiffResult<Var> {
+    pub fn scatter(&self, index: &Tensor, src: &Var, axis: usize) -> AutodiffResult<Var> {
         let dims = self.dims();
         let (dtype, device) = (src.dtype(), src.device());
         let ones = Tensor::full(&[1], 1.0, dtype, &device)?.broadcast_to(&src.dims())?;
         let hit =
-            ones.scatter_add(axis, index, &dims)?
+            ones.scatter_add(index, &dims, axis)?
                 .gt(&Tensor::full(&[1], 0.5, dtype, &device)?)?;
-        Var::select(&hit, &src.scatter_add(axis, index, &dims)?, self)
+        Var::select(&hit, &src.scatter_add(index, &dims, axis)?, self)
     }
 }
 
@@ -436,7 +436,7 @@ mod tests {
         check_numeric(&|v| v[0].index_select(&pick, 0)?.exp(), &x, 1e-6);
         check_numeric(&|v| v[0].take_along_axis(&along, 1)?.exp(), &x, 1e-6);
         let target = Tensor::from_slice(&[0i32, 2, 1, 1, 2, 1, 0, 0], &[2, 4], &cpu).unwrap();
-        check_numeric(&|v| v[0].scatter(0, &target, &v[1].exp()?), &both, 1e-6);
+        check_numeric(&|v| v[0].scatter(&target, &v[1].exp()?, 0), &both, 1e-6);
         let on_device = |v: &[Var]| {
             let device = v[0].device();
             let pick = pick.to(&device)?;
@@ -444,7 +444,7 @@ mod tests {
             let target = target.to(&device)?;
             v[0].index_select(&pick, 0)?
                 .sum(&[0], true)?
-                .add(&v[0].scatter(0, &target, &v[1].exp()?)?)?
+                .add(&v[0].scatter(&target, &v[1].exp()?, 0)?)?
                 .add(&v[0].gather(&rows, 0)?.sum(&[0], true)?)
         };
         check_device(&on_device, &both, DType::F32, 1e-5);
@@ -460,9 +460,9 @@ mod tests {
         let replaced = Tensor::zeros(&[2, 2], DType::F32, &cpu)
             .unwrap()
             .scatter(
-                1,
                 &Tensor::from_slice(&[1i32, 0], &[2, 1], &cpu).unwrap(),
                 &Tensor::from_slice(&[5.0f32, 7.0], &[2, 1], &cpu).unwrap(),
+                1,
             )
             .unwrap();
         assert_eq!(replaced.to_vec::<f32>().unwrap(), [0.0, 5.0, 7.0, 0.0]);

@@ -33,5 +33,5 @@ pub(super) fn gather_vjp(
     index: &Tensor,
     dims: &[usize],
 ) -> TensorResult<Tensor> {
-    g.scatter_add(axis, index, dims)
+    g.scatter_add(index, dims, axis)
 }

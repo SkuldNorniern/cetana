@@ -50,8 +50,8 @@ impl Composite for Var {
     fn gather(&self, index: &Tensor, axis: usize) -> AutodiffResult<Self> {
         Var::gather(self, index, axis)
     }
-    fn scatter_add(&self, axis: usize, index: &Tensor, dims: &[usize]) -> AutodiffResult<Self> {
-        Var::scatter_add(self, axis, index, dims)
+    fn scatter_add(&self, index: &Tensor, dims: &[usize], axis: usize) -> AutodiffResult<Self> {
+        Var::scatter_add(self, index, dims, axis)
     }
     fn div(&self, rhs: &Self) -> AutodiffResult<Self> {
         Var::div(self, rhs)
@@ -126,10 +126,10 @@ impl Var {
     /// [`Tensor::scatter_reduce`] with gradients for `self` and `src`.
     pub fn scatter_reduce(
         &self,
-        axis: usize,
         index: &Tensor,
         src: &Var,
         reduce: ScatterReduce,
+        axis: usize,
         include_self: bool,
     ) -> AutodiffResult<Var> {
         scatter_reduce(self, axis, index, src, reduce, include_self)

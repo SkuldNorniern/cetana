@@ -84,12 +84,12 @@ pub(crate) fn scatter_reduce<T: Composite>(
         .into());
     }
     let ones = scalar(&like, 1.0)?.broadcast_to(like.dims())?;
-    let hits = ones.scatter_add(axis, index, &dims)?;
+    let hits = ones.scatter_add(index, &dims, axis)?;
     let hit = hits.gt(&scalar(&like, 0.5)?)?;
     let own = x.values();
     match reduce {
         ScatterReduce::Sum => {
-            let total = src.scatter_add(axis, index, &dims)?;
+            let total = src.scatter_add(index, &dims, axis)?;
             if include_self {
                 x.add(&total)
             } else {
@@ -97,7 +97,7 @@ pub(crate) fn scatter_reduce<T: Composite>(
             }
         }
         ScatterReduce::Mean => {
-            let mut total = src.scatter_add(axis, index, &dims)?;
+            let mut total = src.scatter_add(index, &dims, axis)?;
             let mut count = hits;
             if include_self {
                 total = total.add(x)?;
@@ -111,7 +111,7 @@ pub(crate) fn scatter_reduce<T: Composite>(
         ScatterReduce::Prod => {
             let (folded, heads, ordered) = runs(src, axis, index, |a, b| a.mul(b))?;
             let zero = T::lift(scalar(&like, 0.0)?);
-            let product = T::choose(&heads, &folded, &zero)?.scatter_add(axis, &ordered, &dims)?;
+            let product = T::choose(&heads, &folded, &zero)?.scatter_add(&ordered, &dims, axis)?;
             let product = if include_self {
                 x.mul(&product)?
             } else {
@@ -125,7 +125,7 @@ pub(crate) fn scatter_reduce<T: Composite>(
             let zero = scalar(&like, 0.0)?;
             let mut best = heads
                 .select(&folded, &zero)?
-                .scatter_add(axis, &ordered, &dims)?;
+                .scatter_add(&ordered, &dims, axis)?;
             if include_self {
                 best = pick(&own, &best, max)?;
             }
@@ -142,10 +142,10 @@ pub(crate) fn scatter_reduce<T: Composite>(
                     .gt(&scalar(&own, 0.5)?)?;
             }
             let count = indicator(&from_src, &like)?
-                .scatter_add(axis, index, &dims)?
+                .scatter_add(index, &dims, axis)?
                 .add(&indicator(&from_self, &own)?)?;
             let zero = T::lift(zero);
-            let shared = T::choose(&from_src, src, &zero)?.scatter_add(axis, index, &dims)?;
+            let shared = T::choose(&from_src, src, &zero)?.scatter_add(index, &dims, axis)?;
             T::choose(&from_self, x, &zero)?
                 .add(&shared)?
                 .div(&T::lift(count))
@@ -161,10 +161,10 @@ impl Tensor {
     /// tied elements, `self` included.
     pub fn scatter_reduce(
         &self,
-        axis: usize,
         index: &Tensor,
         src: &Tensor,
         reduce: ScatterReduce,
+        axis: usize,
         include_self: bool,
     ) -> TensorResult<Tensor> {
         scatter_reduce(self, axis, index, src, reduce, include_self)
@@ -193,7 +193,7 @@ mod tests {
         let src = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], &[6], &cpu).unwrap();
         let index = Tensor::from_slice(&[0i32, 1, 0, 1, 2, 1], &[6], &cpu).unwrap();
         let run = |reduce, include| {
-            x.scatter_reduce(0, &index, &src, reduce, include)
+            x.scatter_reduce(&index, &src, reduce, 0, include)
                 .unwrap()
                 .to_vec::<f32>()
                 .unwrap()
@@ -215,7 +215,7 @@ mod tests {
         let x = Var::parameter(Tensor::from_slice(&[3.0f32, 9.0], &[2], &cpu).unwrap());
         let src = Var::parameter(Tensor::from_slice(&[3.0f32, 3.0, 1.0], &[3], &cpu).unwrap());
         let index = Tensor::from_slice(&[0i32, 0, 0], &[3], &cpu).unwrap();
-        x.scatter_reduce(0, &index, &src, ScatterReduce::Amax, true)
+        x.scatter_reduce(&index, &src, ScatterReduce::Amax, 0, true)
             .unwrap()
             .sum_all()
             .unwrap()
@@ -240,7 +240,7 @@ mod tests {
             for include in [true, false] {
                 let op = |v: &[Var]| {
                     let index = Tensor::from_slice(&picks, &[3, 7], &v[0].device())?;
-                    v[0].scatter_reduce(1, &index, &v[1], reduce, include)
+                    v[0].scatter_reduce(&index, &v[1], reduce, 1, include)
                 };
                 check_numeric(&op, &inputs, 1e-6);
                 check_device(&op, &inputs, DType::F32, 1e-4);

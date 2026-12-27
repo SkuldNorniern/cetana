@@ -221,7 +221,7 @@ fn primary_vjp(
         Op::Scan { kind, axis } => some(scan_vjp(*kind, arg(ins, 0)?, arg(outs, 0)?, g, *axis)),
         Op::Sort { axis, .. } => {
             let x = arg(ins, 0)?;
-            some(g.scatter_add(*axis, arg(outs, 1)?, x.dims()))
+            some(g.scatter_add(arg(outs, 1)?, x.dims(), *axis))
         }
         Op::Softmax { axis, log } => some(softmax_vjp(arg(outs, 0)?, g, *axis, *log)),
         Op::Matmul => matmul_vjp(arg(ins, 0)?, arg(ins, 1)?, g, need2(0)),

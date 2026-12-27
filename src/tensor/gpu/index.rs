@@ -125,13 +125,13 @@ mod tests {
         let ci = Tensor::from_slice(&idx, &[6, 5], &Device::cpu()).unwrap();
         let gi = Tensor::from_slice(&idx, &[6, 5], &dev).unwrap();
         close(
-            &gv.scatter_add(0, &gi, &[4, 5]).unwrap(),
-            &cv.scatter_add(0, &ci, &[4, 5]).unwrap(),
+            &gv.scatter_add(&gi, &[4, 5], 0).unwrap(),
+            &cv.scatter_add(&ci, &[4, 5], 0).unwrap(),
             1e-5,
         );
         close(
-            &gv.scatter_add(1, &gi, &[6, 4]).unwrap(),
-            &cv.scatter_add(1, &ci, &[6, 4]).unwrap(),
+            &gv.scatter_add(&gi, &[6, 4], 1).unwrap(),
+            &cv.scatter_add(&ci, &[6, 4], 1).unwrap(),
             1e-5,
         );
         let view = gv.transpose(0, 1).unwrap();
@@ -139,17 +139,17 @@ mod tests {
         let gt = gi.transpose(0, 1).unwrap();
         let ct = ci.transpose(0, 1).unwrap();
         close(
-            &view.scatter_add(0, &gt, &[4, 6]).unwrap(),
-            &cview.scatter_add(0, &ct, &[4, 6]).unwrap(),
+            &view.scatter_add(&gt, &[4, 6], 0).unwrap(),
+            &cview.scatter_add(&ct, &[4, 6], 0).unwrap(),
             1e-5,
         );
         let bf = gv.to_dtype(DType::BF16).unwrap();
         let wide = bf.to_dtype(DType::F32).unwrap();
-        let sum = bf.scatter_add(0, &gi, &[4, 5]).unwrap();
+        let sum = bf.scatter_add(&gi, &[4, 5], 0).unwrap();
         assert_eq!(sum.dtype(), DType::BF16);
         close(
             &sum.to_dtype(DType::F32).unwrap(),
-            &wide.scatter_add(0, &gi, &[4, 5]).unwrap(),
+            &wide.scatter_add(&gi, &[4, 5], 0).unwrap(),
             1e-2,
         );
     }

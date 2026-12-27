@@ -354,7 +354,7 @@ mod tests {
                 "gather",
                 Box::new(move |v| {
                     let picked = v[0].gather(&ids, 1)?.exp()?;
-                    Ok(vec![picked.scatter_add(1, &ids, &[2, 4])?])
+                    Ok(vec![picked.scatter_add(&ids, &[2, 4], 1)?])
                 }),
                 vec![input(&[2, 4], 16, -1.0, 1.0)],
             ),
