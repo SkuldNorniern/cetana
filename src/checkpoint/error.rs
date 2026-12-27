@@ -6,9 +6,12 @@ use std::path::PathBuf;
 use numina::DType;
 
 use super::json::JsonParseError;
+#[cfg(feature = "gpu")]
+use crate::device::DeviceError;
 use crate::nn::NnError;
 use crate::optim::OptimError;
 use crate::tensor::TensorError;
+use crate::trace::TraceError;
 use crate::tree::TreeError;
 
 /// Which part of a tensor entry has the wrong JSON shape.
@@ -32,6 +35,7 @@ pub enum CheckpointError {
         source: io::Error,
     },
     Tensor(TensorError),
+    Trace(TraceError),
     Module(NnError),
     Optim(OptimError),
     Tree(TreeError),
@@ -120,6 +124,7 @@ impl Display for CheckpointError {
             CheckpointError::Tensor(error) => write!(f, "tensor error: {error}"),
             CheckpointError::Module(error) => write!(f, "module error: {error}"),
             CheckpointError::Tree(error) => write!(f, "tree error: {error}"),
+            CheckpointError::Trace(error) => write!(f, "trace error: {error}"),
             CheckpointError::Optim(error) => write!(f, "optimizer error: {error}"),
             CheckpointError::MissingMetadata { key } => write!(f, "missing metadata {key}"),
             CheckpointError::BadMetadata { key } => write!(f, "metadata {key} is not valid"),
@@ -192,6 +197,7 @@ impl Error for CheckpointError {
             CheckpointError::Module(error) => Some(error),
             CheckpointError::Tree(error) => Some(error),
             CheckpointError::Optim(error) => Some(error),
+            CheckpointError::Trace(error) => Some(error),
             CheckpointError::Json(error) => Some(error),
             _ => None,
         }
@@ -201,6 +207,23 @@ impl Error for CheckpointError {
 impl From<TensorError> for CheckpointError {
     fn from(error: TensorError) -> Self {
         CheckpointError::Tensor(error)
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl From<DeviceError> for CheckpointError {
+    fn from(error: DeviceError) -> Self {
+        CheckpointError::Tensor(error.into())
+    }
+}
+
+impl From<TraceError> for CheckpointError {
+    fn from(error: TraceError) -> Self {
+        match error {
+            TraceError::Tensor(error) => CheckpointError::Tensor(error),
+            TraceError::Tree(error) => CheckpointError::Tree(error),
+            error => CheckpointError::Trace(error),
+        }
     }
 }
 

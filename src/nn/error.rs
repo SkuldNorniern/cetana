@@ -3,6 +3,8 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use numina::DType;
 
+#[cfg(feature = "gpu")]
+use crate::device::DeviceError;
 use crate::tensor::TensorError;
 use crate::trace::TraceError;
 use crate::tree::TreeError;
@@ -211,8 +213,16 @@ impl From<TraceError> for NnError {
     fn from(error: TraceError) -> Self {
         match error {
             TraceError::Tensor(error) => NnError::Tensor(error),
+            TraceError::Tree(error) => NnError::Tree(error),
             error => NnError::Trace(error),
         }
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl From<DeviceError> for NnError {
+    fn from(error: DeviceError) -> Self {
+        NnError::Tensor(error.into())
     }
 }
 

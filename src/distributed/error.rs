@@ -6,6 +6,8 @@ use std::result::Result as StdResult;
 use numina::DType;
 
 use crate::checkpoint::CheckpointError;
+#[cfg(feature = "gpu")]
+use crate::device::DeviceError;
 use crate::nn::NnError;
 use crate::optim::OptimError;
 use crate::tensor::TensorError;
@@ -332,6 +334,13 @@ impl Error for DistributedError {
 impl From<TensorError> for DistributedError {
     fn from(error: TensorError) -> Self {
         Self::Tensor(error)
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl From<DeviceError> for DistributedError {
+    fn from(error: DeviceError) -> Self {
+        Self::Tensor(error.into())
     }
 }
 

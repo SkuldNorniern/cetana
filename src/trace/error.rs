@@ -5,6 +5,8 @@ use std::io::ErrorKind;
 use numina::DType;
 
 use super::ReduceOp;
+#[cfg(feature = "gpu")]
+use crate::device::DeviceError;
 use crate::distributed::{
     ConfigField, DistributedError, EnvFault, FrameFault, HandshakeFault, IoContext, LinkFault,
 };
@@ -284,6 +286,13 @@ impl Error for TraceError {
 impl From<TensorError> for TraceError {
     fn from(error: TensorError) -> Self {
         TraceError::Tensor(error)
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl From<DeviceError> for TraceError {
+    fn from(error: DeviceError) -> Self {
+        TraceError::Tensor(error.into())
     }
 }
 

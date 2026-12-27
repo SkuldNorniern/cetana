@@ -1,6 +1,8 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
+#[cfg(feature = "gpu")]
+use crate::device::DeviceError;
 use crate::tensor::TensorError;
 use crate::trace::TraceError;
 use crate::tree::TreeError;
@@ -101,6 +103,13 @@ impl From<TensorError> for OptimError {
     }
 }
 
+#[cfg(feature = "gpu")]
+impl From<DeviceError> for OptimError {
+    fn from(error: DeviceError) -> Self {
+        OptimError::Tensor(error.into())
+    }
+}
+
 impl From<TreeError> for OptimError {
     fn from(error: TreeError) -> Self {
         OptimError::Tree(error)
@@ -109,7 +118,11 @@ impl From<TreeError> for OptimError {
 
 impl From<TraceError> for OptimError {
     fn from(error: TraceError) -> Self {
-        OptimError::Trace(error)
+        match error {
+            TraceError::Tensor(error) => OptimError::Tensor(error),
+            TraceError::Tree(error) => OptimError::Tree(error),
+            error => OptimError::Trace(error),
+        }
     }
 }
 
