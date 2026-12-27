@@ -40,6 +40,9 @@ pub fn remat<A: Tree, O: Tree, E: From<TraceError>>(
     f: impl Fn(&A) -> Result<O, E>,
 ) -> impl Fn(&A) -> Result<O, E> {
     move |args| {
+        if !recording() {
+            return f(args);
+        }
         let shape = Shape::new();
         let outs = flat_remat(flat(args, &shape, &f), &tree::leaves(args))?;
         Ok(shape.rebuild(outs)?)
@@ -51,15 +54,10 @@ fn flat_remat<E: From<TraceError>>(
     f: impl FnOnce(&[Tensor]) -> Result<Vec<Tensor>, E>,
     inputs: &[Tensor],
 ) -> Result<Vec<Tensor>, E> {
-    {
-        if !recording() {
-            return f(inputs);
-        }
-        let (body, outs, captures) = trace_closed(f, inputs)?;
-        let mut args = inputs.to_vec();
-        args.extend(captures);
-        Ok(record_node(Op::Remat(body), &args, outs)?)
-    }
+    let (body, outs, captures) = trace_closed(f, inputs)?;
+    let mut args = inputs.to_vec();
+    args.extend(captures);
+    Ok(record_node(Op::Remat(body), &args, outs)?)
 }
 
 #[cfg(test)]

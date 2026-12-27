@@ -63,6 +63,9 @@ pub fn custom_vjp<A: Tree, O: Tree, R: Tree, E: From<TraceError>>(
     backward: impl Fn(&R, &O) -> Result<A, E>,
 ) -> impl Fn(&A) -> Result<O, E> {
     move |args| {
+        if !recording() {
+            return Ok(forward(args)?.0);
+        }
         let (outs, residuals) = (Shape::new(), Shape::new());
         let rule = flat_custom_vjp(
             |x: &[Tensor]| -> Result<_, E> {
@@ -133,6 +136,9 @@ pub fn custom_jvp<A: Tree, O: Tree, E: From<TraceError>>(
     tangent: impl Fn(&A, &A) -> Result<O, E>,
 ) -> impl Fn(&A) -> Result<O, E> {
     move |args| {
+        if !recording() {
+            return f(args);
+        }
         let outs = Shape::new();
         let rule = flat_custom_jvp(
             |x: &[Tensor]| -> Result<_, E> { Ok(outs.keep(f(&rebuild(args, x)?)?)) },
