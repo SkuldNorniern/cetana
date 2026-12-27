@@ -6,7 +6,7 @@ use cetana::device::Device;
 use cetana::distributed::{DataParallel, DistributedError, Unit};
 use cetana::nn::functional::{NllConfig, cross_entropy, linear_cross_entropy};
 use cetana::nn::{
-    BlockNorm, Embedding, KvCache, LayerNorm, Linear, Module, NnResult, TransformerBlock,
+    BlockNorm, Embedding, KvCache, LayerNorm, Linear, Module, NnResult, TransformerBlock, fold_seed,
 };
 use cetana::optim::Adam;
 use cetana::tensor::Tensor;
@@ -73,7 +73,7 @@ impl Gpt {
         let c = config.embd;
         let blocks = (0..config.layers)
             .map(|i| {
-                let seed = 100 + 10 * i as u64;
+                let seed = fold_seed(100, i as u32);
                 let norm = BlockNorm::Layer(1e-5);
                 let mut block = TransformerBlock::new(
                     c,

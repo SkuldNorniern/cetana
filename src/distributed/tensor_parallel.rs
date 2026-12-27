@@ -7,7 +7,7 @@ use super::reduce::ReduceOp;
 use crate::device::Device;
 use crate::nn::functional::{embedding, linear};
 use crate::nn::{
-    BlockNorm, CausalSelfAttention, Linear, Module, NnError, NnResult, TransformerBlock,
+    BlockNorm, CausalSelfAttention, Linear, Module, NnError, NnResult, TransformerBlock, fold_seed,
 };
 use crate::tensor::Tensor;
 use crate::trace::{TraceResult, host_op};
@@ -374,9 +374,10 @@ impl TransformerBlock {
             let full = Linear::new(inputs, outputs, true, seed, dtype, device)?;
             RowParallelLinear::from_full(&full, tp)
         };
+        let attn_seed = fold_seed(seed, 0);
         let attn = CausalSelfAttention {
-            qkv: Box::new(column(embd, 3 * embd, seed, 3)?),
-            proj: Box::new(row(embd, embd, seed + 2)?),
+            qkv: Box::new(column(embd, 3 * embd, fold_seed(attn_seed, 0), 3)?),
+            proj: Box::new(row(embd, embd, fold_seed(attn_seed, 1))?),
             heads: local_heads,
             head_dim: embd / heads,
             max_seq,
@@ -385,8 +386,8 @@ impl TransformerBlock {
             ln1: norm.build(embd, dtype, device)?,
             attn,
             ln2: norm.build(embd, dtype, device)?,
-            up: Box::new(column(embd, 4 * embd, seed + 4, 1)?),
-            down: Box::new(row(4 * embd, embd, seed + 6)?),
+            up: Box::new(column(embd, 4 * embd, fold_seed(seed, 1), 1)?),
+            down: Box::new(row(4 * embd, embd, fold_seed(seed, 2))?),
             remat: false,
         })
     }

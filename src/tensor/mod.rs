@@ -70,6 +70,7 @@ pub(crate) use order::{kthvalue, median, quantile};
 pub use pool::{Pool1dSpec, Pool2dSpec};
 pub(crate) use pool::{adaptive_max_pool2d, drop_line, lift_line};
 pub use random::RandomKind;
+pub(crate) use random::fold_words;
 pub(crate) use row_update::{RowAdagradStep, coalesce_rows};
 pub use sample::SampleConfig;
 pub use scan::ScanOp;

@@ -2,7 +2,7 @@ use numina::DType;
 
 use super::error::NnResult;
 use super::functional;
-use super::init::Init;
+use super::init::{Init, fold_seed};
 use super::module::Module;
 use crate::device::Device;
 use crate::tensor::Tensor;
@@ -30,7 +30,7 @@ impl Embedding {
             std: 1.0,
         };
         Ok(Embedding {
-            weight: init.tensor(&[num_embeddings, dim], dtype, seed, device)?,
+            weight: init.tensor(&[num_embeddings, dim], dtype, fold_seed(seed, 0), device)?,
         })
     }
 

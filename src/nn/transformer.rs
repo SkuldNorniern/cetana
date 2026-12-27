@@ -6,6 +6,7 @@ use super::activation::Activation;
 use super::cache::KvCache;
 use super::error::{NnError, NnResult};
 use super::functional;
+use super::init::fold_seed;
 use super::linear::Linear;
 use super::module::Module;
 use super::norm::{LayerNorm, RMSNorm};
@@ -32,8 +33,8 @@ pub struct CausalSelfAttention {
 
 impl CausalSelfAttention {
     /// Attention of `heads` heads over `embd` features for sequences up to `max_seq`
-    /// long. `embd` must be a multiple of `heads`. Seeds `seed` and `seed + 2` initialise
-    /// the two projections.
+    /// long. `embd` must be a multiple of `heads`. Each projection is
+    /// seeded with its own [`fold_seed`] of `seed`.
     pub fn new(
         embd: usize,
         heads: usize,
@@ -46,8 +47,22 @@ impl CausalSelfAttention {
             return Err(NnError::HeadsDoNotDivide { embd, heads });
         }
         Ok(CausalSelfAttention {
-            qkv: Box::new(Linear::new(embd, 3 * embd, true, seed, dtype, device)?),
-            proj: Box::new(Linear::new(embd, embd, true, seed + 2, dtype, device)?),
+            qkv: Box::new(Linear::new(
+                embd,
+                3 * embd,
+                true,
+                fold_seed(seed, 0),
+                dtype,
+                device,
+            )?),
+            proj: Box::new(Linear::new(
+                embd,
+                embd,
+                true,
+                fold_seed(seed, 1),
+                dtype,
+                device,
+            )?),
             heads,
             head_dim: embd / heads,
             max_seq,
@@ -229,8 +244,8 @@ pub struct TransformerBlock {
 
 impl TransformerBlock {
     /// Block over `embd` features with `heads` attention heads, sequences up to `max_seq`
-    /// and a hidden width of four times `embd`. The linear layers are seeded with `seed`,
-    /// `seed + 2`, `seed + 4` and `seed + 6`.
+    /// and a hidden width of four times `embd`. Each sublayer is seeded with its
+    /// own [`fold_seed`] of `seed`.
     pub fn new(
         embd: usize,
         heads: usize,
@@ -242,10 +257,31 @@ impl TransformerBlock {
     ) -> NnResult<TransformerBlock> {
         Ok(TransformerBlock {
             ln1: norm.build(embd, dtype, device)?,
-            attn: CausalSelfAttention::new(embd, heads, max_seq, seed, dtype, device)?,
+            attn: CausalSelfAttention::new(
+                embd,
+                heads,
+                max_seq,
+                fold_seed(seed, 0),
+                dtype,
+                device,
+            )?,
             ln2: norm.build(embd, dtype, device)?,
-            up: Box::new(Linear::new(embd, 4 * embd, true, seed + 4, dtype, device)?),
-            down: Box::new(Linear::new(4 * embd, embd, true, seed + 6, dtype, device)?),
+            up: Box::new(Linear::new(
+                embd,
+                4 * embd,
+                true,
+                fold_seed(seed, 1),
+                dtype,
+                device,
+            )?),
+            down: Box::new(Linear::new(
+                4 * embd,
+                embd,
+                true,
+                fold_seed(seed, 2),
+                dtype,
+                device,
+            )?),
             remat: false,
         })
     }

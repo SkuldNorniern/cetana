@@ -45,7 +45,7 @@ pub use embedding::Embedding;
 pub use embedding_bag::{BagMode, EmbeddingBag};
 pub use error::{NnError, NnResult};
 pub use group_norm::GroupNorm;
-pub use init::Init;
+pub use init::{Init, fold_seed};
 pub use linear::Linear;
 pub use lora::Lora;
 pub use module::{Module, ModuleBox, forward_checkpointed};

@@ -1,7 +1,15 @@
 use numina::DType;
 
 use crate::device::Device;
-use crate::tensor::{Tensor, TensorResult};
+use crate::tensor::{Tensor, TensorResult, fold_words};
+
+/// A seed that depends on `seed` and `data` alone. Layers give every parameter and
+/// sublayer its own `data`, so neighbouring seeds share no stream. It is the seed of
+/// [`Tensor::random_fold_in`] on the key of `seed`.
+pub fn fold_seed(seed: u64, data: u32) -> u64 {
+    let [lo, hi, ..] = fold_words([seed as u32, (seed >> 32) as u32, 0, 0], data);
+    u64::from(lo) | u64::from(hi) << 32
+}
 
 /// Seeded parameter initialisation.
 #[derive(Debug, Clone, Copy, PartialEq)]

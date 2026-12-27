@@ -5,6 +5,7 @@ use cetana::device::Device;
 use cetana::nn::functional::{AttentionConfig, attention, attention_with, linear};
 use cetana::nn::{
     Embedding, KvCache, Linear, Lora, Module, NnError, NnResult, RMSNorm, Rope, RopeAngles, SwiGlu,
+    fold_seed,
 };
 use cetana::tensor::Tensor;
 use cetana::tree::{Tree, TreeResult, join};
@@ -433,7 +434,7 @@ impl Llama {
     /// `alpha / rank`, seeded from `seed`.
     pub fn add_lora(&mut self, rank: usize, alpha: f64, seed: u64) -> NnResult<()> {
         for (i, block) in self.layers.iter_mut().enumerate() {
-            let s = seed.wrapping_add(4 * i as u64);
+            let s = fold_seed(seed, i as u32);
             block.self_attn.q_proj.adapt(rank, alpha, s)?;
             block.self_attn.v_proj.adapt(rank, alpha, s + 2)?;
         }
@@ -693,7 +694,7 @@ mod tests {
                     std: 0.02,
                 }
             };
-            let tensor = init.tensor(&shape, DType::F32, seed + i as u64, device);
+            let tensor = init.tensor(&shape, DType::F32, fold_seed(seed, i as u32), device);
             map.insert(name, tensor.unwrap());
         }
         map

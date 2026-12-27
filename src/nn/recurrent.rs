@@ -2,7 +2,7 @@ use numina::DType;
 
 use super::error::{NnError, NnResult};
 use super::functional;
-use super::init::Init;
+use super::init::{Init, fold_seed};
 use crate::device::Device;
 use crate::tensor::{RandomKind, Tensor};
 use crate::tree::{Tree, TreeResult, join};
@@ -110,14 +110,15 @@ fn new_layers(
     let gh = cell.gates() * hidden;
     (0..layers * directions)
         .map(|index| {
-            let seed = seed + 4 * index as u64;
+            let seed = fold_seed(seed, index as u32);
             let width = if index < directions {
                 input
             } else {
                 hidden * directions
             };
-            let make =
-                |shape: &[usize], offset: u64| init.tensor(shape, dtype, seed + offset, device);
+            let make = |shape: &[usize], field: u32| {
+                init.tensor(shape, dtype, fold_seed(seed, field), device)
+            };
             Ok([
                 make(&[gh, width], 0)?,
                 make(&[gh, hidden], 1)?,

@@ -9,7 +9,7 @@ use cetana::distributed::{
 };
 use cetana::nn::functional::{NllConfig, cross_entropy};
 use cetana::nn::{
-    BlockNorm, Embedding, LayerNorm, Linear, Module, NnError, NnResult, TransformerBlock,
+    BlockNorm, Embedding, LayerNorm, Linear, Module, NnError, NnResult, TransformerBlock, fold_seed,
 };
 use cetana::optim::{Adam, AdamConfig, Cosine, Hyper, LrSchedule, Optimizer, lr_tensor};
 use cetana::tensor::Tensor;
@@ -115,7 +115,7 @@ impl StageGpt {
         let range = stage * config.layers / stages..(stage + 1) * config.layers / stages;
         let blocks = range
             .map(|i| {
-                let seed = 100 + 10 * i as u64;
+                let seed = fold_seed(100, i as u32);
                 let norm = BlockNorm::Layer(1e-5);
                 match tp {
                     Some(tp) => TransformerBlock::tensor_parallel(

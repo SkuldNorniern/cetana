@@ -2,6 +2,7 @@ use numina::DType;
 
 use super::error::{NnError, NnResult};
 use super::functional;
+use super::init::fold_seed;
 use super::linear::Linear;
 use super::module::Module;
 use crate::device::Device;
@@ -46,7 +47,8 @@ pub struct MultiheadAttention {
 
 impl MultiheadAttention {
     /// Attention of `heads` heads over `embd` features; `embd` must be a multiple of
-    /// `heads`. Seeds `seed` to `seed + 6` initialise the projections.
+    /// `heads`. Each projection is seeded with its own
+    /// [`fold_seed`] of `seed`.
     pub fn new(
         embd: usize,
         heads: usize,
@@ -73,14 +75,14 @@ impl MultiheadAttention {
         if heads == 0 || embd % heads != 0 {
             return Err(NnError::HeadsDoNotDivide { embd, heads });
         }
-        let linear = |inputs: usize, offset: u64, outputs: usize| {
-            Linear::new(inputs, outputs, bias, seed + offset, dtype, device)
+        let linear = |inputs: usize, field: u32, outputs: usize| {
+            Linear::new(inputs, outputs, bias, fold_seed(seed, field), dtype, device)
         };
         Ok(MultiheadAttention {
             q_proj: linear(embd, 0, embd)?,
-            k_proj: linear(kdim, 2, embd)?,
-            v_proj: linear(vdim, 4, embd)?,
-            out_proj: linear(embd, 6, embd)?,
+            k_proj: linear(kdim, 1, embd)?,
+            v_proj: linear(vdim, 2, embd)?,
+            out_proj: linear(embd, 3, embd)?,
             heads,
         })
     }

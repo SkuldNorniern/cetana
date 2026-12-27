@@ -2,7 +2,7 @@ use numina::DType;
 
 use super::error::NnResult;
 use super::functional;
-use super::init::Init;
+use super::init::{Init, fold_seed};
 use super::module::Module;
 use crate::device::Device;
 use crate::tensor::Tensor;
@@ -30,9 +30,14 @@ impl Linear {
             low: -bound,
             high: bound,
         };
-        let weight = init.tensor(&[out_features, in_features], dtype, seed, device)?;
+        let weight = init.tensor(
+            &[out_features, in_features],
+            dtype,
+            fold_seed(seed, 0),
+            device,
+        )?;
         let bias = if bias {
-            Some(init.tensor(&[out_features], dtype, seed.wrapping_add(1), device)?)
+            Some(init.tensor(&[out_features], dtype, fold_seed(seed, 1), device)?)
         } else {
             None
         };
@@ -83,6 +88,27 @@ mod tests {
         let y = layer.forward(&x).unwrap().to_vec::<f32>().unwrap();
         assert_eq!(y, vec![3.5, 6.5]);
         assert_eq!(names(&layer), ["weight", "bias"]);
+    }
+
+    #[test]
+    fn neighbouring_layers_share_no_stream() {
+        let cpu = Device::cpu();
+        let values = |seed| {
+            let layer = Linear::new(16, 16, true, seed, DType::F32, &cpu).unwrap();
+            let bias = layer.bias.unwrap().to_vec::<f32>().unwrap();
+            (layer.weight.to_vec::<f32>().unwrap(), bias)
+        };
+        let all: Vec<Vec<f32>> = (0..4)
+            .flat_map(|seed| {
+                let (weight, bias) = values(seed);
+                [weight[..16].to_vec(), bias]
+            })
+            .collect();
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert!(a.iter().all(|v| !b.contains(v)));
+            }
+        }
     }
 
     #[test]

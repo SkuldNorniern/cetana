@@ -2,7 +2,7 @@ use numina::DType;
 
 use super::error::NnResult;
 use super::functional;
-use super::init::Init;
+use super::init::{Init, fold_seed};
 use super::linear::Linear;
 use super::module::Module;
 use crate::tensor::Tensor;
@@ -33,7 +33,7 @@ impl Lora {
             low: -bound,
             high: bound,
         };
-        let a = init.tensor(&[rank, inp], DType::F32, seed, &device)?;
+        let a = init.tensor(&[rank, inp], DType::F32, fold_seed(seed, 0), &device)?;
         let b = Init::Zeros.tensor(&[out, rank], DType::F32, 0, &device)?;
         Ok(Lora {
             base,

@@ -2,7 +2,7 @@ use numina::DType;
 
 use super::error::{NnError, NnResult};
 use super::functional;
-use super::init::Init;
+use super::init::{Init, fold_seed};
 use super::module::Module;
 use crate::device::Device;
 use crate::tensor::{Conv2dSpec, Tensor, TensorError};
@@ -69,9 +69,9 @@ impl Conv2d {
             high: bound,
         };
         let shape = [out_channels, per_group, kernel[0], kernel[1]];
-        let weight = init.tensor(&shape, dtype, seed, device)?;
+        let weight = init.tensor(&shape, dtype, fold_seed(seed, 0), device)?;
         let bias = if bias {
-            Some(init.tensor(&[out_channels], dtype, seed.wrapping_add(1), device)?)
+            Some(init.tensor(&[out_channels], dtype, fold_seed(seed, 1), device)?)
         } else {
             None
         };
