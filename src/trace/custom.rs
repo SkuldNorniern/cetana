@@ -5,12 +5,14 @@ use std::sync::Arc;
 
 use super::apply::apply;
 use super::error::{TraceError, TraceResult};
+use super::flatten::{Shape, rebuild};
 use super::grad::{is_float, pull};
 use super::graph::{HostRule, Op};
 use super::record::{record_node_with, recording, unrecorded};
 use super::remat::trace_closed;
 use super::vjp::through;
 use crate::tensor::{Tensor, TensorError};
+use crate::tree::{self, Tree};
 
 fn zeros_like(ts: &[Tensor]) -> TraceResult<Vec<Tensor>> {
     unrecorded(|| {
@@ -51,12 +53,35 @@ fn or_zeros(ts: &[Option<Tensor>], like: &[Tensor]) -> TraceResult<Vec<Tensor>> 
 
 /// `forward` with the gradient rule `backward` in place of differentiating it.
 ///
-/// `forward(inputs)` gives the outputs and residuals, values kept for the backward
-/// pass; `backward(residuals, cotangents)` gives one gradient per input, shaped like
-/// it, from one cotangent per output. Under [`grad`](super::grad) the rule replaces
+/// `forward(inputs)` gives the output and residuals, values kept for the backward
+/// pass; `backward(residuals, cotangent)` gives a gradient shaped like the inputs from
+/// a cotangent shaped like the output. Under [`grad`](super::grad) the rule replaces
 /// the forward's own derivative; under [`jvp`](super::jvp) tangents come from
-/// transposing it, so it must be linear in the cotangents. Only `inputs` get gradients.
-pub fn custom_vjp<E: From<TraceError>>(
+/// transposing it, so it must be linear in the cotangent. Only `inputs` get gradients.
+pub fn custom_vjp<A: Tree, O: Tree, R: Tree, E: From<TraceError>>(
+    forward: impl Fn(&A) -> Result<(O, R), E>,
+    backward: impl Fn(&R, &O) -> Result<A, E>,
+) -> impl Fn(&A) -> Result<O, E> {
+    move |args| {
+        let (outs, residuals) = (Shape::new(), Shape::new());
+        let rule = flat_custom_vjp(
+            |x: &[Tensor]| -> Result<_, E> {
+                let (out, kept) = forward(&rebuild(args, x)?)?;
+                Ok((outs.keep(out), residuals.keep(kept)))
+            },
+            |r: &[Tensor], c: &[Tensor]| -> Result<_, E> {
+                let kept = residuals.rebuild(r.to_vec())?;
+                let cotangent = outs.rebuild(c.to_vec())?;
+                Ok(tree::leaves(&backward(&kept, &cotangent)?))
+            },
+        );
+        let found = rule(&tree::leaves(args))?;
+        Ok(outs.rebuild(found)?)
+    }
+}
+
+/// [`custom_vjp`] over flat lists: one gradient per input from one cotangent per output.
+fn flat_custom_vjp<E: From<TraceError>>(
     forward: impl Fn(&[Tensor]) -> Result<(Vec<Tensor>, Vec<Tensor>), E>,
     backward: impl Fn(&[Tensor], &[Tensor]) -> Result<Vec<Tensor>, E>,
 ) -> impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E> {
@@ -99,11 +124,30 @@ pub fn custom_vjp<E: From<TraceError>>(
 
 /// `f` with the tangent rule `tangent` in place of differentiating it.
 ///
-/// `tangent(primals, tangents)` gives one tangent per output of `f` from one tangent
-/// per input. Under [`jvp`](super::jvp) the rule replaces `f`'s own derivative; under
-/// [`grad`](super::grad) gradients come from transposing it, so it must be linear in
-/// the tangents.
-pub fn custom_jvp<E: From<TraceError>>(
+/// `tangent(primals, tangents)` gives a tangent shaped like the output of `f` from
+/// tangents shaped like its inputs. Under [`jvp`](super::jvp) the rule replaces `f`'s
+/// own derivative; under [`grad`](super::grad) gradients come from transposing it, so
+/// it must be linear in the tangents.
+pub fn custom_jvp<A: Tree, O: Tree, E: From<TraceError>>(
+    f: impl Fn(&A) -> Result<O, E>,
+    tangent: impl Fn(&A, &A) -> Result<O, E>,
+) -> impl Fn(&A) -> Result<O, E> {
+    move |args| {
+        let outs = Shape::new();
+        let rule = flat_custom_jvp(
+            |x: &[Tensor]| -> Result<_, E> { Ok(outs.keep(f(&rebuild(args, x)?)?)) },
+            |x: &[Tensor], t: &[Tensor]| -> Result<_, E> {
+                let found = tangent(&rebuild(args, x)?, &rebuild(args, t)?)?;
+                Ok(tree::leaves(&found))
+            },
+        );
+        let found = rule(&tree::leaves(args))?;
+        Ok(outs.rebuild(found)?)
+    }
+}
+
+/// [`custom_jvp`] over flat lists: one tangent per output from one per input.
+fn flat_custom_jvp<E: From<TraceError>>(
     f: impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
     tangent: impl Fn(&[Tensor], &[Tensor]) -> Result<Vec<Tensor>, E>,
 ) -> impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E> {
@@ -282,22 +326,20 @@ mod tests {
 
     fn softplus(v: &[Tensor]) -> TraceResult<Vec<Tensor>> {
         let rule = custom_vjp(
-            |x: &[Tensor]| -> TraceResult<(Vec<Tensor>, Vec<Tensor>)> {
-                let y = x[0].exp()?.add_scalar(1.0)?.log()?;
-                Ok((vec![y], vec![x[0].sigmoid()?]))
+            |x: &Tensor| -> TraceResult<(Tensor, Tensor)> {
+                Ok((x.exp()?.add_scalar(1.0)?.log()?, x.sigmoid()?))
             },
-            |res: &[Tensor], cot: &[Tensor]| Ok(vec![cot[0].mul(&res[0])?]),
+            |slope: &Tensor, cot: &Tensor| Ok(cot.mul(slope)?),
         );
-        rule(v)
+        Ok(vec![rule(&v[0])?])
     }
 
     fn halved(v: &[Tensor]) -> TraceResult<Vec<Tensor>> {
-        custom_vjp(
-            |x: &[Tensor]| Ok::<_, TraceError>((vec![x[0].sin()?.mul(&x[1])?], vec![])),
-            |_: &[Tensor], cot: &[Tensor]| {
-                Ok(vec![cot[0].mul_scalar(0.5)?, cot[0].mul_scalar(-1.0)?])
-            },
-        )(v)
+        let y = custom_vjp(
+            |(a, b): &(Tensor, Tensor)| Ok::<_, TraceError>((a.sin()?.mul(b)?, ())),
+            |(): &(), cot: &Tensor| Ok((cot.mul_scalar(0.5)?, cot.mul_scalar(-1.0)?)),
+        )(&(v[0].clone(), v[1].clone()))?;
+        Ok(vec![y])
     }
 
     fn total(
@@ -365,20 +407,21 @@ mod tests {
             1e-12,
         );
         let wrong = custom_vjp(
-            |x: &[Tensor]| Ok::<_, TraceError>((vec![x[0].exp()?], vec![])),
-            |_: &[Tensor], cot: &[Tensor]| Ok(vec![cot[0].sum(&[0], true)?]),
+            |x: &Tensor| Ok::<_, TraceError>((x.exp()?, ())),
+            |(): &(), cot: &Tensor| Ok(cot.sum(&[0], true)?),
         );
         assert!(matches!(
-            trace(wrong, from_ref(&x)),
+            trace(|v: &[Tensor]| Ok(vec![wrong(&v[0])?]), from_ref(&x)),
             Err(TraceError::RuleGradient { index: 0, .. })
         ));
     }
 
     fn doubled_sin(v: &[Tensor]) -> TraceResult<Vec<Tensor>> {
-        custom_jvp(
-            |x: &[Tensor]| Ok::<_, TraceError>(vec![x[0].sin()?]),
-            |x: &[Tensor], t: &[Tensor]| Ok(vec![x[0].cos()?.mul(&t[0])?.mul_scalar(2.0)?]),
-        )(v)
+        let y = custom_jvp(
+            |x: &Tensor| Ok::<_, TraceError>(x.sin()?),
+            |x: &Tensor, t: &Tensor| Ok(x.cos()?.mul(t)?.mul_scalar(2.0)?),
+        )(&v[0])?;
+        Ok(vec![y])
     }
 
     #[test]
