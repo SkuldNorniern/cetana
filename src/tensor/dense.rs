@@ -5,6 +5,8 @@ use numina::cpu;
 use numina::{Array, ArrayView, DType, Element, Layout, Location, NdArray, Shape};
 
 use super::error::{TensorError, TensorResult};
+#[cfg(feature = "gpu")]
+use super::peer;
 use crate::device::Device;
 use crate::tensor::Storage;
 use crate::trace::Tag;
@@ -186,7 +188,9 @@ impl Tensor {
         self.read(|view| view.to_owned())
     }
 
-    /// Copy to `device`, or share storage when already there.
+    /// Copy to `device`, or share storage when already there. Between two GPUs the copy
+    /// never builds a host tensor: it uses the direct peer link when there is one and
+    /// otherwise moves the bytes through reused host slots in pipelined chunks.
     pub fn to(&self, device: &Device) -> TensorResult<Tensor> {
         if self.device() == *device {
             return Ok(self.clone());
@@ -194,11 +198,19 @@ impl Tensor {
         record(
             || Op::ToDevice(device.clone()),
             &[self],
-            || {
-                let host = Storage::Host(self.to_host_array()?);
-                Ok(Tensor::from_storage(host.to_device(device)?))
-            },
+            || self.copy_to(device),
         )
+    }
+
+    fn copy_to(&self, device: &Device) -> TensorResult<Tensor> {
+        #[cfg(feature = "gpu")]
+        if let Device::Gpu(dst) = device
+            && self.on_gpu()
+        {
+            return peer::copy_from_peer(self, dst);
+        }
+        let host = Storage::Host(self.to_host_array()?);
+        Ok(Tensor::from_storage(host.to_device(device)?))
     }
 
     /// Elements in row-major order.
