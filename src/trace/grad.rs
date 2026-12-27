@@ -5,6 +5,7 @@ use numina::DType;
 use super::anomaly;
 use super::apply::apply;
 use super::error::{TraceError, TraceResult};
+use super::flatten::{Shape, flat, rebuild};
 use super::graph::{Node, Op, ValueId};
 use super::record::{Pin, Recording, pin, pin_remat, recording, unrecorded, with_session};
 use super::remat::{record_node, trace_closed};
@@ -502,9 +503,24 @@ pub(crate) fn flat_grad<E: From<TraceError>>(
     move |inputs| run(&f, &argnums, inputs).map(|(_, grads)| grads)
 }
 
-/// Outputs of `f` at `primals` and the vector-Jacobian product of `cotangents`, one per
-/// output and shaped like it, with every primal; all primals must be floating point.
-pub fn vjp<E: From<TraceError>>(
+/// Output of `f` at `primals` and the vector-Jacobian product of `cotangents`, shaped
+/// like the output, with `primals`; every leaf of `primals` must be floating point.
+pub fn vjp<P: Tree, O: Tree, E: From<TraceError>>(
+    f: impl FnOnce(&P) -> Result<O, E>,
+    primals: &P,
+    cotangents: &O,
+) -> Result<(O, P), E> {
+    let shape = Shape::new();
+    let (outs, grads) = flat_vjp(
+        flat(primals, &shape, f),
+        &tree::leaves(primals),
+        &tree::leaves(cotangents),
+    )?;
+    Ok((shape.rebuild(outs)?, rebuild(primals, &grads)?))
+}
+
+/// [`vjp`] over flat lists: one cotangent per output and one gradient per primal.
+pub(crate) fn flat_vjp<E: From<TraceError>>(
     f: impl FnOnce(&[Tensor]) -> Result<Vec<Tensor>, E>,
     primals: &[Tensor],
     cotangents: &[Tensor],

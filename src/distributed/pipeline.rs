@@ -183,17 +183,16 @@ impl Pipeline {
             )?,
             false => self.group.recv(self.stage() + 1).wait()?,
         };
-        let mut primals = leaves(params);
-        let count = primals.len();
-        primals.extend(held.input.iter().cloned());
-        let run = |v: &[Tensor]| -> DistributedResult<Vec<Tensor>> {
-            let rebuilt = from_leaves(params, v[..count].to_vec())?;
-            Ok(vec![forward(&rebuilt, held.index, v.get(count))?])
+        let primals = (leaves(params), held.input.clone());
+        let run = |(p, x): &(Vec<Tensor>, Option<Tensor>)| -> DistributedResult<Tensor> {
+            Ok(forward(
+                &from_leaves(params, p.clone())?,
+                held.index,
+                x.as_ref(),
+            )?)
         };
-        let (_, mut grads) = vjp(run, &primals, &[cotangent])?;
-        if held.input.is_some()
-            && let Some(grad) = grads.pop()
-        {
+        let (_, (grads, input_grad)) = vjp(run, &primals, &cotangent)?;
+        if let Some(grad) = input_grad {
             self.group.send(&grad, self.stage() - 1).wait()?;
         }
         Ok(grads)

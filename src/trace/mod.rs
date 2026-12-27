@@ -12,6 +12,7 @@ mod control;
 mod custom;
 mod decompose;
 mod error;
+mod flatten;
 mod forward;
 mod fuse;
 mod grad;
@@ -42,7 +43,6 @@ pub(crate) use graph::Op;
 pub use graph::{Graph, Node, ReduceOp, ValueId, ValueInfo};
 pub use interpret::trace;
 pub use jacobian::{jacfwd, jacrev};
-#[cfg(test)]
 #[cfg(test)]
 pub(crate) use jit::flat_jit;
 pub use jit::{Jit, jit};

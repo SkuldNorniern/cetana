@@ -2,7 +2,7 @@ use std::slice::from_ref;
 
 use super::error::{TraceError, TraceResult};
 use super::forward::jvp;
-use super::grad::vjp;
+use super::grad::flat_vjp;
 use super::vmap::vmap;
 use crate::device::Device;
 use crate::tensor::Tensor;
@@ -90,7 +90,7 @@ pub fn jacrev<E: From<TraceError>>(
                             .map_err(TraceError::from)?
                     });
                 }
-                Ok(vjp(at, from_ref(x), &cotangents)?.1)
+                Ok(flat_vjp(at, from_ref(x), &cotangents)?.1)
             };
             let rows = vmap(row, &[Some(0)], &[0])(&[basis(out.numel(), out)?])?;
             let mut dims = out.dims().to_vec();
