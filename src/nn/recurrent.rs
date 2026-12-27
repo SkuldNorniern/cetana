@@ -285,29 +285,9 @@ pub struct Lstm {
 }
 
 impl Lstm {
-    /// `layers` stacked layers of `hidden` units; weights drawn uniformly from
-    /// `±1 / sqrt(hidden)`.
+    /// `layers` stacked layers of `hidden` units, bidirectional and with dropout between
+    /// layers as `config` says; weights drawn uniformly from `±1 / sqrt(hidden)`.
     pub fn new(
-        input: usize,
-        hidden: usize,
-        layers: usize,
-        seed: u64,
-        dtype: DType,
-        device: &Device,
-    ) -> NnResult<Lstm> {
-        Lstm::with_config(
-            input,
-            hidden,
-            layers,
-            RecurrentConfig::default(),
-            seed,
-            dtype,
-            device,
-        )
-    }
-
-    /// [`new`](Self::new) with bidirectional layers and dropout between layers.
-    pub fn with_config(
         input: usize,
         hidden: usize,
         layers: usize,
@@ -368,29 +348,9 @@ pub struct Gru {
 }
 
 impl Gru {
-    /// `layers` stacked layers of `hidden` units; weights drawn uniformly from
-    /// `±1 / sqrt(hidden)`.
+    /// `layers` stacked layers of `hidden` units, bidirectional and with dropout between
+    /// layers as `config` says; weights drawn uniformly from `±1 / sqrt(hidden)`.
     pub fn new(
-        input: usize,
-        hidden: usize,
-        layers: usize,
-        seed: u64,
-        dtype: DType,
-        device: &Device,
-    ) -> NnResult<Gru> {
-        Gru::with_config(
-            input,
-            hidden,
-            layers,
-            RecurrentConfig::default(),
-            seed,
-            dtype,
-            device,
-        )
-    }
-
-    /// [`new`](Self::new) with bidirectional layers and dropout between layers.
-    pub fn with_config(
         input: usize,
         hidden: usize,
         layers: usize,
@@ -500,8 +460,8 @@ mod tests {
                 spread(b[1], &[g]),
             ]
         };
-        let mut lstm = Lstm::new(1, 1, 1, 1, DType::F32, &cpu).unwrap();
-        let mut gru = Gru::new(1, 1, 1, 1, DType::F32, &cpu).unwrap();
+        let mut lstm = Lstm::new(1, 1, 1, RecurrentConfig::default(), 1, DType::F32, &cpu).unwrap();
+        let mut gru = Gru::new(1, 1, 1, RecurrentConfig::default(), 1, DType::F32, &cpu).unwrap();
         lstm.layers[0] = weights(Cell::Lstm);
         gru.layers[0] = weights(Cell::Gru);
         let xs64: Vec<f64> = xs.iter().map(|&v| v as f64).collect();
@@ -519,7 +479,7 @@ mod tests {
     #[test]
     fn state_carries_across_chunks_and_gradients_flow() {
         let cpu = Device::cpu();
-        let lstm = Lstm::new(3, 4, 2, 5, DType::F32, &cpu).unwrap();
+        let lstm = Lstm::new(3, 4, 2, RecurrentConfig::default(), 5, DType::F32, &cpu).unwrap();
         let data: Vec<f32> = (0..24).map(|i| (i as f32 * 0.37).sin()).collect();
         let x = Tensor::from_vec(data, &[2, 4, 3], &cpu).unwrap();
         let (full, _) = lstm.forward(&x, None, None).unwrap();
@@ -532,10 +492,19 @@ mod tests {
         let joined = Tensor::cat(&[head, tail], 1).unwrap();
         assert_eq!(host(&full), host(&joined));
         assert_eq!(names(&lstm).len(), 8);
-        assert!(Lstm::new(3, 0, 1, 1, DType::F32, &cpu).is_err());
+        assert!(Lstm::new(3, 0, 1, RecurrentConfig::default(), 1, DType::F32, &cpu).is_err());
 
         let op = |v: &[Tensor]| {
-            let layer = Gru::new(2, 3, 2, 7, v[0].dtype(), &v[0].device()).unwrap();
+            let layer = Gru::new(
+                2,
+                3,
+                2,
+                RecurrentConfig::default(),
+                7,
+                v[0].dtype(),
+                &v[0].device(),
+            )
+            .unwrap();
             let state = [v[1].clone(), v[2].clone()];
             Ok(layer.forward(&v[0], Some(&state), None)?.0)
         };
@@ -555,7 +524,7 @@ mod tests {
             bidirectional: true,
             dropout: 0.0,
         };
-        let bi = Lstm::with_config(3, 2, 1, options, 4, DType::F32, &cpu).unwrap();
+        let bi = Lstm::new(3, 2, 1, options, 4, DType::F32, &cpu).unwrap();
         assert_eq!(names(&bi)[4], "weight_ih_l0_reverse");
         let data: Vec<f32> = (0..18).map(|i| (i as f32 * 0.41).cos()).collect();
         let x = Tensor::from_vec(data.clone(), &[2, 3, 3], &cpu).unwrap();
@@ -570,7 +539,8 @@ mod tests {
         }
         let mirrored = Tensor::from_vec(flipped, &[2, 3, 3], &cpu).unwrap();
         for (side, input) in [(0usize, x), (1, mirrored)] {
-            let mut one = Lstm::new(3, 2, 1, 1, DType::F32, &cpu).unwrap();
+            let mut one =
+                Lstm::new(3, 2, 1, RecurrentConfig::default(), 1, DType::F32, &cpu).unwrap();
             one.layers[0] = bi.layers[side].clone();
             let got = host(&one.forward(&input, None, None).unwrap().0);
             for row in 0..6 {
@@ -587,7 +557,7 @@ mod tests {
             bidirectional: false,
             dropout: 0.5,
         };
-        let gru = Gru::with_config(3, 4, 2, dropped, 1, DType::F32, &cpu).unwrap();
+        let gru = Gru::new(3, 4, 2, dropped, 1, DType::F32, &cpu).unwrap();
         let x = Tensor::from_vec(data, &[2, 3, 3], &cpu).unwrap();
         let run = |key: Option<&Tensor>| host(&gru.forward(&x, None, key).unwrap().0);
         let key = Tensor::random_key(3, 0, &cpu).unwrap();
@@ -599,6 +569,6 @@ mod tests {
             bidirectional: false,
             dropout: 1.0,
         };
-        assert!(Lstm::with_config(3, 2, 2, bad, 1, DType::F32, &cpu).is_err());
+        assert!(Lstm::new(3, 2, 2, bad, 1, DType::F32, &cpu).is_err());
     }
 }

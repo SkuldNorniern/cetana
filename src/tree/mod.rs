@@ -582,7 +582,7 @@ mod tests {
             bidirectional: true,
             dropout: 0.0,
         };
-        let lstm = Lstm::with_config(3, 4, 1, both, 2, f32, &cpu).unwrap();
+        let lstm = Lstm::new(3, 4, 1, both, 2, f32, &cpu).unwrap();
         let head = Linear::new(2, 2, false, 3, f32, &cpu).unwrap();
         let model = (
             vec![block],
