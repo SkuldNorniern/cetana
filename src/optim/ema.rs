@@ -23,7 +23,7 @@ pub struct EmaState<P> {
 }
 
 impl<P: Tree> Tree for EmaState<P> {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<EmaState<P>> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<EmaState<P>> {
         Ok(EmaState {
             average: m.field("ema", &self.average)?,
             updates: m.field("ema_updates", &self.updates)?,

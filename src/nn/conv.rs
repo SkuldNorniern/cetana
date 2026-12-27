@@ -81,7 +81,7 @@ impl Conv2d {
 }
 
 impl Tree for Conv2d {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Conv2d> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Conv2d> {
         Ok(Conv2d {
             weight: m.field("weight", &self.weight)?,
             bias: m.field("bias", &self.bias)?,
@@ -153,7 +153,7 @@ impl Conv1d {
 }
 
 impl Tree for Conv1d {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Conv1d> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Conv1d> {
         Ok(Conv1d {
             weight: m.field("weight", &self.weight)?,
             bias: m.field("bias", &self.bias)?,

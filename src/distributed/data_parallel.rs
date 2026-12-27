@@ -108,7 +108,7 @@ impl<S> DpState<S> {
 }
 
 impl<S: Tree> Tree for DpState<S> {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
         let (shard, optimizer) = match self.layout {
             Some(_) => ("shard", "optimizer"),
             None => ("", ""),

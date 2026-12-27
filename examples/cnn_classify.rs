@@ -168,7 +168,7 @@ impl Cnn {
 }
 
 impl Tree for Cnn {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Cnn> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Cnn> {
         Ok(Cnn {
             stages: m.field("stages", &self.stages)?,
             head: m.field("head", &self.head)?,

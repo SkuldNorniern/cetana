@@ -26,7 +26,7 @@ pub use error::{TreeError, TreeResult};
 ///
 /// ```ignore
 /// impl Tree for Mlp {
-///     fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Mlp> {
+///     fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Mlp> {
 ///         Ok(Mlp {
 ///             hidden: m.field("hidden", &self.hidden)?,
 ///             out: m.field("out", &self.out)?,
@@ -39,7 +39,7 @@ pub trait Tree {
     /// A copy of `self` with every leaf passed through `m`, in the same order every call.
     /// When `m` only collects leaves or names the copy is thrown away, so its leaves and
     /// containers may be placeholders.
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self>
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Self>
     where
         Self: Sized;
 
@@ -58,7 +58,7 @@ enum Mode<'a> {
     Rebuild(&'a mut dyn Iterator<Item = Tensor>),
 }
 
-/// What [`Tree::map`] does with each leaf: collect it, collect its dotted name, or
+/// What [`Tree::fields`] does with each leaf: collect it, collect its dotted name, or
 /// replace it with the next of a list of tensors.
 pub struct Mapper<'a> {
     mode: Mode<'a>,
@@ -70,7 +70,7 @@ impl<'a> Mapper<'a> {
     /// `value`, a field named `name`, such as a field name or an index, passed through.
     /// A `name` that prints as nothing adds no part to the names under it.
     pub fn field<T: Tree>(&mut self, name: impl Display, value: &T) -> TreeResult<T> {
-        self.scope(name, |m| value.map(m))
+        self.scope(name, |m| value.fields(m))
     }
 
     /// `f` run with the leaves it passes through named under `name`.
@@ -97,7 +97,7 @@ impl<'a> Mapper<'a> {
         out
     }
 
-    /// Whether the value [`Tree::map`] returns is thrown away.
+    /// Whether the value [`Tree::fields`] returns is thrown away.
     pub(crate) fn collecting(&self) -> bool {
         !matches!(self.mode, Mode::Rebuild(_))
     }
@@ -131,7 +131,7 @@ pub fn join(prefix: &str, name: &str) -> String {
 /// The leaves of `tree`.
 pub fn leaves<T: Tree>(tree: &T) -> Vec<Tensor> {
     let mut out = Vec::new();
-    let _ = tree.map(&mut Mapper::collect(Mode::Leaves(&mut out)));
+    let _ = tree.fields(&mut Mapper::collect(Mode::Leaves(&mut out)));
     out
 }
 
@@ -143,7 +143,7 @@ pub fn leaf_count<T: Tree>(tree: &T) -> usize {
 /// The leaf names of `tree`.
 pub fn names<T: Tree>(tree: &T) -> Vec<String> {
     let mut out = Vec::new();
-    let _ = tree.map(&mut Mapper::collect(Mode::Names {
+    let _ = tree.fields(&mut Mapper::collect(Mode::Names {
         path: String::new(),
         out: &mut out,
     }));
@@ -154,7 +154,7 @@ pub fn names<T: Tree>(tree: &T) -> Vec<String> {
 pub fn from_leaves<T: Tree>(like: &T, leaves: Vec<Tensor>) -> TreeResult<T> {
     let got = leaves.len();
     let mut rest = leaves.into_iter();
-    let rebuilt = like.map(&mut Mapper {
+    let rebuilt = like.fields(&mut Mapper {
         mode: Mode::Rebuild(&mut rest),
         hollow: None,
     });
@@ -210,13 +210,13 @@ pub fn named_leaves<T: Tree>(tree: &T) -> BTreeMap<String, Tensor> {
 }
 
 impl Tree for Tensor {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Tensor> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Tensor> {
         m.leaf(self)
     }
 }
 
 impl Tree for () {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<()> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<()> {
         Ok(())
     }
 }
@@ -227,7 +227,7 @@ fn statics_of_value(value: impl Hash, mut state: &mut dyn Hasher) {
 
 /// A plain value that is not a leaf; [`jit`](crate::trace::jit) compiles once per value.
 impl Tree for bool {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<bool> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<bool> {
         Ok(*self)
     }
 
@@ -237,7 +237,7 @@ impl Tree for bool {
 }
 
 impl Tree for usize {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<usize> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<usize> {
         Ok(*self)
     }
 
@@ -247,7 +247,7 @@ impl Tree for usize {
 }
 
 impl Tree for u32 {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<u32> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<u32> {
         Ok(*self)
     }
 
@@ -257,7 +257,7 @@ impl Tree for u32 {
 }
 
 impl Tree for u64 {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<u64> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<u64> {
         Ok(*self)
     }
 
@@ -267,7 +267,7 @@ impl Tree for u64 {
 }
 
 impl Tree for i32 {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<i32> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<i32> {
         Ok(*self)
     }
 
@@ -277,7 +277,7 @@ impl Tree for i32 {
 }
 
 impl Tree for i64 {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<i64> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<i64> {
         Ok(*self)
     }
 
@@ -287,7 +287,7 @@ impl Tree for i64 {
 }
 
 impl Tree for f32 {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<f32> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<f32> {
         Ok(*self)
     }
 
@@ -297,7 +297,7 @@ impl Tree for f32 {
 }
 
 impl Tree for f64 {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<f64> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<f64> {
         Ok(*self)
     }
 
@@ -308,8 +308,8 @@ impl Tree for f64 {
 
 /// `None` adds no leaves; `Some` adds the leaves of its value under the same name.
 impl<T: Tree> Tree for Option<T> {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Option<T>> {
-        self.as_ref().map(|inner| inner.map(m)).transpose()
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Option<T>> {
+        self.as_ref().map(|inner| inner.fields(m)).transpose()
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {
@@ -321,8 +321,8 @@ impl<T: Tree> Tree for Option<T> {
 }
 
 impl<T: Tree> Tree for Box<T> {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Box<T>> {
-        Ok(Box::new((**self).map(m)?))
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Box<T>> {
+        Ok(Box::new((**self).fields(m)?))
     }
 
     fn statics(&self, state: &mut dyn Hasher) {
@@ -332,7 +332,7 @@ impl<T: Tree> Tree for Box<T> {
 
 /// Items are named by position.
 impl<T: Tree> Tree for Vec<T> {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Vec<T>> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Vec<T>> {
         if m.collecting() {
             for (index, item) in self.iter().enumerate() {
                 m.field(index, item)?;
@@ -354,7 +354,7 @@ impl<T: Tree> Tree for Vec<T> {
 }
 
 impl<T: Tree, const N: usize> Tree for [T; N] {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<[T; N]> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<[T; N]> {
         let items = self
             .iter()
             .enumerate()
@@ -373,7 +373,7 @@ impl<T: Tree, const N: usize> Tree for [T; N] {
 
 /// Items are named by key.
 impl<T: Tree> Tree for BTreeMap<String, T> {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<BTreeMap<String, T>> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<BTreeMap<String, T>> {
         if m.collecting() {
             for (name, item) in self {
                 m.field(name, item)?;
@@ -396,7 +396,7 @@ impl<T: Tree> Tree for BTreeMap<String, T> {
 
 /// Items are named by position.
 impl<A: Tree, B: Tree> Tree for (A, B) {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<(A, B)> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<(A, B)> {
         Ok((m.field(0, &self.0)?, m.field(1, &self.1)?))
     }
 
@@ -407,7 +407,7 @@ impl<A: Tree, B: Tree> Tree for (A, B) {
 }
 
 impl<A: Tree, B: Tree, C: Tree> Tree for (A, B, C) {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<(A, B, C)> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<(A, B, C)> {
         Ok((
             m.field(0, &self.0)?,
             m.field(1, &self.1)?,
@@ -423,7 +423,7 @@ impl<A: Tree, B: Tree, C: Tree> Tree for (A, B, C) {
 }
 
 impl<A: Tree, B: Tree, C: Tree, D: Tree> Tree for (A, B, C, D) {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<(A, B, C, D)> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<(A, B, C, D)> {
         Ok((
             m.field(0, &self.0)?,
             m.field(1, &self.1)?,
@@ -457,7 +457,7 @@ mod tests {
     }
 
     impl Tree for Affine {
-        fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Affine> {
+        fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Affine> {
             Ok(Affine {
                 w: m.field("w", &self.w)?,
                 b: m.field("b", &self.b)?,

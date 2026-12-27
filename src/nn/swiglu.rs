@@ -38,7 +38,7 @@ impl SwiGlu {
 }
 
 impl Tree for SwiGlu {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<SwiGlu> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<SwiGlu> {
         Ok(SwiGlu {
             gate: m.field("gate_proj", &self.gate)?,
             up: m.field("up_proj", &self.up)?,

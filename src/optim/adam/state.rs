@@ -39,7 +39,7 @@ impl AdamState {
 }
 
 impl Tree for AdamState {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<AdamState> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<AdamState> {
         let n = self.names.len();
         let (mut exp_avg, mut exp_avg_sq, mut master) = (
             Vec::with_capacity(n),

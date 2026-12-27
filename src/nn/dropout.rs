@@ -31,7 +31,7 @@ impl Dropout {
 }
 
 impl Tree for Dropout {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<Dropout> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<Dropout> {
         Ok(*self)
     }
 

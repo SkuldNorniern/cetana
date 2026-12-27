@@ -69,7 +69,7 @@ impl<M> ModuleDict<M> {
 }
 
 impl<M: Tree> Tree for ModuleDict<M> {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<ModuleDict<M>> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<ModuleDict<M>> {
         if m.collecting() {
             for (name, item) in &self.items {
                 m.field(name, item)?;

@@ -254,7 +254,7 @@ impl MultiheadAttention {
 }
 
 impl Tree for MultiheadAttention {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<MultiheadAttention> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<MultiheadAttention> {
         Ok(MultiheadAttention {
             q_proj: m.field("q_proj", &self.q_proj)?,
             k_proj: m.field("k_proj", &self.k_proj)?,

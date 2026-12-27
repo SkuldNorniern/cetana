@@ -39,10 +39,10 @@ impl Table {
 }
 
 impl Tree for Table {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
         Ok(match self {
-            Table::Whole(table) => Table::Whole(table.map(m)?),
-            Table::Split(table) => Table::Split(table.map(m)?),
+            Table::Whole(table) => Table::Whole(table.fields(m)?),
+            Table::Split(table) => Table::Split(table.fields(m)?),
         })
     }
 
@@ -69,7 +69,7 @@ pub struct StageGpt {
 }
 
 impl Tree for StageGpt {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
         Ok(StageGpt {
             tokens: m.field("tokens", &self.tokens)?,
             positions: m.field("positions", &self.positions)?,

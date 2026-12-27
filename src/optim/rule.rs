@@ -131,7 +131,7 @@ impl RuleState {
 }
 
 impl Tree for RuleState {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<RuleState> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<RuleState> {
         let slots = self
             .names
             .iter()

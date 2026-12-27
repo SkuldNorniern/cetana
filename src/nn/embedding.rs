@@ -41,7 +41,7 @@ impl Embedding {
 }
 
 impl Tree for Embedding {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Embedding> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Embedding> {
         Ok(Embedding {
             weight: m.field("weight", &self.weight)?,
         })

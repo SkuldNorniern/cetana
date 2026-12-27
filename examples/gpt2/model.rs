@@ -37,7 +37,7 @@ pub struct Gpt {
 }
 
 impl Tree for Gpt {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
         Ok(Gpt {
             tokens: m.field("tokens", &self.tokens)?,
             positions: m.field("positions", &self.positions)?,
@@ -206,7 +206,7 @@ pub struct UnitGpt {
 }
 
 impl Tree for UnitGpt {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
         Ok(UnitGpt {
             embed: m.field("embed", &self.embed)?,
             blocks: m.field("blocks", &self.blocks)?,

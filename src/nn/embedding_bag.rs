@@ -171,7 +171,7 @@ impl EmbeddingBag {
 }
 
 impl Tree for EmbeddingBag {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<EmbeddingBag> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<EmbeddingBag> {
         Ok(EmbeddingBag {
             weight: m.field("weight", &self.weight)?,
             mode: self.mode,

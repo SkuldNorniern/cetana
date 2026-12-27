@@ -81,7 +81,7 @@ impl AdaptiveAvgPool2d {
 pub struct Flatten;
 
 impl Tree for MaxPool2d {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<MaxPool2d> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<MaxPool2d> {
         Ok(*self)
     }
 
@@ -93,7 +93,7 @@ impl Tree for MaxPool2d {
 }
 
 impl Tree for AvgPool2d {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<AvgPool2d> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<AvgPool2d> {
         Ok(*self)
     }
 
@@ -105,7 +105,7 @@ impl Tree for AvgPool2d {
 }
 
 impl Tree for AdaptiveAvgPool2d {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<AdaptiveAvgPool2d> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<AdaptiveAvgPool2d> {
         Ok(*self)
     }
 
@@ -115,7 +115,7 @@ impl Tree for AdaptiveAvgPool2d {
 }
 
 impl Tree for MaxPool1d {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<MaxPool1d> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<MaxPool1d> {
         Ok(*self)
     }
 
@@ -127,7 +127,7 @@ impl Tree for MaxPool1d {
 }
 
 impl Tree for AvgPool1d {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<AvgPool1d> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<AvgPool1d> {
         Ok(*self)
     }
 
@@ -139,7 +139,7 @@ impl Tree for AvgPool1d {
 }
 
 impl Tree for AdaptiveMaxPool2d {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<AdaptiveMaxPool2d> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<AdaptiveMaxPool2d> {
         Ok(*self)
     }
 
@@ -149,7 +149,7 @@ impl Tree for AdaptiveMaxPool2d {
 }
 
 impl Tree for Flatten {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<Flatten> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<Flatten> {
         Ok(Flatten)
     }
 }

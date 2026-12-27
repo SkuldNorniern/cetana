@@ -60,7 +60,7 @@ impl Lora {
 }
 
 impl Tree for Lora {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Lora> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Lora> {
         Ok(Lora {
             base: m.field("", &self.base)?,
             a: m.field("lora_A.weight", &self.a)?,

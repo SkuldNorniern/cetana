@@ -184,7 +184,7 @@ impl ConvTranspose2d {
 }
 
 impl Tree for ConvTranspose2d {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<ConvTranspose2d> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<ConvTranspose2d> {
         Ok(ConvTranspose2d {
             weight: m.field("weight", &self.weight)?,
             bias: m.field("bias", &self.bias)?,
@@ -260,7 +260,7 @@ impl ConvTranspose1d {
 }
 
 impl Tree for ConvTranspose1d {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<ConvTranspose1d> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<ConvTranspose1d> {
         Ok(ConvTranspose1d {
             weight: m.field("weight", &self.weight)?,
             bias: m.field("bias", &self.bias)?,

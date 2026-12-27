@@ -56,7 +56,7 @@ pub struct ScalerState {
 }
 
 impl Tree for ScalerState {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<ScalerState> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<ScalerState> {
         Ok(ScalerState {
             scale: m.field("scale", &self.scale)?,
             growth_tracker: m.field("growth_tracker", &self.growth_tracker)?,

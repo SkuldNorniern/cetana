@@ -30,7 +30,7 @@ impl SgdState {
 }
 
 impl Tree for SgdState {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<SgdState> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<SgdState> {
         let momentum_buffer = self
             .names
             .iter()

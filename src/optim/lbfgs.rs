@@ -69,7 +69,7 @@ impl LbfgsState {
 }
 
 impl Tree for LbfgsState {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<LbfgsState> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<LbfgsState> {
         Ok(LbfgsState {
             s: m.field("s", &self.s)?,
             y: m.field("y", &self.y)?,

@@ -38,7 +38,7 @@ impl Upsample {
 }
 
 impl Tree for Upsample {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<Upsample> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<Upsample> {
         Ok(*self)
     }
 

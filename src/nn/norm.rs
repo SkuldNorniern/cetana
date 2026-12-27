@@ -29,7 +29,7 @@ impl LayerNorm {
 }
 
 impl Tree for LayerNorm {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<LayerNorm> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<LayerNorm> {
         Ok(LayerNorm {
             weight: m.field("weight", &self.weight)?,
             bias: m.field("bias", &self.bias)?,
@@ -72,7 +72,7 @@ impl RmsNorm {
 }
 
 impl Tree for RmsNorm {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<RmsNorm> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<RmsNorm> {
         Ok(RmsNorm {
             weight: m.field("weight", &self.weight)?,
             eps: self.eps,
@@ -146,7 +146,7 @@ impl InstanceNorm {
 }
 
 impl Tree for InstanceNorm {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<InstanceNorm> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<InstanceNorm> {
         Ok(InstanceNorm {
             weight: m.field("weight", &self.weight)?,
             bias: m.field("bias", &self.bias)?,
@@ -191,7 +191,7 @@ impl BatchStats {
 }
 
 impl Tree for BatchStats {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<BatchStats> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<BatchStats> {
         Ok(BatchStats {
             mean: m.field("running_mean", &self.mean)?,
             var: m.field("running_var", &self.var)?,
@@ -264,7 +264,7 @@ impl BatchNorm2d {
 }
 
 impl Tree for BatchNorm2d {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<BatchNorm2d> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<BatchNorm2d> {
         Ok(BatchNorm2d {
             weight: m.field("weight", &self.weight)?,
             bias: m.field("bias", &self.bias)?,

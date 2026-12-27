@@ -32,7 +32,7 @@ pub struct KvCache {
 }
 
 impl Tree for KvCache {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<KvCache> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<KvCache> {
         let mut keys = Vec::with_capacity(self.keys.len());
         let mut values = Vec::with_capacity(self.values.len());
         for (layer, (k, v)) in self.keys.iter().zip(&self.values).enumerate() {

@@ -191,7 +191,7 @@ impl ColumnParallelLinear {
 }
 
 impl Tree for ColumnParallelLinear {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
         Ok(ColumnParallelLinear {
             weight: m.field("weight", &self.weight)?,
             bias: m.field("bias", &self.bias)?,
@@ -230,7 +230,7 @@ impl RowParallelLinear {
 }
 
 impl Tree for RowParallelLinear {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
         Ok(RowParallelLinear {
             weight: m.field("weight", &self.weight)?,
             bias: m.field("bias", &self.bias)?,
@@ -279,7 +279,7 @@ impl VocabParallelEmbedding {
 }
 
 impl Tree for VocabParallelEmbedding {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
         Ok(VocabParallelEmbedding {
             weight: m.field("weight", &self.weight)?,
             tp: self.tp.clone(),
@@ -395,7 +395,7 @@ mod tests {
     }
 
     impl<E: Tree, B: Tree, H: Tree> Tree for Tiny<E, B, H> {
-        fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
+        fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Self> {
             Ok(Tiny {
                 embed: m.field("embed", &self.embed)?,
                 block: m.field("block", &self.block)?,

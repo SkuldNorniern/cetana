@@ -61,7 +61,7 @@ pub struct LstmState {
 }
 
 impl Tree for LstmState {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<LstmState> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<LstmState> {
         Ok(LstmState {
             h: m.field("h", &self.h)?,
             c: m.field("c", &self.c)?,
@@ -345,7 +345,7 @@ impl Lstm {
 }
 
 impl Tree for Lstm {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Lstm> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Lstm> {
         Ok(Lstm {
             layers: map_layers(&self.layers, self.config.directions(), m)?,
             config: self.config,
@@ -427,7 +427,7 @@ impl Gru {
 }
 
 impl Tree for Gru {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Gru> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Gru> {
         Ok(Gru {
             layers: map_layers(&self.layers, self.config.directions(), m)?,
             config: self.config,

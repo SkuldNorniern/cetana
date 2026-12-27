@@ -47,7 +47,7 @@ impl Linear {
 }
 
 impl Tree for Linear {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Linear> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Linear> {
         Ok(Linear {
             weight: m.field("weight", &self.weight)?,
             bias: m.field("bias", &self.bias)?,

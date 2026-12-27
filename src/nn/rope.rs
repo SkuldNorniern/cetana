@@ -162,7 +162,7 @@ impl Rope {
 }
 
 impl Tree for Rope {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<Rope> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<Rope> {
         Ok(self.clone())
     }
 
@@ -191,7 +191,7 @@ impl Tree for Rope {
 }
 
 impl Tree for RopeAngles {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<RopeAngles> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<RopeAngles> {
         Ok(RopeAngles {
             cos: m.field("cos", &self.cos)?,
             sin: m.field("sin", &self.sin)?,

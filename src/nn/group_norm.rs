@@ -41,7 +41,7 @@ impl GroupNorm {
 }
 
 impl Tree for GroupNorm {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<GroupNorm> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<GroupNorm> {
         Ok(GroupNorm {
             weight: m.field("weight", &self.weight)?,
             bias: m.field("bias", &self.bias)?,

@@ -201,7 +201,7 @@ impl CausalSelfAttention {
 }
 
 impl Tree for CausalSelfAttention {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<CausalSelfAttention> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<CausalSelfAttention> {
         Ok(CausalSelfAttention {
             qkv: m.field("qkv", &self.qkv)?,
             proj: m.field("proj", &self.proj)?,
@@ -347,7 +347,7 @@ impl TransformerBlock {
 }
 
 impl Tree for TransformerBlock {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<TransformerBlock> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<TransformerBlock> {
         Ok(TransformerBlock {
             ln1: m.field("ln1", &self.ln1)?,
             attn: m.field("attn", &self.attn)?,

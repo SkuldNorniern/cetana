@@ -51,10 +51,10 @@ impl Projection {
 }
 
 impl Tree for Projection {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Projection> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Projection> {
         Ok(match self {
-            Projection::Plain(linear) => Projection::Plain(linear.map(m)?),
-            Projection::Adapted(lora) => Projection::Adapted(lora.map(m)?),
+            Projection::Plain(linear) => Projection::Plain(linear.fields(m)?),
+            Projection::Adapted(lora) => Projection::Adapted(lora.fields(m)?),
         })
     }
 
@@ -144,7 +144,7 @@ impl LlamaAttention {
 }
 
 impl Tree for LlamaAttention {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<LlamaAttention> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<LlamaAttention> {
         Ok(LlamaAttention {
             q_proj: m.field("q_proj", &self.q_proj)?,
             k_proj: m.field("k_proj", &self.k_proj)?,
@@ -192,7 +192,7 @@ impl LlamaBlock {
 }
 
 impl Tree for LlamaBlock {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<LlamaBlock> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<LlamaBlock> {
         Ok(LlamaBlock {
             input_layernorm: m.field("input_layernorm", &self.input_layernorm)?,
             self_attn: m.field("self_attn", &self.self_attn)?,
@@ -242,7 +242,7 @@ pub struct Llama {
 }
 
 impl Tree for Llama {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Llama> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Llama> {
         let (embed_tokens, layers, norm) = m.scope("model", |m| {
             Ok((
                 m.field("embed_tokens", &self.embed_tokens)?,

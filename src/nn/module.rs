@@ -18,16 +18,16 @@ pub trait Module: Tree + ModuleBox + Send + Sync {
 
 /// Rebuilding of a boxed [`Module`], implemented for every module.
 pub trait ModuleBox {
-    /// [`Tree::map`] into a box.
-    fn map_boxed(&self, m: &mut Mapper<'_>) -> TreeResult<Box<dyn Module>>;
+    /// [`Tree::fields`] into a box.
+    fn fields_boxed(&self, m: &mut Mapper<'_>) -> TreeResult<Box<dyn Module>>;
 
     /// The concrete type behind the box.
     fn type_id_boxed(&self) -> TypeId;
 }
 
 impl<M: Module + 'static> ModuleBox for M {
-    fn map_boxed(&self, m: &mut Mapper<'_>) -> TreeResult<Box<dyn Module>> {
-        let mapped = self.map(m)?;
+    fn fields_boxed(&self, m: &mut Mapper<'_>) -> TreeResult<Box<dyn Module>> {
+        let mapped = self.fields(m)?;
         if m.collecting() {
             return Ok(Box::new(Hollow));
         }
@@ -44,7 +44,7 @@ impl<M: Module + 'static> ModuleBox for M {
 struct Hollow;
 
 impl Tree for Hollow {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<Hollow> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<Hollow> {
         Ok(Hollow)
     }
 }
@@ -56,8 +56,8 @@ impl Module for Hollow {
 }
 
 impl Tree for Box<dyn Module> {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Box<dyn Module>> {
-        (**self).map_boxed(m)
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Box<dyn Module>> {
+        (**self).fields_boxed(m)
     }
 
     fn statics(&self, mut state: &mut dyn Hasher) {

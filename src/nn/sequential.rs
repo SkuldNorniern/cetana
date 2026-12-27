@@ -22,7 +22,7 @@ impl Sequential {
 }
 
 impl Tree for Sequential {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Sequential> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Sequential> {
         Ok(Sequential {
             layers: m.field("", &self.layers)?,
         })

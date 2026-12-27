@@ -170,7 +170,7 @@ impl<P: Tree> Unit<P> {
 }
 
 impl<P: Tree> Tree for Unit<P> {
-    fn map(&self, m: &mut Mapper<'_>) -> TreeResult<Unit<P>> {
+    fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Unit<P>> {
         let leaves = self
             .names
             .iter()

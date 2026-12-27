@@ -18,7 +18,7 @@ pub enum Activation {
 }
 
 impl Tree for Activation {
-    fn map(&self, _: &mut Mapper<'_>) -> TreeResult<Activation> {
+    fn fields(&self, _: &mut Mapper<'_>) -> TreeResult<Activation> {
         Ok(*self)
     }
 
