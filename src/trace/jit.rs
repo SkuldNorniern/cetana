@@ -518,7 +518,7 @@ mod tests {
         for device in devices {
             let step =
                 |(cache, row, pos): &(Tensor, Tensor, Tensor)| -> TraceResult<(Tensor, Tensor)> {
-                    let cache = cache.write_slice_at(row, 0, pos)?;
+                    let cache = cache.write_slice_at(row, pos, 0)?;
                     Ok((cache.sum(&[1], false)?, cache))
                 };
             let compiled = jit(step);

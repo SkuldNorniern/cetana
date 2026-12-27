@@ -257,8 +257,8 @@ impl KvCache {
         let adding = self.check_new(layer, k, v)?;
         self.check_room(adding)?;
         let (start, end) = (self.len, self.len + adding);
-        self.keys[layer].write_slice_(k, 2, start)?;
-        self.values[layer].write_slice_(v, 2, start)?;
+        self.keys[layer].write_slice_(k, start, 2)?;
+        self.values[layer].write_slice_(v, start, 2)?;
         Ok((
             self.keys[layer].narrow(0, end, 2)?,
             self.values[layer].narrow(0, end, 2)?,
@@ -278,8 +278,8 @@ impl KvCache {
         pos: &Tensor,
     ) -> NnResult<(Tensor, Tensor)> {
         self.check_new(layer, k, v)?;
-        self.keys[layer] = self.keys[layer].write_slice_at(k, 2, pos)?;
-        self.values[layer] = self.values[layer].write_slice_at(v, 2, pos)?;
+        self.keys[layer] = self.keys[layer].write_slice_at(k, pos, 2)?;
+        self.values[layer] = self.values[layer].write_slice_at(v, pos, 2)?;
         Ok((self.keys[layer].clone(), self.values[layer].clone()))
     }
 }

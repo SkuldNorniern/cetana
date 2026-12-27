@@ -11,7 +11,7 @@ impl Tensor {
     /// from `start` along `axis`. On a device the storage is shared with clones and views of
     /// this tensor and they see the write; on the host this tensor gets new storage and
     /// other holders keep the old values.
-    pub fn write_slice_(&mut self, values: &Tensor, axis: usize, start: usize) -> TensorResult<()> {
+    pub fn write_slice_(&mut self, values: &Tensor, start: usize, axis: usize) -> TensorResult<()> {
         #[cfg(feature = "gpu")]
         forbid("write_slice_")?;
         self.same_device(values)?;
@@ -47,8 +47,8 @@ impl Tensor {
     pub fn write_slice_at_(
         &mut self,
         values: &Tensor,
-        axis: usize,
         index: &Tensor,
+        axis: usize,
     ) -> TensorResult<()> {
         #[cfg(feature = "gpu")]
         forbid("write_slice_at_")?;
@@ -111,8 +111,8 @@ impl Tensor {
     pub fn write_slice_at(
         &self,
         values: &Tensor,
-        axis: usize,
         index: &Tensor,
+        axis: usize,
     ) -> TensorResult<Tensor> {
         record(
             || Op::WriteSliceAt { axis },
@@ -129,7 +129,7 @@ impl Tensor {
     ) -> TensorResult<Tensor> {
         if !self.device().is_cpu() {
             let mut out = self.clone();
-            out.write_slice_at_(values, axis, index)?;
+            out.write_slice_at_(values, index, axis)?;
             return Ok(out);
         }
         let invalid = TensorError::Numina(NuminaError::InvalidOperand {
@@ -190,13 +190,13 @@ mod tests {
                 let at = [&cpu, &gpu].map(|device| {
                     let index = Tensor::from_vec(vec![start], &[1], device).unwrap();
                     let mut t = fresh(device);
-                    t.write_slice_at_(&values(device), 1, &index).unwrap();
+                    t.write_slice_at_(&values(device), &index, 1).unwrap();
                     host(&t)
                 });
                 let plain = [&cpu, &gpu].map(|device| {
                     let mut t = fresh(device);
                     if (0..=4).contains(&start) {
-                        t.write_slice_(&values(device), 1, start as usize).unwrap();
+                        t.write_slice_(&values(device), start as usize, 1).unwrap();
                     }
                     host(&t)
                 });
