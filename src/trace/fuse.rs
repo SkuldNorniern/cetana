@@ -16,7 +16,7 @@ const MAX_BUFFERS: usize = 14;
 
 /// One step of a fused elementwise kernel; operands are earlier step indices.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Step {
+pub(crate) enum Step {
     /// The external input with this index.
     Load(usize),
     Binary(BinaryOp, usize, usize),
@@ -32,7 +32,7 @@ pub enum Step {
 /// rounding after each step exactly as separate kernels would) except comparisons,
 /// which give booleans.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Fused {
+pub(crate) struct Fused {
     pub shape: Vec<usize>,
     pub dtype: DType,
     pub input_dtypes: Vec<DType>,
@@ -43,6 +43,7 @@ pub struct Fused {
 
 impl Fused {
     /// Dtype of the value `step` computes.
+    #[cfg(feature = "gpu")]
     pub fn step_dtype(&self, step: usize) -> DType {
         match self.steps.get(step) {
             Some(Step::Load(input)) => self.input_dtypes.get(*input).copied().unwrap_or(self.dtype),

@@ -30,11 +30,14 @@ pub use control::{cond, scan, while_loop};
 pub use custom::{custom_jvp, custom_vjp};
 pub use error::{TraceError, TraceResult};
 pub use forward::{Linearized, jvp, linearize};
-pub use fuse::{Fused, Step};
+pub(crate) use fuse::Fused;
+#[cfg(feature = "gpu")]
+pub(crate) use fuse::Step;
 #[cfg(test)]
 pub(crate) use grad::{flat_grad, flat_value_and_grad};
 pub use grad::{grad, value_and_grad, value_and_grad_aux, vjp};
-pub use graph::{Body, Graph, HostRule, Node, Op, ReduceOp, ValueId, ValueInfo};
+pub(crate) use graph::Op;
+pub use graph::{Graph, Node, ReduceOp, ValueId, ValueInfo};
 pub use interpret::trace;
 pub use jacobian::{jacfwd, jacrev};
 #[cfg(test)]

@@ -35,7 +35,7 @@ pub enum ReduceOp {
 
 /// A traced function that one node of an outer [`Graph`] runs.
 #[derive(Clone)]
-pub struct Body(pub(crate) Arc<Graph>);
+pub(crate) struct Body(pub(crate) Arc<Graph>);
 
 impl Body {
     pub(crate) fn new(graph: Graph) -> Body {
@@ -62,7 +62,7 @@ impl Debug for Body {
 /// One operation of a [`Graph`]; the same set as the eager [`Tensor`] primitives, plus
 /// nodes that run traced functions.
 #[derive(Debug, Clone)]
-pub enum Op {
+pub(crate) enum Op {
     /// The `n`-th argument of the traced function.
     Input(usize),
     /// A tensor captured by value while tracing.
@@ -296,7 +296,7 @@ type HostBackward = dyn Fn(&[Tensor], &[Tensor], &[Option<Tensor>]) -> TraceResu
     + Sync;
 
 /// Forward and gradient functions of an [`Op::Host`] node.
-pub struct HostRule {
+pub(crate) struct HostRule {
     pub(crate) name: &'static str,
     pub(crate) forward: Box<HostForward>,
     pub(crate) backward: Box<HostBackward>,
@@ -452,9 +452,16 @@ impl ValueInfo {
 /// One operation with the values it reads and writes.
 #[derive(Debug, Clone)]
 pub struct Node {
-    pub op: Op,
+    pub(crate) op: Op,
     pub inputs: Vec<ValueId>,
     pub outputs: Vec<ValueId>,
+}
+
+impl Node {
+    /// Short name of the operation, for diagnostics.
+    pub fn name(&self) -> &'static str {
+        self.op.name()
+    }
 }
 
 /// Static single-assignment program over tensors: nodes in execution order, each value
