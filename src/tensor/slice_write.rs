@@ -87,9 +87,9 @@ impl Tensor {
         let len = values.dims()[axis];
         let size = self.dims()[axis];
         let parts: Vec<Tensor> = [
-            self.narrow(axis, 0, start)?,
+            self.narrow(0, start, axis)?,
             values.clone(),
-            self.narrow(axis, start + len, size - start - len)?,
+            self.narrow(start + len, size - start - len, axis)?,
         ]
         .into_iter()
         .filter(|part| part.dims()[axis] > 0)

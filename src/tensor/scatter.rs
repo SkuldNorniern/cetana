@@ -46,21 +46,21 @@ fn runs<T: Composite>(
     let mut step = 1;
     while step < n {
         let same = keys
-            .narrow(axis, 0, n - step)?
-            .eq(&keys.narrow(axis, step, n - step)?)?;
-        let head = folded.narrow(axis, 0, n - step)?;
-        let both = combine(&head, &folded.narrow(axis, step, n - step)?)?;
+            .narrow(0, n - step, axis)?
+            .eq(&keys.narrow(step, n - step, axis)?)?;
+        let head = folded.narrow(0, n - step, axis)?;
+        let both = combine(&head, &folded.narrow(step, n - step, axis)?)?;
         let merged = T::choose(&same, &both, &head)?;
-        folded = T::cat(&[merged, folded.narrow(axis, n - step, step)?], axis)?;
+        folded = T::cat(&[merged, folded.narrow(n - step, step, axis)?], axis)?;
         step *= 2;
     }
     let heads = if n < 2 {
         keys.eq(&keys)?
     } else {
         let changes = keys
-            .narrow(axis, 1, n - 1)?
-            .ne(&keys.narrow(axis, 0, n - 1)?)?;
-        let first = scalar(&keys, 1.0)?.broadcast_to(keys.narrow(axis, 0, 1)?.dims())?;
+            .narrow(1, n - 1, axis)?
+            .ne(&keys.narrow(0, n - 1, axis)?)?;
+        let first = scalar(&keys, 1.0)?.broadcast_to(keys.narrow(0, 1, axis)?.dims())?;
         Tensor::cat(&[first, indicator(&changes, &keys)?], axis)?.gt(&scalar(&keys, 0.5)?)?
     };
     Ok((folded, heads, keys.to_dtype(DType::I32)?))

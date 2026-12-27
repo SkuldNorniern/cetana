@@ -174,8 +174,8 @@ mod tests {
         let mut want = Vec::new();
         for g in 0..4 {
             let (lo, hi) = (cuts[g] as usize, cuts[g + 1] as usize);
-            let part = x.narrow(0, lo, hi - lo).unwrap();
-            let wg = w.narrow(0, g, 1).unwrap().squeeze(0).unwrap();
+            let part = x.narrow(lo, hi - lo, 0).unwrap();
+            let wg = w.narrow(g, 1, 0).unwrap().squeeze(0).unwrap();
             want.extend(part.matmul(&wg).unwrap().to_vec::<f32>().unwrap());
         }
         want.extend([0.0; 6]);

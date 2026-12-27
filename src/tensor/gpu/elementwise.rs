@@ -288,7 +288,7 @@ mod tests {
             let (va, vga) = (ca.view_of(layout.clone()), ga.view_of(layout));
             let rhs = |t: &Tensor| match t.rank() {
                 0 | 1 => t.clone(),
-                _ => t.narrow(1, 0, 1).unwrap(),
+                _ => t.narrow(0, 1, 1).unwrap(),
             };
             let (rc, rg) = (
                 rhs(&va.contiguous().unwrap())

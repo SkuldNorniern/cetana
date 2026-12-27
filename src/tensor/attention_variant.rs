@@ -215,7 +215,7 @@ fn hidden(c: &AttentionConfig<'_>, e: Extent, q: &Tensor) -> TensorResult<Vec<Te
     }
     if let Some(cu) = c.cu_seqlens {
         let n = cu.numel() - 1;
-        let starts = cu.narrow(0, 1, n)?.to_dtype(DType::F32)?.reshape(&[1, n])?;
+        let starts = cu.narrow(1, n, 0)?.to_dtype(DType::F32)?.reshape(&[1, n])?;
         let pos =
             Tensor::arange(0.0, e.tk as f64, 1.0, DType::F32, &device)?.reshape(&[e.tk, 1])?;
         let one = Tensor::full(&[1], 1.0, DType::F32, &device)?;

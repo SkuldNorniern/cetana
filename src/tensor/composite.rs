@@ -45,7 +45,7 @@ pub(crate) trait Composite: Sized + Clone {
     fn pow_scalar(&self, p: f64) -> Result<Self, Self::Error>;
     fn maximum_scalar(&self, s: f64) -> Result<Self, Self::Error>;
     fn max(&self, axes: &[usize], keepdim: bool) -> Result<Self, Self::Error>;
-    fn narrow(&self, axis: usize, start: usize, len: usize) -> Result<Self, Self::Error>;
+    fn narrow(&self, start: usize, len: usize, axis: usize) -> Result<Self, Self::Error>;
     /// Ascending values along `axis` and the `I32` position each came from.
     fn sort(&self, axis: usize) -> Result<(Self, Tensor), Self::Error>;
     /// The current values, outside of any gradient.
@@ -119,8 +119,8 @@ impl Composite for Tensor {
     fn max(&self, axes: &[usize], keepdim: bool) -> TensorResult<Self> {
         Tensor::max(self, axes, keepdim)
     }
-    fn narrow(&self, axis: usize, start: usize, len: usize) -> TensorResult<Self> {
-        Tensor::narrow(self, axis, start, len)
+    fn narrow(&self, start: usize, len: usize, axis: usize) -> TensorResult<Self> {
+        Tensor::narrow(self, start, len, axis)
     }
     fn sort(&self, axis: usize) -> TensorResult<(Self, Tensor)> {
         Tensor::sort(self, axis, false)

@@ -215,7 +215,7 @@ impl Tensor {
         let p = self.reshape(&[rows, classes])?.to_dtype(DType::F32)?;
         let picked = if replacement {
             let cdf = p.cumsum(1)?;
-            let total = cdf.narrow(1, classes - 1, 1)?;
+            let total = cdf.narrow(classes - 1, 1, 1)?;
             let u = Tensor::random(RandomKind::Uniform, &[rows, samples], DType::F32, key)?
                 .mul(&total)?;
             let below = cdf.unsqueeze(1)?.le(&u.unsqueeze(2)?)?;

@@ -154,25 +154,25 @@ fn step(
     match cell {
         Cell::Lstm => {
             let gates = x_proj.add(&h_proj)?;
-            let i = gates.narrow(1, 0, hs)?.sigmoid()?;
-            let f = gates.narrow(1, hs, hs)?.sigmoid()?;
-            let g = gates.narrow(1, 2 * hs, hs)?.tanh()?;
-            let o = gates.narrow(1, 3 * hs, hs)?.sigmoid()?;
+            let i = gates.narrow(0, hs, 1)?.sigmoid()?;
+            let f = gates.narrow(hs, hs, 1)?.sigmoid()?;
+            let g = gates.narrow(2 * hs, hs, 1)?.tanh()?;
+            let o = gates.narrow(3 * hs, hs, 1)?.sigmoid()?;
             let c = f.mul(c)?.add(&i.mul(&g)?)?;
             Ok((o.mul(&c.tanh()?)?, c))
         }
         Cell::Gru => {
             let r = x_proj
-                .narrow(1, 0, hs)?
-                .add(&h_proj.narrow(1, 0, hs)?)?
+                .narrow(0, hs, 1)?
+                .add(&h_proj.narrow(0, hs, 1)?)?
                 .sigmoid()?;
             let z = x_proj
-                .narrow(1, hs, hs)?
-                .add(&h_proj.narrow(1, hs, hs)?)?
+                .narrow(hs, hs, 1)?
+                .add(&h_proj.narrow(hs, hs, 1)?)?
                 .sigmoid()?;
             let n = x_proj
-                .narrow(1, 2 * hs, hs)?
-                .add(&r.mul(&h_proj.narrow(1, 2 * hs, hs)?)?)?
+                .narrow(2 * hs, hs, 1)?
+                .add(&r.mul(&h_proj.narrow(2 * hs, hs, 1)?)?)?
                 .tanh()?;
             let keep = z.mul(h)?;
             let new = z.neg()?.add_scalar(1.0)?.mul(&n)?;
@@ -251,7 +251,7 @@ fn run(
             let mut outputs = Vec::with_capacity(time);
             for s in 0..time {
                 let t = if direction == 0 { s } else { time - 1 - s };
-                let x_proj = projected.narrow(1, t, 1)?.squeeze(1)?;
+                let x_proj = projected.narrow(t, 1, 1)?.squeeze(1)?;
                 let (next_h, next_c) = step(cell, hidden, layer, &x_proj, &h[index], &c[index])?;
                 outputs.push(next_h.clone());
                 h[index] = next_h;
@@ -269,7 +269,7 @@ fn run(
         if let Some(masks) = &masks
             && depth_index + 1 < depth
         {
-            current = current.mul(&masks.narrow(0, depth_index, 1)?.squeeze(0)?)?;
+            current = current.mul(&masks.narrow(depth_index, 1, 0)?.squeeze(0)?)?;
         }
     }
     Ok((current, (h, c)))
@@ -524,10 +524,10 @@ mod tests {
         let x = Tensor::from_vec(data, &[2, 4, 3], &cpu).unwrap();
         let (full, _) = lstm.forward(&x, None, None).unwrap();
         let (head, state) = lstm
-            .forward(&x.narrow(1, 0, 2).unwrap(), None, None)
+            .forward(&x.narrow(0, 2, 1).unwrap(), None, None)
             .unwrap();
         let (tail, _) = lstm
-            .forward(&x.narrow(1, 2, 2).unwrap(), Some(&state), None)
+            .forward(&x.narrow(2, 2, 1).unwrap(), Some(&state), None)
             .unwrap();
         let joined = Tensor::cat(&[head, tail], 1).unwrap();
         assert_eq!(host(&full), host(&joined));

@@ -132,10 +132,10 @@ impl Tensor {
     /// View of `start..end` with `step` along `axis`.
     pub fn slice(
         &self,
-        axis: usize,
         start: usize,
         end: usize,
         step: usize,
+        axis: usize,
     ) -> TensorResult<Tensor> {
         record(
             || Op::Slice {
@@ -160,9 +160,9 @@ impl Tensor {
     }
 
     /// View of `len` elements from `start` along `axis`.
-    pub fn narrow(&self, axis: usize, start: usize, len: usize) -> TensorResult<Tensor> {
+    pub fn narrow(&self, start: usize, len: usize, axis: usize) -> TensorResult<Tensor> {
         let end = start.saturating_add(len);
-        self.slice(axis, start, end, 1)
+        self.slice(start, end, 1, axis)
     }
 
     /// View broadcast to `shape`.
@@ -223,7 +223,7 @@ impl Tensor {
             return Ok(self.clone());
         }
         Tensor::cat(
-            &[self.narrow(axis, n - s, s)?, self.narrow(axis, 0, n - s)?],
+            &[self.narrow(n - s, s, axis)?, self.narrow(0, n - s, axis)?],
             axis,
         )
     }
@@ -423,7 +423,7 @@ mod tests {
         let base = iota(&[4, 3, 5]).permute(&[1, 0, 2]).unwrap();
         let parts: Vec<Tensor> = [(2, 4), (0, 1), (1, 2)]
             .iter()
-            .map(|&(a, b)| base.narrow(1, a, b - a).unwrap())
+            .map(|&(a, b)| base.narrow(a, b - a, 1).unwrap())
             .collect();
         let ranges = [(2, 4), (0, 1), (1, 2)];
         let whole = Tensor::scatter_slices(&parts, base.dims(), 1, &ranges).unwrap();
@@ -447,7 +447,7 @@ mod tests {
         let p = t.transpose(0, 1).unwrap();
         assert!(p.shares_storage(&t) && !p.is_contiguous());
         assert_eq!(p.to_vec::<f32>().unwrap(), [0.0, 3.0, 1.0, 4.0, 2.0, 5.0]);
-        let n = t.narrow(1, 1, 2).unwrap();
+        let n = t.narrow(1, 2, 1).unwrap();
         assert!(n.shares_storage(&t));
         assert_eq!(n.to_vec::<f32>().unwrap(), [1.0, 2.0, 4.0, 5.0]);
         let r = t.reshape(&[3, 2]).unwrap();
@@ -470,14 +470,14 @@ mod tests {
     #[test]
     fn scatter_slice_is_the_adjoint_of_slice() {
         let t = iota(&[2, 6]);
-        let part = t.slice(1, 1, 6, 2).unwrap();
+        let part = t.slice(1, 6, 2, 1).unwrap();
         let back = part.scatter_slice(&[2, 6], 1, 1, 6, 2).unwrap();
         assert_eq!(
             back.to_vec::<f32>().unwrap(),
             [0.0, 1.0, 0.0, 3.0, 0.0, 5.0, 0.0, 7.0, 0.0, 9.0, 0.0, 11.0]
         );
         let flat = t
-            .narrow(0, 1, 1)
+            .narrow(1, 1, 0)
             .unwrap()
             .scatter_slice(&[3, 6], 0, 2, 3, 1)
             .unwrap();

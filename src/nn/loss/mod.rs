@@ -235,9 +235,9 @@ pub fn linear_cross_entropy(
     for start in (0..rows).step_by(chunk) {
         let len = chunk.min(rows - start);
         let args = [
-            x.narrow(0, start, len)?,
+            x.narrow(start, len, 0)?,
             weight.clone(),
-            targets.narrow(0, start, len)?,
+            targets.narrow(start, len, 0)?,
         ];
         let part = piece(&args)?.into_iter().next().ok_or(TraceError::Arity {
             expected: 1,

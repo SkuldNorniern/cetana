@@ -118,7 +118,7 @@ impl TensorParallel {
         let per_section = size / sections;
         let share = self.parts(module, field, per_section)?;
         let pieces = (0..sections)
-            .map(|s| full.narrow(axis, s * per_section + self.rank() * share, share))
+            .map(|s| full.narrow(s * per_section + self.rank() * share, share, axis))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Tensor::cat(&pieces, axis)?.copy()?)
     }

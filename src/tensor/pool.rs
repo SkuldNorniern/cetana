@@ -129,7 +129,7 @@ fn adaptive_argmax(x: &Tensor, out: [usize; 2]) -> TensorResult<Tensor> {
         .reshape(&[n, c, positions, taps])?
         .sort(3, true)?
         .1
-        .narrow(3, 0, 1)?
+        .narrow(0, 1, 3)?
         .contiguous()?;
     picks
         .to_dtype(DType::F32)?

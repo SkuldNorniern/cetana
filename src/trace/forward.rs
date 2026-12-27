@@ -263,7 +263,7 @@ mod tests {
                 Box::new(|v| {
                     let y = v[0].matmul_bias(&v[1], &v[2])?;
                     let s = y.softmax(1)?.add(&y.log_softmax(0)?)?;
-                    let parts = Tensor::cat(&[s.narrow(1, 0, 1)?, y.transpose(0, 1)?], 1)?;
+                    let parts = Tensor::cat(&[s.narrow(0, 1, 1)?, y.transpose(0, 1)?], 1)?;
                     Ok(vec![parts.reshape(&[12])?.mean(&[0], true)?, s])
                 }),
                 vec![
@@ -280,7 +280,7 @@ mod tests {
                     let (out, lse) =
                         q.attention(&q.mul_scalar(0.7)?, &q.exp()?, None, true, 0.5)?;
                     let (masked, _) =
-                        q.narrow(2, 0, 2)?
+                        q.narrow(0, 2, 2)?
                             .attention(&q, &q.tanh()?, Some(&mask), false, 0.3)?;
                     Ok(vec![out, lse, mean, rstd, masked])
                 }),

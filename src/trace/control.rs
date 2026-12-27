@@ -68,7 +68,7 @@ fn zeros(info: &ValueInfo) -> TraceResult<Tensor> {
 }
 
 fn slice(t: &Tensor, at: usize) -> TraceResult<Tensor> {
-    Ok(t.narrow(0, at, 1)?.squeeze(0)?)
+    Ok(t.narrow(at, 1, 0)?.squeeze(0)?)
 }
 
 fn stack(parts: &[Tensor]) -> TraceResult<Tensor> {
@@ -835,7 +835,7 @@ mod tests {
         .unwrap();
         assert_near(&mapped, &[want], 1e-12);
         let wrong = |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
-            let pred = v[0].sum(&[0], true)?.gt(&v[0].narrow(0, 0, 1)?)?;
+            let pred = v[0].sum(&[0], true)?.gt(&v[0].narrow(0, 1, 0)?)?;
             cond(
                 &pred,
                 |o: &[Tensor]| Ok(o.to_vec()),

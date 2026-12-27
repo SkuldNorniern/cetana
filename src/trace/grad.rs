@@ -669,10 +669,10 @@ mod tests {
             (
                 "split",
                 Box::new(|v| {
-                    v[0].narrow(1, 0, 1)?
+                    v[0].narrow(0, 1, 1)?
                         .exp()?
                         .add(&v[0].narrow(1, 1, 1)?.sigmoid()?)?
-                        .add(&v[0].narrow(1, 2, 1)?.mul_scalar(3.0)?.tanh()?)
+                        .add(&v[0].narrow(2, 1, 1)?.mul_scalar(3.0)?.tanh()?)
                 }),
                 cube.clone(),
             ),
@@ -713,10 +713,10 @@ mod tests {
                         .contiguous()?
                         .reshape(&[2, 3, 4])?
                         .permute(&[2, 0, 1])?
-                        .slice(2, 0, 3, 2)?
+                        .slice(0, 3, 2, 2)?
                         .unsqueeze(1)?
                         .squeeze(1)?
-                        .narrow(0, 1, 2)?
+                        .narrow(1, 2, 0)?
                         .unsqueeze(0)?
                         .broadcast_to(&[3, 2, 2, 2])
                 }),
@@ -1054,13 +1054,13 @@ mod tests {
             (
                 "assorted",
                 Box::new(|v| {
-                    let a = v[0].narrow(1, 0, 2)?.exp()?;
-                    let b = v[0].narrow(1, 2, 2)?.mul(&v[0].narrow(1, 1, 2)?)?;
+                    let a = v[0].narrow(0, 2, 1)?.exp()?;
+                    let b = v[0].narrow(2, 2, 1)?.mul(&v[0].narrow(1, 2, 1)?)?;
                     let joined =
                         Tensor::cat(&[a, b.transpose(0, 1)?.contiguous()?.transpose(0, 1)?], 0)?;
                     let picked = joined.gt(&v[1])?.select(&joined, &v[1].mul(&v[1])?)?;
                     let top = picked.max(&[1], true)?.add(&picked.min(&[0], true)?)?;
-                    let mixed = v[0].matmul_bias(&v[2], &v[1].narrow(0, 0, 1)?.squeeze(0)?)?;
+                    let mixed = v[0].matmul_bias(&v[2], &v[1].narrow(0, 1, 0)?.squeeze(0)?)?;
                     let tail = mixed.abs()?.add(&mixed.relu()?.maximum_scalar(0.1)?)?;
                     weigh(&top.mul(&top)?, 15)?.add(&weigh(&tail.mul(&mixed)?, 16)?)
                 }),

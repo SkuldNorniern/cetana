@@ -124,12 +124,12 @@ impl EmbeddingBag {
                 bags.push(Tensor::zeros(&[dim], weight.dtype(), &rows.device())?);
                 continue;
             }
-            let bag = rows.narrow(0, start, end - start)?;
+            let bag = rows.narrow(start, end - start, 0)?;
             bags.push(match self.mode {
                 BagMode::Sum => bag.sum(&[0], false)?,
                 BagMode::Mean => match keep {
                     Some(keep) => {
-                        let count = keep.narrow(0, start, end - start)?.sum_all()?;
+                        let count = keep.narrow(start, end - start, 0)?.sum_all()?;
                         bag.sum(&[0], false)?.div(&count.maximum_scalar(1.0)?)?
                     }
                     None => bag.mean(&[0], false)?,

@@ -446,7 +446,7 @@ impl<O: Optimizer> DataParallel<O> {
             let padded = numel.div_ceil(world) * world;
             let len = padded / world;
             let flat = pack(&parts, padded)?;
-            shards.push(flat.narrow(0, rank * len, len)?.copy()?);
+            shards.push(flat.narrow(rank * len, len, 0)?.copy()?);
             let members = indices
                 .into_iter()
                 .zip(&parts)
@@ -617,7 +617,7 @@ fn gather_buckets(
             for (bucket, flat) in layout.buckets.iter().zip(&full) {
                 let mut at = 0;
                 for member in &bucket.members {
-                    out.push(flat.narrow(0, at, member.numel)?.reshape(&member.dims)?);
+                    out.push(flat.narrow(at, member.numel, 0)?.reshape(&member.dims)?);
                     at += member.numel;
                 }
             }

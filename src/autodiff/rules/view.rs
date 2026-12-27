@@ -43,8 +43,8 @@ impl Var {
     }
 
     /// View of `start..end` with `step` along `axis`.
-    pub fn slice(&self, axis: usize, start: usize, end: usize, step: usize) -> AutodiffResult<Var> {
-        let value = self.value().slice(axis, start, end, step)?;
+    pub fn slice(&self, start: usize, end: usize, step: usize, axis: usize) -> AutodiffResult<Var> {
+        let value = self.value().slice(start, end, step, axis)?;
         let window = (step == 1).then_some(Window { axis, start, end });
         let op = Op::Slice {
             axis,
@@ -56,8 +56,8 @@ impl Var {
     }
 
     /// View of `len` elements from `start` along `axis`.
-    pub fn narrow(&self, axis: usize, start: usize, len: usize) -> AutodiffResult<Var> {
-        self.slice(axis, start, start.saturating_add(len), 1)
+    pub fn narrow(&self, start: usize, len: usize, axis: usize) -> AutodiffResult<Var> {
+        self.slice(start, start.saturating_add(len), 1, axis)
     }
 
     /// Join `parts` along `axis`.
@@ -110,7 +110,7 @@ impl Var {
         sizes
             .iter()
             .map(|&len| {
-                let piece = self.narrow(axis, at, len);
+                let piece = self.narrow(at, len, axis);
                 at += len;
                 piece
             })
@@ -156,7 +156,7 @@ impl Var {
             return Ok(self.clone());
         }
         Var::cat(
-            &[self.narrow(axis, n - s, s)?, self.narrow(axis, 0, n - s)?],
+            &[self.narrow(n - s, s, axis)?, self.narrow(0, n - s, axis)?],
             axis,
         )
     }
@@ -289,22 +289,22 @@ mod tests {
             &x,
             1e-6,
         );
-        check_numeric(&|v| v[0].slice(2, 1, 4, 2)?.exp(), &x, 1e-6);
-        check_numeric(&|v| v[0].narrow(1, 1, 2)?.sigmoid(), &x, 1e-6);
+        check_numeric(&|v| v[0].slice(1, 4, 2, 2)?.exp(), &x, 1e-6);
+        check_numeric(&|v| v[0].narrow(1, 2, 1)?.sigmoid(), &x, 1e-6);
         let split = |v: &[Var]| {
-            v[0].narrow(1, 0, 1)?
+            v[0].narrow(0, 1, 1)?
                 .exp()?
                 .add(&v[0].narrow(1, 1, 1)?.sigmoid()?)?
-                .add(&v[0].narrow(1, 2, 1)?.mul_scalar(3.0)?)?
+                .add(&v[0].narrow(2, 1, 1)?.mul_scalar(3.0)?)?
                 .add(&v[0].narrow(1, 1, 1)?.exp()?)
         };
         check_numeric(&split, &x, 1e-6);
         check_numeric(&|v| v[0].unsqueeze(1)?.squeeze(1)?.unsqueeze(3), &x, 1e-6);
         check_numeric(
             &|v| {
-                v[0].narrow(0, 0, 1)?
+                v[0].narrow(0, 1, 0)?
                     .broadcast_to(&[3, 3, 4])?
-                    .mul(&v[0].narrow(1, 0, 1)?.broadcast_to(&[3, 3, 4])?)
+                    .mul(&v[0].narrow(0, 1, 1)?.broadcast_to(&[3, 3, 4])?)
             },
             &[input(&[1, 3, 4], 32, -1.0, 1.0)],
             1e-6,
@@ -369,8 +369,8 @@ mod tests {
     fn view_rules_agree_on_device() {
         let x = [input(&[2, 3, 4], 34, -1.0, 1.0)];
         let op = |v: &[Var]| {
-            let a = v[0].permute(&[1, 0, 2])?.slice(2, 0, 4, 2)?;
-            let b = v[0].narrow(1, 1, 2)?.transpose(0, 2)?;
+            let a = v[0].permute(&[1, 0, 2])?.slice(0, 4, 2, 2)?;
+            let b = v[0].narrow(1, 2, 1)?.transpose(0, 2)?;
             a.reshape(&[6, 2])?.exp()?.sum(&[1], true)?.add(
                 &b.contiguous()?
                     .reshape(&[2, 8])?
@@ -381,15 +381,15 @@ mod tests {
         check_device(&op, &x, DType::F32, 1e-4);
         let mixed = |v: &[Var]| {
             v[0].to_dtype(DType::BF16)?
-                .slice(1, 0, 3, 2)?
+                .slice(0, 3, 2, 1)?
                 .exp()?
                 .to_dtype(DType::F32)
         };
         check_device(&mixed, &x, DType::F32, 2e-2);
         let split = |v: &[Var]| {
-            v[0].narrow(1, 0, 1)?
+            v[0].narrow(0, 1, 1)?
                 .exp()?
-                .add(&v[0].narrow(1, 2, 1)?.mul_scalar(3.0)?)?
+                .add(&v[0].narrow(2, 1, 1)?.mul_scalar(3.0)?)?
                 .add(&v[0].narrow(1, 1, 1)?.sigmoid()?)
         };
         check_device(&split, &x, DType::F32, 1e-4);

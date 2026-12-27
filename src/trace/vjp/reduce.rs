@@ -68,7 +68,7 @@ fn exclusive_cumprod(t: &Tensor) -> TensorResult<Tensor> {
     let mut dims = t.dims().to_vec();
     dims[last] = 1;
     let ones = Tensor::full(&dims, 1.0, t.dtype(), &t.device())?;
-    Tensor::cat(&[ones, t.narrow(last, 0, n - 1)?], last)?.cumprod(last)
+    Tensor::cat(&[ones, t.narrow(0, n - 1, last)?], last)?.cumprod(last)
 }
 
 /// Gradient of a product over `axes`: the product of every other element, built from

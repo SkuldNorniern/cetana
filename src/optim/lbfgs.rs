@@ -201,7 +201,7 @@ impl Lbfgs {
         for &i in &trained {
             let (w, n) = (&ws[i], ws[i].numel());
             let scale = state.hyper[i].lr_scale;
-            let delta = q.narrow(0, at, n)?.mul(&rate.mul_scalar(scale)?)?;
+            let delta = q.narrow(at, n, 0)?.mul(&rate.mul_scalar(scale)?)?;
             at += n;
             let w32 = w.to_dtype(DType::F32)?;
             let next = guard(flag, &w32, w32.add(&delta.reshape(w.dims())?)?)?;

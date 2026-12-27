@@ -209,7 +209,7 @@ fn send_op(group: &Group, shared: &Shared, rows: &Tensor, after: &Tensor) -> Tra
         move |xs| {
             let (group, shared) = &forward;
             let sorted = with_plan(shared, |plan| {
-                let kept = xs[0].narrow(0, 0, plan.kept)?;
+                let kept = xs[0].narrow(0, plan.kept, 0)?;
                 let received = group.all_to_all_v(&kept, &plan.send, &plan.recv).wait()?;
                 Ok(received.index_select(0, &plan.order)?)
             })
@@ -311,7 +311,7 @@ mod tests {
         let ep = ExpertParallel::new(&group, EXPERTS).unwrap();
         let parallel = |x: &Tensor, (): &()| -> DistributedResult<Tensor> {
             let (rows, route) = ep.dispatch(&permute(x, &d)?, &d)?;
-            let mine = w.narrow(0, ep.first_expert(), ep.local_experts())?;
+            let mine = w.narrow(ep.first_expert(), ep.local_experts(), 0)?;
             let y = rows.grouped_matmul(&mine, &route.offsets)?;
             let back = ep.combine(&y, &route)?;
             Ok(unpermute(&back, &d, &gates)?.mul(x)?.sum_all()?)

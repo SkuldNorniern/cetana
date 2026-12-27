@@ -144,7 +144,7 @@ fn rms_norm(x: &Tensor, gamma: &Tensor, eps: f64) -> TensorResult<Tensor> {
 
 fn rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> TensorResult<Tensor> {
     let half = x.dims()[3] / 2;
-    let (lo, hi) = (x.narrow(3, 0, half)?, x.narrow(3, half, half)?);
+    let (lo, hi) = (x.narrow(0, half, 3)?, x.narrow(half, half, 3)?);
     let turned = Tensor::cat(&[hi.neg()?, lo], 3)?;
     let (cos, sin) = (cos.unsqueeze(2)?, sin.unsqueeze(2)?);
     x.mul(&cos)?.add(&turned.mul(&sin)?)
@@ -154,7 +154,7 @@ fn cross_entropy_rows(x: &Tensor, targets: &Tensor) -> TensorResult<Vec<Tensor>>
     let rows = x.dims()[0];
     let log_probs = x.log_softmax(1)?;
     let picked = log_probs.gather(1, &targets.reshape(&[rows, 1])?)?;
-    let lse = x.sub(&log_probs)?.narrow(1, 0, 1)?.reshape(&[rows])?;
+    let lse = x.sub(&log_probs)?.narrow(0, 1, 1)?.reshape(&[rows])?;
     Ok(vec![
         picked.neg()?.reshape(&[rows])?,
         lse.to_dtype(DType::F32)?,

@@ -497,7 +497,7 @@ impl Llama {
             x = block.forward(&x, &mut pass, layer)?;
         }
         let x = if last_only && t > 1 {
-            x.narrow(1, t - 1, 1)?
+            x.narrow(t - 1, 1, 1)?
         } else {
             x
         };

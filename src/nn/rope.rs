@@ -154,7 +154,7 @@ impl Rope {
             });
         }
         let half = head_dim / 2;
-        let (lo, hi) = (x.narrow(3, 0, half)?, x.narrow(3, half, half)?);
+        let (lo, hi) = (x.narrow(0, half, 3)?, x.narrow(half, half, 3)?);
         let turned = Tensor::cat(&[hi.neg()?, lo], 3)?;
         let (cos, sin) = (angles.cos.unsqueeze(2)?, angles.sin.unsqueeze(2)?);
         Ok(x.mul(&cos)?.add(&turned.mul(&sin)?)?)

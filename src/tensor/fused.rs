@@ -359,7 +359,7 @@ impl Tensor {
             return wrap(y, self.dims());
         }
         let half = dim / 2;
-        let (lo, hi) = (self.narrow(3, 0, half)?, self.narrow(3, half, half)?);
+        let (lo, hi) = (self.narrow(0, half, 3)?, self.narrow(half, half, 3)?);
         let turned = Tensor::cat(&[hi.neg()?, lo], 3)?;
         let (cos, sin) = (cos.unsqueeze(2)?, sin.unsqueeze(2)?);
         self.mul(&cos)?.add(&turned.mul(&sin)?)
@@ -603,7 +603,7 @@ impl Tensor {
         }
         let log_probs = self.log_softmax(1)?;
         let picked = log_probs.gather(1, &targets.reshape(&[rows, 1])?)?;
-        let lse = self.sub(&log_probs)?.narrow(1, 0, 1)?.reshape(&[rows])?;
+        let lse = self.sub(&log_probs)?.narrow(0, 1, 1)?.reshape(&[rows])?;
         Ok((picked.neg()?.reshape(&[rows])?, lse.to_dtype(DType::F32)?))
     }
 
@@ -723,7 +723,7 @@ mod tests {
                 let total: usize = dims.iter().product();
                 let (cx, gx) = pair(&data(total, 1), &dims, dtype, &dev);
                 let (cp, gp) = pair(&data(3 * n, 2), &[n, 3], dtype, &dev);
-                let col = |t: &Tensor, i: usize| t.narrow(1, i, 1).unwrap().squeeze(1).unwrap();
+                let col = |t: &Tensor, i: usize| t.narrow(i, 1, 1).unwrap().squeeze(1).unwrap();
                 let (cg, gg) = (col(&cp, 1), col(&gp, 1));
                 let (cb, gb) = (col(&cp, 2), col(&gp, 2));
                 let (cd, gd) = pair(&data(total, 4), &dims, dtype, &dev);

@@ -304,8 +304,8 @@ pub fn train(
 
     let micro =
         |stage: &StageGpt, ids: &Tensor, targets: &Tensor, i: usize, input: Option<&Tensor>| {
-            let ids = ids.narrow(0, i * rows, rows)?;
-            let targets = targets.narrow(0, i * rows, rows)?;
+            let ids = ids.narrow(i * rows, rows, 0)?;
+            let targets = targets.narrow(i * rows, rows, 0)?;
             stage.forward(input, &ids, &targets)
         };
     let train_step = |stage: &StageGpt,

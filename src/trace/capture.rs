@@ -430,7 +430,7 @@ mod tests {
             let mut kept = Vec::new();
             for k in 0..6 {
                 let wide = Tensor::cat(&[h.clone(), h.add_scalar(k as f64)?], 0)?;
-                let half = wide.narrow(0, k, h.dims()[0] / 2 + k)?.mul_scalar(0.5)?;
+                let half = wide.narrow(k, h.dims()[0] / 2 + k, 0)?.mul_scalar(0.5)?;
                 kept.push(half.sum(&[0], true)?);
                 h = Tensor::cat(&[half.clone(), half.neg()?], 0)?.exp()?;
             }

@@ -184,7 +184,7 @@ fn rule(
                 let mut step = state.clone();
                 for (x, batched) in scanned {
                     let axis = usize::from(*batched);
-                    step.push((x.narrow(axis, at, 1)?.squeeze(axis)?, *batched));
+                    step.push((x.narrow(at, 1, axis)?.squeeze(axis)?, *batched));
                 }
                 step.extend_from_slice(captures);
                 let mut outs = batch_graph(&body.0, &step, size)?;
@@ -330,7 +330,7 @@ fn per_example(node: &Node, args: &[Batched], size: usize) -> TraceResult<Vec<Ba
             .iter()
             .map(|(t, batched)| {
                 if *batched {
-                    t.narrow(0, b, 1)?.squeeze(0)
+                    t.narrow(b, 1, 0)?.squeeze(0)
                 } else {
                     Ok(t.clone())
                 }
@@ -493,7 +493,7 @@ where
                 .iter()
                 .map(|(t, batched)| {
                     if *batched {
-                        t.narrow(0, 0, 1)?.squeeze(0)
+                        t.narrow(0, 1, 0)?.squeeze(0)
                     } else {
                         Ok(t.clone())
                     }
@@ -574,7 +574,7 @@ mod tests {
                 .iter()
                 .zip(in_axes)
                 .map(|(t, a)| match a {
-                    Some(a) => t.narrow(*a, b, 1).unwrap().squeeze(*a).unwrap(),
+                    Some(a) => t.narrow(b, 1, *a).unwrap().squeeze(*a).unwrap(),
                     None => t.clone(),
                 })
                 .collect();
@@ -603,7 +603,7 @@ mod tests {
         Ok(vec![
             col,
             gathered.transpose(0, 1)?.contiguous()?,
-            flat.mul_scalar(0.5)?.narrow(1, 1, 3)?,
+            flat.mul_scalar(0.5)?.narrow(1, 3, 1)?,
             top.sum(&[0, 1], false)?,
             shared.mul_scalar(2.0)?,
         ])

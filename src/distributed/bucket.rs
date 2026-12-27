@@ -99,7 +99,7 @@ pub(super) fn unpack(flat: &Tensor, like: &[Tensor]) -> TensorResult<Vec<Tensor>
     let mut at = 0;
     like.iter()
         .map(|part| {
-            let piece = flat.narrow(0, at, part.numel())?.reshape(part.dims())?;
+            let piece = flat.narrow(at, part.numel(), 0)?.reshape(part.dims())?;
             at += part.numel();
             Ok(piece)
         })

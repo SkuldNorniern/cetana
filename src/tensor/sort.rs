@@ -97,7 +97,7 @@ impl Tensor {
     /// with their `I32` positions.
     pub fn topk(&self, k: usize, axis: usize, largest: bool) -> TensorResult<(Tensor, Tensor)> {
         let (values, index) = self.sort(axis, largest)?;
-        Ok((values.narrow(axis, 0, k)?, index.narrow(axis, 0, k)?))
+        Ok((values.narrow(0, k, axis)?, index.narrow(0, k, axis)?))
     }
 }
 

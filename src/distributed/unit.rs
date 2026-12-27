@@ -121,7 +121,7 @@ impl<P: Tree> Unit<P> {
                 info.len = end - start;
             }
             let flat = leaf.reshape(&[info.numel])?;
-            slices.push(flat.narrow(0, info.from, info.len)?.copy()?);
+            slices.push(flat.narrow(info.from, info.len, 0)?.copy()?);
         }
         Ok(Unit {
             group: group.clone(),
@@ -368,7 +368,7 @@ fn finish_gather(
         for &k in members {
             let leaf = &layout.leaves[indices[k]];
             out[k] = Some(
-                flat.narrow(0, leaf.offset, leaf.numel)?
+                flat.narrow(leaf.offset, leaf.numel, 0)?
                     .reshape(&leaf.dims)?,
             );
         }
@@ -418,7 +418,7 @@ fn scatter_fulls(
     for ((_, members), chunk) in kinds.iter().zip(&reduced) {
         for &k in members {
             let leaf = &layout.leaves[indices[k]];
-            out[k] = Some(chunk.narrow(0, leaf.at, leaf.len)?);
+            out[k] = Some(chunk.narrow(leaf.at, leaf.len, 0)?);
         }
     }
     Ok(out.into_iter().flatten().collect())

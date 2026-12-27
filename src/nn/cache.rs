@@ -260,8 +260,8 @@ impl KvCache {
         self.keys[layer].write_slice_(k, 2, start)?;
         self.values[layer].write_slice_(v, 2, start)?;
         Ok((
-            self.keys[layer].narrow(2, 0, end)?,
-            self.values[layer].narrow(2, 0, end)?,
+            self.keys[layer].narrow(0, end, 2)?,
+            self.values[layer].narrow(0, end, 2)?,
         ))
     }
 

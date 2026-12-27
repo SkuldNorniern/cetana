@@ -141,7 +141,7 @@ mod tests {
             }
         }
         let (_, g) = pair(&data(12, 21), &[3, 4], &dev);
-        let empty = g.narrow(0, 1, 0).unwrap();
+        let empty = g.narrow(1, 0, 0).unwrap();
         assert_eq!(empty.contiguous().unwrap().numel(), 0);
         let wild = g.view_of(
             Layout::from_parts(Shape::try_from([4usize, 4]).unwrap(), vec![1, 4], 5).unwrap(),

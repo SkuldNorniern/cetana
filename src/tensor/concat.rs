@@ -73,7 +73,7 @@ impl Tensor {
         sizes
             .iter()
             .map(|&len| {
-                let piece = self.narrow(axis, at, len);
+                let piece = self.narrow(at, len, axis);
                 at += len;
                 piece
             })
@@ -159,13 +159,13 @@ mod tests {
             joined.to_vec::<f32>().unwrap(),
             [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
         );
-        let view = a.narrow(0, 1, 1).unwrap();
+        let view = a.narrow(1, 1, 0).unwrap();
         let tail = Tensor::cat0(&[b.clone(), view]).unwrap();
         assert_eq!(tail.to_vec::<f32>().unwrap(), [5.0, 6.0, 3.0, 4.0]);
         let turned = a.transpose(0, 1).unwrap();
         let many: Vec<Tensor> = (0..13)
             .map(|k| match k % 3 {
-                0 => a.narrow(0, 1, 1).unwrap(),
+                0 => a.narrow(1, 1, 0).unwrap(),
                 1 => turned.clone(),
                 _ => b.clone(),
             })

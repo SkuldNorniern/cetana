@@ -162,9 +162,9 @@ mod tests {
             let join = |t: &Tensor| {
                 let t = t.to_dtype(dtype).unwrap();
                 let parts = [
-                    t.narrow(1, 0, 1).unwrap(),
-                    t.narrow(1, 1, 2).unwrap(),
-                    t.narrow(1, 0, 2).unwrap(),
+                    t.narrow(0, 1, 1).unwrap(),
+                    t.narrow(1, 2, 1).unwrap(),
+                    t.narrow(0, 2, 1).unwrap(),
                 ];
                 let wide = [parts[0].clone(), parts[1].clone()];
                 let disjoint =
@@ -191,18 +191,18 @@ mod tests {
         let Some(dev) = gpu() else { return };
         let (cv, gv) = pair(&data(2 * 3 * 4, 12), &[2, 3, 4], &dev);
         close(
-            &gv.slice(2, 1, 4, 2)
+            &gv.slice(1, 4, 2, 2)
                 .unwrap()
                 .scatter_slice(&[2, 3, 4], 2, 1, 4, 2)
                 .unwrap(),
-            &cv.slice(2, 1, 4, 2)
+            &cv.slice(1, 4, 2, 2)
                 .unwrap()
                 .scatter_slice(&[2, 3, 4], 2, 1, 4, 2)
                 .unwrap(),
             0.0,
         );
-        let part = gv.narrow(1, 1, 2).unwrap();
-        let cpart = cv.narrow(1, 1, 2).unwrap();
+        let part = gv.narrow(1, 2, 1).unwrap();
+        let cpart = cv.narrow(1, 2, 1).unwrap();
         close(
             &part.scatter_slice(&[2, 5, 4], 1, 3, 5, 1).unwrap(),
             &cpart.scatter_slice(&[2, 5, 4], 1, 3, 5, 1).unwrap(),

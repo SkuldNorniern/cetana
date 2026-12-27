@@ -370,7 +370,7 @@ fn device_backward(
     let rows = e.tokens * e.heads;
     let sums = wrap(part, &[blocks, rows, 3 * e.k + 1])?.sum(&[0], false)?;
     let pick = |at: usize, len: usize, dims: &[usize]| {
-        sums.narrow(1, at, len)?
+        sums.narrow(at, len, 1)?
             .contiguous()?
             .reshape(dims)?
             .to_dtype(dtype)

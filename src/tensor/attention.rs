@@ -284,7 +284,7 @@ impl Tensor {
                 AttentionGrads::Packed(all) => {
                     let all = wrap(all, &[e.batch, e.tq, 3, e.heads, e.dim])?;
                     let part = |i: usize| -> TensorResult<Tensor> {
-                        all.narrow(2, i, 1)?.squeeze(2)?.permute(&[0, 2, 1, 3])
+                        all.narrow(i, 1, 2)?.squeeze(2)?.permute(&[0, 2, 1, 3])
                     };
                     Ok((part(0)?, part(1)?, part(2)?))
                 }
@@ -564,7 +564,7 @@ mod tests {
         let packed = random(&[2, 9, 3, 2, 16], 5, &gpu);
         let part = |i: usize| {
             packed
-                .narrow(2, i, 1)
+                .narrow(i, 1, 2)
                 .unwrap()
                 .squeeze(2)
                 .unwrap()

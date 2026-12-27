@@ -62,7 +62,7 @@ fn dilate_axis(x: &Tensor, axis: usize, stride: usize) -> NnResult<Tensor> {
     merged[axis] = len * stride;
     Ok(spread
         .reshape(&merged)?
-        .narrow(axis, 0, (len - 1) * stride + 1)?)
+        .narrow(0, (len - 1) * stride + 1, axis)?)
 }
 
 /// Transposed 2-D convolution of `[n, c, h, w]` `x` with a `[in, out / groups, kh, kw]`
@@ -117,7 +117,7 @@ pub fn conv_transpose2d(
     for (axis, [lo, hi]) in crop.into_iter().enumerate() {
         if lo + hi > 0 {
             let len = spread.dims()[axis + 2];
-            spread = spread.narrow(axis + 2, lo, len - lo - hi)?;
+            spread = spread.narrow(lo, len - lo - hi, axis + 2)?;
         }
     }
     let groups = config.groups;

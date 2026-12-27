@@ -102,7 +102,7 @@ impl Gpt {
     /// Token plus position embeddings of `ids` shaped `[batch, time]`.
     pub fn embed(&self, ids: &Tensor) -> NnResult<Tensor> {
         let t = ids.dims()[1];
-        let pos = self.positions_index.narrow(1, 0, t)?;
+        let pos = self.positions_index.narrow(0, t, 1)?;
         Ok(self
             .tokens
             .lookup(ids)?
@@ -134,7 +134,7 @@ impl Gpt {
         last_only: bool,
     ) -> NnResult<Tensor> {
         let t = ids.dims()[1];
-        let positions = self.positions_index.narrow(1, cache.len(), t)?;
+        let positions = self.positions_index.narrow(cache.len(), t, 1)?;
         let mut x = self
             .tokens
             .lookup(ids)?
@@ -144,7 +144,7 @@ impl Gpt {
         }
         cache.advance(t)?;
         let x = if last_only && t > 1 {
-            x.narrow(1, t - 1, 1)?
+            x.narrow(t - 1, 1, 1)?
         } else {
             x
         };
@@ -249,7 +249,7 @@ impl UnitGpt {
 
     pub fn loss(&self, ids: &Tensor, targets: &Tensor) -> Result<Tensor, DistributedError> {
         let t = ids.dims()[1];
-        let pos = self.positions_index.narrow(1, 0, t)?;
+        let pos = self.positions_index.narrow(0, t, 1)?;
         let (tokens, positions) = self.embed.gather()?;
         let x = tokens.lookup(ids)?.add(&positions.lookup(&pos)?)?;
         let block =

@@ -100,7 +100,7 @@ impl CausalSelfAttention {
             .forward(x)?
             .reshape(&[b, t, 3, self.heads, self.head_dim])?
             .permute(&[2, 0, 3, 1, 4])?;
-        let split = |i: usize| -> NnResult<Tensor> { Ok(qkv.narrow(0, i, 1)?.squeeze(0)?) };
+        let split = |i: usize| -> NnResult<Tensor> { Ok(qkv.narrow(i, 1, 0)?.squeeze(0)?) };
         Ok((split(0)?, split(1)?, split(2)?))
     }
 
@@ -574,7 +574,7 @@ mod tests {
                 let mut at = 0;
                 let chunks = [12, 1, 1, 3, 1, 1, 1];
                 for (i, chunk) in chunks.into_iter().enumerate() {
-                    let mut y = x.narrow(1, at, chunk).unwrap();
+                    let mut y = x.narrow(at, chunk, 1).unwrap();
                     if i >= 4 {
                         let pos = Tensor::from_slice(&[at as i32], &[1], device).unwrap();
                         let lengths = Tensor::from_slice(&[(at + 1) as i32], &[1], device);

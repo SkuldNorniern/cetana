@@ -139,7 +139,7 @@ mod tests {
             .permute(&[0, 2, 1])?
             .gather(2, &index.broadcast_to(&[2, 3, 1])?)?;
         let tail = picked
-            .narrow(1, 1, 2)?
+            .narrow(1, 2, 1)?
             .reshape(&[2, 10])?
             .mul_scalar(0.5)?
             .maximum_scalar(-0.1)?;

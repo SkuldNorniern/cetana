@@ -152,7 +152,7 @@ impl Var {
     /// `I32` positions.
     pub fn topk(&self, k: usize, axis: usize, largest: bool) -> AutodiffResult<(Var, Tensor)> {
         let (values, index) = self.sort(axis, largest)?;
-        Ok((values.narrow(axis, 0, k)?, index.narrow(axis, 0, k)?))
+        Ok((values.narrow(0, k, axis)?, index.narrow(0, k, axis)?))
     }
 }
 

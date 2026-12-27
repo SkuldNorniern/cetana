@@ -108,7 +108,7 @@ fn primitive(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
             start,
             end,
             step,
-        } => one(x?.slice(*axis, *start, *end, *step)),
+        } => one(x?.slice(*start, *end, *step, *axis)),
         Op::BroadcastTo(dims) => one(x?.broadcast_to(dims)),
         Op::Unsqueeze(axis) => one(x?.unsqueeze(*axis)),
         Op::Squeeze(axis) => one(x?.squeeze(*axis)),

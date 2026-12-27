@@ -206,7 +206,7 @@ mod tests {
             let (ca, ga) = float_pair(&data(70 * 40, 1), &[70, 40], dtype, &dev);
             let (cw, gw) = float_pair(&data(40 * 33, 2), &[40, 33], dtype, &dev);
             let (cs, gs) = float_pair(&data(3 * 33 + 5, 3), &[3 * 33 + 5], dtype, &dev);
-            let pick = |t: &Tensor| t.narrow(0, 5, 99).unwrap().reshape(&[33, 3]).unwrap();
+            let pick = |t: &Tensor| t.narrow(5, 99, 0).unwrap().reshape(&[33, 3]).unwrap();
             let (cb, gb) = (pick(&cs), pick(&gs));
             let (cb, gb) = (
                 cb.narrow(1, 1, 1).unwrap().squeeze(1).unwrap(),
@@ -238,16 +238,16 @@ mod tests {
             &ca.matmul(&cw.transpose(0, 1).unwrap()).unwrap(),
             1e-4,
         );
-        let cols = ga.narrow(1, 2, 3).unwrap();
+        let cols = ga.narrow(2, 3, 1).unwrap();
         close(
             &cols.contiguous().unwrap(),
-            &ca.narrow(1, 2, 3).unwrap().contiguous().unwrap(),
+            &ca.narrow(2, 3, 1).unwrap().contiguous().unwrap(),
             0.0,
         );
-        let rows = ga.narrow(0, 1, 2).unwrap();
+        let rows = ga.narrow(1, 2, 0).unwrap();
         close(
             &rows.neg().unwrap(),
-            &ca.narrow(0, 1, 2).unwrap().neg().unwrap(),
+            &ca.narrow(1, 2, 0).unwrap().neg().unwrap(),
             0.0,
         );
     }
@@ -303,7 +303,7 @@ mod tests {
             let heads = |x: &Tensor, i: usize| {
                 x.permute(&[2, 0, 3, 1, 4])
                     .unwrap()
-                    .narrow(0, i, 1)
+                    .narrow(i, 1, 0)
                     .unwrap()
                     .squeeze(0)
                     .unwrap()
@@ -321,7 +321,7 @@ mod tests {
             let cols = |x: &Tensor| {
                 x.reshape(&[b, t, 3 * h * d])
                     .unwrap()
-                    .narrow(2, h * d, h * d)
+                    .narrow(h * d, h * d, 2)
                     .unwrap()
             };
             close(
@@ -332,7 +332,7 @@ mod tests {
             let weights = |x: &Tensor| {
                 x.reshape(&[b * t, 3 * h * d])
                     .unwrap()
-                    .narrow(0, 5, 20)
+                    .narrow(5, 20, 0)
                     .unwrap()
             };
             close(

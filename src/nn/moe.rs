@@ -114,7 +114,7 @@ pub fn dispatch(experts: &Tensor, num_experts: usize) -> NnResult<Dispatch> {
     let ones = Tensor::ones(&[slots], DType::F32, &device)?;
     let counts = ones
         .scatter_add(0, &ids, &[num_experts + 1])?
-        .narrow(0, 0, num_experts)?;
+        .narrow(0, num_experts, 0)?;
     let zero = Tensor::zeros(&[1], DType::F32, &device)?;
     let offsets = Tensor::cat(&[zero, counts.cumsum(0)?], 0)?.to_dtype(DType::I32)?;
     Ok(Dispatch {
@@ -186,7 +186,7 @@ pub fn load_balancing(scores: &Tensor, experts: &Tensor) -> NnResult<Tensor> {
         .to_dtype(DType::I32)?;
     let counts = Tensor::ones(&[tokens * k], DType::F32, &device)?
         .scatter_add(0, &flat, &[n + 1])?
-        .narrow(0, 0, n)?
+        .narrow(0, n, 0)?
         .div_scalar((tokens * k).max(1) as f64)?;
     let mean = scores.mean(&[0], false)?;
     Ok(counts
@@ -257,11 +257,11 @@ mod tests {
             r.experts.to_vec::<i32>().unwrap(),
         );
         for t in 0..9 {
-            let x = v[0].narrow(0, t, 1).unwrap();
+            let x = v[0].narrow(t, 1, 0).unwrap();
             let mut want = vec![aux * 0.1; 5];
             for j in 0..2 {
                 let e = ids[t * 2 + j] as usize;
-                let w = v[2].narrow(0, e, 1).unwrap().squeeze(0).unwrap();
+                let w = v[2].narrow(e, 1, 0).unwrap().squeeze(0).unwrap();
                 let h = x
                     .matmul(&w)
                     .unwrap()

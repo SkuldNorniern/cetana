@@ -262,7 +262,7 @@ mod tests {
     fn read_into_fills_a_reused_buffer_and_checks_its_length() {
         let cpu = Device::cpu();
         let t = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], &cpu).unwrap();
-        let view = t.narrow(1, 1, 2).unwrap();
+        let view = t.narrow(1, 2, 1).unwrap();
         let mut buf = vec![0u8; 16];
         view.read_into(&mut buf).unwrap();
         assert_eq!(buf, view.to_bytes().unwrap());
@@ -287,7 +287,7 @@ mod tests {
         for device in once(Device::cpu()).chain(gpu) {
             let data: Vec<f32> = (0..24).map(|i| i as f32 * 0.25).collect();
             let t = Tensor::from_vec(data, &[4, 6], &device).unwrap();
-            let view = t.narrow(0, 1, 2).unwrap();
+            let view = t.narrow(1, 2, 0).unwrap();
             let bytes = view.begin_read().unwrap().wait().unwrap();
             assert_eq!(&*bytes, view.to_bytes().unwrap().as_slice());
             let back = Tensor::begin_from_staged(DType::F32, &[2, 6], bytes, &device)
@@ -311,7 +311,7 @@ mod tests {
         };
         let data: Vec<f32> = (0..24).map(|i| i as f32 * 0.25).collect();
         let t = Tensor::from_vec(data.clone(), &[4, 6], &gpu).unwrap();
-        let view = t.narrow(0, 1, 2).unwrap();
+        let view = t.narrow(1, 2, 0).unwrap();
         let mut buf = vec![0u8; 48];
         view.read_into(&mut buf).unwrap();
         let back = Tensor::from_bytes(DType::F32, &[2, 6], &buf, &gpu).unwrap();

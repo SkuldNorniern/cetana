@@ -269,10 +269,10 @@ fn primary_vjp(
             end,
             step,
             ..
-        } => some(g.slice(*axis, *start, *end, *step)),
+        } => some(g.slice(*start, *end, *step, *axis)),
         Op::ScatterSlices { axis, ranges, .. } => ranges
             .iter()
-            .map(|&(start, end)| g.slice(*axis, start, end, 1).map(Some))
+            .map(|&(start, end)| g.slice(start, end, 1, *axis).map(Some))
             .collect(),
         Op::ToDType(_) => some(g.to_dtype(arg(ins, 0)?.dtype())),
         Op::ToDevice(_) => some(g.to(&arg(ins, 0)?.device())),
@@ -286,7 +286,7 @@ fn primary_vjp(
             ins.iter()
                 .map(|part| {
                     let rows = part.dims().first().copied().unwrap_or(0);
-                    let piece = g.narrow(0, at, rows);
+                    let piece = g.narrow(at, rows, 0);
                     at += rows;
                     piece.map(Some)
                 })

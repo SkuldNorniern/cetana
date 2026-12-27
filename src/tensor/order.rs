@@ -30,7 +30,7 @@ fn drop_axis<T: Composite>(x: T, axis: usize, keepdim: bool) -> Result<T, T::Err
 }
 
 fn position(index: &Tensor, axis: usize, at: usize) -> TensorResult<Tensor> {
-    index.narrow(axis, at, 1)?.contiguous()
+    index.narrow(at, 1, axis)?.contiguous()
 }
 
 pub(crate) fn kthvalue<T: Composite>(
@@ -48,7 +48,7 @@ pub(crate) fn kthvalue<T: Composite>(
         .into());
     }
     let (sorted, index) = x.sort(axis)?;
-    let value = drop_axis(sorted.narrow(axis, k - 1, 1)?, axis, keepdim)?;
+    let value = drop_axis(sorted.narrow(k - 1, 1, axis)?, axis, keepdim)?;
     let index = drop_axis(position(&index, axis, k - 1)?, axis, keepdim)?;
     Ok((value, index))
 }
@@ -62,10 +62,10 @@ pub(crate) fn median<T: Composite>(
     let middle = (n - 1) / 2;
     let (sorted, index) = x.sort(axis)?;
     // NaN sorts last, so the last element tells whether the axis holds one.
-    let last = sorted.narrow(axis, n - 1, 1)?;
+    let last = sorted.narrow(n - 1, 1, axis)?;
     let values = last.values();
     let nan = values.ne(&values)?;
-    let value = T::choose(&nan, &last, &sorted.narrow(axis, middle, 1)?)?;
+    let value = T::choose(&nan, &last, &sorted.narrow(middle, 1, axis)?)?;
     let float = |at: usize| position(&index, axis, at)?.to_dtype(DType::F32);
     let index = nan
         .select(&float(n - 1)?, &float(middle)?)?
@@ -90,10 +90,10 @@ pub(crate) fn quantile<T: Composite>(
     let low = (at.floor() as usize).min(n - 1);
     let weight = at - low as f64;
     let (sorted, _) = x.sort(axis)?;
-    let mut value = sorted.narrow(axis, low, 1)?;
+    let mut value = sorted.narrow(low, 1, axis)?;
     if weight > 0.0 {
         let step = sorted
-            .narrow(axis, low + 1, 1)?
+            .narrow(low + 1, 1, axis)?
             .add(&value.mul(&T::lift(Tensor::full(
                 &[1],
                 -1.0,
@@ -103,7 +103,7 @@ pub(crate) fn quantile<T: Composite>(
         let weight = Tensor::full(&[1], weight, x.dtype_of(), &x.device_of())?;
         value = value.add(&step.mul(&T::lift(weight))?)?;
     }
-    let last = sorted.narrow(axis, n - 1, 1)?;
+    let last = sorted.narrow(n - 1, 1, axis)?;
     let values = last.values();
     let value = T::choose(&values.ne(&values)?, &last, &value)?;
     drop_axis(value, axis, keepdim)

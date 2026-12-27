@@ -70,8 +70,8 @@ mod tests {
                 .matmul(&v[1])?
                 .gelu()?
                 .layer_norm(
-                    &v[1].narrow(0, 0, 1)?.squeeze(0)?,
-                    &v[1].narrow(0, 1, 1)?.squeeze(0)?,
+                    &v[1].narrow(0, 1, 0)?.squeeze(0)?,
+                    &v[1].narrow(1, 1, 0)?.squeeze(0)?,
                     1e-5,
                 )?
                 .0;

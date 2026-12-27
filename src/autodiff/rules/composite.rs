@@ -74,8 +74,8 @@ impl Composite for Var {
     fn max(&self, axes: &[usize], keepdim: bool) -> AutodiffResult<Self> {
         Var::max(self, axes, keepdim)
     }
-    fn narrow(&self, axis: usize, start: usize, len: usize) -> AutodiffResult<Self> {
-        Var::narrow(self, axis, start, len)
+    fn narrow(&self, start: usize, len: usize, axis: usize) -> AutodiffResult<Self> {
+        Var::narrow(self, start, len, axis)
     }
     fn sort(&self, axis: usize) -> AutodiffResult<(Self, Tensor)> {
         Var::sort(self, axis, false)
@@ -314,7 +314,7 @@ mod tests {
         }
         check_numeric(&|v| v[0].reshape(&[6, 4])?.diag(1), &x, 1e-6);
         check_numeric(
-            &|v| v[0].reshape(&[24])?.narrow(0, 0, 4)?.diag(-1),
+            &|v| v[0].reshape(&[24])?.narrow(0, 4, 0)?.diag(-1),
             &x,
             1e-6,
         );

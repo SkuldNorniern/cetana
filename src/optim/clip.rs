@@ -269,7 +269,7 @@ mod tests {
             .iter()
             .map(|g| {
                 at += g.len();
-                packed.narrow(0, at - g.len(), g.len()).unwrap()
+                packed.narrow(at - g.len(), g.len(), 0).unwrap()
             })
             .collect();
         for (max_norm, grads) in [(1.0, make(&gpu)), (1e9, make(&gpu)), (1.0, views)] {
