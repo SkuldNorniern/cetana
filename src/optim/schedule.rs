@@ -1,9 +1,18 @@
 use std::f64::consts::PI;
 
+use super::error::OptimResult;
+use crate::tensor::Tensor;
+
 /// Learning rate as a function of the step index.
 pub trait LrSchedule {
     /// Learning rate for `step`, counted from zero.
     fn lr(&self, step: usize) -> f64;
+
+    /// [`lr`](LrSchedule::lr) as the tensor [`Optimizer::update`](super::Optimizer::update)
+    /// takes, from [`lr_tensor`](super::lr_tensor).
+    fn lr_tensor(&self, step: usize) -> OptimResult<Tensor> {
+        super::lr_tensor(self.lr(step))
+    }
 }
 
 /// Fixed rate.

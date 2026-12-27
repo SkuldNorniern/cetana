@@ -179,7 +179,7 @@ mod tests {
         for k in 0..300 {
             let (_, grads) = step(&params, &data).unwrap();
             let (grads, _) = clip_grad_norm(&grads, 5.0).unwrap();
-            let lr = lr_tensor(schedule.lr(k)).unwrap();
+            let lr = schedule.lr_tensor(k).unwrap();
             adam.update(&mut state, &mut params, &grads, &lr).unwrap();
         }
         let last = loss(&params, &data).unwrap().item::<f32>().unwrap();

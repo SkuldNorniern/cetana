@@ -103,7 +103,7 @@ mod tests {
     use crate::nn::{Activation, Linear, Module, NnResult, Sequential, gpu_device};
     use crate::optim::{
         Adam, AdamConfig, AdamState, Ema, EmaState, GradScaler, Hyper, LrSchedule, OneCycle,
-        Optimizer, ScalerConfig, ScalerState, Sgd, SgdConfig, lr_tensor,
+        Optimizer, ScalerConfig, ScalerState, Sgd, SgdConfig,
     };
     use crate::tensor::Tensor;
     use crate::trace::value_and_grad_aux;
@@ -193,7 +193,7 @@ mod tests {
                     let ((_, loss), grads) = value_and_grad_aux(loss)(net, &data).unwrap();
                     losses.push(loss.to(&Device::cpu()).unwrap().item::<f32>().unwrap());
                     let (grads, found_inf) = scaler.unscale(scaled, &grads).unwrap();
-                    let lr = lr_tensor(schedule.lr(self.progress.step as usize)).unwrap();
+                    let lr = schedule.lr_tensor(self.progress.step as usize).unwrap();
                     self.adam
                         .update_unless_inf(opt, net, &grads, &lr, &found_inf)
                         .unwrap();
