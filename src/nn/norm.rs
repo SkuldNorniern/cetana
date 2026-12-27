@@ -1,7 +1,7 @@
 use numina::DType;
 use std::hash::{Hash, Hasher};
 
-use super::error::NnResult;
+use super::error::{NnError, NnResult};
 use super::functional;
 use super::init::Init;
 use super::module::Module;
@@ -123,15 +123,38 @@ pub type InstanceNorm1d = InstanceNorm;
 /// [`InstanceNorm`] of `[n, c, h, w]`.
 pub type InstanceNorm2d = InstanceNorm;
 
+/// Options of an [`InstanceNorm`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InstanceNormConfig {
+    pub eps: f64,
+    /// Learn a per-channel scale and shift.
+    pub affine: bool,
+}
+
+impl Default for InstanceNormConfig {
+    fn default() -> Self {
+        InstanceNormConfig {
+            eps: 1e-5,
+            affine: false,
+        }
+    }
+}
+
 impl InstanceNorm {
     /// With `affine`, scale one and shift zero; otherwise no parameters.
     pub fn new(
         channels: usize,
-        eps: f64,
-        affine: bool,
+        config: InstanceNormConfig,
         dtype: DType,
         device: &Device,
     ) -> NnResult<InstanceNorm> {
+        let InstanceNormConfig { eps, affine } = config;
+        if eps.is_nan() || eps < 0.0 {
+            return Err(NnError::InvalidConfig {
+                module: "InstanceNorm",
+                field: "eps",
+            });
+        }
         let make = |init: Init| {
             affine
                 .then(|| init.tensor(&[channels], dtype, 0, device))
@@ -211,15 +234,42 @@ pub struct BatchNorm2d {
     pub momentum: f64,
 }
 
+/// Options of a [`BatchNorm2d`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BatchNormConfig {
+    pub eps: f64,
+    /// How far the running statistics move towards each training batch, in `[0, 1]`.
+    pub momentum: f64,
+}
+
+impl Default for BatchNormConfig {
+    fn default() -> Self {
+        BatchNormConfig {
+            eps: 1e-5,
+            momentum: 0.1,
+        }
+    }
+}
+
 impl BatchNorm2d {
     /// Scale one and shift zero. Start the statistics with [`BatchStats::new`].
     pub fn new(
         channels: usize,
-        eps: f64,
-        momentum: f64,
+        config: BatchNormConfig,
         dtype: DType,
         device: &Device,
     ) -> NnResult<BatchNorm2d> {
+        let BatchNormConfig { eps, momentum } = config;
+        let invalid = |field| NnError::InvalidConfig {
+            module: "BatchNorm2d",
+            field,
+        };
+        if eps.is_nan() || eps < 0.0 {
+            return Err(invalid("eps"));
+        }
+        if !(0.0..=1.0).contains(&momentum) {
+            return Err(invalid("momentum"));
+        }
         Ok(BatchNorm2d {
             weight: Init::Ones.tensor(&[channels], dtype, 0, device)?,
             bias: Init::Zeros.tensor(&[channels], dtype, 0, device)?,
@@ -331,7 +381,7 @@ mod tests {
     }
 
     fn run(device: &Device) {
-        let layer = BatchNorm2d::new(2, 1e-5, 0.1, DType::F32, device).unwrap();
+        let layer = BatchNorm2d::new(2, BatchNormConfig::default(), DType::F32, device).unwrap();
         let start = BatchStats::new(2, DType::F32, device).unwrap();
         let x = batch(device);
         let (y, stats) = layer.forward(&x, &start, true).unwrap();
@@ -379,7 +429,16 @@ mod tests {
             check_numeric(&plain, &inputs[..1], 1e-5);
         }
         let x = Tensor::from_slice(&[1.0f32, 3.0, 10.0, 14.0], &[1, 2, 2], &Device::cpu()).unwrap();
-        let layer = InstanceNorm1d::new(2, 0.0, false, DType::F32, &Device::cpu()).unwrap();
+        let layer = InstanceNorm1d::new(
+            2,
+            InstanceNormConfig {
+                eps: 0.0,
+                affine: false,
+            },
+            DType::F32,
+            &Device::cpu(),
+        )
+        .unwrap();
         assert_eq!(host(&layer.forward(&x).unwrap()), [-1.0, 1.0, -1.0, 1.0]);
         assert!(names(&layer).is_empty());
     }
@@ -387,7 +446,16 @@ mod tests {
     #[test]
     fn batch_norm_1d_moves_running_statistics_on_flat_rows() {
         let cpu = Device::cpu();
-        let layer = BatchNorm1d::new(2, 0.0, 0.5, DType::F32, &cpu).unwrap();
+        let layer = BatchNorm1d::new(
+            2,
+            BatchNormConfig {
+                eps: 0.0,
+                momentum: 0.5,
+            },
+            DType::F32,
+            &cpu,
+        )
+        .unwrap();
         let stats = BatchStats::new(2, DType::F32, &cpu).unwrap();
         let x = Tensor::from_slice(&[1.0f32, 3.0, 10.0, 14.0], &[2, 2], &cpu).unwrap();
         let (y, next) = layer.forward(&x, &stats, true).unwrap();

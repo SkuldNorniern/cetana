@@ -70,7 +70,10 @@ mod tests {
 
     use super::super::temp_path;
     use super::*;
-    use crate::nn::{Activation, BatchNorm2d, BatchStats, Linear, Module, Sequential, gpu_device};
+    use crate::nn::{
+        Activation, BatchNorm2d, BatchNormConfig, BatchStats, Linear, Module, Sequential,
+        gpu_device,
+    };
 
     fn net(seed: u64, hidden: usize, device: &Device) -> Sequential {
         Sequential::new()
@@ -144,7 +147,7 @@ mod tests {
         let path = temp_path(label);
         let fresh = || {
             (
-                BatchNorm2d::new(2, 1e-5, 0.1, DType::F32, device).unwrap(),
+                BatchNorm2d::new(2, BatchNormConfig::default(), DType::F32, device).unwrap(),
                 BatchStats::new(2, DType::F32, device).unwrap(),
             )
         };
