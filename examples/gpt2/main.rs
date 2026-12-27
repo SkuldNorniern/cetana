@@ -51,6 +51,7 @@
 //! `--generate`, or `--remat` with `--tp`.
 
 mod data;
+mod error;
 mod model;
 mod parallel;
 
@@ -58,7 +59,6 @@ const VALIDATION_BATCHES: usize = 10;
 
 use std::cmp::Reverse;
 use std::env;
-use std::error::Error;
 use std::path::Path;
 use std::process;
 use std::str::FromStr;
@@ -83,15 +83,8 @@ use cetana::tensor::{SampleConfig, Tensor};
 use cetana::trace::{jit, value_and_grad, value_and_grad_aux};
 use cetana::tree::{Tree, from_leaves, leaves, map};
 
+use error::Gpt2Error;
 use model::{Config, Gpt, UnitGpt};
-
-pub struct Failure(pub String);
-
-impl<E: Error> From<E> for Failure {
-    fn from(error: E) -> Self {
-        Failure(error.to_string())
-    }
-}
 
 fn flag(name: &str) -> Option<String> {
     let args: Vec<String> = env::args().collect();
@@ -99,26 +92,32 @@ fn flag(name: &str) -> Option<String> {
     args.get(at + 1).cloned()
 }
 
-fn number<T: FromStr>(name: &str, default: T) -> Result<T, Failure> {
+fn number<T: FromStr>(name: &'static str, default: T) -> Result<T, Gpt2Error> {
     match flag(name) {
         None => Ok(default),
         Some(text) => text
             .parse()
-            .map_err(|_| Failure(format!("bad value for {name}: {text}"))),
+            .map_err(|_| Gpt2Error::Flag { name, value: text }),
     }
 }
 
-fn pick_device() -> Result<Device, Failure> {
+fn pick_device() -> Result<Device, Gpt2Error> {
     let name = flag("--device").unwrap_or_else(|| "cpu".into());
     match name.as_str() {
         "cpu" => Ok(Device::cpu()),
         #[cfg(feature = "gpu")]
         gpu if gpu.starts_with("gpu") => {
             let ordinal = gpu.strip_prefix("gpu:").map_or(Ok(0), str::parse::<usize>);
-            let ordinal = ordinal.map_err(|_| Failure(format!("bad device {gpu}")))?;
+            let ordinal = ordinal.map_err(|_| Gpt2Error::Flag {
+                name: "--device",
+                value: gpu.into(),
+            })?;
             Ok(Device::gpu(ordinal)?)
         }
-        other => Err(Failure(format!("unknown device {other}"))),
+        other => Err(Gpt2Error::Flag {
+            name: "--device",
+            value: other.into(),
+        }),
     }
 }
 
@@ -150,11 +149,16 @@ struct Options {
 }
 
 impl Options {
-    fn from_flags() -> Result<Options, Failure> {
+    fn from_flags() -> Result<Options, Gpt2Error> {
         let dtype = match flag("--dtype").as_deref() {
             None | Some("f32") => DType::F32,
             Some("bf16") => DType::BF16,
-            Some(other) => return Err(Failure(format!("unknown dtype {other}"))),
+            Some(other) => {
+                return Err(Gpt2Error::Flag {
+                    name: "--dtype",
+                    value: other.into(),
+                });
+            }
         };
         let config = Config {
             vocab: number("--vocab", 256)?,
@@ -166,10 +170,15 @@ impl Options {
             ce_chunk: number("--ce-chunk", 0)?,
         };
         if config.vocab < 256 {
-            return Err(Failure("--vocab must cover the 256 byte values".into()));
+            return Err(Gpt2Error::VocabTooSmall {
+                vocab: config.vocab,
+            });
         }
-        if config.embd % config.heads != 0 {
-            return Err(Failure("embd must be divisible by heads".into()));
+        if config.heads == 0 || config.embd % config.heads != 0 {
+            return Err(Gpt2Error::HeadsDoNotDivide {
+                embd: config.embd,
+                heads: config.heads,
+            });
         }
         let load = flag("--load");
         Ok(Options {
@@ -190,7 +199,12 @@ impl Options {
                 Some("parameters") => Shard::Parameters {
                     reshard_after_forward: !env::args().any(|a| a == "--keep-gathered"),
                 },
-                Some(other) => return Err(Failure(format!("bad --shard value {other}"))),
+                Some(other) => {
+                    return Err(Gpt2Error::Flag {
+                        name: "--shard",
+                        value: other.into(),
+                    });
+                }
             },
             prefetch: number("--prefetch", DEFAULT_PREFETCH)?,
             grad_scaler: env::args().any(|a| a == "--grad-scaler"),
@@ -212,20 +226,25 @@ impl Options {
             schedule: match flag("--schedule").as_deref() {
                 None | Some("1f1b") => Schedule::OneFOneB,
                 Some("gpipe") => Schedule::GPipe,
-                Some(other) => return Err(Failure(format!("unknown schedule {other}"))),
+                Some(other) => {
+                    return Err(Gpt2Error::Flag {
+                        name: "--schedule",
+                        value: other.into(),
+                    });
+                }
             },
         })
     }
 }
 
 fn main() {
-    if let Err(Failure(message)) = run() {
-        eprintln!("error: {message}");
+    if let Err(error) = run() {
+        eprintln!("error: {error}");
         process::exit(1);
     }
 }
 
-fn run() -> Result<(), Failure> {
+fn run() -> Result<(), Gpt2Error> {
     let options = Options::from_flags()?;
     if options.tp > 1 || options.pp > 1 {
         return run_parallel(&options);
@@ -241,7 +260,7 @@ fn run() -> Result<(), Failure> {
 
 /// The ranks `--ddp` asks for, `per` of them for every replica `local:N` names; `None`
 /// without `--ddp`.
-fn ranks(per: usize) -> Result<Option<Vec<Group>>, Failure> {
+fn ranks(per: usize) -> Result<Option<Vec<Group>>, Gpt2Error> {
     let Some(mode) = flag("--ddp") else {
         return Ok(None);
     };
@@ -254,20 +273,26 @@ fn ranks(per: usize) -> Result<Option<Vec<Group>>, Failure> {
     let (join, count) = match (mode.strip_prefix("join:"), mode.strip_prefix("local:")) {
         (Some(count), _) => (true, count),
         (_, Some(count)) => (false, count),
-        _ => return Err(Failure(format!("bad --ddp value {mode}"))),
+        _ => {
+            return Err(Gpt2Error::Flag {
+                name: "--ddp",
+                value: mode,
+            });
+        }
     };
-    let count = count
-        .parse::<usize>()
-        .ok()
-        .filter(|&n| n >= 1)
-        .ok_or_else(|| Failure(format!("bad --ddp value {mode}")))?;
+    let Some(count) = count.parse::<usize>().ok().filter(|&n| n >= 1) else {
+        return Err(Gpt2Error::Flag {
+            name: "--ddp",
+            value: mode,
+        });
+    };
     let count = if join { count } else { count * per };
     Ok(Some(local_ranks(count, join)?))
 }
 
 /// `count` ranks on `gpu:0..count`, or all on the cpu, in this process or joined with the
 /// other processes.
-fn local_ranks(count: usize, join: bool) -> Result<Vec<Group>, Failure> {
+fn local_ranks(count: usize, join: bool) -> Result<Vec<Group>, Gpt2Error> {
     let on_gpu = flag("--device").is_none_or(|name| name != "cpu");
     queued_dispatch(on_gpu, count);
     let devices = (0..count)
@@ -282,9 +307,9 @@ fn local_ranks(count: usize, join: bool) -> Result<Vec<Group>, Failure> {
 /// `body` run on every group, each on a thread of its own.
 fn on_ranks(
     groups: Vec<Group>,
-    body: impl Fn(Group) -> Result<(), Failure> + Sync,
-) -> Result<(), Failure> {
-    let outcomes: Vec<Result<(), Failure>> = thread::scope(|scope| {
+    body: impl Fn(Group) -> Result<(), Gpt2Error> + Sync,
+) -> Result<(), Gpt2Error> {
+    let outcomes: Vec<Result<(), Gpt2Error>> = thread::scope(|scope| {
         let handles: Vec<_> = groups
             .into_iter()
             .map(|group| {
@@ -294,11 +319,7 @@ fn on_ranks(
             .collect();
         handles
             .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|_| Err(Failure("rank panicked".into())))
-            })
+            .map(|handle| handle.join().unwrap_or(Err(Gpt2Error::RankPanicked)))
             .collect()
     });
     outcomes.into_iter().collect()
@@ -347,22 +368,26 @@ fn queued_dispatch(on_gpu: bool, world: usize) {
     }
 }
 
-fn run_parallel(options: &Options) -> Result<(), Failure> {
+fn run_parallel(options: &Options) -> Result<(), Gpt2Error> {
     let (tp, pp) = (options.tp, options.pp);
     let config = options.config;
-    if tp == 0 || pp == 0 || config.heads % tp != 0 || (4 * config.embd) % tp != 0 {
-        return Err(Failure("--tp must divide heads and 4 * embd".into()));
+    if tp == 0 || config.heads % tp != 0 || (4 * config.embd) % tp != 0 || config.vocab % tp != 0 {
+        return Err(Gpt2Error::TpDoesNotDivide { tp });
     }
-    if config.vocab % tp != 0 || config.layers < pp {
-        return Err(Failure(
-            "--tp must divide 256 and --layers must reach --pp".into(),
-        ));
+    if pp == 0 || config.layers < pp {
+        return Err(Gpt2Error::TooFewLayers {
+            layers: config.layers,
+            pp,
+        });
     }
     if pp > 1 && (options.microbatches == 0 || options.batch % options.microbatches != 0) {
-        return Err(Failure("--microbatches must divide --batch".into()));
+        return Err(Gpt2Error::MicrobatchesDoNotDivide {
+            microbatches: options.microbatches,
+            batch: options.batch,
+        });
     }
     if tp > 1 && config.remat {
-        return Err(Failure("--remat does not combine with --tp".into()));
+        return Err(Gpt2Error::RematWithTp);
     }
     if options.shard != Shard::Replicated
         || options.jit
@@ -372,9 +397,7 @@ fn run_parallel(options: &Options) -> Result<(), Failure> {
         || options.save.is_some()
         || options.generate > 0
     {
-        return Err(Failure(
-            "--tp and --pp do not combine with --shard, --jit, --grad-scaler, --master-weights, --load, --save or --generate".into(),
-        ));
+        return Err(Gpt2Error::ParallelConflict);
     }
     let parallelism = parallel::Parallelism {
         microbatches: options.microbatches,
@@ -391,7 +414,7 @@ fn run_parallel(options: &Options) -> Result<(), Failure> {
 }
 
 #[cfg(feature = "gpu")]
-fn rank_device(on_gpu: bool, rank: usize) -> Result<Device, Failure> {
+fn rank_device(on_gpu: bool, rank: usize) -> Result<Device, Gpt2Error> {
     if on_gpu {
         Ok(Device::gpu(rank)?)
     } else {
@@ -400,11 +423,11 @@ fn rank_device(on_gpu: bool, rank: usize) -> Result<Device, Failure> {
 }
 
 #[cfg(not(feature = "gpu"))]
-fn rank_device(_on_gpu: bool, _rank: usize) -> Result<Device, Failure> {
+fn rank_device(_on_gpu: bool, _rank: usize) -> Result<Device, Gpt2Error> {
     Ok(Device::cpu())
 }
 
-fn mean_across_ranks(group: Option<&Group>, value: &Tensor) -> Result<f32, Failure> {
+fn mean_across_ranks(group: Option<&Group>, value: &Tensor) -> Result<f32, Gpt2Error> {
     match group {
         Some(group) => Ok(group
             .all_reduce(value, ReduceOp::Mean)
@@ -416,18 +439,18 @@ fn mean_across_ranks(group: Option<&Group>, value: &Tensor) -> Result<f32, Failu
 
 /// A model the training step can run: the full [`Gpt`] or its sharded form.
 pub trait Model: Tree + Send + 'static {
-    fn loss(&self, ids: &Tensor, targets: &Tensor) -> Result<Tensor, Failure>;
+    fn loss(&self, ids: &Tensor, targets: &Tensor) -> Result<Tensor, Gpt2Error>;
 }
 
 impl Model for Gpt {
-    fn loss(&self, ids: &Tensor, targets: &Tensor) -> Result<Tensor, Failure> {
+    fn loss(&self, ids: &Tensor, targets: &Tensor) -> Result<Tensor, Gpt2Error> {
         Ok(Gpt::loss(self, ids, targets)?)
     }
 }
 
 impl Model for UnitGpt {
-    fn loss(&self, ids: &Tensor, targets: &Tensor) -> Result<Tensor, Failure> {
-        UnitGpt::loss(self, ids, targets)
+    fn loss(&self, ids: &Tensor, targets: &Tensor) -> Result<Tensor, Gpt2Error> {
+        Ok(UnitGpt::loss(self, ids, targets)?)
     }
 }
 
@@ -448,13 +471,13 @@ impl<O: Optimizer> Trainer<O> {
         &self,
         (mut model, mut state, scaled): Carry<M, O::State>,
         (ids, targets, lr): &Batch,
-    ) -> Result<(Carry<M, O::State>, Tensor), Failure> {
+    ) -> Result<(Carry<M, O::State>, Tensor), Gpt2Error> {
         let batch = (ids.clone(), targets.clone());
         match (&self.scaler, &scaled) {
             (Some(scaler), Some(scaled)) => {
                 let loss = |m: &M,
                             (ids, targets): &(Tensor, Tensor)|
-                 -> Result<(Tensor, Tensor), Failure> {
+                 -> Result<(Tensor, Tensor), Gpt2Error> {
                     let loss = m.loss(ids, targets)?;
                     Ok((scaler.scale(scaled, &loss)?, loss))
                 };
@@ -476,7 +499,7 @@ impl<O: Optimizer> Trainer<O> {
     }
 }
 
-fn adam(options: &Options, max_grad_norm: Option<f64>) -> Result<Adam, Failure> {
+fn adam(options: &Options, max_grad_norm: Option<f64>) -> Result<Adam, Gpt2Error> {
     Ok(Adam::new(AdamConfig {
         beta2: 0.99,
         decoupled_weight_decay: true,
@@ -494,12 +517,10 @@ fn decay(_name: &str, leaf: &Tensor) -> Hyper {
     }
 }
 
-fn train(options: &Options, group: Option<Group>, device: &Device) -> Result<(), Failure> {
+fn train(options: &Options, group: Option<Group>, device: &Device) -> Result<(), Gpt2Error> {
     let world = group.as_ref().map_or(1, Group::size);
     if options.shard != Shard::Replicated && world == 1 {
-        return Err(Failure(
-            "--shard needs --ddp with more than one rank".into(),
-        ));
+        return Err(Gpt2Error::ShardWithoutRanks);
     }
     let mut model = Gpt::new(options.config, options.dtype, device)?;
     if let Some(path) = &options.load {
@@ -544,8 +565,8 @@ fn run_steps<M, O>(
     device: &Device,
     trainer: Trainer<O>,
     model: M,
-    finish: impl Fn(&M) -> Result<Gpt, Failure>,
-) -> Result<(), Failure>
+    finish: impl Fn(&M) -> Result<Gpt, Gpt2Error>,
+) -> Result<(), Gpt2Error>
 where
     M: Model,
     O: Optimizer + Send + Sync + 'static,
@@ -569,13 +590,14 @@ where
         None => TokenBuffer::from_bytes(data::generated(200_000, seed).as_bytes(), TokenWidth::U8)?,
     };
     let (train, validation) = tokens.split(tokens.len() / 10 * 9)?;
-    let loader = |tokens: TokenBuffer, windows: usize, seed: u64| -> Result<DataLoader, Failure> {
-        let dataset = TokenDataset::random(tokens, config.block, windows, seed)?;
-        Ok(DataLoader::new(dataset, batch, device)?
-            .sampler(DistributedSampler::new(rank, world)?)
-            .drop_last(true)
-            .workers(1))
-    };
+    let loader =
+        |tokens: TokenBuffer, windows: usize, seed: u64| -> Result<DataLoader, Gpt2Error> {
+            let dataset = TokenDataset::random(tokens, config.block, windows, seed)?;
+            Ok(DataLoader::new(dataset, batch, device)?
+                .sampler(DistributedSampler::new(rank, world)?)
+                .drop_last(true)
+                .workers(1))
+        };
     let train = loader(train, steps * batch * world, seed)?;
     let validation = loader(validation, VALIDATION_BATCHES * batch * world, seed + 1)?;
     let mut batches = train.iter(0);
@@ -602,7 +624,7 @@ where
     };
     let jitted = options.jit;
     // A jitted step replays recorded device launches, so its scalars live on the device too.
-    let on_step_device = |t: &Tensor| -> Result<Tensor, Failure> {
+    let on_step_device = |t: &Tensor| -> Result<Tensor, Gpt2Error> {
         Ok(match jitted {
             true => t.to(device)?,
             false => t.clone(),
@@ -635,10 +657,7 @@ where
     for step in 0..steps {
         let _step = profiler::range("step");
         let rate = schedule.lr(step);
-        let [ids, targets] = batches
-            .next()
-            .ok_or(Failure("training data ran out".into()))??
-            .into_array()?;
+        let [ids, targets] = batches.next().ok_or(Gpt2Error::DataRanOut)??.into_array()?;
         let lr_now = on_step_device(&Tensor::full(&[1], rate, DType::F32, &Device::cpu())?)?;
         let (next, loss) = match &compiled {
             Some(compiled) => compiled.call(&(carry, (ids, targets, lr_now)))?,
@@ -720,16 +739,16 @@ where
     Ok(())
 }
 
-fn sample_text(model: &Gpt, options: &Options) -> Result<(), Failure> {
+fn sample_text(model: &Gpt, options: &Options) -> Result<(), Gpt2Error> {
     let prompt: Vec<i32> = options.prompt.bytes().map(i32::from).collect();
     if prompt.is_empty() {
-        return Err(Failure("--prompt is empty".into()));
+        return Err(Gpt2Error::EmptyPrompt);
     }
     let device = model.device();
     let sampling = options.sampling;
     let params = from_leaves(model, leaves(model))?;
     let step = jit(
-        move |(cache, ids, pos): &(KvCache, Tensor, Tensor)| -> Result<_, Failure> {
+        move |(cache, ids, pos): &(KvCache, Tensor, Tensor)| -> Result<_, Gpt2Error> {
             let model = &params;
             let mut cache = cache.clone();
             let lengths = pos

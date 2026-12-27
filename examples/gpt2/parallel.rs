@@ -18,8 +18,9 @@ use cetana::tensor::Tensor;
 use cetana::trace::value_and_grad;
 use cetana::tree::{Tree, TreeResult, join, leaves};
 
+use crate::error::Gpt2Error;
 use crate::model::Config;
-use crate::{Failure, Options, data, report_peak};
+use crate::{Options, data, report_peak};
 
 const VALIDATION_BATCHES: usize = 10;
 
@@ -239,7 +240,7 @@ fn missing_input() -> NnError {
     }
 }
 
-fn mean_loss(group: &Group, loss: &Tensor) -> Result<f32, Failure> {
+fn mean_loss(group: &Group, loss: &Tensor) -> Result<f32, Gpt2Error> {
     if group.size() == 1 {
         return Ok(loss.item::<f32>()?);
     }
@@ -259,7 +260,7 @@ pub fn train(
     parallelism: &Parallelism,
     mesh: &Mesh,
     device: &Device,
-) -> Result<(), Failure> {
+) -> Result<(), Gpt2Error> {
     let Options {
         dtype,
         steps,
@@ -290,13 +291,14 @@ pub fn train(
         None => TokenBuffer::from_bytes(data::generated(200_000, seed).as_bytes(), TokenWidth::U8)?,
     };
     let (train, validation) = tokens.split(tokens.len() / 10 * 9)?;
-    let loader = |tokens: TokenBuffer, windows: usize, seed: u64| -> Result<DataLoader, Failure> {
-        let dataset = TokenDataset::random(tokens, config.block, windows, seed)?;
-        Ok(DataLoader::new(dataset, batch, device)?
-            .sampler(DistributedSampler::new(mesh.dp_rank(), dp)?)
-            .drop_last(true)
-            .workers(1))
-    };
+    let loader =
+        |tokens: TokenBuffer, windows: usize, seed: u64| -> Result<DataLoader, Gpt2Error> {
+            let dataset = TokenDataset::random(tokens, config.block, windows, seed)?;
+            Ok(DataLoader::new(dataset, batch, device)?
+                .sampler(DistributedSampler::new(mesh.dp_rank(), dp)?)
+                .drop_last(true)
+                .workers(1))
+        };
     let train = loader(train, steps * batch * dp, seed)?;
     let validation = loader(validation, VALIDATION_BATCHES * batch * dp, seed + 1)?;
     let mut batches = train.iter(0);
@@ -339,7 +341,7 @@ pub fn train(
     let train_step = |stage: &StageGpt,
                       ids: &Tensor,
                       targets: &Tensor|
-     -> Result<(Option<Tensor>, StageGpt), Failure> {
+     -> Result<(Option<Tensor>, StageGpt), Gpt2Error> {
         match &pipeline {
             Some(pipeline) => Ok(pipeline.step(stage, microbatches, |s, i, input| {
                 micro(s, ids, targets, i, input)
@@ -354,7 +356,7 @@ pub fn train(
         }
     };
     let evaluate =
-        |stage: &StageGpt, ids: &Tensor, targets: &Tensor| -> Result<Option<Tensor>, Failure> {
+        |stage: &StageGpt, ids: &Tensor, targets: &Tensor| -> Result<Option<Tensor>, Gpt2Error> {
             match &pipeline {
                 Some(pipeline) => Ok(pipeline.evaluate(microbatches, |i, input| {
                     micro(stage, ids, targets, i, input)
@@ -369,10 +371,7 @@ pub fn train(
     let mut timed = Instant::now();
     for step in 0..steps {
         let rate = schedule.lr(step);
-        let [ids, targets] = batches
-            .next()
-            .ok_or(Failure("training data ran out".into()))??
-            .into_array()?;
+        let [ids, targets] = batches.next().ok_or(Gpt2Error::DataRanOut)??.into_array()?;
         let (loss, grads) = train_step(&stage, &ids, &targets)?;
         optimizer.update(&mut opt_state, &mut stage, &grads, &lr_tensor(rate)?)?;
 

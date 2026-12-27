@@ -1,7 +1,6 @@
 use std::hash::{Hash, Hasher};
 use std::slice::from_ref;
 
-use crate::Failure;
 use cetana::DType;
 use cetana::device::Device;
 use cetana::distributed::{DataParallel, DistributedError, Unit};
@@ -276,7 +275,7 @@ impl UnitGpt {
         })
     }
 
-    pub fn loss(&self, ids: &Tensor, targets: &Tensor) -> Result<Tensor, Failure> {
+    pub fn loss(&self, ids: &Tensor, targets: &Tensor) -> Result<Tensor, DistributedError> {
         let t = ids.dims()[1];
         let pos = self.positions_index.narrow(1, 0, t)?;
         let (tokens, positions) = self.embed.gather()?;
