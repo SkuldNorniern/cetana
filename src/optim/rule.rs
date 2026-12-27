@@ -260,7 +260,9 @@ impl<R: UpdateRule> RuleOptimizer<R> {
         };
         let step = state.step.add_scalar(1.0)?;
         let owned: Vec<bool> = (0..ws.len())
-            .map(|i| unshared(&ws, i, state.slots[i].iter().flatten()))
+            .map(|i| {
+                eager && !state.hyper[i].frozen && unshared(&ws, i, state.slots[i].iter().flatten())
+            })
             .collect();
         let mut next_ws = ws.clone();
         let mut next_slots = state.slots.clone();

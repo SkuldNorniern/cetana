@@ -84,7 +84,9 @@ impl Sgd {
         }
         let c = self.config;
         let owned: Vec<bool> = (0..ws.len())
-            .map(|i| unshared(&ws, i, state.momentum_buffer[i].iter()))
+            .map(|i| {
+                eager && !state.hyper[i].frozen && unshared(&ws, i, state.momentum_buffer[i].iter())
+            })
             .collect();
         let mut next_ws = ws.clone();
         let mut buffers = state.momentum_buffer.clone();

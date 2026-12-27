@@ -117,7 +117,8 @@ pub(super) fn leaves_of<P: Tree>(
 
 /// True when nothing but the parameter tree whose leaves are `ws` holds the storage of
 /// `ws[i]`, and nothing but the optimizer state holds `slots`, so writing them in place
-/// changes no clone. Call it before the update clones either.
+/// changes no clone. Call it before the update clones either. Logs at debug level when a
+/// device leaf misses the fused update this way.
 pub(super) fn unshared<'a>(
     ws: &[Tensor],
     i: usize,
@@ -125,7 +126,17 @@ pub(super) fn unshared<'a>(
 ) -> bool {
     let w = &ws[i];
     let held = ws.iter().filter(|t| t.shares_storage(w)).count();
-    w.storage_holders() == 2 * held && slots.into_iter().all(|t| t.storage_holders() == 1)
+    let reason = if w.storage_holders() != 2 * held {
+        "the parameter has a live clone outside the tree"
+    } else if !slots.into_iter().all(|t| t.storage_holders() == 1) {
+        "optimizer state has a live clone"
+    } else {
+        return true;
+    };
+    if w.updates_in_place() {
+        log::debug!("optimizer leaf {i} takes the unfused update: {reason}");
+    }
+    false
 }
 
 /// True when a fused kernel can update `w` in place from `grad` and `state`.
