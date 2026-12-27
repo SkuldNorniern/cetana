@@ -48,33 +48,39 @@ pub struct MultiheadAttention {
     pub path: AttentionPath,
 }
 
+/// Options of a [`MultiheadAttention`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultiheadAttentionConfig {
+    /// Projections with a bias.
+    pub bias: bool,
+    /// Features of the keys; `embd` when `None`.
+    pub kdim: Option<usize>,
+    /// Features of the values; `embd` when `None`.
+    pub vdim: Option<usize>,
+}
+
+impl Default for MultiheadAttentionConfig {
+    fn default() -> Self {
+        MultiheadAttentionConfig {
+            bias: true,
+            kdim: None,
+            vdim: None,
+        }
+    }
+}
+
 impl MultiheadAttention {
     /// Attention of `heads` heads over `embd` features; `embd` must be a multiple of
-    /// `heads`. Each projection is seeded with its own
-    /// [`fold_seed`] of `seed`.
+    /// `heads`. Each projection is seeded with its own [`fold_seed`] of `seed`.
     pub fn new(
         embd: usize,
         heads: usize,
-        bias: bool,
+        config: MultiheadAttentionConfig,
         seed: u64,
         dtype: DType,
         device: &Device,
     ) -> NnResult<MultiheadAttention> {
-        MultiheadAttention::with_kv_dims(embd, embd, embd, heads, bias, seed, dtype, device)
-    }
-
-    /// Like [`new`](Self::new) for keys of `kdim` features and values of `vdim`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_kv_dims(
-        embd: usize,
-        kdim: usize,
-        vdim: usize,
-        heads: usize,
-        bias: bool,
-        seed: u64,
-        dtype: DType,
-        device: &Device,
-    ) -> NnResult<MultiheadAttention> {
+        let MultiheadAttentionConfig { bias, kdim, vdim } = config;
         if heads == 0 || embd % heads != 0 {
             return Err(NnError::HeadsDoNotDivide { embd, heads });
         }
@@ -83,8 +89,8 @@ impl MultiheadAttention {
         };
         Ok(MultiheadAttention {
             q_proj: linear(embd, 0, embd)?,
-            k_proj: linear(kdim, 1, embd)?,
-            v_proj: linear(vdim, 2, embd)?,
+            k_proj: linear(kdim.unwrap_or(embd), 1, embd)?,
+            v_proj: linear(vdim.unwrap_or(embd), 2, embd)?,
             out_proj: linear(embd, 3, embd)?,
             heads,
             path: AttentionPath::default(),
@@ -295,8 +301,15 @@ mod tests {
         let attn = tensor(&input(&[2, 3], 9, -1.0, 1.0), DType::F32, &cpu);
         for use_padding in [true, false] {
             let op = |v: &[Tensor]| {
-                let layer =
-                    MultiheadAttention::new(4, 2, true, 1, v[0].dtype(), &v[0].device()).unwrap();
+                let layer = MultiheadAttention::new(
+                    4,
+                    2,
+                    MultiheadAttentionConfig::default(),
+                    1,
+                    v[0].dtype(),
+                    &v[0].device(),
+                )
+                .unwrap();
                 let device = v[0].device();
                 let masks = AttentionMasks {
                     attn: Some(attn.to_dtype(v[0].dtype()).unwrap().to(&device).unwrap()),
@@ -318,7 +331,15 @@ mod tests {
     #[test]
     fn padded_keys_do_not_influence_the_output() {
         let cpu = Device::cpu();
-        let layer = MultiheadAttention::new(4, 2, true, 3, DType::F32, &cpu).unwrap();
+        let layer = MultiheadAttention::new(
+            4,
+            2,
+            MultiheadAttentionConfig::default(),
+            3,
+            DType::F32,
+            &cpu,
+        )
+        .unwrap();
         let make = |last: f32| {
             let mut data: Vec<f32> = (0..12).map(|i| (i as f32 * 0.3).sin()).collect();
             data[11] = last;
@@ -351,7 +372,14 @@ mod tests {
             Err(NnError::InvalidInput { .. })
         ));
         assert!(matches!(
-            MultiheadAttention::new(4, 3, true, 1, DType::F32, &cpu),
+            MultiheadAttention::new(
+                4,
+                3,
+                MultiheadAttentionConfig::default(),
+                1,
+                DType::F32,
+                &cpu
+            ),
             Err(NnError::HeadsDoNotDivide { .. })
         ));
         let names = names(&layer);
@@ -363,8 +391,19 @@ mod tests {
     #[test]
     fn causal_flag_hides_later_keys_and_weights_sum_to_one() {
         let cpu = Device::cpu();
-        let layer =
-            MultiheadAttention::with_kv_dims(4, 3, 5, 2, true, 7, DType::F32, &cpu).unwrap();
+        let layer = MultiheadAttention::new(
+            4,
+            2,
+            MultiheadAttentionConfig {
+                kdim: Some(3),
+                vdim: Some(5),
+                ..MultiheadAttentionConfig::default()
+            },
+            7,
+            DType::F32,
+            &cpu,
+        )
+        .unwrap();
         let data = |n: usize, w: usize, seed: f32| {
             let values: Vec<f32> = (0..n * w).map(|i| (i as f32 * seed).sin()).collect();
             Tensor::from_vec(values, &[1, n, w], &cpu).unwrap()

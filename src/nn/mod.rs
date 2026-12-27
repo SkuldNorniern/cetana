@@ -33,7 +33,7 @@ mod upsample;
 use crate::device::Device;
 
 pub use activation::Activation;
-pub use attention::{AttentionMasks, MultiheadAttention};
+pub use attention::{AttentionMasks, MultiheadAttention, MultiheadAttentionConfig};
 pub use cache::KvCache;
 pub use conv::{Conv1d, Conv1dConfig, Conv2d, Conv2dConfig};
 pub use conv_transpose::{
