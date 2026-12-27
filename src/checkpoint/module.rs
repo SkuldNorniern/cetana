@@ -70,7 +70,7 @@ mod tests {
 
     use super::super::temp_path;
     use super::*;
-    use crate::nn::{Activation, BatchNorm2d, Linear, Module, Sequential, gpu_device};
+    use crate::nn::{Activation, BatchNorm2d, BatchStats, Linear, Module, Sequential, gpu_device};
 
     fn net(seed: u64, hidden: usize, device: &Device) -> Sequential {
         Sequential::new()
@@ -142,22 +142,28 @@ mod tests {
 
     fn check_running_stats(device: &Device, label: &str) {
         let path = temp_path(label);
-        let mut source = BatchNorm2d::new(2, 1e-5, 0.1, DType::F32, device).unwrap();
+        let fresh = || {
+            (
+                BatchNorm2d::new(2, 1e-5, 0.1, DType::F32, device).unwrap(),
+                BatchStats::new(2, DType::F32, device).unwrap(),
+            )
+        };
+        let mut source = fresh();
         for step in 0..3 {
             let data: Vec<f32> = (0..36)
                 .map(|i| ((i * 7) % 13) as f32 + step as f32)
                 .collect();
             let x = Tensor::from_vec(data, &[2, 2, 3, 3], device).unwrap();
-            source = source.forward(&x, true).unwrap().1;
+            source.1 = source.0.forward(&x, &source.1, true).unwrap().1;
         }
         save_tree(&path, &source, None).unwrap();
         let data: Vec<f32> = (0..36).map(|i| ((i * 5) % 11) as f32 - 3.0).collect();
         let x = Tensor::from_vec(data, &[2, 2, 3, 3], device).unwrap();
-        let eval = |layer: &BatchNorm2d| -> Vec<f32> {
-            let y = layer.forward(&x, false).unwrap().0;
+        let eval = |(layer, stats): &(BatchNorm2d, BatchStats)| -> Vec<f32> {
+            let y = layer.forward(&x, stats, false).unwrap().0;
             y.to(&Device::cpu()).unwrap().to_vec().unwrap()
         };
-        let target = BatchNorm2d::new(2, 1e-5, 0.1, DType::F32, device).unwrap();
+        let target = fresh();
         assert_ne!(eval(&source), eval(&target));
         let (target, _) = load_tree(&path, &target, &Device::cpu()).unwrap();
         assert_eq!(eval(&source), eval(&target));

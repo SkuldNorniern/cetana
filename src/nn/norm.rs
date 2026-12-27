@@ -183,22 +183,58 @@ impl Module for InstanceNorm {
 /// run over every axis but the channels for any rank.
 pub type BatchNorm1d = BatchNorm2d;
 
-/// Per-channel normalisation of `[n, c, ..]` over the batch and spatial axes, with
-/// running statistics that evaluation uses instead of the batch's own. The running
-/// statistics are leaves like the scale and shift; keep them out of the optimizer.
+/// The running mean and variance of a [`BatchNorm2d`], one value per channel. They are
+/// state rather than parameters: the caller holds them beside the model, so neither a
+/// gradient nor an optimizer reaches them.
+#[derive(Debug, Clone)]
+pub struct BatchStats {
+    pub mean: Tensor,
+    pub var: Tensor,
+}
+
+impl BatchStats {
+    /// Mean zero and variance one.
+    pub fn new(channels: usize, dtype: DType, device: &Device) -> NnResult<BatchStats> {
+        Ok(BatchStats {
+            mean: Init::Zeros.tensor(&[channels], dtype, 0, device)?,
+            var: Init::Ones.tensor(&[channels], dtype, 0, device)?,
+        })
+    }
+}
+
+impl Tree for BatchStats {
+    fn leaves(&self, out: &mut Vec<Tensor>) {
+        out.push(self.mean.clone());
+        out.push(self.var.clone());
+    }
+
+    fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<BatchStats> {
+        Ok(BatchStats {
+            mean: self.mean.rebuild(leaves)?,
+            var: self.var.rebuild(leaves)?,
+        })
+    }
+
+    fn names(&self, prefix: &str, out: &mut Vec<String>) {
+        out.push(join(prefix, "running_mean"));
+        out.push(join(prefix, "running_var"));
+    }
+}
+
+/// Per-channel normalisation of `[n, c, ..]` over the batch and spatial axes with a
+/// learned scale and shift. Evaluation uses the running [`BatchStats`] instead of the
+/// batch's own statistics.
 #[derive(Debug, Clone)]
 pub struct BatchNorm2d {
     pub weight: Tensor,
     pub bias: Tensor,
-    pub running_mean: Tensor,
-    pub running_var: Tensor,
     pub eps: f64,
     /// How far the running statistics move towards each training batch.
     pub momentum: f64,
 }
 
 impl BatchNorm2d {
-    /// Scale one, shift zero, running mean zero and running variance one.
+    /// Scale one and shift zero. Start the statistics with [`BatchStats::new`].
     pub fn new(
         channels: usize,
         eps: f64,
@@ -206,31 +242,33 @@ impl BatchNorm2d {
         dtype: DType,
         device: &Device,
     ) -> NnResult<BatchNorm2d> {
-        let make = |init: Init| init.tensor(&[channels], dtype, 0, device);
         Ok(BatchNorm2d {
-            weight: make(Init::Ones)?,
-            bias: make(Init::Zeros)?,
-            running_mean: make(Init::Zeros)?,
-            running_var: make(Init::Ones)?,
+            weight: Init::Ones.tensor(&[channels], dtype, 0, device)?,
+            bias: Init::Zeros.tensor(&[channels], dtype, 0, device)?,
             eps,
             momentum,
         })
     }
 
-    /// Normalise `x`. In training the batch's own statistics normalise it and the layer
-    /// comes back with its running statistics moved towards them; in evaluation the
-    /// running statistics normalise it and the layer comes back unchanged.
-    pub fn forward(&self, x: &Tensor, train: bool) -> NnResult<(Tensor, BatchNorm2d)> {
+    /// Normalise `x`. In training the batch's own statistics normalise it and `stats`
+    /// come back moved towards them; in evaluation `stats` normalise it and come back
+    /// unchanged.
+    pub fn forward(
+        &self,
+        x: &Tensor,
+        stats: &BatchStats,
+        train: bool,
+    ) -> NnResult<(Tensor, BatchStats)> {
         if !train {
             let y = functional::batch_norm_eval(
                 x,
                 &self.weight,
                 &self.bias,
-                &self.running_mean,
-                &self.running_var,
+                &stats.mean,
+                &stats.var,
                 self.eps,
             )?;
-            return Ok((y, self.clone()));
+            return Ok((y, stats.clone()));
         }
         let batch = functional::batch_norm_train(x, &self.weight, &self.bias, self.eps)?;
         let keep = 1.0 - self.momentum;
@@ -239,10 +277,9 @@ impl BatchNorm2d {
                 .mul_scalar(keep)?
                 .add(&seen.mul_scalar(self.momentum)?)?)
         };
-        let next = BatchNorm2d {
-            running_mean: moved(&self.running_mean, &batch.mean)?,
-            running_var: moved(&self.running_var, &batch.var)?,
-            ..self.clone()
+        let next = BatchStats {
+            mean: moved(&stats.mean, &batch.mean)?,
+            var: moved(&stats.var, &batch.var)?,
         };
         Ok((batch.output, next))
     }
@@ -252,25 +289,20 @@ impl Tree for BatchNorm2d {
     fn leaves(&self, out: &mut Vec<Tensor>) {
         out.push(self.weight.clone());
         out.push(self.bias.clone());
-        out.push(self.running_mean.clone());
-        out.push(self.running_var.clone());
     }
 
     fn rebuild(&self, leaves: &mut dyn Iterator<Item = Tensor>) -> TreeResult<BatchNorm2d> {
         Ok(BatchNorm2d {
             weight: self.weight.rebuild(leaves)?,
             bias: self.bias.rebuild(leaves)?,
-            running_mean: self.running_mean.rebuild(leaves)?,
-            running_var: self.running_var.rebuild(leaves)?,
             eps: self.eps,
             momentum: self.momentum,
         })
     }
 
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
-        for name in ["weight", "bias", "running_mean", "running_var"] {
-            out.push(join(prefix, name));
-        }
+        out.push(join(prefix, "weight"));
+        out.push(join(prefix, "bias"));
     }
 }
 
@@ -327,8 +359,9 @@ mod tests {
 
     fn run(device: &Device) {
         let layer = BatchNorm2d::new(2, 1e-5, 0.1, DType::F32, device).unwrap();
+        let start = BatchStats::new(2, DType::F32, device).unwrap();
         let x = batch(device);
-        let (y, layer) = layer.forward(&x, true).unwrap();
+        let (y, stats) = layer.forward(&x, &start, true).unwrap();
         let values = host(&y);
         for c in 0..2 {
             let channel: Vec<f32> = (0..2)
@@ -339,14 +372,15 @@ mod tests {
             assert!(mean.abs() < 1e-5 && (var - 1.0).abs() < 1e-3);
         }
         let batch_mean = host(&x.mean(&[0, 2, 3], false).unwrap());
-        let running = host(&layer.running_mean);
+        let running = host(&stats.mean);
         for (r, b) in running.iter().zip(&batch_mean) {
             assert!((r - 0.1 * b).abs() < 1e-5);
         }
-        let var_before = host(&layer.running_var);
+        let var_before = host(&stats.var);
         assert!(var_before.iter().all(|&v| v != 1.0));
-        let (eval, after) = layer.forward(&x, false).unwrap();
-        assert_eq!(var_before, host(&after.running_var));
+        let (eval, after) = layer.forward(&x, &stats, false).unwrap();
+        assert_eq!(var_before, host(&after.var));
+        assert_eq!(names(&layer), ["weight", "bias"]);
         let (rm, rv) = (running, var_before);
         let input = host(&x);
         for (i, got) in host(&eval).iter().enumerate() {
@@ -381,11 +415,12 @@ mod tests {
     fn batch_norm_1d_moves_running_statistics_on_flat_rows() {
         let cpu = Device::cpu();
         let layer = BatchNorm1d::new(2, 0.0, 0.5, DType::F32, &cpu).unwrap();
+        let stats = BatchStats::new(2, DType::F32, &cpu).unwrap();
         let x = Tensor::from_slice(&[1.0f32, 3.0, 10.0, 14.0], &[2, 2], &cpu).unwrap();
-        let (y, next) = layer.forward(&x, true).unwrap();
+        let (y, next) = layer.forward(&x, &stats, true).unwrap();
         assert_eq!(host(&y), [-1.0, -1.0, 1.0, 1.0]);
-        assert_eq!(host(&next.running_mean), [2.75, 4.25]);
-        assert_eq!(host(&next.running_var), [20.75, 30.75]);
+        assert_eq!(host(&next.mean), [2.75, 4.25]);
+        assert_eq!(host(&next.var), [20.75, 30.75]);
     }
 
     #[test]

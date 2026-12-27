@@ -51,7 +51,8 @@ pub use lora::Lora;
 pub use module::{Module, ModuleBox, forward_checkpointed};
 pub use module_dict::ModuleDict;
 pub use norm::{
-    BatchNorm1d, BatchNorm2d, InstanceNorm, InstanceNorm1d, InstanceNorm2d, LayerNorm, RMSNorm,
+    BatchNorm1d, BatchNorm2d, BatchStats, InstanceNorm, InstanceNorm1d, InstanceNorm2d, LayerNorm,
+    RMSNorm,
 };
 pub use parametrize::{spectral_norm, weight_norm};
 pub use pool::{
