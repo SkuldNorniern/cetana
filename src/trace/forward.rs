@@ -494,9 +494,13 @@ mod tests {
             .unwrap();
             all_close(&graph.run(&ts).unwrap(), &tangents, 1e-9, name);
             for argnum in 0..xs.len() {
-                let flat_f = |v: &[Tensor]| f(&v.to_vec());
-                let forward = jacfwd(flat_f, argnum)(&xs).unwrap();
-                let reverse = jacrev(flat_f, argnum)(&xs).unwrap();
+                let at = |x: &Tensor, (): &()| {
+                    let mut moved = xs.clone();
+                    moved[argnum] = x.clone();
+                    f(&moved)
+                };
+                let forward = jacfwd(at)(&xs[argnum], &()).unwrap();
+                let reverse = jacrev(at)(&xs[argnum], &()).unwrap();
                 all_close(
                     &forward,
                     &reverse,
@@ -532,7 +536,7 @@ mod tests {
         };
         let want = flat_grad(along, &[0])(from_ref(&x)).unwrap();
         assert_close(&hvp, &want, 1e-12);
-        let hessian = jacfwd(flat_grad(loss, &[0]), 0)(from_ref(&x)).unwrap();
+        let hessian = jacfwd(grad(tree_loss))(&x, &()).unwrap();
         assert_eq!(hessian[0].dims(), &[2, 3, 2, 3]);
         let flat = hessian[0].reshape(&[6, 6]).unwrap();
         let product = flat.matmul(&v.reshape(&[6, 1]).unwrap()).unwrap();
