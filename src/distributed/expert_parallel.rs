@@ -211,7 +211,7 @@ fn send_op(group: &Group, shared: &Shared, rows: &Tensor, after: &Tensor) -> Tra
             let sorted = with_plan(shared, |plan| {
                 let kept = xs[0].narrow(0, plan.kept, 0)?;
                 let received = group.all_to_all_v(&kept, &plan.send, &plan.recv).wait()?;
-                Ok(received.index_select(0, &plan.order)?)
+                Ok(received.index_select(&plan.order, 0)?)
             })
             .map_err(|e| e.in_trace("expert_send"))?;
             Ok(vec![sorted])
@@ -237,7 +237,7 @@ fn return_op(group: &Group, shared: &Shared, y: &Tensor) -> TraceResult<Tensor> 
         move |xs| {
             let (group, shared) = &forward;
             let full = with_plan(shared, |plan| {
-                let sent = xs[0].index_select(0, &plan.inverse)?;
+                let sent = xs[0].index_select(&plan.inverse, 0)?;
                 let returned = group.all_to_all_v(&sent, &plan.recv, &plan.send).wait()?;
                 if plan.kept == plan.slots {
                     return Ok(returned);

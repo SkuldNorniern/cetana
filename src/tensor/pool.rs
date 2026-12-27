@@ -125,7 +125,7 @@ fn adaptive_argmax(x: &Tensor, out: [usize; 2]) -> TensorResult<Tensor> {
     let best = x
         .contiguous()?
         .reshape(&[n, c, h * w])?
-        .index_select(2, &picks)?
+        .index_select(&picks, 2)?
         .reshape(&[n, c, positions, taps])?
         .sort(3, true)?
         .1
@@ -135,7 +135,7 @@ fn adaptive_argmax(x: &Tensor, out: [usize; 2]) -> TensorResult<Tensor> {
         .to_dtype(DType::F32)?
         .reshape(&[1, 1, positions, taps])?
         .broadcast_to(&[n, c, positions, taps])?
-        .gather(3, &best)?
+        .gather(&best, 3)?
         .to_dtype(DType::I32)?
         .reshape(&[n, c, out[0], out[1]])
 }
@@ -150,7 +150,7 @@ pub(crate) fn adaptive_max_pool2d<T: Composite>(
     let values = x
         .contiguous()?
         .reshape(&[n, c, dims[2] * dims[3]])?
-        .gather(2, &indices.reshape(&[n, c, positions])?)?
+        .gather(&indices.reshape(&[n, c, positions])?, 2)?
         .reshape(&[n, c, out[0], out[1]])?;
     Ok((values, indices))
 }

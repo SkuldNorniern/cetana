@@ -153,7 +153,7 @@ fn rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> TensorResult<Tensor> {
 fn cross_entropy_rows(x: &Tensor, targets: &Tensor) -> TensorResult<Vec<Tensor>> {
     let rows = x.dims()[0];
     let log_probs = x.log_softmax(1)?;
-    let picked = log_probs.gather(1, &targets.reshape(&[rows, 1])?)?;
+    let picked = log_probs.gather(&targets.reshape(&[rows, 1])?, 1)?;
     let lse = x.sub(&log_probs)?.narrow(0, 1, 1)?.reshape(&[rows])?;
     Ok(vec![
         picked.neg()?.reshape(&[rows])?,

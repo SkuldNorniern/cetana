@@ -726,7 +726,7 @@ mod tests {
                 "gather",
                 {
                     let i = ids.clone();
-                    Box::new(move |v| v[0].gather(1, &i)?.exp())
+                    Box::new(move |v| v[0].gather(&i, 1)?.exp())
                 },
                 vec![input(&[2, 4], 33, -1.0, 1.0)],
             ),
@@ -1073,7 +1073,7 @@ mod tests {
             (
                 "gather",
                 Box::new(move |v| {
-                    let picked = v[0].gather(1, &ids)?;
+                    let picked = v[0].gather(&ids, 1)?;
                     weigh(&picked.mul(&picked)?.exp()?, 14)
                 }),
                 vec![input(&[2, 4], 15, -1.0, 1.0)],

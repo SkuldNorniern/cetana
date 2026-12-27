@@ -72,7 +72,7 @@ pub fn route(logits: &Tensor, bias: Option<&Tensor>, config: &RouterConfig) -> N
     let (mut weights, chosen) = match bias {
         Some(bias) => {
             let (_, chosen) = scores.add(bias)?.topk(config.top_k, 1, true)?;
-            (scores.gather(1, &chosen)?, chosen)
+            (scores.gather(&chosen, 1)?, chosen)
         }
         None => scores.topk(config.top_k, 1, true)?,
     };
@@ -127,7 +127,7 @@ pub fn dispatch(experts: &Tensor, num_experts: usize) -> NnResult<Dispatch> {
 
 /// Rows of `x`, `[tokens, dim]`, in the sorted order of `d`: `[tokens * k, dim]`.
 pub fn permute(x: &Tensor, d: &Dispatch) -> NnResult<Tensor> {
-    Ok(x.index_select(0, &d.tokens)?)
+    Ok(x.index_select(&d.tokens, 0)?)
 }
 
 /// Rows `y`, `[tokens * k, dim]` in the sorted order of `d`, put back in token order and
@@ -136,7 +136,7 @@ pub fn unpermute(y: &Tensor, d: &Dispatch, weights: &Tensor) -> NnResult<Tensor>
     let (&[tokens, k], &[_, dim]) = (weights.dims(), y.dims()) else {
         return Err(invalid("unpermute", y));
     };
-    let slots = y.index_select(0, &d.inverse)?.reshape(&[tokens, k, dim])?;
+    let slots = y.index_select(&d.inverse, 0)?.reshape(&[tokens, k, dim])?;
     Ok(slots
         .mul(&weights.to_dtype(y.dtype())?.unsqueeze(2)?)?
         .sum(&[1], false)?)

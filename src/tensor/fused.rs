@@ -602,7 +602,7 @@ impl Tensor {
             return Ok((wrap(loss, &[rows])?, wrap(lse, &[rows])?));
         }
         let log_probs = self.log_softmax(1)?;
-        let picked = log_probs.gather(1, &targets.reshape(&[rows, 1])?)?;
+        let picked = log_probs.gather(&targets.reshape(&[rows, 1])?, 1)?;
         let lse = self.sub(&log_probs)?.narrow(0, 1, 1)?.reshape(&[rows])?;
         Ok((picked.neg()?.reshape(&[rows])?, lse.to_dtype(DType::F32)?))
     }

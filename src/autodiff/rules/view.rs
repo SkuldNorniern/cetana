@@ -218,8 +218,8 @@ impl Var {
     }
 
     /// Elements `self[.., index[i, ..], ..]` along `axis`; `index` gets no gradient.
-    pub fn gather(&self, axis: usize, index: &Tensor) -> AutodiffResult<Var> {
-        let value = self.value().gather(axis, index)?;
+    pub fn gather(&self, index: &Tensor, axis: usize) -> AutodiffResult<Var> {
+        let value = self.value().gather(index, axis)?;
         let index_var = Var::new(index.clone());
         Var::recorded(
             Op::Gather(axis),
@@ -247,14 +247,14 @@ impl Var {
     }
 
     /// Slices along `axis` at the positions in the rank-1 `index`.
-    pub fn index_select(&self, axis: usize, index: &Tensor) -> AutodiffResult<Var> {
-        self.gather(axis, &select_index(&self.dims(), axis, index)?)
+    pub fn index_select(&self, index: &Tensor, axis: usize) -> AutodiffResult<Var> {
+        self.gather(&select_index(&self.dims(), axis, index)?, axis)
     }
 
     /// [`gather`](Var::gather) with `index` broadcast over every axis but `axis`.
-    pub fn take_along_axis(&self, axis: usize, index: &Tensor) -> AutodiffResult<Var> {
+    pub fn take_along_axis(&self, index: &Tensor, axis: usize) -> AutodiffResult<Var> {
         let target = along_axis_dims(&self.dims(), axis, index)?;
-        self.gather(axis, &index.broadcast_to(&target)?)
+        self.gather(&index.broadcast_to(&target)?, axis)
     }
 
     /// `self` with `src` written at `index` along `axis`; overwritten elements get no
@@ -359,7 +359,7 @@ mod tests {
         let cpu = Device::cpu();
         let index = Tensor::from_slice(&[2i32, 0, 0, 1, 1, 1], &[2, 3], &cpu).unwrap();
         check_numeric(
-            &|v| v[0].gather(1, &index)?.exp(),
+            &|v| v[0].gather(&index, 1)?.exp(),
             &[input(&[2, 4], 33, -1.0, 1.0)],
             1e-6,
         );
@@ -396,7 +396,7 @@ mod tests {
         check_device(&split, &x, DType::BF16, 5e-2);
         let picked = |v: &[Var]| {
             let index = Tensor::from_slice(&[2i32, 0, 0, 1, 1, 1], &[2, 3], &v[0].device())?;
-            v[0].gather(1, &index)?.mul_scalar(2.0)
+            v[0].gather(&index, 1)?.mul_scalar(2.0)
         };
         check_device(&picked, &[input(&[2, 4], 35, -1.0, 1.0)], DType::F32, 1e-5);
     }
@@ -433,8 +433,8 @@ mod tests {
         let pick = Tensor::from_slice(&[2i32, 0, 2], &[3], &cpu).unwrap();
         let rows = Tensor::from_slice(&[1i32, 0, 1, 2, 2, 0, 1, 2], &[2, 4], &cpu).unwrap();
         let along = Tensor::from_slice(&[3i32, 1], &[1, 2], &cpu).unwrap();
-        check_numeric(&|v| v[0].index_select(0, &pick)?.exp(), &x, 1e-6);
-        check_numeric(&|v| v[0].take_along_axis(1, &along)?.exp(), &x, 1e-6);
+        check_numeric(&|v| v[0].index_select(&pick, 0)?.exp(), &x, 1e-6);
+        check_numeric(&|v| v[0].take_along_axis(&along, 1)?.exp(), &x, 1e-6);
         let target = Tensor::from_slice(&[0i32, 2, 1, 1, 2, 1, 0, 0], &[2, 4], &cpu).unwrap();
         check_numeric(&|v| v[0].scatter(0, &target, &v[1].exp()?), &both, 1e-6);
         let on_device = |v: &[Var]| {
@@ -442,10 +442,10 @@ mod tests {
             let pick = pick.to(&device)?;
             let rows = rows.to(&device)?;
             let target = target.to(&device)?;
-            v[0].index_select(0, &pick)?
+            v[0].index_select(&pick, 0)?
                 .sum(&[0], true)?
                 .add(&v[0].scatter(0, &target, &v[1].exp()?)?)?
-                .add(&v[0].gather(0, &rows)?.sum(&[0], true)?)
+                .add(&v[0].gather(&rows, 0)?.sum(&[0], true)?)
         };
         check_device(&on_device, &both, DType::F32, 1e-5);
         let labels = Tensor::from_slice(&[2i32, 0, 1], &[3], &cpu).unwrap();

@@ -142,7 +142,7 @@ impl Tensor {
     /// `index` has the rank of `self` and extents no larger than `self` off `axis`. On
     /// the host an index outside the axis is an error; on a device it reads zero. Device
     /// tensors need `I32` indices.
-    pub fn gather(&self, axis: usize, index: &Tensor) -> TensorResult<Tensor> {
+    pub fn gather(&self, index: &Tensor, axis: usize) -> TensorResult<Tensor> {
         record(
             || Op::Gather(axis),
             &[self, index],
@@ -267,14 +267,14 @@ pub(crate) fn select_index(dims: &[usize], axis: usize, index: &Tensor) -> Tenso
 
 impl Tensor {
     /// Slices of `self` along `axis` at the positions in the rank-1 `index`.
-    pub fn index_select(&self, axis: usize, index: &Tensor) -> TensorResult<Tensor> {
-        self.gather(axis, &select_index(self.dims(), axis, index)?)
+    pub fn index_select(&self, index: &Tensor, axis: usize) -> TensorResult<Tensor> {
+        self.gather(&select_index(self.dims(), axis, index)?, axis)
     }
 
     /// [`gather`](Tensor::gather) with `index` broadcast over every axis but `axis`.
-    pub fn take_along_axis(&self, axis: usize, index: &Tensor) -> TensorResult<Tensor> {
+    pub fn take_along_axis(&self, index: &Tensor, axis: usize) -> TensorResult<Tensor> {
         let target = along_axis_dims(self.dims(), axis, index)?;
-        self.gather(axis, &index.broadcast_to(&target)?)
+        self.gather(&index.broadcast_to(&target)?, axis)
     }
 
     /// `self` with the elements of `src` written at `index` along `axis`; `src` has the
@@ -332,17 +332,17 @@ mod tests {
         let cpu = Device::cpu();
         let t = iota(&[3, 4]);
         let rows = Tensor::from_slice(&[2i32, 0, 2, 1, 1, 1], &[3, 2], &cpu).unwrap();
-        let by_col = t.gather(1, &rows).unwrap();
+        let by_col = t.gather(&rows, 1).unwrap();
         assert_eq!(by_col.dims(), [3, 2]);
         assert_eq!(
             by_col.to_vec::<f32>().unwrap(),
             [2.0, 0.0, 6.0, 5.0, 9.0, 9.0]
         );
         let down = Tensor::from_slice(&[2i64, 0, 1, 1], &[2, 2], &cpu).unwrap();
-        let by_row = t.gather(0, &down).unwrap();
+        let by_row = t.gather(&down, 0).unwrap();
         assert_eq!(by_row.to_vec::<f32>().unwrap(), [8.0, 1.0, 4.0, 5.0]);
         let view = t.transpose(0, 1).unwrap();
-        let picked = view.gather(0, &Tensor::from_slice(&[1i32, 3], &[1, 2], &cpu).unwrap());
+        let picked = view.gather(&Tensor::from_slice(&[1i32, 3], &[1, 2], &cpu).unwrap(), 0);
         assert_eq!(picked.unwrap().to_vec::<f32>().unwrap(), [1.0, 7.0]);
     }
 
@@ -352,19 +352,19 @@ mod tests {
         let t = iota(&[2, 3]);
         let bad = Tensor::from_slice(&[0i32, 3], &[1, 2], &cpu).unwrap();
         assert!(matches!(
-            t.gather(1, &bad),
+            t.gather(&bad, 1),
             Err(TensorError::Numina(NuminaError::IndexOutOfRange { .. }))
         ));
         let negative = Tensor::from_slice(&[-1i32, 0], &[1, 2], &cpu).unwrap();
-        assert!(t.gather(1, &negative).is_err());
+        assert!(t.gather(&negative, 1).is_err());
         let floats = Tensor::from_slice(&[0.0f32, 1.0], &[1, 2], &cpu).unwrap();
         assert!(matches!(
-            t.gather(1, &floats),
+            t.gather(&floats, 1),
             Err(TensorError::IndexDType { .. })
         ));
         let wide = Tensor::from_slice(&[0i32; 6], &[3, 2], &cpu).unwrap();
-        assert!(t.gather(1, &wide).is_err());
-        assert!(t.gather(2, &bad).is_err());
+        assert!(t.gather(&wide, 1).is_err());
+        assert!(t.gather(&bad, 2).is_err());
     }
 
     #[test]

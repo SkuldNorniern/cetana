@@ -47,8 +47,8 @@ impl Composite for Var {
     fn mul(&self, rhs: &Self) -> AutodiffResult<Self> {
         Var::mul(self, rhs)
     }
-    fn gather(&self, axis: usize, index: &Tensor) -> AutodiffResult<Self> {
-        Var::gather(self, axis, index)
+    fn gather(&self, index: &Tensor, axis: usize) -> AutodiffResult<Self> {
+        Var::gather(self, index, axis)
     }
     fn scatter_add(&self, axis: usize, index: &Tensor, dims: &[usize]) -> AutodiffResult<Self> {
         Var::scatter_add(self, axis, index, dims)

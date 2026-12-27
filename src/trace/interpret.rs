@@ -137,7 +137,7 @@ mod tests {
         let index = Tensor::from_slice(&[1i32, 0, 2, 2, 1, 0], &[2, 3, 1], &x.device())?;
         let gathered = picked
             .permute(&[0, 2, 1])?
-            .gather(2, &index.broadcast_to(&[2, 3, 1])?)?;
+            .gather(&index.broadcast_to(&[2, 3, 1])?, 2)?;
         let tail = picked
             .narrow(1, 2, 1)?
             .reshape(&[2, 10])?

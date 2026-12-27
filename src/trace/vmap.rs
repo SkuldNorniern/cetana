@@ -596,7 +596,7 @@ mod tests {
         let picked = mask.select(&h, &h.neg()?)?;
         let col = picked.sum(&[0], false)?.mul(shared)?;
         let index = Tensor::from_slice(&[1i32, 0, 2, 1], &[2, 2], &x.device())?;
-        let gathered = soft.gather(1, &index)?;
+        let gathered = soft.gather(&index, 1)?;
         let (y, _, _) = h.layer_norm(shared, &shared.neg()?, 1e-5)?;
         let flat = y.reshape(&[6])?.unsqueeze(0)?.broadcast_to(&[2, 6])?;
         let top = h.max(&[1], true)?.sub(&h.min(&[0], true)?)?.exp()?;

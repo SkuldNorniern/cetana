@@ -95,11 +95,11 @@ fn run() -> Result<(), Failure> {
     .floor()?
     .to_dtype(DType::I32)?;
     let x = centers
-        .index_select(0, &pick)?
+        .index_select(&pick, 0)?
         .add(&normal(&[TOKENS, DIM], 0.5, 4, &device)?)?;
     let target = x
         .unsqueeze(1)?
-        .matmul(&maps.index_select(0, &pick)?)?
+        .matmul(&maps.index_select(&pick, 0)?)?
         .squeeze(1)?
         .tanh()?;
     let batch = (x, target);

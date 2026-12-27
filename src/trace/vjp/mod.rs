@@ -280,7 +280,7 @@ fn primary_vjp(
             Some(gather_vjp(g, *axis, arg(ins, 1)?, arg(ins, 0)?.dims())?),
             None,
         ]),
-        Op::ScatterAdd { axis, .. } => Ok(vec![Some(g.gather(*axis, arg(ins, 1)?)?), None]),
+        Op::ScatterAdd { axis, .. } => Ok(vec![Some(g.gather(arg(ins, 1)?, *axis)?), None]),
         Op::Cat0 => {
             let mut at = 0;
             ins.iter()
@@ -367,7 +367,7 @@ fn primary_vjp(
             let (dy, indices) = (arg(ins, 0)?, arg(ins, 1)?);
             let d = dy.dims();
             let plane = |t: &Tensor| t.reshape(&[d[0], d[1], t.numel() / (d[0] * d[1]).max(1)]);
-            let picked = plane(g)?.gather(2, &plane(indices)?)?.reshape(d);
+            let picked = plane(g)?.gather(&plane(indices)?, 2)?.reshape(d);
             Ok(vec![Some(picked?), None])
         }
         Op::AvgPool2dBackward { spec, .. } => some(g.avg_pool2d(spec)),

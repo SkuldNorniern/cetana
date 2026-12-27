@@ -312,7 +312,7 @@ pub fn vocab_parallel_cross_entropy(
 
     let (local, owned) = shard_ids(&targets.reshape(&[rows, 1])?, tp.rank() * share, share)?;
     let mask = owned.to_dtype(flat.dtype())?;
-    let picked = flat.gather(1, &local)?.mul(&mask)?;
+    let picked = flat.gather(&local, 1)?.mul(&mask)?;
     let target_logit = tp.reduce_out(&picked)?;
     Ok(log_norm.sub(&target_logit)?.mean_all()?)
 }

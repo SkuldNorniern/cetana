@@ -223,7 +223,7 @@ pub(crate) fn jvp_rule(
             let Some(tx) = t(0) else {
                 return Ok(vec![None, None]);
             };
-            vec![Some(tx.gather(*axis, arg(outs, 1)?)?), None]
+            vec![Some(tx.gather(arg(outs, 1)?, *axis)?), None]
         }
         Op::Where => {
             let zero = scalar_like(arg(outs, 0)?, 0.0)?;
@@ -304,7 +304,7 @@ pub(crate) fn jvp_rule(
             };
             let d = out.dims();
             let plane = |x: &Tensor| x.reshape(&[d[0], d[1], x.numel() / (d[0] * d[1]).max(1)]);
-            let picked = plane(&tx)?.gather(2, &plane(indices)?)?.reshape(d)?;
+            let picked = plane(&tx)?.gather(&plane(indices)?, 2)?.reshape(d)?;
             vec![Some(picked), None]
         }
         Op::Reduce { .. }

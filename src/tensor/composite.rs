@@ -35,7 +35,7 @@ pub(crate) trait Composite: Sized + Clone {
     fn matmul(&self, rhs: &Self) -> Result<Self, Self::Error>;
     fn add(&self, rhs: &Self) -> Result<Self, Self::Error>;
     fn mul(&self, rhs: &Self) -> Result<Self, Self::Error>;
-    fn gather(&self, axis: usize, index: &Tensor) -> Result<Self, Self::Error>;
+    fn gather(&self, index: &Tensor, axis: usize) -> Result<Self, Self::Error>;
     fn scatter_add(&self, axis: usize, index: &Tensor, dims: &[usize])
     -> Result<Self, Self::Error>;
     fn div(&self, rhs: &Self) -> Result<Self, Self::Error>;
@@ -92,8 +92,8 @@ impl Composite for Tensor {
     fn mul(&self, rhs: &Self) -> TensorResult<Self> {
         Tensor::mul(self, rhs)
     }
-    fn gather(&self, axis: usize, index: &Tensor) -> TensorResult<Self> {
-        Tensor::gather(self, axis, index)
+    fn gather(&self, index: &Tensor, axis: usize) -> TensorResult<Self> {
+        Tensor::gather(self, index, axis)
     }
     fn scatter_add(&self, axis: usize, index: &Tensor, dims: &[usize]) -> TensorResult<Self> {
         Tensor::scatter_add(self, axis, index, dims)
@@ -157,7 +157,7 @@ fn indices(values: &[usize], device: &Device) -> TensorResult<Tensor> {
 
 fn index_select<T: Composite>(x: &T, axis: usize, picks: &[usize]) -> Result<T, T::Error> {
     let index = indices(picks, &x.device_of())?;
-    x.gather(axis, &select_index(&x.extents(), axis, &index)?)
+    x.gather(&select_index(&x.extents(), axis, &index)?, axis)
 }
 
 fn constant<T: Composite>(like: &T, dims: &[usize], value: f64) -> Result<T, T::Error> {

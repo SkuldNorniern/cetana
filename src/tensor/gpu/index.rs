@@ -89,31 +89,31 @@ mod tests {
         let ci = Tensor::from_slice(&idx, &[5, 3], &Device::cpu()).unwrap();
         let gi = Tensor::from_slice(&idx, &[5, 3], &dev).unwrap();
         close(
-            &gt.gather(1, &gi).unwrap(),
-            &ct.gather(1, &ci).unwrap(),
+            &gt.gather(&gi, 1).unwrap(),
+            &ct.gather(&ci, 1).unwrap(),
             0.0,
         );
         let rows: Vec<i32> = (0..2 * 7).map(|i| i * 3 % 5).collect();
         let cr = Tensor::from_slice(&rows, &[2, 7], &Device::cpu()).unwrap();
         let gr = Tensor::from_slice(&rows, &[2, 7], &dev).unwrap();
         close(
-            &gt.gather(0, &gr).unwrap(),
-            &ct.gather(0, &cr).unwrap(),
+            &gt.gather(&gr, 0).unwrap(),
+            &ct.gather(&cr, 0).unwrap(),
             0.0,
         );
         let view = gt.transpose(0, 1).unwrap();
         let cview = ct.transpose(0, 1).unwrap();
         close(
-            &view.gather(1, &gr.transpose(0, 1).unwrap()).unwrap(),
-            &cview.gather(1, &cr.transpose(0, 1).unwrap()).unwrap(),
+            &view.gather(&gr.transpose(0, 1).unwrap(), 1).unwrap(),
+            &cview.gather(&cr.transpose(0, 1).unwrap(), 1).unwrap(),
             0.0,
         );
         let bf = gt.to_dtype(DType::BF16).unwrap();
-        let cbf = bf.gather(1, &gi).unwrap().to_dtype(DType::F32).unwrap();
-        let expect = gt.gather(1, &gi).unwrap().to_dtype(DType::BF16).unwrap();
+        let cbf = bf.gather(&gi, 1).unwrap().to_dtype(DType::F32).unwrap();
+        let expect = gt.gather(&gi, 1).unwrap().to_dtype(DType::BF16).unwrap();
         close(&cbf, &expect.to_dtype(DType::F32).unwrap(), 0.0);
         let stray = Tensor::from_slice(&[9i32, -1], &[1, 2], &dev).unwrap();
-        let zero = gt.gather(1, &stray).unwrap();
+        let zero = gt.gather(&stray, 1).unwrap();
         assert_eq!(zero.to_vec::<f32>().unwrap(), [0.0, 0.0]);
     }
 

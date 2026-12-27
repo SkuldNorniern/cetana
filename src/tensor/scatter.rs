@@ -42,7 +42,7 @@ fn runs<T: Composite>(
 ) -> Result<(T, Tensor, Tensor), T::Error> {
     let (keys, order) = index.to_dtype(DType::F32)?.sort(axis, false)?;
     let n = keys.dims()[axis];
-    let mut folded = src.gather(axis, &order)?;
+    let mut folded = src.gather(&order, axis)?;
     let mut step = 1;
     while step < n {
         let same = keys
@@ -134,7 +134,7 @@ pub(crate) fn scatter_reduce<T: Composite>(
                 let nan = indicator(&t.ne(t)?, t)?.mul(&indicator(&to.ne(to)?, t)?)?;
                 indicator(&t.eq(to)?, t)?.add(&nan)?.gt(&scalar(t, 0.5)?)
             };
-            let from_src = ties(&like, &best.gather(axis, index)?)?;
+            let from_src = ties(&like, &best.gather(index, axis)?)?;
             let mut from_self = ties(&own, &best)?;
             if !include_self {
                 from_self = indicator(&from_self, &own)?

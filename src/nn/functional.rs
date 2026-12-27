@@ -248,7 +248,7 @@ pub fn embedding(weight: &Tensor, ids: &Tensor) -> NnResult<Tensor> {
     }
     let flat = ids.to(&weight.device())?.reshape(&[n, 1])?;
     let index = flat.broadcast_to(&[n, dim])?;
-    Ok(weight.gather(0, &index)?.reshape(&shape)?)
+    Ok(weight.gather(&index, 0)?.reshape(&shape)?)
 }
 
 /// Zero each element with probability `p` and scale the rest by `1 / (1 - p)`, using a

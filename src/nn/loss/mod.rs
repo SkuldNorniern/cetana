@@ -166,7 +166,7 @@ pub fn nll(log_probs: &Tensor, targets: &Tensor, config: &NllConfig) -> NnResult
     let classes = log_probs.dims().get(1).copied().unwrap_or(1);
     let (safe, weights) = target_weights(targets, classes, config)?;
     let index = safe.unsqueeze(1)?;
-    let picked = log_probs.gather(1, &index)?.squeeze(1)?;
+    let picked = log_probs.gather(&index, 1)?.squeeze(1)?;
     weighted(picked.neg()?, weights, config.reduction)
 }
 
@@ -274,7 +274,7 @@ fn smoothed(
     let (_, mask) = target_weights(targets, classes, &kept)?;
     let dtype = log_probs.dtype();
     let picked = log_probs
-        .gather(1, &safe.unsqueeze(1)?)?
+        .gather(&safe.unsqueeze(1)?, 1)?
         .squeeze(1)?
         .neg()?;
     let spread = match &config.weight {
