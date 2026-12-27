@@ -97,7 +97,7 @@ impl Tensor {
         };
         let one = Tensor::full(&[1], 1.0, DType::F32, &device)?;
         let zero = Tensor::full(&[1], 0.0, DType::F32, &device)?;
-        let flags = set.where_(&one, &zero)?;
+        let flags = set.select(&one, &zero)?;
         let folded = if any {
             flags.max(axes, keepdim)?
         } else {
@@ -112,5 +112,5 @@ impl Tensor {
 pub(crate) fn finite_max(t: &Tensor, axes: &[usize]) -> TensorResult<Tensor> {
     let top = t.max(axes, true)?;
     let zero = Tensor::full(&[1], 0.0, t.dtype(), &t.device())?;
-    top.isfinite()?.where_(&top, &zero)
+    top.isfinite()?.select(&top, &zero)
 }

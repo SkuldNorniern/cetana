@@ -132,7 +132,7 @@ impl Composite for Tensor {
         Tensor::cat(parts, axis)
     }
     fn choose(mask: &Tensor, on_true: &Self, on_false: &Self) -> TensorResult<Self> {
-        mask.where_(on_true, on_false)
+        mask.select(on_true, on_false)
     }
 }
 

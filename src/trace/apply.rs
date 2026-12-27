@@ -47,7 +47,7 @@ fn primitive(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
         Op::Classify(class) => one(x?.classify(*class)),
         Op::Atan2 => one(x?.atan2(at(inputs, 1)?)),
         Op::Compare(kind) => one(x?.compare(*kind, at(inputs, 1)?)),
-        Op::Where => one(x?.where_(at(inputs, 1)?, at(inputs, 2)?)),
+        Op::Where => one(x?.select(at(inputs, 1)?, at(inputs, 2)?)),
         Op::Reduce {
             kind,
             axes,

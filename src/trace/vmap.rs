@@ -231,7 +231,7 @@ fn rule(
                     } else {
                         pred.0.reshape(&dims)?
                     };
-                    Ok((choice.where_(&a, &b)?, batched))
+                    Ok((choice.select(&a, &b)?, batched))
                 })
                 .collect::<TraceResult<Vec<_>>>()
                 .map(Some)
@@ -592,7 +592,7 @@ mod tests {
         let h = x.matmul(w)?.add(bias)?.gelu()?;
         let soft = h.softmax(1)?;
         let mask = h.gt(&h.mean(&[1], true)?)?;
-        let picked = mask.where_(&h, &h.neg()?)?;
+        let picked = mask.select(&h, &h.neg()?)?;
         let col = picked.sum(&[0], false)?.mul(shared)?;
         let index = Tensor::from_slice(&[1i32, 0, 2, 1], &[2, 2], &x.device())?;
         let gathered = soft.gather(1, &index)?;

@@ -288,7 +288,7 @@ impl Tensor {
             src.dtype(),
             &src.device(),
         )?)?;
-        hit.where_(&src.scatter_add(axis, index, dims)?, self)
+        hit.select(&src.scatter_add(axis, index, dims)?, self)
     }
 
     /// `self` plus the slices of `src` added along `axis` at the positions in the rank-1

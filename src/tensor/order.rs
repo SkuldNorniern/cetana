@@ -68,7 +68,7 @@ pub(crate) fn median<T: Composite>(
     let value = T::choose(&nan, &last, &sorted.narrow(axis, middle, 1)?)?;
     let float = |at: usize| position(&index, axis, at)?.to_dtype(DType::F32);
     let index = nan
-        .where_(&float(n - 1)?, &float(middle)?)?
+        .select(&float(n - 1)?, &float(middle)?)?
         .to_dtype(DType::I32)?;
     Ok((
         drop_axis(value, axis, keepdim)?,

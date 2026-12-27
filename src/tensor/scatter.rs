@@ -21,14 +21,14 @@ fn scalar(like: &Tensor, value: f64) -> TensorResult<Tensor> {
 
 /// 1 where `mask`, else 0, in the dtype of `like`.
 fn indicator(mask: &Tensor, like: &Tensor) -> TensorResult<Tensor> {
-    mask.where_(&scalar(like, 1.0)?, &scalar(like, 0.0)?)
+    mask.select(&scalar(like, 1.0)?, &scalar(like, 0.0)?)
 }
 
 /// `b` where it beats `a` or is NaN, else `a`.
 fn pick(a: &Tensor, b: &Tensor, max: bool) -> TensorResult<Tensor> {
     let beats = if max { b.gt(a)? } else { b.lt(a)? };
     let nan = b.ne(b)?;
-    nan.where_(b, &beats.where_(b, a)?)
+    nan.select(b, &beats.select(b, a)?)
 }
 
 /// Elements of `src` ordered so equal indices are adjacent along `axis`, folded by pointer
@@ -103,7 +103,7 @@ pub(crate) fn scatter_reduce<T: Composite>(
                 total = total.add(x)?;
                 count = count.add(&scalar(&like, 1.0)?)?;
             } else {
-                count = hit.where_(&count, &scalar(&like, 1.0)?)?;
+                count = hit.select(&count, &scalar(&like, 1.0)?)?;
             }
             let mean = total.div(&T::lift(count))?;
             T::choose(&hit, &mean, x)
@@ -124,12 +124,12 @@ pub(crate) fn scatter_reduce<T: Composite>(
             let (folded, heads, ordered) = runs(&like, axis, index, |a, b| pick(a, b, max))?;
             let zero = scalar(&like, 0.0)?;
             let mut best = heads
-                .where_(&folded, &zero)?
+                .select(&folded, &zero)?
                 .scatter_add(axis, &ordered, &dims)?;
             if include_self {
                 best = pick(&own, &best, max)?;
             }
-            let best = hit.where_(&best, &own)?;
+            let best = hit.select(&best, &own)?;
             let ties = |t: &Tensor, to: &Tensor| -> TensorResult<Tensor> {
                 let nan = indicator(&t.ne(t)?, t)?.mul(&indicator(&to.ne(to)?, t)?)?;
                 indicator(&t.eq(to)?, t)?.add(&nan)?.gt(&scalar(t, 0.5)?)

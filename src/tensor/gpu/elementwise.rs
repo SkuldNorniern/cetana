@@ -424,8 +424,8 @@ mod tests {
                     gm.broadcast_to(gmask.dims()).unwrap(),
                 );
                 assert_same::<bool>(&gmask, &cmask);
-                let picked = gmask.where_(&gt, &gx).unwrap();
-                close(&picked, &cmask.where_(&ct, &cx).unwrap(), tol(dtype, 1e-6));
+                let picked = gmask.select(&gt, &gx).unwrap();
+                close(&picked, &cmask.select(&ct, &cx).unwrap(), tol(dtype, 1e-6));
             }
         }
         let dims = [4usize, 5, 6];
@@ -437,8 +437,8 @@ mod tests {
             let (cm, gm) = (va.lt(&vb).unwrap(), vga.lt(&vgb).unwrap());
             assert_same::<bool>(&gm, &cm);
             close(
-                &gm.where_(&vga, &vgb).unwrap(),
-                &cm.where_(&va, &vb).unwrap(),
+                &gm.select(&vga, &vgb).unwrap(),
+                &cm.select(&va, &vb).unwrap(),
                 0.0,
             );
         }
@@ -458,7 +458,7 @@ mod tests {
             Err(TensorError::UnsupportedOnDevice { op: "compare", .. })
         ));
         assert!(matches!(
-            ga.where_(&ga, &ga),
+            ga.select(&ga, &ga),
             Err(TensorError::DTypeMismatch { .. })
         ));
     }

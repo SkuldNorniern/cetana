@@ -634,7 +634,7 @@ mod tests {
                 "where",
                 {
                     let m = mask.clone();
-                    Box::new(move |v| Var::where_(&m, &v[0], &v[1]))
+                    Box::new(move |v| Var::select(&m, &v[0], &v[1]))
                 },
                 ab.clone(),
             ),
@@ -1058,7 +1058,7 @@ mod tests {
                     let b = v[0].narrow(1, 2, 2)?.mul(&v[0].narrow(1, 1, 2)?)?;
                     let joined =
                         Tensor::cat(&[a, b.transpose(0, 1)?.contiguous()?.transpose(0, 1)?], 0)?;
-                    let picked = joined.gt(&v[1])?.where_(&joined, &v[1].mul(&v[1])?)?;
+                    let picked = joined.gt(&v[1])?.select(&joined, &v[1].mul(&v[1])?)?;
                     let top = picked.max(&[1], true)?.add(&picked.min(&[0], true)?)?;
                     let mixed = v[0].matmul_bias(&v[2], &v[1].narrow(0, 0, 1)?.squeeze(0)?)?;
                     let tail = mixed.abs()?.add(&mixed.relu()?.maximum_scalar(0.1)?)?;

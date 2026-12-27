@@ -297,7 +297,7 @@ impl Adam {
                     let device = flag.device();
                     let zero = Tensor::zeros(&[1], DType::F32, &device)?;
                     let one = Tensor::ones(&[1], DType::F32, &device)?;
-                    skipped.add(&flag.ne(&zero)?.where_(&one, &zero)?)?
+                    skipped.add(&flag.ne(&zero)?.select(&one, &zero)?)?
                 }
                 None => skipped.clone(),
             };

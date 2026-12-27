@@ -228,7 +228,7 @@ pub(crate) fn jvp_rule(
             let zero = scalar_like(arg(outs, 0)?, 0.0)?;
             let on = t(1).unwrap_or_else(|| zero.clone());
             let off = t(2).unwrap_or(zero);
-            one(arg(ins, 0)?.where_(&on, &off))?
+            one(arg(ins, 0)?.select(&on, &off))?
         }
         Op::Reduce {
             kind: ReduceOp::Max | ReduceOp::Min,
@@ -241,7 +241,7 @@ pub(crate) fn jvp_rule(
             };
             let picked = expand_reduced(out, x.dims(), axes, *keepdim)?;
             let (one_, zero) = (scalar_like(x, 1.0)?, scalar_like(x, 0.0)?);
-            let share = x.eq(&picked)?.where_(&one_, &zero)?;
+            let share = x.eq(&picked)?.select(&one_, &zero)?;
             let count = share.sum(axes, *keepdim)?;
             one(tx.mul(&share)?.sum(axes, *keepdim)?.div(&count))?
         }

@@ -71,7 +71,7 @@ impl Tensor {
     }
 
     /// Elements of `on_true` where this bool tensor is true, else of `on_false`.
-    pub fn where_(&self, on_true: &Tensor, on_false: &Tensor) -> TensorResult<Tensor> {
+    pub fn select(&self, on_true: &Tensor, on_false: &Tensor) -> TensorResult<Tensor> {
         record(
             || Op::Where,
             &[self, on_true, on_false],
@@ -313,7 +313,7 @@ mod tests {
         assert!((sig[1] - 0.5).abs() < 1e-6);
         let mask = a.gt(&t(&[0.0], &[1])).unwrap();
         assert_eq!(mask.dtype(), DType::Bool);
-        let picked = mask.where_(&a, &t(&[9.0], &[1])).unwrap();
+        let picked = mask.select(&a, &t(&[9.0], &[1])).unwrap();
         assert_eq!(picked.to_vec::<f32>().unwrap(), [9.0, 9.0, 2.0]);
     }
 

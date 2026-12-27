@@ -133,7 +133,7 @@ mod tests {
         let top = soft.max(&[1], true)?;
         let kept = h.sub(&top)?.exp()?.mean(&[2], false)?;
         let mask = h.gt(&h.mean(&[2], true)?)?;
-        let picked = mask.where_(&h, &h.neg()?)?;
+        let picked = mask.select(&h, &h.neg()?)?;
         let index = Tensor::from_slice(&[1i32, 0, 2, 2, 1, 0], &[2, 3, 1], &x.device())?;
         let gathered = picked
             .permute(&[0, 2, 1])?

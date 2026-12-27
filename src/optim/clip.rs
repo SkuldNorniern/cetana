@@ -111,8 +111,8 @@ pub(crate) fn clip_scale(total: &Tensor, max_norm: f64, eps: f64) -> OptimResult
     let one = Tensor::ones(&[1], DType::F32, &device)?;
     let norm = total.sqrt()?;
     let ratio = Tensor::full(&[1], max_norm, DType::F32, &device)?.div(&norm.add_scalar(eps)?)?;
-    let below = ratio.lt(&one)?.where_(&ratio, &one)?;
-    let scale = norm.isfinite()?.where_(&below, &one)?;
+    let below = ratio.lt(&one)?.select(&ratio, &one)?;
+    let scale = norm.isfinite()?.select(&below, &one)?;
     Ok((norm, scale))
 }
 

@@ -232,7 +232,7 @@ impl Tensor {
         let full = |v: f64| Tensor::full(&[1], v, self.dtype(), &self.device());
         draws
             .lt(&self.to_dtype(DType::F32)?)?
-            .where_(&full(1.0)?, &full(0.0)?)
+            .select(&full(1.0)?, &full(0.0)?)
     }
 }
 

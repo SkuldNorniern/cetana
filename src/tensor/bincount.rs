@@ -32,9 +32,9 @@ fn bins(x: &Tensor, len: usize) -> TensorResult<(Tensor, Tensor)> {
     let below = value.lt(&full(len as f64)?)?;
     let inside = value
         .ge(&zero)?
-        .where_(&below.where_(&full(1.0)?, &zero)?, &zero)?
+        .select(&below.select(&full(1.0)?, &zero)?, &zero)?
         .gt(&zero)?;
-    let index = inside.where_(&value, &zero)?.to_dtype(DType::I32)?;
+    let index = inside.select(&value, &zero)?.to_dtype(DType::I32)?;
     Ok((index, inside))
 }
 

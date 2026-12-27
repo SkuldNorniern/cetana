@@ -151,7 +151,7 @@ impl GradScaler {
         let unscaled = scale_all(&tensors, &inverse)?;
         let total = joint_sum_of_squares(&unscaled, &device)?;
         let finite = total.sub(&total)?.eq(&zero)?;
-        Ok((unscaled, finite.where_(&zero, &one)?))
+        Ok((unscaled, finite.select(&zero, &one)?))
     }
 
     /// Back the scale off after an overflow, or grow it after `growth_interval` clean
@@ -170,8 +170,8 @@ impl GradScaler {
         let grow = next.ge(&interval)?;
         let grown = state.scale.mul_scalar(self.config.growth_factor)?;
         let backed = state.scale.mul_scalar(self.config.backoff_factor)?;
-        let scale = overflow.where_(&backed, &grow.where_(&grown, &state.scale)?)?;
-        let tracker = overflow.where_(&zero, &grow.where_(&zero, &next)?)?;
+        let scale = overflow.select(&backed, &grow.select(&grown, &state.scale)?)?;
+        let tracker = overflow.select(&zero, &grow.select(&zero, &next)?)?;
         state.scale = scale;
         state.growth_tracker = tracker;
         Ok(())

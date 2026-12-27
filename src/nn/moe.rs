@@ -163,7 +163,7 @@ pub fn drop_over_capacity(
     let device = experts.device();
     let keep = rank.le(&Tensor::full(&[1], capacity as f64, DType::F32, &device)?)?;
     let dropped = Tensor::full(&[1], num_experts as f64, DType::F32, &device)?;
-    let kept = keep.where_(&by_choice.to_dtype(DType::F32)?, &dropped)?;
+    let kept = keep.select(&by_choice.to_dtype(DType::F32)?, &dropped)?;
     Ok(kept
         .reshape(&[k, tokens])?
         .transpose(0, 1)?

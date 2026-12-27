@@ -29,7 +29,7 @@ impl Tensor {
     /// against `value`.
     pub fn masked_fill(&self, value: &Tensor, fill: f64) -> TensorResult<Tensor> {
         let fill = Tensor::full(&[1], fill, value.dtype(), &value.device())?;
-        self.where_(&fill, value)
+        self.select(&fill, value)
     }
 
     fn triangle(&self, diagonal: isize, lower: bool) -> TensorResult<Tensor> {
@@ -42,7 +42,7 @@ impl Tensor {
         };
         let mask = Tensor::triangle_mask(rows, cols, diagonal, lower, &self.device())?;
         let zero = Tensor::full(&[1], 0.0, self.dtype(), &self.device())?;
-        mask.where_(self, &zero)
+        mask.select(self, &zero)
     }
 
     /// Lower triangle of the last two dimensions, the rest zero; `diagonal` is the

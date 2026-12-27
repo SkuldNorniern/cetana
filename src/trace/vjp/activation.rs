@@ -18,8 +18,8 @@ pub(crate) fn unary_vjp(op: UnaryOp, x: &Tensor, out: &Tensor, g: &Tensor) -> Te
         UnaryOp::Neg => g.neg(),
         UnaryOp::Abs => {
             let zero = scalar_like(x, 0.0)?;
-            let up = x.gt(&zero)?.where_(g, &zero)?;
-            let down = x.lt(&zero)?.where_(g, &zero)?;
+            let up = x.gt(&zero)?.select(g, &zero)?;
+            let down = x.lt(&zero)?.select(g, &zero)?;
             up.sub(&down)
         }
         UnaryOp::Exp => g.mul(out),
@@ -31,7 +31,7 @@ pub(crate) fn unary_vjp(op: UnaryOp, x: &Tensor, out: &Tensor, g: &Tensor) -> Te
         UnaryOp::Sigmoid => g.mul(&out.mul(&out.neg()?.add_scalar(1.0)?)?),
         UnaryOp::Relu => {
             let zero = scalar_like(x, 0.0)?;
-            x.gt(&zero)?.where_(g, &zero)
+            x.gt(&zero)?.select(g, &zero)
         }
         UnaryOp::Gelu => x.gelu_backward(g),
         UnaryOp::Silu => g.mul(&silu_slope(x)?),

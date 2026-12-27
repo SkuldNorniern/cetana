@@ -81,7 +81,7 @@ pub fn ctc_loss(
         let (dtype, device) = (losses.dtype(), losses.device());
         let infinite = losses.eq(&Tensor::full(&[1], f64::INFINITY, dtype, &device)?)?;
         let zeros = Tensor::zeros(losses.dims(), dtype, &device)?;
-        losses = infinite.where_(&zeros, &losses)?;
+        losses = infinite.select(&zeros, &losses)?;
     }
     match config.reduction {
         Reduction::Mean => {

@@ -151,7 +151,7 @@ pub(super) fn skip_mask(flag: &Tensor, device: &Device) -> OptimResult<Tensor> {
 pub(super) fn guard(flag: Option<&Tensor>, old: &Tensor, new: Tensor) -> OptimResult<Tensor> {
     match flag {
         None => Ok(new),
-        Some(flag) => Ok(skip_mask(flag, &new.device())?.where_(old, &new)?),
+        Some(flag) => Ok(skip_mask(flag, &new.device())?.select(old, &new)?),
     }
 }
 
@@ -160,7 +160,7 @@ pub(super) fn hit(flag: &Tensor) -> OptimResult<Tensor> {
     let device = flag.device();
     let one = Tensor::ones(&[1], DType::F32, &device)?;
     let zero = Tensor::zeros(&[1], DType::F32, &device)?;
-    Ok(skip_mask(flag, &device)?.where_(&one, &zero)?)
+    Ok(skip_mask(flag, &device)?.select(&one, &zero)?)
 }
 
 /// `step + 1`, or `step` where `flag` is set.

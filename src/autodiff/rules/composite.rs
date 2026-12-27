@@ -87,7 +87,7 @@ impl Composite for Var {
         Var::cat(parts, axis)
     }
     fn choose(mask: &Tensor, on_true: &Self, on_false: &Self) -> AutodiffResult<Self> {
-        Var::where_(mask, on_true, on_false)
+        Var::select(mask, on_true, on_false)
     }
 }
 

@@ -64,7 +64,7 @@ impl Fused {
                 Step::BinaryScalar(op, a, s) => at(*a)?.binary_scalar(*op, *s)?,
                 Step::Unary(op, a) => at(*a)?.unary(*op)?,
                 Step::Compare(op, a, b) => at(*a)?.compare(*op, at(*b)?)?,
-                Step::Where(m, a, b) => at(*m)?.where_(at(*a)?, at(*b)?)?,
+                Step::Where(m, a, b) => at(*m)?.select(at(*a)?, at(*b)?)?,
             };
             values.push(value);
         }
@@ -410,12 +410,12 @@ mod tests {
         let (x, w, b) = (&v[0], &v[1], &v[2]);
         let h = x.mul(w)?.add(b)?.gelu()?.mul_scalar(2.0)?;
         let mask = h.gt(&b.mul_scalar(0.1)?)?;
-        let picked = mask.where_(&h, &h.neg()?)?.relu()?;
+        let picked = mask.select(&h, &h.neg()?)?.relu()?;
         let mixed = x.matmul(&w.transpose(0, 1)?)?.add(&picked)?.sigmoid()?;
         Ok(vec![
             picked.sub_scalar(1.0)?.exp()?,
             mixed,
-            mask.where_(x, w)?,
+            mask.select(x, w)?,
         ])
     }
 

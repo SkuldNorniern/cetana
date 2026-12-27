@@ -370,8 +370,8 @@ mod tests {
             ca.gt(&cb).unwrap().to_vec::<bool>().unwrap()
         );
         agree(
-            mask.where_(&ga, &gb),
-            ca.gt(&cb).unwrap().where_(&ca, &cb),
+            mask.select(&ga, &gb),
+            ca.gt(&cb).unwrap().select(&ca, &cb),
             0.0,
         );
         for axes in [&[0usize][..], &[1], &[0, 1]] {

@@ -188,7 +188,7 @@ fn hidden(c: &AttentionConfig<'_>, e: Extent, q: &Tensor) -> TensorResult<Vec<Te
         let pos =
             Tensor::arange(0.0, e.tk as f64, 1.0, DType::F32, &device)?.reshape(&[e.tk, 1])?;
         let one = Tensor::full(&[1], 1.0, DType::F32, &device)?;
-        let doc = pos.ge(&starts)?.where_(&one, &zero)?.sum(&[1], false)?;
+        let doc = pos.ge(&starts)?.select(&one, &zero)?.sum(&[1], false)?;
         masks.push(doc.reshape(&[e.tq, 1])?.ne(&doc.reshape(&[1, e.tk])?)?);
     }
     Ok(masks)

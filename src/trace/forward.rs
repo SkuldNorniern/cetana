@@ -253,7 +253,7 @@ mod tests {
                     let top = h
                         .max(&[1], false)?
                         .add(&h.min(&[0], false)?.sum(&[0], true)?)?;
-                    let picked = h.gt(&v[1])?.where_(&h.exp()?, &v[1].sin()?)?;
+                    let picked = h.gt(&v[1])?.select(&h.exp()?, &v[1].sin()?)?;
                     Ok(vec![picked, top, h.maximum(&v[0])?.mul_scalar(3.0)?])
                 }),
                 vec![input(&[2, 3], 1, 0.2, 1.5), input(&[2, 3], 2, 0.5, 2.0)],

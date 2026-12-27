@@ -377,8 +377,8 @@ pub fn cosine_embedding_loss(
         .sqrt()?;
     let cos = square(x1, x2)?.div(&scale)?;
     let zero = Tensor::zeros(cos.dims(), cos.dtype(), &cos.device())?;
-    let same = equals(y, 1.0)?.where_(&cos.neg()?.add_scalar(1.0)?, &zero)?;
-    let other = equals(y, -1.0)?.where_(&cos.add_scalar(-margin)?.relu()?, &zero)?;
+    let same = equals(y, 1.0)?.select(&cos.neg()?.add_scalar(1.0)?, &zero)?;
+    let other = equals(y, -1.0)?.select(&cos.add_scalar(-margin)?.relu()?, &zero)?;
     reduction.apply(same.add(&other)?)
 }
 
@@ -390,7 +390,7 @@ pub fn hinge_embedding_loss(
     reduction: Reduction,
 ) -> NnResult<Tensor> {
     let apart = x.neg()?.add_scalar(margin)?.relu()?;
-    reduction.apply(equals(y, 1.0)?.where_(x, &apart)?)
+    reduction.apply(equals(y, 1.0)?.select(x, &apart)?)
 }
 
 /// Negative log-likelihood of `target` under normals of mean `input` and variance `var`,
@@ -436,13 +436,13 @@ pub fn poisson_nll_loss(
     if full {
         let one = Tensor::full(&[1], 1.0, target.dtype(), &target.device())?;
         let large = target.gt(&one)?;
-        let t = large.where_(target, &one)?;
+        let t = large.select(target, &one)?;
         let stirling = t
             .mul(&t.log()?)?
             .sub(&t)?
             .add(&t.mul_scalar(TAU)?.log()?.mul_scalar(0.5)?)?;
         let zero = Tensor::zeros(target.dims(), target.dtype(), &target.device())?;
-        losses = losses.add(&large.where_(&stirling, &zero)?)?;
+        losses = losses.add(&large.select(&stirling, &zero)?)?;
     }
     reduction.apply(losses)
 }
@@ -488,7 +488,7 @@ pub fn smooth_l1(
     let small = abs.lt(&limit)?;
     let quadratic = diff.mul(&diff)?.mul_scalar(0.5 / beta)?;
     let linear = abs.sub_scalar(0.5 * beta)?;
-    reduction.apply(small.where_(&quadratic, &linear)?)
+    reduction.apply(small.select(&quadratic, &linear)?)
 }
 
 /// Squared differences.
@@ -528,10 +528,10 @@ pub fn kl_div(
         let zero = Tensor::full(&[1], 0.0, dtype, &device)?;
         let positive = target.gt(&zero)?;
         let one = Tensor::full(&[1], 1.0, dtype, &device)?;
-        let safe = positive.where_(target, &one)?;
+        let safe = positive.select(target, &one)?;
         let pointwise = target.mul(&safe.log()?.sub(log_input)?)?;
         let zeros = Tensor::zeros(target.dims(), dtype, &device)?;
-        positive.where_(&pointwise, &zeros)?
+        positive.select(&pointwise, &zeros)?
     };
     reduction.apply(losses)
 }

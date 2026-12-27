@@ -37,7 +37,7 @@ fn norm<T: Composite>(x: &T, p: f64, axis: usize, keepdim: bool) -> Result<T, T:
         let values = x.values();
         let nonzero = values
             .ne(&scalar(x, 0.0)?)?
-            .where_(&scalar(x, 1.0)?, &scalar(x, 0.0)?)?;
+            .select(&scalar(x, 1.0)?, &scalar(x, 0.0)?)?;
         return Ok(T::lift(nonzero.sum(&[axis], keepdim)?));
     }
     if p == 1.0 {

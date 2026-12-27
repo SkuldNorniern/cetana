@@ -222,7 +222,7 @@ impl Tensor {
             let one = Tensor::full(&[1], 1.0, DType::F32, &p.device())?;
             let zero = Tensor::full(&[1], 0.0, DType::F32, &p.device())?;
             below
-                .where_(&one, &zero)?
+                .select(&one, &zero)?
                 .sum(&[2], false)?
                 .minimum_scalar((classes - 1) as f64)?
                 .to_dtype(DType::I32)?

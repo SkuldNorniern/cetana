@@ -32,7 +32,7 @@ fn extremum_grad(
 ) -> TensorResult<Tensor> {
     let picked = expand_reduced(y, x.dims(), axes, keepdim)?;
     let (one, zero) = (scalar_like(x, 1.0)?, scalar_like(x, 0.0)?);
-    let share = x.eq(&picked)?.where_(&one, &zero)?;
+    let share = x.eq(&picked)?.select(&one, &zero)?;
     let count = share.sum(axes, true)?;
     let spread = expand_reduced(grad, x.dims(), axes, keepdim)?;
     share.mul(&spread.div(&count)?)

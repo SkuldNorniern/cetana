@@ -190,7 +190,7 @@ impl Lbfgs {
             let mut newer = new;
             old.iter()
                 .map(|slot| {
-                    let next = keep.where_(&newer, slot)?;
+                    let next = keep.select(&newer, slot)?;
                     newer = slot.clone();
                     Ok(next)
                 })
@@ -200,7 +200,7 @@ impl Lbfgs {
         let new_rho = one.div(&ys)?;
         let new_s = push(&state.s, s)?;
         let new_rho = push(&state.rho, new_rho)?;
-        let gamma = keep.where_(&ys.div(&dot(&y, &y)?)?, &state.gamma)?;
+        let gamma = keep.select(&ys.div(&dot(&y, &y)?)?, &state.gamma)?;
         let new_y = push(&state.y, y)?;
 
         let mut q = g.neg()?;
@@ -220,7 +220,7 @@ impl Lbfgs {
         let zero = Tensor::zeros(&[], DType::F32, &device)?;
         let started = scalar_on(&state.step, &device)?.gt(&zero)?;
         let shortened = one.div(&g.abs()?.sum_all()?)?.minimum(&one)?;
-        let rate = started.where_(&one, &shortened)?.mul(&lr)?;
+        let rate = started.select(&one, &shortened)?.mul(&lr)?;
 
         let mut next_ws = ws.clone();
         let mut deltas = Vec::with_capacity(trained.len());

@@ -266,7 +266,7 @@ impl Var {
         let hit =
             ones.scatter_add(axis, index, &dims)?
                 .gt(&Tensor::full(&[1], 0.5, dtype, &device)?)?;
-        Var::where_(&hit, &src.scatter_add(axis, index, &dims)?, self)
+        Var::select(&hit, &src.scatter_add(axis, index, &dims)?, self)
     }
 }
 

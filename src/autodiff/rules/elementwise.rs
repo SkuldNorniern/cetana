@@ -90,8 +90,8 @@ impl Var {
 
     /// Elements of `on_true` where `mask` is set, else of `on_false`; the mask gets no
     /// gradient.
-    pub fn where_(mask: &Tensor, on_true: &Var, on_false: &Var) -> AutodiffResult<Var> {
-        let value = mask.where_(&on_true.value(), &on_false.value())?;
+    pub fn select(mask: &Tensor, on_true: &Var, on_false: &Var) -> AutodiffResult<Var> {
+        let value = mask.select(&on_true.value(), &on_false.value())?;
         let mask_var = Var::new(mask.clone());
         Var::recorded(
             Op::Where,
@@ -106,7 +106,7 @@ impl Var {
     /// get no gradient.
     pub fn masked_fill(&self, mask: &Tensor, fill: f64) -> AutodiffResult<Var> {
         let fill = Var::new(scalar_like(&self.value(), fill)?);
-        Var::where_(mask, &fill, self)
+        Var::select(mask, &fill, self)
     }
 
     /// Lower triangle of the last two dimensions, the rest zero.
@@ -129,7 +129,7 @@ impl Var {
         };
         let keep = Tensor::triangle_mask(rows, cols, diagonal, lower, &self.device())?;
         let zero = Var::new(scalar_like(&self.value(), 0.0)?);
-        Var::where_(&keep, self, &zero)
+        Var::select(&keep, self, &zero)
     }
 }
 
@@ -160,7 +160,7 @@ mod tests {
                 &Device::cpu(),
             ))
             .unwrap();
-        check_numeric(&|v| Var::where_(&mask, &v[0], &v[1]), &ab, 1e-6);
+        check_numeric(&|v| Var::select(&mask, &v[0], &v[1]), &ab, 1e-6);
         check_device(
             &|v| v[0].pow(&v[1])?.maximum(&v[1])?.minimum_scalar(2.0),
             &ab,

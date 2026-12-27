@@ -8,7 +8,7 @@ use crate::tensor::{Tensor, TensorError, TensorResult};
 fn pick_share(grad: &Tensor, wins: &Tensor, ties: &Tensor) -> TensorResult<Tensor> {
     let zero = scalar_like(grad, 0.0)?;
     let half = grad.mul_scalar(0.5)?;
-    wins.where_(grad, &ties.where_(&half, &zero)?)
+    wins.select(grad, &ties.select(&half, &zero)?)
 }
 
 /// Gradients of `op(a, b)` with respect to `a` and `b` given the output gradient `g`;
@@ -78,7 +78,7 @@ pub(crate) fn binary_scalar_vjp(
     }
 }
 
-/// Gradients of `mask.where_(on_true, on_false)` with respect to the two branches.
+/// Gradients of `mask.select(on_true, on_false)` with respect to the two branches.
 pub(super) fn where_vjp(
     mask: &Tensor,
     g: &Tensor,
@@ -86,7 +86,7 @@ pub(super) fn where_vjp(
 ) -> TensorResult<Vec<Option<Tensor>>> {
     let zero = scalar_like(g, 0.0)?;
     Ok(vec![
-        when(need[0], || mask.where_(g, &zero))?,
-        when(need[1], || mask.where_(&zero, g))?,
+        when(need[0], || mask.select(g, &zero))?,
+        when(need[1], || mask.select(&zero, g))?,
     ])
 }
