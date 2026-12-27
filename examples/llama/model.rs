@@ -625,10 +625,10 @@ impl Llama {
 
 #[cfg(test)]
 mod tests {
-    use cetana::json::Json;
     use cetana::nn::Init;
     use cetana::tensor::SampleConfig;
     use cetana::tree::names;
+    use serde_json::Value as Json;
 
     use super::*;
     use crate::generate::{Generator, generate_batch};
@@ -719,7 +719,7 @@ mod tests {
         let text = format!(
             r#"{{"model_type":"{model_type}","hidden_size":64,"intermediate_size":96,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"vocab_size":40,"rope_theta":500.0,"tie_word_embeddings":true}}"#
         );
-        LlamaConfig::from_json(&Json::parse(&text).unwrap()).unwrap()
+        LlamaConfig::from_json(&serde_json::from_str::<Json>(&text).unwrap()).unwrap()
     }
 
     fn options(dtype: DType) -> LlamaOptions {

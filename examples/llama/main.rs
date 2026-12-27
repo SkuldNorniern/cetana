@@ -33,17 +33,18 @@ use cetana::nn::functional::{NllConfig, cross_entropy};
 use cetana::optim::{Adam, AdamConfig, Optimizer, clip_grad_norm, lr_tensor};
 use cetana::profiler;
 use cetana::tensor::{SampleConfig, Tensor};
-use cetana::tokenizer::Tokenizer;
 use cetana::trace::value_and_grad;
 use cetana::tree;
 
 use generate::{Generator, generate_batch};
 use model::{Adapters, Llama, LlamaOptions};
+use tokenizer::Tokenizer;
 
 mod config;
 mod error;
 mod generate;
 mod model;
+mod tokenizer;
 mod weights;
 
 struct Failure(String);

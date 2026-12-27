@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::Path;
 
-use cetana::json::Json;
 use cetana::nn::RopeScaling;
+use serde_json::Value as Json;
 
 use super::error::{LlamaError, LlamaResult};
 
@@ -27,9 +27,14 @@ pub struct LlamaConfig {
     pub eos_tokens: Vec<i32>,
 }
 
+/// A non-negative integer literal.
+pub fn as_usize(value: &Json) -> Option<usize> {
+    usize::try_from(value.as_u64()?).ok()
+}
+
 fn usize_field(doc: &Json, field: &'static str) -> LlamaResult<usize> {
     let value = doc.get(field).ok_or(LlamaError::MissingField { field })?;
-    value.as_usize().ok_or(LlamaError::BadField { field })
+    as_usize(value).ok_or(LlamaError::BadField { field })
 }
 
 fn optional<T>(
@@ -44,7 +49,7 @@ fn optional<T>(
 }
 
 fn token_ids(value: &Json) -> Option<Vec<i32>> {
-    let one = |v: &Json| v.as_usize().and_then(|n| i32::try_from(n).ok());
+    let one = |v: &Json| as_usize(v).and_then(|n| i32::try_from(n).ok());
     match value {
         Json::Array(items) => items.iter().map(one).collect(),
         other => one(other).map(|id| vec![id]),
@@ -92,7 +97,8 @@ impl LlamaConfig {
             path: path.clone(),
             source,
         })?;
-        let doc = Json::parse(&text).map_err(|source| LlamaError::Json { path, source })?;
+        let doc = serde_json::from_str::<Json>(&text)
+            .map_err(|source| LlamaError::Json { path, source })?;
         LlamaConfig::from_json(&doc)
     }
 
@@ -125,13 +131,13 @@ impl LlamaConfig {
                 field: "num_attention_heads",
             });
         }
-        let kv_heads = optional(doc, "num_key_value_heads", Json::as_usize)?.unwrap_or(heads);
+        let kv_heads = optional(doc, "num_key_value_heads", as_usize)?.unwrap_or(heads);
         if kv_heads == 0 || heads % kv_heads != 0 {
             return Err(LlamaError::BadField {
                 field: "num_key_value_heads",
             });
         }
-        let head_dim = optional(doc, "head_dim", Json::as_usize)?.unwrap_or(hidden_size / heads);
+        let head_dim = optional(doc, "head_dim", as_usize)?.unwrap_or(hidden_size / heads);
         let bias = optional(doc, "attention_bias", Json::as_bool)?;
         Ok(LlamaConfig {
             vocab_size: usize_field(doc, "vocab_size")?,
@@ -159,7 +165,7 @@ mod tests {
     #[test]
     fn reads_qwen3_and_llama3_configs() {
         let qwen = r#"{"architectures":["Qwen3ForCausalLM"],"attention_bias":false,"bos_token_id":151643,"eos_token_id":151645,"head_dim":128,"hidden_act":"silu","hidden_size":1024,"intermediate_size":3072,"max_position_embeddings":40960,"model_type":"qwen3","num_attention_heads":16,"num_hidden_layers":28,"num_key_value_heads":8,"rms_norm_eps":1e-06,"rope_scaling":null,"rope_theta":1000000,"sliding_window":null,"tie_word_embeddings":true,"torch_dtype":"bfloat16","vocab_size":151936}"#;
-        let config = LlamaConfig::from_json(&Json::parse(qwen).unwrap()).unwrap();
+        let config = LlamaConfig::from_json(&serde_json::from_str::<Json>(qwen).unwrap()).unwrap();
         assert_eq!(
             (config.heads, config.kv_heads, config.head_dim),
             (16, 8, 128)
@@ -169,19 +175,19 @@ mod tests {
         assert_eq!(config.rope_theta, 1e6);
 
         let llama = r#"{"model_type":"llama","hidden_size":2048,"intermediate_size":8192,"num_hidden_layers":16,"num_attention_heads":32,"num_key_value_heads":8,"vocab_size":128256,"eos_token_id":[128001,128008,128009],"rope_scaling":{"factor":32.0,"high_freq_factor":4.0,"low_freq_factor":1.0,"original_max_position_embeddings":8192,"rope_type":"llama3"}}"#;
-        let config = LlamaConfig::from_json(&Json::parse(llama).unwrap()).unwrap();
+        let config = LlamaConfig::from_json(&serde_json::from_str::<Json>(llama).unwrap()).unwrap();
         assert_eq!(config.head_dim, 64);
         assert_eq!(config.eos_tokens.len(), 3);
         assert!(matches!(config.rope_scaling, RopeScaling::Llama3 { .. }));
 
         let bad = r#"{"model_type":"llama","hidden_size":64,"intermediate_size":8,"num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":3,"vocab_size":5}"#;
         assert!(matches!(
-            LlamaConfig::from_json(&Json::parse(bad).unwrap()),
+            LlamaConfig::from_json(&serde_json::from_str::<Json>(bad).unwrap()),
             Err(LlamaError::BadField { .. })
         ));
         let gpt = r#"{"model_type":"gpt2"}"#;
         assert!(matches!(
-            LlamaConfig::from_json(&Json::parse(gpt).unwrap()),
+            LlamaConfig::from_json(&serde_json::from_str::<Json>(gpt).unwrap()),
             Err(LlamaError::UnsupportedModel { .. })
         ));
     }

@@ -4,8 +4,8 @@ use std::path::Path;
 
 use cetana::checkpoint::load;
 use cetana::device::Device;
-use cetana::json::Json;
 use cetana::tensor::Tensor;
+use serde_json::Value as Json;
 
 use super::config::LlamaConfig;
 use super::error::{LlamaError, LlamaResult};
@@ -24,7 +24,7 @@ fn load_weights(dir: impl AsRef<Path>, device: &Device) -> LlamaResult<BTreeMap<
             path: index.clone(),
             source,
         })?;
-        let doc = Json::parse(&text).map_err(|source| LlamaError::Json {
+        let doc = serde_json::from_str::<Json>(&text).map_err(|source| LlamaError::Json {
             path: index.clone(),
             source,
         })?;

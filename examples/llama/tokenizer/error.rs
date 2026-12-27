@@ -3,13 +3,11 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::io;
 use std::path::PathBuf;
 
-use crate::json::JsonParseError;
-
 /// Errors from reading a tokenizer or encoding text.
 #[derive(Debug)]
 pub enum TokenizerError {
     Io { path: PathBuf, source: io::Error },
-    Json(JsonParseError),
+    Json(serde_json::Error),
     MissingField { field: &'static str },
     BadField { field: &'static str },
     UnsupportedModel { kind: String },

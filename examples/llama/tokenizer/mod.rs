@@ -12,7 +12,9 @@ use std::path::Path;
 pub use error::{TokenizerError, TokenizerResult};
 use split::{Digits, pieces};
 
-use crate::json::Json;
+use serde_json::Value as Json;
+
+use crate::config::as_usize;
 
 /// An added token such as `<|im_start|>`, matched in text before any other splitting.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,8 +61,7 @@ fn field<'a>(doc: &'a Json, name: &'static str) -> TokenizerResult<&'a Json> {
 }
 
 fn id_of(value: &Json, name: &'static str) -> TokenizerResult<u32> {
-    value
-        .as_usize()
+    as_usize(value)
         .and_then(|n| u32::try_from(n).ok())
         .ok_or(TokenizerError::BadField { field: name })
 }
@@ -117,7 +118,7 @@ impl Tokenizer {
             path: path.to_path_buf(),
             source,
         })?;
-        let doc = Json::parse(&text).map_err(TokenizerError::Json)?;
+        let doc = serde_json::from_str::<Json>(&text).map_err(TokenizerError::Json)?;
         Tokenizer::from_json(&doc)
     }
 
@@ -208,16 +209,6 @@ impl Tokenizer {
                 .unwrap_or(false),
             prefix,
         })
-    }
-
-    /// Number of ids, counting gaps below the largest.
-    pub fn vocab_size(&self) -> usize {
-        self.tokens.len()
-    }
-
-    /// Id of an exact token string such as `<|im_end|>`.
-    pub fn token_id(&self, token: &str) -> Option<u32> {
-        self.vocab.get(token).copied()
     }
 
     /// Ids of `text`, with the special tokens the tokenizer's template puts in front
@@ -324,7 +315,7 @@ mod tests {
             "pre_tokenizer":{"type":"Split","pattern":{"Regex":"\\p{N}{1,3}"}},
             "model":{"type":"BPE","vocab":{"a":0,"b":1,"Ġ":2,"ab":3,"Ġab":4,"1":5,"2":6,"12":7},
             "merges":["a b",["Ġ","ab"],"1 2"]}}"#;
-        let tok = Tokenizer::from_json(&Json::parse(doc).unwrap()).unwrap();
+        let tok = Tokenizer::from_json(&serde_json::from_str::<Json>(doc).unwrap()).unwrap();
         let ids = tok.encode("ab ab<s>12b", false).unwrap();
         assert_eq!(ids, [3, 4, 9, 7, 1]);
         assert_eq!(tok.decode(&ids, false), "ab ab<s>12b");

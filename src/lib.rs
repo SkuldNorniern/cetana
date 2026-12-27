@@ -11,7 +11,6 @@ pub mod optim;
 pub mod prelude;
 pub mod profiler;
 pub mod tensor;
-pub mod tokenizer;
 pub mod trace;
 pub mod tree;
 

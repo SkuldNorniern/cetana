@@ -4,7 +4,6 @@ use std::io;
 use std::path::PathBuf;
 
 use cetana::checkpoint::CheckpointError;
-use cetana::json::JsonParseError;
 use cetana::nn::NnError;
 use cetana::tensor::TensorError;
 use cetana::trace::TraceError;
@@ -18,7 +17,7 @@ pub enum LlamaError {
     },
     Json {
         path: PathBuf,
-        source: JsonParseError,
+        source: serde_json::Error,
     },
     Checkpoint(CheckpointError),
     Nn(NnError),
