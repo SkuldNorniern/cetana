@@ -9,6 +9,8 @@ use std::process;
 use cetana::checkpoint::{load_tree, save_tree};
 use cetana::nn::NnResult;
 use cetana::nn::loss::{Reduction, mse};
+use cetana::nn::{Activation, Linear, Sequential};
+use cetana::optim::{Adam, AdamConfig, Optimizer, lr_tensor};
 use cetana::prelude::*;
 
 struct Failure(String);

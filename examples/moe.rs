@@ -13,6 +13,7 @@ use cetana::nn::functional::{
     RouterConfig, RouterScore, dispatch, drop_over_capacity, permute, route, unpermute,
 };
 use cetana::nn::loss::{Reduction, load_balancing, mse};
+use cetana::optim::{Adam, AdamConfig, Optimizer, lr_tensor};
 use cetana::prelude::*;
 use cetana::tensor::RandomKind;
 
