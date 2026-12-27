@@ -1,8 +1,10 @@
 use numina::DType;
 use zengpu::{BackendPreference, Bindings, Scalar};
 
-use super::double::{compute_buffer, kernel_text};
+use super::double::compute_buffer;
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype};
+
+mod tiled;
 
 /// One operand of a [`Gemm`]: where it starts, how far apart its batch entries are along
 /// each of the two batch axes, and the stride between the rows of the matrix as stored.
@@ -867,124 +869,6 @@ t1 = tiles
     )
 }
 
-const BK: usize = 16;
-const THREADS: usize = 256;
-
-fn zsl_source(ty: &str, ta: bool, tb: bool, tile: usize, bias: bool) -> String {
-    let reg = tile / 16;
-    let pitch = tile + 1;
-    let loads = tile * BK / THREADS;
-    let (a_k, a_m, a_at) = if ta {
-        (
-            format!("v / {tile}u32"),
-            format!("v % {tile}u32"),
-            "gk * p.a_ld + gr",
-        )
-    } else {
-        (
-            format!("v % {BK}u32"),
-            format!("v / {BK}u32"),
-            "gr * p.a_ld + gk",
-        )
-    };
-    let (b_k, b_n, b_at) = if tb {
-        (
-            format!("v % {BK}u32"),
-            format!("v / {BK}u32"),
-            "gc * p.b_ld + gkb",
-        )
-    } else {
-        (
-            format!("v / {tile}u32"),
-            format!("v % {tile}u32"),
-            "gkb * p.b_ld + gc",
-        )
-    };
-    let bias_param = if bias {
-        format!("bias: device buffer<{ty}>, ")
-    } else {
-        String::new()
-    };
-    let bias_add = if bias {
-        "v = v + bias[p.bias_off + col * p.bias_st]\n"
-    } else {
-        ""
-    };
-    format!(
-        "push P {{ m: u32, n: u32, k: u32, n1: u32, a_off: u32, a_s0: u32, a_s1: u32, a_ld: u32, b_off: u32, b_s0: u32, b_s1: u32, b_ld: u32, bias_off: u32, bias_st: u32 }}
-@workgroup_size({THREADS})
-kernel gemm(a: device buffer<{ty}>, b: device buffer<{ty}>, c: device mut buffer<{ty}>, {bias_param}p: P) {{
-shared a_tile: array<f32, {}>
-shared b_tile: array<f32, {}>
-let tid = local_id().x
-let tx = tid % 16u32
-let ty = tid / 16u32
-let row0 = group_id().y * {tile}u32
-let col0 = group_id().x * {tile}u32
-let batch = group_id().z
-let z0 = batch / p.n1
-let z1 = batch - z0 * p.n1
-let a_base = p.a_off + z0 * p.a_s0 + z1 * p.a_s1
-let b_base = p.b_off + z0 * p.b_s0 + z1 * p.b_s1
-let acc: array<f32, {}>
-let tiles = (p.k + {BK}u32 - 1u32) / {BK}u32
-for t in 0..tiles {{
-let k0 = t * {BK}u32
-for l in 0..{loads}u32 {{
-let v = tid + l * {THREADS}u32
-let kk = {a_k}
-let mm = {a_m}
-let gr = row0 + mm
-let gk = k0 + kk
-let x: f32 = 0.0
-if gr < p.m && gk < p.k {{
-x = a[a_base + {a_at}]
-}}
-a_tile[kk * {pitch}u32 + mm] = x
-let kb = {b_k}
-let nn = {b_n}
-let gc = col0 + nn
-let gkb = k0 + kb
-let y: f32 = 0.0
-if gc < p.n && gkb < p.k {{
-y = b[b_base + {b_at}]
-}}
-b_tile[kb * {pitch}u32 + nn] = y
-}}
-barrier()
-for q in 0..{BK}u32 {{
-let ar: array<f32, {reg}>
-let br: array<f32, {reg}>
-for i in 0..{reg}u32 {{
-ar[i] = a_tile[q * {pitch}u32 + ty + 16u32 * i]
-br[i] = b_tile[q * {pitch}u32 + tx + 16u32 * i]
-}}
-for i in 0..{reg}u32 {{
-for j in 0..{reg}u32 {{
-acc[i * {reg}u32 + j] = acc[i * {reg}u32 + j] + ar[i] * br[j]
-}}
-}}
-}}
-barrier()
-}}
-for i in 0..{reg}u32 {{
-let row = row0 + ty + 16u32 * i
-for j in 0..{reg}u32 {{
-let col = col0 + tx + 16u32 * j
-if row < p.m && col < p.n {{
-let v = acc[i * {reg}u32 + j]
-{bias_add}c[batch * p.m * p.n + row * p.n + col] = v
-}}
-}}
-}}
-}}
-",
-        BK * pitch,
-        BK * pitch,
-        reg * reg,
-    )
-}
-
 impl Gpu {
     /// Batched product with `f32` accumulation over `f32`, `f16` or `bf16` operands (`f64` operands
     /// accumulate in `f64` in the plain tiled kernel), with `bias`,
@@ -1096,11 +980,8 @@ impl Gpu {
                     backend == BackendPreference::Cuda,
                 ))
             })?,
-            None => self.pipeline_text(name, || {
-                Ok(kernel_text(
-                    tag,
-                    zsl_source(tag, ta, tb, tile, bias.is_some()),
-                ))
+            None => self.pipeline_variant(name, || {
+                tiled::kernel(dtype, &shape, tile as u32, bias.is_some())
             })?,
         };
         let mut scalars = vec![
@@ -1130,7 +1011,12 @@ impl Gpu {
         };
         let out = partials.as_ref().unwrap_or(&c);
         let mut indices = vec![a.buf.index(), b.buf.index(), out.buf.index()];
-        indices.extend(bias.map(|bias| bias.buf.buf.index()));
+        match bias {
+            Some(bias) => indices.push(bias.buf.buf.index()),
+            // the tiled kernel always takes a bias and reads it only when there is one
+            None if !wmma => indices.push(a.buf.index()),
+            None => {}
+        }
         if wmma {
             indices.extend([a.buf.index(), b.buf.index()]);
             if quad_stores(&layout, staged, backend == BackendPreference::Cuda) {

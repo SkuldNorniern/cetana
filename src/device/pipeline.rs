@@ -4,7 +4,7 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::sync::PoisonError;
 use std::time::Duration;
 
-use zengpu::shader::create_zsl_pipeline;
+use zengpu::shader::{ZslVariant, create_zsl_pipeline};
 use zengpu::{BackendPreference, Bindings, DispatchOp, PipelineHandle, Scalar, Submission};
 
 use super::Gpu;
@@ -77,11 +77,32 @@ impl Gpu {
         key: Kernel,
         source: impl FnOnce() -> DeviceResult<String>,
     ) -> DeviceResult<PipelineHandle> {
+        self.pipeline(key, || {
+            Ok(create_zsl_pipeline(self.device.as_dyn(), &source()?)?)
+        })
+    }
+
+    /// As [`Gpu::pipeline_text`], for a `zsl!` kernel with its parameters set.
+    pub(crate) fn pipeline_variant(
+        &self,
+        key: Kernel,
+        variant: impl FnOnce() -> ZslVariant<'static>,
+    ) -> DeviceResult<PipelineHandle> {
+        self.pipeline(
+            key,
+            || Ok(variant().compute_pipeline(self.device.as_dyn())?),
+        )
+    }
+
+    fn pipeline(
+        &self,
+        key: Kernel,
+        build: impl FnOnce() -> DeviceResult<PipelineHandle>,
+    ) -> DeviceResult<PipelineHandle> {
         if let Some(pipeline) = self.cached_pipeline(key) {
             return Ok(pipeline);
         }
-        let source = source()?;
-        let pipeline = create_zsl_pipeline(self.device.as_dyn(), &source)?;
+        let pipeline = build()?;
         self.pipelines
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
