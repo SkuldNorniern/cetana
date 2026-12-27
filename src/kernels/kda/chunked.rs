@@ -1237,10 +1237,9 @@ impl Gpu {
             meta, &intra.qg, &intra.kd, &intra.kg, &intra.gl, &intra.pm, &intra.am, &intra.tm,
             &intra.wm, &intra.um,
         ]);
-        self.launch_sized(
+        self.launch_grid(
             Kernel::new("kda_intra", ty).with(key(k, v)),
             || Ok(intra_source(ty, k, v)),
-            THREADS as u32,
             &buffers,
             &self.chunk_push(op, shape)?,
             grid(op, [shape.chunks, shape.heads, 1])?,
@@ -1288,10 +1287,9 @@ impl Gpu {
         let ht = self.f32_buffer(shape.seqs * shape.heads * k * v)?;
         let states = self.f32_buffer(states_len)?;
         let ub = self.f32_buffer(shape.chunks * shape.heads * C * v)?;
-        self.launch_sized(
+        self.launch_grid(
             Kernel::new("kda_state", ty).with(key(k, v)),
             || Ok(state_source(k, v)),
-            THREADS as u32,
             &[
                 &intra.kd,
                 &intra.gl,
@@ -1332,10 +1330,9 @@ impl Gpu {
         let intra = self.kda_intra(x, meta, shape, ty)?;
         let [ht, states, ub] = self.kda_states(&intra, h0, meta, shape, ty)?;
         let (k, v) = (shape.k, shape.v);
-        self.launch_sized(
+        self.launch_grid(
             Kernel::new("kda_output", ty).with(key(k, v)),
             || Ok(output_source(ty, k, v)),
-            THREADS as u32,
             &[&intra.qg, &intra.pm, &states, &ub, meta, &out],
             &self.chunk_push(op, shape)?,
             grid(op, [shape.chunks, shape.heads, v.div_ceil(64)])?,
@@ -1382,10 +1379,9 @@ impl Gpu {
         let state_grid = grid(op, [v.div_ceil(STATE_COLS), shape.heads, shape.seqs])?;
         let dstates = self.f32_buffer(states_len)?;
         let dub = self.f32_buffer(rows * v)?;
-        self.launch_sized(
+        self.launch_grid(
             Kernel::new("kda_state_back", ty).with(key),
             || Ok(state_back_source(ty, k, v)),
-            THREADS as u32,
             &[
                 &intra.qg,
                 &intra.kd,
@@ -1409,10 +1405,9 @@ impl Gpu {
             self.f32_buffer(rows * k)?,
         );
         let dgl = self.f32_buffer(shape.chunks * shape.heads * k)?;
-        self.launch_sized(
+        self.launch_grid(
             Kernel::new("kda_grad_dense", ty).with(key),
             || Ok(dense_source(ty, k, v)),
-            THREADS as u32,
             &[
                 dout, &ub, &dub, &states, &dstates, &intra.kd, &intra.gl, meta, &dqg, &dkd, &dwm,
                 &dgl,
@@ -1421,10 +1416,9 @@ impl Gpu {
             grid(op, [shape.chunks, shape.heads, k.div_ceil(64)])?,
         )?;
         let (dxm, dym) = (self.f32_buffer(rows * k)?, self.f32_buffer(rows * v)?);
-        self.launch_sized(
+        self.launch_grid(
             Kernel::new("kda_grad_tri", ty).with(key),
             || Ok(tri_source(ty, k, v)),
-            THREADS as u32,
             &[x[4], &intra.tm, &dwm, &dub, meta, &dxm, &dym, &grads[2]],
             &push,
             grid(
@@ -1434,10 +1428,9 @@ impl Gpu {
         )?;
         let (dmm, dpm) = (self.f32_buffer(rows * C)?, self.f32_buffer(rows * C)?);
         let (dmt, dpt) = (self.f32_buffer(rows * C)?, self.f32_buffer(rows * C)?);
-        self.launch_sized(
+        self.launch_grid(
             Kernel::new("kda_grad_gram", ty).with(key),
             || Ok(gram_grad_source(ty, k, v)),
-            THREADS as u32,
             &[
                 x[2], dout, &ub, &intra.wm, &intra.um, &intra.am, &intra.kg, &dxm, &dym, meta,
                 &dmm, &dpm, &dmt, &dpt, &grads[4],
@@ -1446,10 +1439,9 @@ impl Gpu {
             grid(op, [shape.chunks, shape.heads, 1])?,
         )?;
         let [dq, dk, _, dg, _] = &grads;
-        self.launch_sized(
+        self.launch_grid(
             Kernel::new("kda_grad_decay", ty).with(key),
             || Ok(decay_source(ty, k)),
-            THREADS as u32,
             &[
                 x[0], x[1], x[3], x[4], &dqg, &dkd, &dgl, &dxm, &dmm, &dpm, &dmt, &dpt, meta, dq,
                 dk, dg,

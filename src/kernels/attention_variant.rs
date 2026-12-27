@@ -621,10 +621,9 @@ impl Gpu {
             (batch * heads) as u32,
             1,
         ];
-        self.launch_sized(
+        self.launch_grid(
             key,
             || Ok(forward_source(plan.ty, dim, plan.rows, keys, var)),
-            plan.rows as u32,
             &buffers,
             &plan.scalars,
             grid,
@@ -683,10 +682,9 @@ impl Gpu {
         let grid_y = (batch * heads) as u32;
         let keys = if dim <= 64 { 32 } else { 16 };
         let buffers = Self::variant_buffers(views, inputs, &[dout, lse, &delta, &dq]);
-        self.launch_sized(
+        self.launch_grid(
             Kernel::new("attn_dq_var", plan.ty).with(dim as u64 | var.flags() << 32),
             || Ok(dq_source(plan.ty, dim, plan.rows, keys, var)),
-            plan.rows as u32,
             &buffers,
             &plan.scalars,
             [
@@ -697,11 +695,10 @@ impl Gpu {
         )?;
         let queries = dkv_queries(dim, plan.rows, self.device.compute_caps().shared_bytes);
         let buffers = Self::variant_buffers(views, inputs, &[dout, lse, &delta, &dk, &dv]);
-        self.launch_sized(
+        self.launch_grid(
             Kernel::new("attn_dkv_var", plan.ty)
                 .with(dim as u64 | (queries as u64) << 16 | var.flags() << 32),
             || Ok(dkv_source(plan.ty, dim, plan.rows, queries, var)),
-            plan.rows as u32,
             &buffers,
             &plan.scalars,
             [

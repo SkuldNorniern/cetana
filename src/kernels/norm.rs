@@ -398,20 +398,18 @@ impl Gpu {
             b_st,
         ];
         if let Some(w) = waves {
-            self.launch_sized(
+            self.launch_grid(
                 Kernel::new("layer_norm_waves", ty).with((n as u64) << 8 | w.lanes as u64),
                 || Ok(wave_forward_source(ty, &w)),
-                WAVE_BLOCK as u32,
                 &[x, gamma.buf, beta.buf, &out, &mean, &rstd],
                 &scalars,
                 [count_u32(op, rows.div_ceil(w.waves()))?, 1, 1],
             )?;
             return Ok((out, mean, rstd));
         }
-        self.launch_sized(
+        self.launch_grid(
             Kernel::new("layer_norm", ty),
             || Ok(forward_source(ty)),
-            ROW_BLOCK as u32,
             &[x, gamma.buf, beta.buf, &out, &mean, &rstd],
             &scalars,
             [count_u32(op, rows)?, 1, 1],
@@ -445,10 +443,9 @@ impl Gpu {
             g_off,
             g_st,
         ];
-        self.launch_sized(
+        self.launch_grid(
             Kernel::new("rms_norm", ty),
             || Ok(rms_source(ty)),
-            ROW_BLOCK as u32,
             &[x, gamma.buf, &out],
             &scalars,
             [count_u32(op, rows)?, 1, 1],
@@ -495,7 +492,6 @@ impl Gpu {
             let pipeline = self.pipeline_text(
                 Kernel::new("layer_norm_backward", ty).with((n as u64) << 8 | w.lanes as u64),
                 || Ok(wave_backward_source(ty, &w)),
-                [WAVE_BLOCK as u32, 1, 1],
             )?;
             let buffers = [dy, x, gamma.buf, mean, rstd, &dx, &parts]
                 .map(|b| b.buf.index())
@@ -519,19 +515,17 @@ impl Gpu {
             return Ok((dx, dg, db));
         }
         if rows != 0 {
-            self.launch_sized(
+            self.launch_grid(
                 Kernel::new("layer_norm_dx", ty),
                 || Ok(input_source(ty)),
-                ROW_BLOCK as u32,
                 &[dy, x, gamma.buf, mean, rstd, &dx],
                 &[count(op, n)?, Scalar::F32(1.0 / n as f32), g_off, g_st],
                 [count_u32(op, rows)?, 1, 1],
             )?;
         }
-        self.launch_sized(
+        self.launch_grid(
             Kernel::new("layer_norm_params", ty),
             || Ok(params_source(ty)),
-            PARAMS_BLOCK as u32,
             &[dy, x, mean, rstd, &dg, &db],
             &[count(op, rows)?, count(op, n)?],
             [count_u32(op, n.div_ceil(32))?, 1, 1],

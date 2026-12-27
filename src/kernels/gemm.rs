@@ -1085,31 +1085,23 @@ impl Gpu {
         };
         let pipeline = match self.cached_pipeline(name) {
             Some(pipeline) => pipeline,
-            None if wmma => self.pipeline_text(
-                name,
-                || {
-                    Ok(wmma_source(
-                        ta,
-                        tb,
-                        &layout,
-                        bias.is_some(),
-                        split,
-                        staged,
-                        backend == BackendPreference::Cuda,
-                    ))
-                },
-                [layout.threads() as u32, 1, 1],
-            )?,
-            None => self.pipeline_text(
-                name,
-                || {
-                    Ok(kernel_text(
-                        tag,
-                        zsl_source(tag, ta, tb, tile, bias.is_some()),
-                    ))
-                },
-                [THREADS as u32, 1, 1],
-            )?,
+            None if wmma => self.pipeline_text(name, || {
+                Ok(wmma_source(
+                    ta,
+                    tb,
+                    &layout,
+                    bias.is_some(),
+                    split,
+                    staged,
+                    backend == BackendPreference::Cuda,
+                ))
+            })?,
+            None => self.pipeline_text(name, || {
+                Ok(kernel_text(
+                    tag,
+                    zsl_source(tag, ta, tb, tile, bias.is_some()),
+                ))
+            })?,
         };
         let mut scalars = vec![
             word(m)?,

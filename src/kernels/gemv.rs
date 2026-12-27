@@ -119,7 +119,6 @@ impl Gpu {
         let pipeline = self.pipeline_text(
             Kernel::new("gemv", tag).with((m as u64) << 1 | u64::from(bias.is_some())),
             || Ok(source(dtype, m, bias.is_some())),
-            [32 * WAVES as u32, 1, 1],
         )?;
         let scalars = [
             word(m)?,

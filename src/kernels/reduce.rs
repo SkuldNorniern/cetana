@@ -221,10 +221,9 @@ impl Gpu {
         ];
         let groups = u32::try_from(n.div_ceil(32))
             .map_err(|_| DeviceError::SizeOverflow { op: "reduce" })?;
-        self.launch_sized(
+        self.launch_grid(
             Kernel::new("reduce_outer", ty).with(kind as u64),
             || Ok(kernel_text(ty, outer_source(kind, ty))),
-            OUTER_BLOCK as u32,
             &[x, &out],
             &scalars,
             [groups, 1, 1],
@@ -241,7 +240,7 @@ impl Gpu {
         scalars: [Scalar; 6],
         small: bool,
     ) -> DeviceResult<()> {
-        let pipeline = self.pipeline_text(key, source, [BLOCK as u32, 1, 1])?;
+        let pipeline = self.pipeline_text(key, source)?;
         let indices = [buffers[0].buf.index(), buffers[1].buf.index()];
         let bindings = Bindings {
             buffers: &indices,

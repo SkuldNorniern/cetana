@@ -4,22 +4,13 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::sync::PoisonError;
 use std::time::Duration;
 
-use zengpu::shader::create_zsl;
-use zengpu::{
-    BackendPreference, Bindings, ComputePipelineDesc, DispatchOp, PipelineHandle, Scalar,
-    Submission,
-};
+use zengpu::shader::create_zsl_pipeline;
+use zengpu::{BackendPreference, Bindings, DispatchOp, PipelineHandle, Scalar, Submission};
 
 use super::Gpu;
 use super::error::{DeviceError, DeviceResult};
 use super::inline::{Inline, MAX_BINDINGS};
 use crate::profiler::{count_launches, launch_start, record_launch, tag_launch};
-
-/// A compiled kernel kept alive for the device's lifetime.
-pub(super) struct CachedPipeline {
-    pub(super) shader: zengpu::ShaderHandle,
-    pub(super) pipeline: zengpu::PipelineHandle,
-}
 
 /// Identity of a compiled kernel: a static family name, up to two static type names and a
 /// number for whatever else changes the source. Copy, so a launch looks its pipeline up
@@ -76,7 +67,7 @@ impl Gpu {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&key)
-            .map(|cached| cached.pipeline)
+            .copied()
     }
 
     /// Compiled pipeline for the ZSL text `source` builds, cached under `key`. `source`
@@ -85,28 +76,16 @@ impl Gpu {
         &self,
         key: Kernel,
         source: impl FnOnce() -> DeviceResult<String>,
-        block: [u32; 3],
     ) -> DeviceResult<PipelineHandle> {
         if let Some(pipeline) = self.cached_pipeline(key) {
             return Ok(pipeline);
         }
         let source = source()?;
-        let (sh, entry) = create_zsl(self.device.as_dyn(), &source)?;
-        let pipeline = self.device.create_compute_pipeline(ComputePipelineDesc {
-            shader: sh,
-            entry: &entry,
-            block,
-        })?;
+        let pipeline = create_zsl_pipeline(self.device.as_dyn(), &source)?;
         self.pipelines
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                key,
-                CachedPipeline {
-                    shader: sh,
-                    pipeline,
-                },
-            );
+            .insert(key, pipeline);
         self.pipeline_keys
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

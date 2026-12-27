@@ -4,12 +4,12 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use numina::DeviceApi;
-use zengpu::{BackendPreference, GpuDevice, Instance};
+use zengpu::{BackendPreference, Instance, PipelineHandle};
 
 use super::error::{DeviceError, DeviceResult};
 use super::gpu_time::GpuTimes;
 use super::inline::FastBuild;
-use super::pipeline::{CachedPipeline, Kernel, Queued};
+use super::pipeline::{Kernel, Queued};
 use super::pool::PoolStats;
 use super::recording::Held;
 
@@ -28,9 +28,9 @@ pub struct Gpu {
     /// on it would silently hand one kernel's pipeline to another. Compiling a shader
     /// goes through hiprtc/naga per call otherwise — orders of magnitude slower than
     /// the kernel itself.
-    pub(super) pipelines: Mutex<HashMap<Kernel, CachedPipeline, FastBuild>>,
+    pub(super) pipelines: Mutex<HashMap<Kernel, PipelineHandle, FastBuild>>,
     /// Key each pipeline was built for, read by the profiler.
-    pub(super) pipeline_keys: Mutex<HashMap<zengpu::PipelineHandle, Kernel, FastBuild>>,
+    pub(super) pipeline_keys: Mutex<HashMap<PipelineHandle, Kernel, FastBuild>>,
     /// Free-list of device buffers keyed by byte size; avoids alloc/free per op and keeps
     /// differently-sized dtype allocations separate.
     pub(super) pool: Mutex<HashMap<usize, Vec<zengpu::BufferHandle>>>,
@@ -130,14 +130,13 @@ impl Drop for Gpu {
                 }
             }
         }
-        for (_, cached) in self
+        for (_, pipeline) in self
             .pipelines
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .drain()
         {
-            self.device.destroy_pipeline(cached.pipeline);
-            self.device.destroy_shader(cached.shader);
+            self.device.destroy_pipeline(pipeline);
         }
     }
 }

@@ -48,11 +48,9 @@ impl Gpu {
     /// `Ok` when kernels on this device can read and write `f64` buffers; a device without
     /// `shaderFloat64` refuses the probe at pipeline creation.
     pub(crate) fn require_double(&self) -> DeviceResult<()> {
-        self.pipeline_text(
-            Kernel::new("double_probe", "f64"),
-            || Ok(DOUBLE_PROBE.to_owned()),
-            [256, 1, 1],
-        )
+        self.pipeline_text(Kernel::new("double_probe", "f64"), || {
+            Ok(DOUBLE_PROBE.to_owned())
+        })
         .map(|_| ())
         .map_err(|_| DeviceError::UnsupportedDType { dtype: DType::F64 })
     }
@@ -60,11 +58,9 @@ impl Gpu {
     /// `Ok` when kernels on this device can read and write `f16` buffers; Vulkan needs
     /// 16-bit storage and `shaderFloat16`, so building a small kernel decides.
     pub(crate) fn require_half(&self) -> DeviceResult<()> {
-        self.pipeline_text(
-            Kernel::new("half_probe", "f16"),
-            || Ok(HALF_PROBE.to_owned()),
-            [256, 1, 1],
-        )
+        self.pipeline_text(Kernel::new("half_probe", "f16"), || {
+            Ok(HALF_PROBE.to_owned())
+        })
         .map(|_| ())
         .map_err(|_| DeviceError::UnsupportedDType { dtype: DType::F16 })
     }

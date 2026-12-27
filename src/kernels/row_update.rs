@@ -241,10 +241,9 @@ impl Gpu {
         count(op, values.len())?;
         weight.note_write();
         acc.note_write();
-        self.launch_sized(
+        self.launch_grid(
             Kernel::new("row_adagrad", ty).with(u64::from(rounding.is_some())),
             || Ok(source(ty, rounding.is_some())),
-            BLOCK,
             &[weight, acc, keys, order, values],
             &scalars,
             [gx as u32, gy as u32, 1],

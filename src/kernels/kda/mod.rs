@@ -383,10 +383,9 @@ impl Gpu {
         }
         let mut buffers = x.to_vec();
         buffers.extend([h0.unwrap_or(x[0]), meta, &out, &ht]);
-        self.launch_sized(
+        self.launch_grid(
             Kernel::new("kda_fwd", ty).with(split.key()),
             || Ok(split.forward_source(ty)),
-            THREADS as u32,
             &buffers,
             &[
                 count(op, shape.heads)?,
@@ -439,10 +438,9 @@ impl Gpu {
             &part,
             &dh0,
         ]);
-        self.launch_sized(
+        self.launch_grid(
             Kernel::new("kda_bwd", ty).with(split.key()),
             || Ok(split.backward_source(ty)),
-            THREADS as u32,
             &buffers,
             &[
                 count(op, shape.heads)?,

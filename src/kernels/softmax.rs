@@ -37,11 +37,10 @@ impl Gpu {
         if rows * n == 0 {
             return Ok(out);
         }
-        let pipeline = self.pipeline_text(
-            Kernel::new("softmax_rows", ty).with(u64::from(log)),
-            || Ok(kernel_text(ty, rows_source(ty, log))),
-            [256, 1, 1],
-        )?;
+        let pipeline = self
+            .pipeline_text(Kernel::new("softmax_rows", ty).with(u64::from(log)), || {
+                Ok(kernel_text(ty, rows_source(ty, log)))
+            })?;
         let bindings = Bindings {
             buffers: &[x.buf.index(), out.buf.index()],
             textures: &[],

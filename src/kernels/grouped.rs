@@ -231,10 +231,9 @@ impl Gpu {
             count(op, w.strides[1])?,
             count(op, w.strides[2])?,
         ];
-        self.launch_sized(
+        self.launch_grid(
             Kernel::new("grouped_mm", ty),
             || Ok(forward_source(ty)),
-            256,
             &[x, w.buf, offsets, &out],
             &scalars,
             [tiles(op, n)?, tiles(op, m)?, 1],
@@ -284,10 +283,9 @@ impl Gpu {
             return Err(DeviceError::InvalidShape { op });
         }
         let rows = (groups * k_tiles) as u32;
-        self.launch_sized(
+        self.launch_grid(
             Kernel::new("grouped_mm_weight", ty),
             || Ok(weight_source(ty)),
-            256,
             &[x, dy, offsets, &dw],
             &scalars,
             [tiles(op, n)?, rows, 1],

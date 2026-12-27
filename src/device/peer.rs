@@ -2,8 +2,6 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, PoisonError};
 use std::thread;
 
-use zengpu::GpuDevice;
-
 use super::recording::CaptureFault;
 use super::{Device, DeviceBuffer, DeviceError, DeviceResult, Gpu};
 

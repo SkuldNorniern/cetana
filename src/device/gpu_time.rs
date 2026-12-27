@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ptr;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use zengpu::{ComputeOp, DispatchOp, GpuDevice, QueryPoolHandle};
+use zengpu::{ComputeOp, DispatchOp, QueryPoolHandle};
 
 use super::Gpu;
 use super::pipeline::Queued;

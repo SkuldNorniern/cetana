@@ -7,7 +7,6 @@ use super::launch::{count, groups_for};
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Inline, Kernel, MAX_BINDINGS};
 
 pub(crate) const MAX_RANK: usize = 8;
-const BLOCK: u32 = 256;
 const META_LEN: usize = MAX_RANK * (MAX_OPERANDS + 1) + MAX_OPERANDS;
 
 /// ZSL buffer element type for dtypes the float kernels compute in `f32`.
@@ -225,7 +224,7 @@ impl Gpu {
         push.push(op, count(op, walk.numel)?)?;
         push.push(op, Scalar::U32(walk.rank()))?;
         push.extend(op, scalars.iter().copied())?;
-        let pipeline = self.pipeline_text(key, source, [BLOCK, 1, 1])?;
+        let pipeline = self.pipeline_text(key, source)?;
         let bindings = Bindings {
             buffers: indices.as_slice(),
             textures: &[],
