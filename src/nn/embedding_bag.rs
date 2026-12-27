@@ -10,6 +10,7 @@ use crate::tree::{Tree, TreeResult, join};
 
 /// How an [`EmbeddingBag`] combines the rows of one bag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BagMode {
     Sum,
     Mean,

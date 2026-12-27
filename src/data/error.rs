@@ -11,6 +11,7 @@ use crate::device::DeviceError;
 use crate::tensor::TensorError;
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum DataError {
     Io {
         path: PathBuf,

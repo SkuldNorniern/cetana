@@ -6,6 +6,7 @@ use crate::tensor::Tensor;
 
 /// How [`Muon`] scales the learning rate for an `[a, b]` matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MuonLr {
     /// `lr * sqrt(max(1, a / b))`.
     Original,

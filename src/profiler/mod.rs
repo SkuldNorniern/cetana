@@ -54,6 +54,7 @@ pub(crate) fn count_download() {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ProfilerError {
     NoOpenRange { name: String },
     RangeMismatch { open: String, closed: String },

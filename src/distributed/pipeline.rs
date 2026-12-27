@@ -9,6 +9,7 @@ use crate::tree::{Tree, from_leaves, leaves};
 
 /// Order in which a stage interleaves the forward and backward passes of its microbatches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Schedule {
     /// Every forward pass, then every backward pass; a stage keeps the inputs of all
     /// microbatches at once.

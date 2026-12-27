@@ -13,6 +13,7 @@ pub fn fold_seed(seed: u64, data: u32) -> u64 {
 
 /// Seeded parameter initialisation.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum Init {
     Zeros,
     Ones,

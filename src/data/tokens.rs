@@ -9,6 +9,7 @@ use super::sample::{Field, Sample};
 
 /// Bytes per token in a token file; values are little-endian.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TokenWidth {
     U8,
     U16,

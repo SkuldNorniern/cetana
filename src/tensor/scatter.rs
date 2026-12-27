@@ -6,6 +6,7 @@ use super::error::{TensorError, TensorResult};
 
 /// How [`Tensor::scatter_reduce`] combines the elements that reach one position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ScatterReduce {
     Sum,
     Prod,

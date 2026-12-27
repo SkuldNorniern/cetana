@@ -13,6 +13,7 @@ use crate::tree::TreeError;
 
 /// Which part of a tensor entry has the wrong JSON shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Field {
     Header,
     Metadata,
@@ -24,6 +25,7 @@ pub enum Field {
 
 /// Errors from reading or writing a checkpoint.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum CheckpointError {
     Io {
         path: PathBuf,

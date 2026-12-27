@@ -8,6 +8,7 @@ use crate::trace::{Op, ReduceOp, record};
 
 /// Running combination along one axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ScanOp {
     Sum,
     Prod,

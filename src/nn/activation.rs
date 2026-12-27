@@ -5,6 +5,7 @@ use crate::tree::{Tree, TreeResult};
 
 /// Parameter-free elementwise or softmax layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Activation {
     Relu,
     Gelu,

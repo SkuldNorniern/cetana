@@ -16,6 +16,7 @@ use crate::profiler::count_launches;
 
 /// Why a recorded region cannot be replayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CaptureFault {
     /// The region read device data on the host, so later work may depend on it.
     HostRead,

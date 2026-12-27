@@ -9,6 +9,7 @@ use crate::tree::TreeError;
 
 /// Errors from tracing, transforming or running a [`Graph`](super::Graph).
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum TraceError {
     Tensor(TensorError),
     Tree(TreeError),

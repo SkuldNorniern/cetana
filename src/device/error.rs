@@ -8,6 +8,7 @@ use zengpu::{BackendPreference, GpuError};
 use super::recording::CaptureFault;
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum DeviceError {
     NoAdapter,
     AdapterOutOfRange {

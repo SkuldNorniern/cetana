@@ -213,6 +213,7 @@ impl Module for CausalSelfAttention {
 
 /// Which normalisation a [`TransformerBlock`] applies before attention and the MLP.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum BlockNorm {
     /// [`LayerNorm`] with the given epsilon.
     Layer(f64),

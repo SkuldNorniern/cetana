@@ -5,6 +5,7 @@ use crate::tree::{Tree, TreeResult};
 
 /// How [`Upsample`] fills new positions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum UpsampleMode {
     /// Repeat the nearest input element.
     Nearest,

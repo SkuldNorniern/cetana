@@ -8,6 +8,7 @@ use crate::tree::TreeError;
 
 /// Errors from building or stepping an optimizer.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum OptimError {
     Autodiff(AutodiffError),
     Tensor(TensorError),

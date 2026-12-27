@@ -23,6 +23,7 @@ pub const DEFAULT_PREFETCH: usize = 2;
 
 /// What [`DataParallel`] splits across the ranks besides the batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Shard {
     /// Every rank holds everything; gradients are all-reduced (DDP).
     None,

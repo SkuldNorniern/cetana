@@ -11,6 +11,7 @@ use crate::tree::TreeError;
 
 /// Errors from building or running a [`Module`](super::Module).
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum NnError {
     Autodiff(AutodiffError),
     Tensor(TensorError),

@@ -10,6 +10,7 @@ use crate::tree::{Tree, TreeResult, join};
 
 /// How rotary frequencies are stretched for contexts longer than the model was trained on.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum RopeScaling {
     /// Frequencies as trained.
     None,

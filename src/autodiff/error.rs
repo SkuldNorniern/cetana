@@ -6,6 +6,7 @@ use crate::trace::TraceError;
 
 /// Where an anomaly was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AnomalyPhase {
     Forward,
     Backward,
@@ -13,6 +14,7 @@ pub enum AnomalyPhase {
 
 /// What a non-finite value is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NonFinite {
     Nan,
     Inf,
@@ -20,6 +22,7 @@ pub enum NonFinite {
 
 /// Errors from building or differentiating a [`Var`](super::Var) graph.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum AutodiffError {
     Tensor(TensorError),
     Trace(TraceError),

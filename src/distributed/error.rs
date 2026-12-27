@@ -14,6 +14,7 @@ use crate::tree::TreeError;
 
 /// Step of a transport that an I/O failure happened in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum IoContext {
     Bind,
     Accept,
@@ -26,6 +27,7 @@ pub enum IoContext {
 
 /// Why a connection was refused while joining.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HandshakeFault {
     BadMagic,
     Version,
@@ -38,6 +40,7 @@ pub enum HandshakeFault {
 
 /// Why a frame was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FrameFault {
     AuthFailed,
     TooLarge,
@@ -49,6 +52,7 @@ pub enum FrameFault {
 
 /// Why a group stopped being usable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LinkFault {
     Timeout,
     PeerClosed,
@@ -58,6 +62,7 @@ pub enum LinkFault {
 
 /// A [`Config`](super::Config) field, or group argument, outside what is allowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ConfigField {
     Processes,
     Rank,
@@ -70,6 +75,7 @@ pub enum ConfigField {
 
 /// What is wrong with a launcher environment variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EnvFault {
     Missing,
     Malformed,
@@ -77,6 +83,7 @@ pub enum EnvFault {
 
 /// Errors from groups, collectives and the parallel strategies built on them.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum DistributedError {
     Tensor(TensorError),
     Trace(TraceError),

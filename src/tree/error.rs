@@ -3,6 +3,7 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 
 /// Errors from rebuilding a [`Tree`](super::Tree).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TreeError {
     /// The leaves ran out before the tree was rebuilt.
     TooFewLeaves,

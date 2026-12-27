@@ -9,6 +9,7 @@ use crate::trace::{Op, record, recording};
 
 /// What [`Tensor::random`] draws per element from the Philox4x32-10 stream.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum RandomKind {
     /// Uniform in `[0, 1)`.
     Uniform,

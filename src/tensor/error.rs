@@ -8,6 +8,7 @@ use crate::device::DeviceError;
 
 /// Errors from [`Tensor`](super::Tensor) operations.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum TensorError {
     Numina(NuminaError),
     #[cfg(feature = "gpu")]
@@ -94,6 +95,7 @@ pub enum TensorError {
 
 /// What is wrong with an einsum equation or its operands.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EinsumError {
     /// The equation is not `labels,labels->labels` over ASCII letters.
     Syntax,

@@ -10,6 +10,7 @@ use crate::trace::{Op, record};
 
 /// Float elementwise functions beyond the numina set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum MathOp {
     /// Gauss error function.
     Erf,
@@ -31,6 +32,7 @@ pub enum MathOp {
 
 /// Float classification tests that give a bool tensor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum FloatClass {
     Nan,
     Inf,

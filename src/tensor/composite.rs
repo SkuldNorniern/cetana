@@ -9,6 +9,7 @@ use crate::device::Device;
 
 /// How [`pad`](Tensor::pad) fills the new border.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum PadMode {
     /// Every new element holds the value.
     Constant(f64),

@@ -10,6 +10,7 @@ use crate::trace::{TraceError, checkpoint, recording};
 
 /// How per-element losses combine into the result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Reduction {
     /// Average of every element, as a rank-0 value.
     Mean,
