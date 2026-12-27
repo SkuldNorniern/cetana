@@ -24,7 +24,7 @@ type Function<S, E> = dyn Fn(&S, &[Tensor]) -> Result<Vec<Tensor>, E> + Send + S
 /// `E` is the error type of the function; it must hold any [`TraceError`].
 ///
 /// On a device the launches of the first run of each graph are recorded and later calls
-/// with the same input layouts replay them, as [`capture`](super::capture) does.
+/// with the same input layouts replay them.
 #[cfg(test)]
 pub(crate) struct FlatJit<E = TraceError>(JitStatic<(), E>);
 
@@ -239,7 +239,7 @@ type Skeletons<T> = Mutex<HashMap<(u64, Signature), T>>;
 /// function; it must hold any [`TraceError`].
 ///
 /// On a device the launches of the first run of each graph are recorded and later calls
-/// with the same input layouts replay them, as [`capture`](super::capture) does.
+/// with the same input layouts replay them.
 pub struct Jit<A, O, E = TraceError> {
     flat: JitStatic<u64, E>,
     args: Arc<Skeletons<A>>,

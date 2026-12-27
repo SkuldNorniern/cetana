@@ -28,7 +28,6 @@ mod vjp;
 mod vmap;
 
 pub use anomaly::{AnomalyGuard, detect_anomaly, detect_anomaly_guard};
-pub use capture::{Capture, capture};
 pub use control::{cond, scan, while_loop};
 pub use custom::{custom_jvp, custom_vjp};
 pub use error::{AnomalyPhase, CollectiveFault, NonFinite, TraceError, TraceResult};

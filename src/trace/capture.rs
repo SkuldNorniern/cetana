@@ -16,13 +16,15 @@ use crate::tensor::Tensor;
 /// exactly, so it must be a pure function of its inputs plus device state it updates in
 /// place. Calls that read device data on the host, draw host-keyed random numbers or use a
 /// second device are not recorded and run as plain calls every time.
-pub struct Capture<F> {
+#[cfg(test)]
+pub(crate) struct Capture<F> {
     f: F,
     replays: Replays,
 }
 
 /// Record `f` for replay.
-pub fn capture<F, E>(f: F) -> Capture<F>
+#[cfg(test)]
+pub(crate) fn capture<F, E>(f: F) -> Capture<F>
 where
     F: Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
     E: From<TraceError>,
@@ -33,24 +35,25 @@ where
     }
 }
 
+#[cfg(test)]
 impl<F, E> Capture<F>
 where
     F: Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
     E: From<TraceError>,
 {
     /// Run the function on `inputs`, by replay when this signature was recorded.
-    pub fn call(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>, E> {
+    pub(crate) fn call(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>, E> {
         self.replays
             .call(inputs, || Ok(()), |(), inputs| (self.f)(inputs))
     }
 
     /// Number of signatures recorded so far.
-    pub fn recorded(&self) -> usize {
+    pub(crate) fn recorded(&self) -> usize {
         self.replays.recorded()
     }
 
     /// Number of calls served by replay.
-    pub fn replayed(&self) -> usize {
+    pub(crate) fn replayed(&self) -> usize {
         self.replays.replayed()
     }
 }
@@ -92,11 +95,13 @@ enum Entry {
 #[derive(Default)]
 pub(super) struct Replays {
     cache: Mutex<HashMap<Vec<InputKey>, Arc<Entry>>>,
+    #[cfg(any(test, feature = "gpu"))]
     recorded: AtomicUsize,
     replayed: AtomicUsize,
 }
 
 impl Replays {
+    #[cfg(test)]
     pub(super) fn recorded(&self) -> usize {
         self.recorded.load(Ordering::Relaxed)
     }
