@@ -313,11 +313,13 @@ impl Tensor {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use super::*;
     #[cfg(feature = "gpu")]
     use crate::autodiff::check::gpu;
     use crate::device::Device;
-    use crate::tensor::{deterministic_guard, require_deterministic};
+    use crate::tensor::{deterministic_guard, is_deterministic, require_deterministic};
 
     fn iota(dims: &[usize]) -> Tensor {
         let n: usize = dims.iter().product();
@@ -372,6 +374,7 @@ mod tests {
             require_deterministic("custom"),
             Err(TensorError::NonDeterministic { op: "custom" })
         ));
+        assert!(!thread::spawn(is_deterministic).join().unwrap());
         #[cfg(feature = "gpu")]
         device_scatter_add_matches_host_bits();
     }
