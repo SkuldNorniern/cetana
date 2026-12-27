@@ -2,6 +2,7 @@ use super::error::NnResult;
 use super::module::Module;
 use crate::tensor::Tensor;
 use crate::tree::{Tree, TreeResult};
+use std::hash::Hasher;
 
 /// Layers applied one after another; leaves are named by position, as `0.weight`.
 #[derive(Default)]
@@ -33,6 +34,10 @@ impl Tree for Sequential {
 
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
         self.layers.names(prefix, out);
+    }
+
+    fn statics(&self, state: &mut dyn Hasher) {
+        self.layers.statics(state);
     }
 }
 

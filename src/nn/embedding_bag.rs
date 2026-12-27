@@ -1,4 +1,5 @@
 use numina::DType;
+use std::hash::{Hash, Hasher};
 
 use super::embedding::Embedding;
 use super::error::{NnError, NnResult};
@@ -9,7 +10,7 @@ use crate::tensor::Tensor;
 use crate::tree::{Tree, TreeResult, join};
 
 /// How an [`EmbeddingBag`] combines the rows of one bag.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum BagMode {
     Sum,
@@ -184,6 +185,11 @@ impl Tree for EmbeddingBag {
 
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
         out.push(join(prefix, "weight"));
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.mode.hash(&mut state);
+        self.padding_idx.hash(&mut state);
     }
 }
 

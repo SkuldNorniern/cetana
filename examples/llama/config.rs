@@ -1,4 +1,5 @@
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 
 use cetana::nn::RopeScaling;
@@ -30,6 +31,38 @@ pub struct LlamaConfig {
 /// A non-negative integer literal.
 pub fn as_usize(value: &Json) -> Option<usize> {
     usize::try_from(value.as_u64()?).ok()
+}
+
+impl Hash for LlamaConfig {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.vocab_size.hash(state);
+        self.hidden_size.hash(state);
+        self.intermediate_size.hash(state);
+        self.layers.hash(state);
+        self.heads.hash(state);
+        self.kv_heads.hash(state);
+        self.head_dim.hash(state);
+        self.rms_norm_eps.to_bits().hash(state);
+        self.rope_theta.to_bits().hash(state);
+        match self.rope_scaling {
+            RopeScaling::None => 0.hash(state),
+            RopeScaling::Linear { factor } => (1, factor.to_bits()).hash(state),
+            RopeScaling::Llama3 {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original_max_position,
+            } => {
+                (2, factor.to_bits(), original_max_position).hash(state);
+                (low_freq_factor.to_bits(), high_freq_factor.to_bits()).hash(state);
+            }
+            other => format!("{other:?}").hash(state),
+        }
+        self.tie_embeddings.hash(state);
+        self.qkv_bias.hash(state);
+        self.qk_norm.hash(state);
+        self.eos_tokens.hash(state);
+    }
 }
 
 fn usize_field(doc: &Json, field: &'static str) -> LlamaResult<usize> {

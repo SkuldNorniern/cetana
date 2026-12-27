@@ -1,4 +1,5 @@
 use numina::DType;
+use std::hash::{Hash, Hasher};
 
 use super::error::{NnError, NnResult};
 use crate::device::Device;
@@ -73,6 +74,15 @@ impl Tree for KvCache {
             out.push(join(prefix, "pad_offsets"));
             out.push(join(prefix, "pad_bias"));
         }
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.len.hash(&mut state);
+        self.max_seq.hash(&mut state);
+        self.shape.hash(&mut state);
+        self.dtype.hash(&mut state);
+        self.pad.hash(&mut state);
+        self.padded.is_some().hash(&mut state);
     }
 }
 

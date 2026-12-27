@@ -1,4 +1,5 @@
 use numina::DType;
+use std::hash::Hasher;
 
 use super::error::NnResult;
 use super::functional::swiglu;
@@ -55,6 +56,12 @@ impl Tree for SwiGlu {
         self.gate.names(&join(prefix, "gate_proj"), out);
         self.up.names(&join(prefix, "up_proj"), out);
         self.down.names(&join(prefix, "down_proj"), out);
+    }
+
+    fn statics(&self, state: &mut dyn Hasher) {
+        self.gate.statics(state);
+        self.up.statics(state);
+        self.down.statics(state);
     }
 }
 

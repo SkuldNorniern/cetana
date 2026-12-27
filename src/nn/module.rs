@@ -1,3 +1,5 @@
+use std::any::TypeId;
+use std::hash::{Hash, Hasher};
 use std::slice::from_ref;
 
 use super::error::NnResult;
@@ -22,6 +24,9 @@ pub trait ModuleBox {
         &self,
         leaves: &mut dyn Iterator<Item = Tensor>,
     ) -> TreeResult<Box<dyn Module>>;
+
+    /// The concrete type behind the box.
+    fn type_id_boxed(&self) -> TypeId;
 }
 
 impl<M: Module + 'static> ModuleBox for M {
@@ -30,6 +35,10 @@ impl<M: Module + 'static> ModuleBox for M {
         leaves: &mut dyn Iterator<Item = Tensor>,
     ) -> TreeResult<Box<dyn Module>> {
         Ok(Box::new(self.rebuild(leaves)?))
+    }
+
+    fn type_id_boxed(&self) -> TypeId {
+        TypeId::of::<M>()
     }
 }
 
@@ -44,6 +53,11 @@ impl Tree for Box<dyn Module> {
 
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
         (**self).names(prefix, out);
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        (**self).type_id_boxed().hash(&mut state);
+        (**self).statics(state);
     }
 }
 

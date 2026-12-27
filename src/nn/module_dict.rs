@@ -2,6 +2,7 @@ use super::error::{NnError, NnResult};
 use super::module::Module;
 use crate::tensor::Tensor;
 use crate::tree::{Tree, TreeResult, join};
+use std::hash::{Hash, Hasher};
 
 /// Modules of one type held by name, such as the heads of a multi-task model. Parameters
 /// are prefixed with the module's name. The forward pass applies the modules in insertion
@@ -86,6 +87,14 @@ impl<M: Tree> Tree for ModuleDict<M> {
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
         for (name, item) in &self.items {
             item.names(&join(prefix, name), out);
+        }
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.items.len().hash(&mut state);
+        for (name, item) in &self.items {
+            name.hash(&mut state);
+            item.statics(state);
         }
     }
 }

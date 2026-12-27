@@ -1,4 +1,5 @@
 use numina::DType;
+use std::hash::{Hash, Hasher};
 
 use super::error::{NnError, NnResult};
 use super::functional;
@@ -9,7 +10,7 @@ use crate::tensor::{Conv2dSpec, PadMode, Tensor};
 use crate::tree::{Tree, TreeResult, join};
 
 /// Shape and options of a [`ConvTranspose2d`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConvTranspose2dConfig {
     pub in_channels: usize,
     pub out_channels: usize,
@@ -200,6 +201,11 @@ impl Tree for ConvTranspose2d {
         out.push(join(prefix, "weight"));
         self.bias.names(&join(prefix, "bias"), out);
     }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.bias.statics(state);
+        self.config.hash(&mut state);
+    }
 }
 
 impl Module for ConvTranspose2d {
@@ -209,7 +215,7 @@ impl Module for ConvTranspose2d {
 }
 
 /// Shape and options of a [`ConvTranspose1d`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConvTranspose1dConfig {
     pub in_channels: usize,
     pub out_channels: usize,
@@ -280,6 +286,11 @@ impl Tree for ConvTranspose1d {
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
         out.push(join(prefix, "weight"));
         self.bias.names(&join(prefix, "bias"), out);
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.bias.statics(state);
+        self.config.hash(&mut state);
     }
 }
 

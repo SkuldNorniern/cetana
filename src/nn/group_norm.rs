@@ -1,4 +1,5 @@
 use numina::DType;
+use std::hash::{Hash, Hasher};
 
 use super::error::{NnError, NnResult};
 use super::functional::group_norm;
@@ -57,6 +58,11 @@ impl Tree for GroupNorm {
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
         out.push(join(prefix, "weight"));
         out.push(join(prefix, "bias"));
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.groups.hash(&mut state);
+        self.eps.to_bits().hash(&mut state);
     }
 }
 

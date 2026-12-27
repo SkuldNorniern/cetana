@@ -1,4 +1,5 @@
 use numina::DType;
+use std::hash::Hasher;
 
 use super::error::NnResult;
 use super::functional;
@@ -61,6 +62,10 @@ impl Tree for Linear {
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
         self.weight.names(&join(prefix, "weight"), out);
         self.bias.names(&join(prefix, "bias"), out);
+    }
+
+    fn statics(&self, state: &mut dyn Hasher) {
+        self.bias.statics(state);
     }
 }
 

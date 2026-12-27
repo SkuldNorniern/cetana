@@ -2,6 +2,7 @@ use super::error::NnResult;
 use super::module::Module;
 use crate::tensor::{Pool1dSpec, Pool2dSpec, Tensor};
 use crate::tree::{Tree, TreeResult};
+use std::hash::{Hash, Hasher};
 
 /// Maximum over sliding windows of `[n, c, h, w]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +88,12 @@ impl Tree for MaxPool2d {
     }
 
     fn names(&self, _: &str, _: &mut Vec<String>) {}
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        let s = self.spec;
+        (s.kernel, s.stride, s.padding, s.dilation).hash(&mut state);
+        (s.ceil_mode, s.count_include_pad).hash(&mut state);
+    }
 }
 
 impl Tree for AvgPool2d {
@@ -97,6 +104,12 @@ impl Tree for AvgPool2d {
     }
 
     fn names(&self, _: &str, _: &mut Vec<String>) {}
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        let s = self.spec;
+        (s.kernel, s.stride, s.padding, s.dilation).hash(&mut state);
+        (s.ceil_mode, s.count_include_pad).hash(&mut state);
+    }
 }
 
 impl Tree for AdaptiveAvgPool2d {
@@ -107,6 +120,10 @@ impl Tree for AdaptiveAvgPool2d {
     }
 
     fn names(&self, _: &str, _: &mut Vec<String>) {}
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.out.hash(&mut state);
+    }
 }
 
 impl Tree for MaxPool1d {
@@ -117,6 +134,12 @@ impl Tree for MaxPool1d {
     }
 
     fn names(&self, _: &str, _: &mut Vec<String>) {}
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        let s = self.spec;
+        (s.kernel, s.stride, s.padding, s.dilation).hash(&mut state);
+        (s.ceil_mode, s.count_include_pad).hash(&mut state);
+    }
 }
 
 impl Tree for AvgPool1d {
@@ -127,6 +150,12 @@ impl Tree for AvgPool1d {
     }
 
     fn names(&self, _: &str, _: &mut Vec<String>) {}
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        let s = self.spec;
+        (s.kernel, s.stride, s.padding, s.dilation).hash(&mut state);
+        (s.ceil_mode, s.count_include_pad).hash(&mut state);
+    }
 }
 
 impl Tree for AdaptiveMaxPool2d {
@@ -137,6 +166,10 @@ impl Tree for AdaptiveMaxPool2d {
     }
 
     fn names(&self, _: &str, _: &mut Vec<String>) {}
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.out.hash(&mut state);
+    }
 }
 
 impl Tree for Flatten {

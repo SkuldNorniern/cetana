@@ -1,4 +1,5 @@
 use numina::DType;
+use std::hash::{Hash, Hasher};
 
 use super::error::NnResult;
 use super::functional;
@@ -44,6 +45,10 @@ impl Tree for LayerNorm {
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
         out.push(join(prefix, "weight"));
         out.push(join(prefix, "bias"));
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.eps.to_bits().hash(&mut state);
     }
 }
 
@@ -91,6 +96,11 @@ impl Tree for RMSNorm {
 
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
         out.push(join(prefix, "weight"));
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.eps.to_bits().hash(&mut state);
+        self.f32_statistics.hash(&mut state);
     }
 }
 
@@ -170,6 +180,12 @@ impl Tree for InstanceNorm {
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
         self.weight.names(&join(prefix, "weight"), out);
         self.bias.names(&join(prefix, "bias"), out);
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.weight.statics(state);
+        self.bias.statics(state);
+        self.eps.to_bits().hash(&mut state);
     }
 }
 
@@ -303,6 +319,11 @@ impl Tree for BatchNorm2d {
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
         out.push(join(prefix, "weight"));
         out.push(join(prefix, "bias"));
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.eps.to_bits().hash(&mut state);
+        self.momentum.to_bits().hash(&mut state);
     }
 }
 

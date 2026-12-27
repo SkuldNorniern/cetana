@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
+use std::mem::discriminant;
 
 use cetana::DType;
 use cetana::device::Device;
@@ -67,6 +69,14 @@ impl Tree for Projection {
         match self {
             Projection::Plain(linear) => linear.names(prefix, out),
             Projection::Adapted(lora) => lora.names(prefix, out),
+        }
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        discriminant(self).hash(&mut state);
+        match self {
+            Projection::Plain(linear) => linear.statics(state),
+            Projection::Adapted(lora) => lora.statics(state),
         }
     }
 }
@@ -176,6 +186,18 @@ impl Tree for LlamaAttention {
         self.q_norm.names(&join(prefix, "q_norm"), out);
         self.k_norm.names(&join(prefix, "k_norm"), out);
     }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.q_proj.statics(state);
+        self.k_proj.statics(state);
+        self.v_proj.statics(state);
+        self.o_proj.statics(state);
+        self.q_norm.statics(state);
+        self.k_norm.statics(state);
+        self.heads.hash(&mut state);
+        self.kv_heads.hash(&mut state);
+        self.head_dim.hash(&mut state);
+    }
 }
 
 /// One decoder layer: `x + attn(norm(x))`, then `x + mlp(norm(x))`.
@@ -225,6 +247,13 @@ impl Tree for LlamaBlock {
         self.post_attention_layernorm
             .names(&join(prefix, post), out);
         self.mlp.names(&join(prefix, "mlp"), out);
+    }
+
+    fn statics(&self, state: &mut dyn Hasher) {
+        self.input_layernorm.statics(state);
+        self.self_attn.statics(state);
+        self.post_attention_layernorm.statics(state);
+        self.mlp.statics(state);
     }
 }
 
@@ -286,6 +315,17 @@ impl Tree for Llama {
         self.layers.names(&join(&model, "layers"), out);
         self.norm.names(&join(&model, "norm"), out);
         self.lm_head.names(&join(prefix, "lm_head"), out);
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.embed_tokens.statics(state);
+        self.layers.statics(state);
+        self.norm.statics(state);
+        self.lm_head.statics(state);
+        self.rope.statics(state);
+        self.config.hash(&mut state);
+        self.options.dtype.hash(&mut state);
+        self.options.context.hash(&mut state);
     }
 }
 

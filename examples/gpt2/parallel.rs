@@ -1,3 +1,5 @@
+use std::hash::{Hash, Hasher};
+use std::mem::discriminant;
 use std::time::Instant;
 
 use cetana::DType;
@@ -56,6 +58,14 @@ impl Tree for Table {
             Table::Split(table) => table.names(prefix, out),
         }
     }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        discriminant(self).hash(&mut state);
+        match self {
+            Table::Whole(table) => table.statics(state),
+            Table::Split(table) => table.statics(state),
+        }
+    }
 }
 
 /// The share of a GPT-2 that one rank of a tensor- and pipeline-parallel group holds: the
@@ -98,6 +108,15 @@ impl Tree for StageGpt {
         self.blocks.names(&join(prefix, "blocks"), out);
         self.ln_f.names(&join(prefix, "ln_f"), out);
         self.head.names(&join(prefix, "head"), out);
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.tokens.statics(state);
+        self.positions.statics(state);
+        self.blocks.statics(state);
+        self.ln_f.statics(state);
+        self.head.statics(state);
+        self.tp.is_some().hash(&mut state);
     }
 }
 

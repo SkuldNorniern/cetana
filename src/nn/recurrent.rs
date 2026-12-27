@@ -1,4 +1,5 @@
 use numina::DType;
+use std::hash::{Hash, Hasher};
 
 use super::error::{NnError, NnResult};
 use super::functional;
@@ -362,6 +363,12 @@ impl Tree for Lstm {
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
         layer_names(&self.layers, self.config.directions(), prefix, out);
     }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.layers.statics(state);
+        self.config.bidirectional.hash(&mut state);
+        self.config.dropout.to_bits().hash(&mut state);
+    }
 }
 
 /// Stacked GRU over `[batch, time, features]`, with parameters named as in PyTorch and
@@ -445,6 +452,12 @@ impl Tree for Gru {
 
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
         layer_names(&self.layers, self.config.directions(), prefix, out);
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.layers.statics(state);
+        self.config.bidirectional.hash(&mut state);
+        self.config.dropout.to_bits().hash(&mut state);
     }
 }
 

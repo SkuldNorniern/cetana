@@ -1,4 +1,5 @@
 use numina::DType;
+use std::hash::{Hash, Hasher};
 
 use super::error::{NnError, NnResult};
 use super::functional;
@@ -97,6 +98,12 @@ impl Tree for Conv2d {
         out.push(join(prefix, "weight"));
         self.bias.names(&join(prefix, "bias"), out);
     }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.bias.statics(state);
+        let s = self.spec;
+        (s.stride, s.padding, s.dilation, s.groups).hash(&mut state);
+    }
 }
 
 impl Module for Conv2d {
@@ -172,6 +179,12 @@ impl Tree for Conv1d {
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
         out.push(join(prefix, "weight"));
         self.bias.names(&join(prefix, "bias"), out);
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.bias.statics(state);
+        let s = self.spec;
+        (s.stride, s.padding, s.dilation, s.groups).hash(&mut state);
     }
 }
 

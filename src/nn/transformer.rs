@@ -1,3 +1,4 @@
+use std::hash::{Hash, Hasher};
 use std::slice::from_ref;
 
 use numina::DType;
@@ -203,6 +204,14 @@ impl Tree for CausalSelfAttention {
         self.qkv.names(&join(prefix, "qkv"), out);
         self.proj.names(&join(prefix, "proj"), out);
     }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.qkv.statics(state);
+        self.proj.statics(state);
+        self.heads.hash(&mut state);
+        self.head_dim.hash(&mut state);
+        self.max_seq.hash(&mut state);
+    }
 }
 
 impl Module for CausalSelfAttention {
@@ -355,6 +364,15 @@ impl Tree for TransformerBlock {
         self.ln2.names(&join(prefix, "ln2"), out);
         self.up.names(&join(prefix, "up"), out);
         self.down.names(&join(prefix, "down"), out);
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.ln1.statics(state);
+        self.attn.statics(state);
+        self.ln2.statics(state);
+        self.up.statics(state);
+        self.down.statics(state);
+        self.remat.hash(&mut state);
     }
 }
 

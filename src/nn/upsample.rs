@@ -2,9 +2,10 @@ use super::error::{NnError, NnResult};
 use super::module::Module;
 use crate::tensor::Tensor;
 use crate::tree::{Tree, TreeResult};
+use std::hash::{Hash, Hasher};
 
 /// How [`Upsample`] fills new positions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum UpsampleMode {
     /// Repeat the nearest input element.
@@ -44,6 +45,14 @@ impl Tree for Upsample {
     }
 
     fn names(&self, _: &str, _: &mut Vec<String>) {}
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        match self.size {
+            UpsampleSize::To(size) => (false, size.map(|n| n as u64)).hash(&mut state),
+            UpsampleSize::Scale(scale) => (true, scale.map(f64::to_bits)).hash(&mut state),
+        }
+        self.mode.hash(&mut state);
+    }
 }
 
 impl Module for Upsample {

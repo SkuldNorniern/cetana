@@ -1,4 +1,5 @@
 use numina::DType;
+use std::hash::{Hash, Hasher};
 
 use super::error::{NnError, NnResult};
 use super::functional;
@@ -246,6 +247,14 @@ impl Tree for MultiheadAttention {
         self.k_proj.names(&join(prefix, "k_proj"), out);
         self.v_proj.names(&join(prefix, "v_proj"), out);
         self.out_proj.names(&join(prefix, "out_proj"), out);
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.q_proj.statics(state);
+        self.k_proj.statics(state);
+        self.v_proj.statics(state);
+        self.out_proj.statics(state);
+        self.heads.hash(&mut state);
     }
 }
 

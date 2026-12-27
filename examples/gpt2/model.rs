@@ -1,3 +1,4 @@
+use std::hash::{Hash, Hasher};
 use std::slice::from_ref;
 
 use crate::Failure;
@@ -12,7 +13,7 @@ use cetana::optim::Adam;
 use cetana::tensor::Tensor;
 use cetana::tree::{Tree, TreeResult, join};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Hash)]
 pub struct Config {
     pub vocab: usize,
     pub block: usize,
@@ -65,6 +66,16 @@ impl Tree for Gpt {
         self.blocks.names(&join(prefix, "blocks"), out);
         self.ln_f.names(&join(prefix, "ln_f"), out);
         self.head.names(&join(prefix, "head"), out);
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.tokens.statics(state);
+        self.positions.statics(state);
+        self.blocks.statics(state);
+        self.ln_f.statics(state);
+        self.head.statics(state);
+        self.config.hash(&mut state);
+        self.dtype.hash(&mut state);
     }
 }
 
@@ -235,6 +246,14 @@ impl Tree for UnitGpt {
         self.embed.names(&join(prefix, "embed"), out);
         self.blocks.names(&join(prefix, "blocks"), out);
         self.top.names(&join(prefix, "top"), out);
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.embed.statics(state);
+        self.blocks.statics(state);
+        self.top.statics(state);
+        self.config.hash(&mut state);
+        self.dtype.hash(&mut state);
     }
 }
 

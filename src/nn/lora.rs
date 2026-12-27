@@ -1,4 +1,5 @@
 use numina::DType;
+use std::hash::{Hash, Hasher};
 
 use super::error::NnResult;
 use super::functional;
@@ -78,6 +79,11 @@ impl Tree for Lora {
         self.base.names(prefix, out);
         out.push(join(prefix, "lora_A.weight"));
         out.push(join(prefix, "lora_B.weight"));
+    }
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.base.statics(state);
+        self.scale.to_bits().hash(&mut state);
     }
 }
 

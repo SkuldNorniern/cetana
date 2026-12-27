@@ -1,4 +1,5 @@
 use std::f64::consts::PI;
+use std::hash::{Hash, Hasher};
 
 use numina::DType;
 
@@ -163,6 +164,13 @@ impl Tree for Rope {
     }
 
     fn names(&self, _: &str, _: &mut Vec<String>) {}
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        for table in [&self.cos, &self.sin, &self.freqs] {
+            table.storage_key().hash(&mut state);
+            table.dims().hash(&mut state);
+        }
+    }
 }
 
 impl Tree for RopeAngles {

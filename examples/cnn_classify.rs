@@ -5,6 +5,7 @@
 
 use std::env;
 use std::error::Error;
+use std::hash::Hasher;
 use std::process;
 use std::time::Instant;
 
@@ -179,6 +180,11 @@ impl Tree for Cnn {
     fn names(&self, prefix: &str, out: &mut Vec<String>) {
         self.stages.names(&join(prefix, "stages"), out);
         self.head.names(&join(prefix, "head"), out);
+    }
+
+    fn statics(&self, state: &mut dyn Hasher) {
+        self.stages.statics(state);
+        self.head.statics(state);
     }
 }
 

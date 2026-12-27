@@ -2,9 +2,10 @@ use super::error::NnResult;
 use super::module::Module;
 use crate::tensor::Tensor;
 use crate::tree::{Tree, TreeResult};
+use std::hash::{Hash, Hasher};
 
 /// Parameter-free elementwise or softmax layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Activation {
     Relu,
@@ -24,6 +25,10 @@ impl Tree for Activation {
     }
 
     fn names(&self, _: &str, _: &mut Vec<String>) {}
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.hash(&mut state);
+    }
 }
 
 impl Module for Activation {

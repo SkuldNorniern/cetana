@@ -2,6 +2,7 @@ use super::error::{NnError, NnResult};
 use super::functional;
 use crate::tensor::Tensor;
 use crate::tree::{Tree, TreeResult};
+use std::hash::{Hash, Hasher};
 
 /// Zeroes elements with probability `p` and scales the rest by `1 / (1 - p)`. The mask
 /// comes from a key, so the caller decides when it changes.
@@ -37,4 +38,8 @@ impl Tree for Dropout {
     }
 
     fn names(&self, _: &str, _: &mut Vec<String>) {}
+
+    fn statics(&self, mut state: &mut dyn Hasher) {
+        self.p.to_bits().hash(&mut state);
+    }
 }
