@@ -7,8 +7,10 @@ use numina::{ArrayView, BFloat16, Float16, as_bytes};
 
 use super::error::TensorResult as Result;
 use crate::device::Device;
+#[cfg(all(test, feature = "gpu"))]
+use crate::device::write_epoch;
 #[cfg(feature = "gpu")]
-use crate::device::{DeviceBuffer, DeviceError, Gpu, write_epoch};
+use crate::device::{DeviceBuffer, DeviceError, Gpu};
 
 pub(crate) enum Storage {
     Host(Array),
@@ -22,6 +24,7 @@ pub(crate) enum Storage {
 
 impl Storage {
     /// Stamp for [`modified_after`](Storage::modified_after); later in-place writes exceed it.
+    #[cfg(test)]
     pub(crate) fn write_epoch() -> u64 {
         #[cfg(feature = "gpu")]
         {
@@ -34,6 +37,7 @@ impl Storage {
     }
 
     /// True when an in-place write landed after `epoch` came from [`write_epoch`](Storage::write_epoch).
+    #[cfg(test)]
     pub(crate) fn modified_after(&self, epoch: u64) -> bool {
         match self {
             Storage::Host(_) => {

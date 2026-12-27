@@ -18,6 +18,7 @@ const MAX_WRITES: usize = 64;
 static WRITE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Stamp that every later in-place write to any buffer will exceed.
+#[cfg(test)]
 pub(crate) fn write_epoch() -> u64 {
     WRITE_EPOCH.load(Ordering::Acquire)
 }
@@ -50,6 +51,7 @@ impl DeviceBuffer {
     }
 
     /// True when an in-place write landed after `epoch` was read from [`write_epoch`].
+    #[cfg(test)]
     pub(crate) fn modified_after(&self, epoch: u64) -> bool {
         self.modified.load(Ordering::Acquire) > epoch
     }

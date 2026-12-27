@@ -6,8 +6,7 @@ use crate::trace::TraceError;
 
 /// Errors from building or differentiating a [`Var`](super::Var) graph.
 #[derive(Debug)]
-#[non_exhaustive]
-pub enum AutodiffError {
+pub(crate) enum AutodiffError {
     Tensor(TensorError),
     Trace(TraceError),
     NonScalarRoot {
@@ -24,22 +23,6 @@ pub enum AutodiffError {
     NotFloat {
         op: &'static str,
     },
-    InvalidProbability {
-        p: f64,
-    },
-    InvalidBeta {
-        beta: f64,
-    },
-    InvalidLabelSmoothing {
-        epsilon: f64,
-    },
-    TargetOutOfRange {
-        at: usize,
-        target: i32,
-        classes: usize,
-    },
-    /// A [`Var::custom`](super::Var::custom) rule failed; the caller holds the cause.
-    CustomBackward,
 }
 
 impl Display for AutodiffError {
@@ -59,21 +42,6 @@ impl Display for AutodiffError {
                 write!(f, "expected shape {expected:?}, got {got:?}")
             }
             AutodiffError::NotFloat { op } => write!(f, "{op} is only differentiable on floats"),
-            AutodiffError::InvalidProbability { p } => {
-                write!(f, "probability {p} is outside [0, 1)")
-            }
-            AutodiffError::TargetOutOfRange {
-                at,
-                target,
-                classes,
-            } => write!(f, "target {target} at {at} is outside {classes} classes"),
-            AutodiffError::CustomBackward => write!(f, "a custom gradient rule failed"),
-            AutodiffError::InvalidLabelSmoothing { epsilon } => {
-                write!(f, "label smoothing {epsilon} is outside [0, 1]")
-            }
-            AutodiffError::InvalidBeta { beta } => {
-                write!(f, "smooth l1 beta {beta} is negative or not a number")
-            }
         }
     }
 }

@@ -53,4 +53,5 @@ pub(crate) use record::forbid;
 #[cfg(any(test, feature = "gpu"))]
 pub(crate) use record::unrecorded;
 pub(crate) use record::{Tag, forbid_read, pair, record, record_many, recording, triple};
+#[cfg(test)]
 pub(crate) use vjp::{scalar_like, sum_to_dims, vjp_rule};

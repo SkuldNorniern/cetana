@@ -77,6 +77,7 @@ impl Tensor {
         Arc::as_ptr(&self.storage) as usize
     }
 
+    #[cfg(test)]
     pub(crate) fn modified_after(&self, epoch: u64) -> bool {
         self.storage.modified_after(epoch)
     }

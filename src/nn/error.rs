@@ -3,7 +3,6 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use numina::DType;
 
-use crate::autodiff::AutodiffError;
 use crate::distributed::DistributedError;
 use crate::tensor::TensorError;
 use crate::trace::TraceError;
@@ -13,7 +12,6 @@ use crate::tree::TreeError;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum NnError {
-    Autodiff(AutodiffError),
     Tensor(TensorError),
     Trace(TraceError),
     Distributed(Box<DistributedError>),
@@ -114,7 +112,6 @@ pub enum NnError {
 impl Display for NnError {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
-            NnError::Autodiff(error) => write!(f, "autodiff error: {error}"),
             NnError::Tensor(error) => write!(f, "tensor error: {error}"),
             NnError::Trace(error) => write!(f, "trace error: {error}"),
             NnError::Distributed(error) => write!(f, "distributed error: {error}"),
@@ -205,7 +202,6 @@ impl Display for NnError {
 impl Error for NnError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            NnError::Autodiff(error) => Some(error),
             NnError::Tensor(error) => Some(error),
             NnError::Trace(error) => Some(error),
             NnError::Distributed(error) => Some(error.as_ref()),
@@ -227,12 +223,6 @@ impl From<TraceError> for NnError {
 impl From<TreeError> for NnError {
     fn from(error: TreeError) -> Self {
         NnError::Tree(error)
-    }
-}
-
-impl From<AutodiffError> for NnError {
-    fn from(error: AutodiffError) -> Self {
-        NnError::Autodiff(error)
     }
 }
 

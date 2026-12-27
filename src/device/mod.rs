@@ -39,7 +39,9 @@ pub use recording::CaptureFault;
 pub use transfer::{HostBytes, PendingDownload, PendingUpload};
 
 #[cfg(feature = "gpu")]
-pub(crate) use buffer::{elem_bytes, write_epoch};
+pub(crate) use buffer::elem_bytes;
+#[cfg(all(test, feature = "gpu"))]
+pub(crate) use buffer::write_epoch;
 #[cfg(feature = "gpu")]
 pub(crate) use error::{expect_dtype, expect_len};
 #[cfg(feature = "gpu")]

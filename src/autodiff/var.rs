@@ -335,11 +335,6 @@ impl Var {
         *self.0.grad.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// Replace the accumulated gradient, as gradient clipping does.
-    pub fn set_grad(&self, grad: Option<Tensor>) {
-        *self.0.grad.lock().unwrap_or_else(PoisonError::into_inner) = grad;
-    }
-
     /// Run `hook` on this leaf each time a backward pass has accumulated its last
     /// contribution, while the rest of that pass is still running. Replaces any earlier
     /// hook; `None` removes it. The hook must not call [`backward`](Var::backward).
@@ -372,11 +367,6 @@ impl Var {
     /// New leaf sharing this value with no history and no gradient.
     pub fn detach(&self) -> Var {
         Var::new(self.value())
-    }
-
-    /// True when both handles name the same node.
-    pub fn ptr_eq(&self, other: &Var) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 

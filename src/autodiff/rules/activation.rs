@@ -131,16 +131,6 @@ impl Var {
     pub fn floor(&self) -> AutodiffResult<Var> {
         self.math(MathOp::Floor)
     }
-
-    /// Ceiling; the gradient is zero.
-    pub fn ceil(&self) -> AutodiffResult<Var> {
-        self.math(MathOp::Ceil)
-    }
-
-    /// Nearest integer, ties to even; the gradient is zero.
-    pub fn round(&self) -> AutodiffResult<Var> {
-        self.math(MathOp::Round)
-    }
 }
 
 #[cfg(test)]

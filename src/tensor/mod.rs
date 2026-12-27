@@ -44,13 +44,16 @@ mod window;
 
 pub(crate) use attention_variant::attention_with_composed;
 pub use attention_variant::{AttentionConfig, AttentionSpec};
+#[cfg(test)]
 pub(crate) use bincount::weighted_bincount;
 pub use bytes::{PendingRead, PendingTensor, StagedBytes};
 pub use composite::PadMode;
+#[cfg(test)]
 pub(crate) use composite::{
     Composite, diag, einsum, pad, pixel_shuffle, pixel_unshuffle, repeat_interleave, tile,
     upsample_bilinear2d, upsample_nearest2d,
 };
+#[cfg(test)]
 pub(crate) use concat::chunk_sizes;
 pub use conv::Conv2dSpec;
 pub(crate) use ctc::CtcItems;
@@ -58,16 +61,21 @@ pub use dense::Tensor;
 pub use deterministic::{
     DeterministicGuard, deterministic_guard, is_deterministic, require_deterministic,
 };
+#[cfg(test)]
 pub(crate) use distance::{cdist, cosine_similarity, pairwise_distance};
 pub use error::{EinsumError, TensorError, TensorResult};
 pub(crate) use fused::{clip_factor, scale_many_by, sum_of_squares_tensor};
 pub use fused::{scale_many, sum_of_squares};
+#[cfg(test)]
 pub(crate) use index::{along_axis_dims, select_index};
 pub(crate) use kda::{kda, kda_backward};
+#[cfg(test)]
 pub(crate) use linalg::identity_like;
 pub use math::{FloatClass, MathOp};
+#[cfg(test)]
 pub(crate) use order::{kthvalue, median, quantile};
 pub use pool::{Pool1dSpec, Pool2dSpec};
+#[cfg(test)]
 pub(crate) use pool::{adaptive_max_pool2d, drop_line, lift_line};
 pub use random::RandomKind;
 pub(crate) use random::fold_words;
@@ -75,13 +83,16 @@ pub(crate) use row_update::{RowAdagradStep, coalesce_rows};
 pub use sample::SampleConfig;
 pub use scan::ScanOp;
 pub use scatter::ScatterReduce;
+#[cfg(test)]
 pub(crate) use scatter::scatter_reduce;
+#[cfg(test)]
 pub(crate) use statistics::{finite_max, reduced_count, reduced_dims, variance_divisor};
 pub(crate) use storage::Storage;
 pub use unfold::Unfold2dSpec;
 pub(crate) use update::{
     AdamTensors, AdamUpdate, RuleUpdate, SgdUpdate, UpdateClock, adam_update_many,
 };
+#[cfg(test)]
 pub(crate) use view::roll_split;
 #[cfg(feature = "gpu")]
 pub(crate) use window::Geom;

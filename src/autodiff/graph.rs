@@ -140,7 +140,7 @@ mod tests {
 
     use super::*;
     use crate::autodiff::check::{check_device, check_numeric, input, tensor};
-    use crate::autodiff::{no_grad, with_no_grad};
+    use crate::autodiff::var::{no_grad, with_no_grad};
     use crate::device::Device;
 
     fn cpu_var(values: &[f32], dims: &[usize], grad: bool) -> Var {

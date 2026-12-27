@@ -1,4 +1,5 @@
-pub mod autodiff;
+#[cfg(test)]
+mod autodiff;
 pub mod checkpoint;
 pub mod data;
 pub mod device;
