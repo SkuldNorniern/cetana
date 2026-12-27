@@ -171,7 +171,7 @@ fn tensor(data: Vec<f64>, dims: &[usize], dtype: DType) -> TensorResult<Tensor> 
 }
 
 /// Kimi delta attention, the gated delta rule with a decay per key channel, over packed
-/// sequences; see [`kda`](crate::autodiff::functional::kda). Gives the output and the
+/// sequences; see [`kda`](crate::nn::functional::kda). Gives the output and the
 /// final state.
 pub(crate) fn kda(
     x: [&Tensor; 5],

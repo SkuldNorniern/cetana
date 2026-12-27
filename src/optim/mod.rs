@@ -14,7 +14,7 @@
 //! learning rate on a device) it is composed of tensor ops that a trace records, and the
 //! changed leaves are replaced in the trees.
 //!
-//! A table trained from a row-list gradient ([`RowGrad`](crate::autodiff::RowGrad), built
+//! A table trained from a row-list gradient ([`RowGrad`], built
 //! from the gathered rows' gradient) has its own state from `init(&table)` and steps with
 //! [`RuleOptimizer::update_rows`], in place and eagerly; only rules with a row step, such
 //! as [`RowAdagrad`], accept it.
@@ -37,6 +37,7 @@ mod lion;
 mod muon;
 mod rmsprop;
 mod row_adagrad;
+mod row_grad;
 mod rule;
 mod scaler;
 mod schedule;
@@ -56,6 +57,7 @@ pub use lion::{Lion, LionConfig};
 pub use muon::{Muon, MuonConfig, MuonLr};
 pub use rmsprop::{RmsProp, RmsPropConfig};
 pub use row_adagrad::{RowAdagrad, RowAdagradConfig};
+pub use row_grad::RowGrad;
 pub use rule::{HostStep, RuleOptimizer, RuleState, StepHyper, UpdateRule};
 pub use scaler::{GradScaler, ScalerConfig, ScalerState};
 pub use schedule::{

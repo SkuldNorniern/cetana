@@ -300,7 +300,7 @@ pub fn batch_norm_eval(
 /// ids back, uploads only the selected rows and gives the table no gradient. To train a
 /// large table sparsely, look its rows up outside the differentiated function and
 /// differentiate with respect to the rows instead; see
-/// [`RowGrad`](crate::autodiff::RowGrad).
+/// [`RowGrad`](crate::optim::RowGrad).
 pub fn embedding(weight: &Tensor, ids: &Tensor) -> NnResult<Tensor> {
     let &[_, dim] = weight.dims() else {
         return Err(NnError::InvalidInput {

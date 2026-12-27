@@ -2,7 +2,7 @@ use numina::DType;
 
 use super::clip::{joint_sum_of_squares, scale_all};
 use super::error::{OptimResult, require};
-use crate::autodiff::RowGrad;
+use super::row_grad::RowGrad;
 use crate::device::Device;
 use crate::tensor::Tensor;
 use crate::tree::{self, Tree, TreeError, join};

@@ -1,7 +1,7 @@
 use numina::DType;
 
 use super::error::OptimResult;
-use crate::autodiff::RowGrad;
+use super::row_grad::RowGrad;
 use crate::device::Device;
 use crate::tensor::{Tensor, clip_factor, scale_many_by, sum_of_squares_tensor};
 use crate::trace::{TraceResult, host_op, recording};

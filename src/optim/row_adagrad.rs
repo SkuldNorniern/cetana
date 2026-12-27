@@ -1,8 +1,8 @@
 use numina::DType;
 
 use super::error::{OptimError, OptimResult, require};
+use super::row_grad::RowGrad;
 use super::rule::{HostStep, RuleOptimizer, StepHyper, UpdateRule, slot};
-use crate::autodiff::RowGrad;
 use crate::device::Device;
 use crate::tensor::{RowAdagradStep, Tensor};
 

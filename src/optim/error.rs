@@ -1,7 +1,6 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
-use crate::autodiff::AutodiffError;
 use crate::tensor::TensorError;
 use crate::trace::TraceError;
 use crate::tree::TreeError;
@@ -10,7 +9,6 @@ use crate::tree::TreeError;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum OptimError {
-    Autodiff(AutodiffError),
     Tensor(TensorError),
     Tree(TreeError),
     Trace(TraceError),
@@ -26,6 +24,12 @@ pub enum OptimError {
     /// The optimizer state has no tensor for `slot` of a parameter that keeps one.
     SlotMissing {
         slot: &'static str,
+    },
+    /// A row-list gradient whose `values` do not hold one row per entry of `rows`, or
+    /// two lists of different widths.
+    RowGradShape {
+        rows: Vec<usize>,
+        values: Vec<usize>,
     },
     /// The rule has no row-list step for parameter `param`.
     RowGradUnsupported {
@@ -46,7 +50,6 @@ pub enum OptimError {
 impl Display for OptimError {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
-            OptimError::Autodiff(error) => write!(f, "autodiff error: {error}"),
             OptimError::Tensor(error) => write!(f, "tensor error: {error}"),
             OptimError::Tree(error) => write!(f, "tree error: {error}"),
             OptimError::Trace(error) => write!(f, "trace error: {error}"),
@@ -57,6 +60,10 @@ impl Display for OptimError {
                 write!(f, "{name} must have one element, got shape {dims:?}")
             }
             OptimError::SlotMissing { slot } => write!(f, "optimizer state is missing {slot}"),
+            OptimError::RowGradShape { rows, values } => write!(
+                f,
+                "row-list gradient values {values:?} do not match rows {rows:?}"
+            ),
             OptimError::RowGradUnsupported { param } => write!(
                 f,
                 "parameter {param} has a row-list gradient this optimizer cannot apply"
@@ -80,18 +87,11 @@ impl Display for OptimError {
 impl Error for OptimError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            OptimError::Autodiff(error) => Some(error),
             OptimError::Tensor(error) => Some(error),
             OptimError::Tree(error) => Some(error),
             OptimError::Trace(error) => Some(error),
             _ => None,
         }
-    }
-}
-
-impl From<AutodiffError> for OptimError {
-    fn from(error: AutodiffError) -> Self {
-        OptimError::Autodiff(error)
     }
 }
 

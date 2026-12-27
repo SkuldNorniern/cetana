@@ -3,11 +3,11 @@ use numina::DType;
 use super::Optimizer;
 use super::error::{OptimError, OptimResult};
 use super::hyper::Hyper;
+use super::row_grad::RowGrad;
 use super::state::{
     Params, check_scalar, eager, fusable, guard, host_skip, key, leaves_of, next_leaf, next_step,
     read, rebuild_slot, scalar_on, zero_step,
 };
-use crate::autodiff::RowGrad;
 use crate::device::Device;
 use crate::tensor::Tensor;
 use crate::tree::{Tree, TreeError, from_leaves};
