@@ -23,7 +23,7 @@ mod recording;
 mod transfer;
 
 #[cfg(feature = "gpu")]
-pub use buffer::DeviceBuffer;
+pub(crate) use buffer::DeviceBuffer;
 #[cfg(feature = "gpu")]
 pub use error::{DeviceError, DeviceResult};
 #[cfg(feature = "gpu")]
