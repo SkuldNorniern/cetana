@@ -8,7 +8,6 @@ mod ctc;
 use numina::DType;
 
 use super::error::{NnError, NnResult};
-use super::parametrize::stop_gradient;
 use crate::device::Device;
 use crate::tensor::Tensor;
 use crate::trace::{TraceError, recording, remat};
@@ -412,7 +411,7 @@ pub fn gaussian_nll(
     eps: f64,
     reduction: Reduction,
 ) -> NnResult<Tensor> {
-    let lift = stop_gradient(&var.maximum_scalar(eps)?.sub(var)?)?;
+    let lift = var.maximum_scalar(eps)?.sub(var)?.stop_gradient()?;
     let var = var.add(&lift)?;
     let diff = input.sub(target)?;
     let mut losses = var

@@ -389,6 +389,12 @@ impl Tensor {
         record(|| Op::Copy, &[self], || self.copy_run())
     }
 
+    /// The same values with no derivative: transforms see a constant, so gradients and
+    /// tangents through it are zero. Shares storage with `self`.
+    pub fn stop_gradient(&self) -> TensorResult<Tensor> {
+        record(|| Op::StopGradient, &[self], || Ok(self.clone()))
+    }
+
     fn copy_run(&self) -> TensorResult<Tensor> {
         #[cfg(feature = "gpu")]
         if self.on_gpu() {
@@ -402,6 +408,9 @@ impl Tensor {
 mod tests {
     use super::*;
     use crate::device::Device;
+    use crate::trace::{TraceResult, grad, jit, jvp, vmap};
+    use numina::DType;
+    use std::slice::from_ref;
 
     fn iota(dims: &[usize]) -> Tensor {
         let n: usize = dims.iter().product();
@@ -478,5 +487,46 @@ mod tests {
             [6.0, 7.0, 8.0, 9.0, 10.0, 11.0]
         );
         assert!(part.scatter_slice(&[2, 6], 1, 0, 6, 1).is_err());
+    }
+
+    fn host(t: &Tensor) -> Vec<f32> {
+        t.to(&Device::cpu()).unwrap().to_vec::<f32>().unwrap()
+    }
+
+    #[test]
+    fn stop_gradient_has_zero_derivative_under_every_transform() {
+        #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
+        let mut devices = vec![Device::cpu()];
+        #[cfg(feature = "gpu")]
+        devices.extend(Device::default_gpu().ok());
+        let half =
+            |x: &Tensor| -> TraceResult<Tensor> { Ok(x.mul(&x.stop_gradient()?)?.sum_all()?) };
+        for device in devices {
+            let x = Tensor::from_slice(&[1.5f32, -2.0, 0.25, 3.0, -0.5, 4.0], &[2, 3], &device)
+                .unwrap();
+            let want = host(&x);
+            let g = grad(|x: &Tensor, (): &()| half(x))(&x, &()).unwrap();
+            assert_eq!(host(&g), want);
+            let jitted = jit(move |x: &Tensor| grad(|x: &Tensor, (): &()| half(x))(x, &()));
+            assert_eq!(host(&jitted.call(&x).unwrap()), want);
+            let ones = Tensor::ones(&[2, 3], DType::F32, &device).unwrap();
+            let (_, tangents) = jvp(
+                |v: &[Tensor]| -> TraceResult<Vec<Tensor>> { Ok(vec![half(&v[0])?]) },
+                from_ref(&x),
+                from_ref(&ones),
+            )
+            .unwrap();
+            let total: f32 = want.iter().sum();
+            assert_eq!(host(&tangents[0]), [total]);
+            let rows = vmap(
+                |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
+                    Ok(vec![grad(|x: &Tensor, (): &()| half(x))(&v[0], &())?])
+                },
+                &[Some(0)],
+                &[0],
+            )(from_ref(&x))
+            .unwrap();
+            assert_eq!(host(&rows[0]), want);
+        }
     }
 }

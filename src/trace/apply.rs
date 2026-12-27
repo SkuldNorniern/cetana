@@ -126,6 +126,7 @@ fn primitive(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
         Op::WriteSliceAt { axis } => one(x?.write_slice_at(at(inputs, 1)?, *axis, at(inputs, 2)?)),
         Op::Contiguous => one(x?.contiguous()),
         Op::Copy => one(x?.copy()),
+        Op::StopGradient => one(x?.stop_gradient()),
         Op::ToDType(dtype) => one(x?.to_dtype(*dtype)),
         Op::ToDevice(device) => one(x?.to(device)),
         Op::Gather(axis) => one(x?.gather(*axis, at(inputs, 1)?)),

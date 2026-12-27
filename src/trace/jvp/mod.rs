@@ -158,6 +158,7 @@ pub(crate) fn jvp_rule(
         | Op::Compare(_)
         | Op::Classify(_)
         | Op::ArgReduce { .. }
+        | Op::StopGradient
         | Op::TargetWeights { .. } => vec![None; outs.len()],
         Op::Binary(kind) => {
             let (a, b, out) = (arg(ins, 0)?, arg(ins, 1)?, arg(outs, 0)?);

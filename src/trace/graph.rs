@@ -153,6 +153,8 @@ pub(crate) enum Op {
     },
     Contiguous,
     Copy,
+    /// The input unchanged, with no derivative.
+    StopGradient,
     ToDType(DType),
     ToDevice(Device),
     Gather(usize),
@@ -350,6 +352,7 @@ impl Op {
             Op::WriteSliceAt { .. } => "write_slice_at",
             Op::Contiguous => "contiguous",
             Op::Copy => "copy",
+            Op::StopGradient => "stop_gradient",
             Op::ToDType(_) => "to_dtype",
             Op::ToDevice(_) => "to_device",
             Op::Gather(_) => "gather",
@@ -426,6 +429,7 @@ impl Op {
                 | Op::BroadcastTo(_)
                 | Op::Unsqueeze(_)
                 | Op::Squeeze(_)
+                | Op::StopGradient
                 | Op::Input(_)
                 | Op::Const(_)
         )

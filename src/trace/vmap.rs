@@ -128,7 +128,8 @@ fn shifted(op: &Op, size: usize) -> Option<Op> {
         | Op::ToDType(_)
         | Op::ToDevice(_)
         | Op::Contiguous
-        | Op::Copy => op.clone(),
+        | Op::Copy
+        | Op::StopGradient => op.clone(),
         _ => return None,
     })
 }

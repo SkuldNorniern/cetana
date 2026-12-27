@@ -188,6 +188,7 @@ fn primary_vjp(
         | Op::Compare(_)
         | Op::Classify(_)
         | Op::ArgReduce { .. }
+        | Op::StopGradient
         | Op::TargetWeights { .. } => Ok(vec![None; ins.len()]),
         Op::Binary(kind) => binary_vjp(
             *kind,

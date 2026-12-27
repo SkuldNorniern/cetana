@@ -1,11 +1,8 @@
 //! Reparametrizations of weights as plain functions: compute the weight to use from the
 //! tensors that train, then call the layer with it.
 
-use std::slice::from_ref;
-
 use super::error::{NnError, NnResult};
 use crate::tensor::Tensor;
-use crate::trace::host_op;
 
 /// `g * v / ||v||` with one magnitude in `g` per slice of `v` along `axis` and the norm
 /// taken over every other axis.
@@ -46,13 +43,13 @@ pub fn spectral_norm(
     }
     let rows = dims[0];
     let matrix = weight.reshape(&[rows, dims[1..].iter().product()])?;
-    let fixed = stop_gradient(&matrix)?;
+    let fixed = matrix.stop_gradient()?;
     let transposed = fixed.transpose(0, 1)?;
     let unit = |x: Tensor| -> NnResult<Tensor> {
         let norm = x.mul(&x)?.sum(&[0, 1], true)?.sqrt()?;
         Ok(x.div(&norm.maximum_scalar(eps)?)?)
     };
-    let mut u = unit(stop_gradient(u)?.reshape(&[rows, 1])?)?;
+    let mut u = unit(u.stop_gradient()?.reshape(&[rows, 1])?)?;
     let mut v = unit(transposed.matmul(&u)?)?;
     for step in 0..iterations {
         if step > 0 {
@@ -64,19 +61,10 @@ pub fn spectral_norm(
     Ok((weight.div(&sigma)?, u.reshape(&[rows])?))
 }
 
-/// `x` with no gradient; a traced function computes it anew on every call.
-pub(super) fn stop_gradient(x: &Tensor) -> NnResult<Tensor> {
-    let outs = host_op(
-        "stop_gradient",
-        from_ref(x),
-        |v| Ok(vec![v[0].clone()]),
-        |_, _, _| Ok(vec![None]),
-    )?;
-    Ok(outs.into_iter().next().unwrap_or_else(|| x.clone()))
-}
-
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use numina::DType;
 
     use super::*;

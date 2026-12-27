@@ -332,6 +332,7 @@ impl Session {
         if let ([out], Some(&first)) = (outs.as_slice(), inputs.first())
             && !op.runs_body()
             && !op.updates_input()
+            && !matches!(op, Op::StopGradient)
             && out.shares_storage(first)
             && out.layout() == first.layout()
             && out.dtype() == first.dtype()
