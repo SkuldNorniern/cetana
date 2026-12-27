@@ -128,17 +128,20 @@ impl Cnn {
         let mut stats = Vec::new();
         for (seed, (inputs, outputs)) in [(1, 8), (8, 16)].into_iter().enumerate() {
             let config = Conv2dConfig {
-                in_channels: inputs,
-                out_channels: outputs,
-                kernel: [3, 3],
-                stride: [1, 1],
                 padding: [1, 1],
-                dilation: [1, 1],
-                groups: 1,
                 bias: false,
+                ..Conv2dConfig::default()
             };
             stages.push((
-                Conv2d::new(&config, seed as u64 + 1, DType::F32, device)?,
+                Conv2d::new(
+                    inputs,
+                    outputs,
+                    [3, 3],
+                    config,
+                    seed as u64 + 1,
+                    DType::F32,
+                    device,
+                )?,
                 BatchNorm2d::new(outputs, 1e-5, 0.1, DType::F32, device)?,
             ));
             stats.push(BatchStats::new(outputs, DType::F32, device)?);

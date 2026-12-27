@@ -6,20 +6,29 @@ use super::functional;
 use super::init::{Init, fold_seed};
 use super::module::Module;
 use crate::device::Device;
-use crate::tensor::{Conv2dSpec, Tensor, TensorError};
+use crate::tensor::{Conv2dSpec, Tensor};
 use crate::tree::{Mapper, Tree, TreeResult};
 
-/// Shape and options of a [`Conv2d`].
+/// Options of a [`Conv2d`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Conv2dConfig {
-    pub in_channels: usize,
-    pub out_channels: usize,
-    pub kernel: [usize; 2],
     pub stride: [usize; 2],
     pub padding: [usize; 2],
     pub dilation: [usize; 2],
     pub groups: usize,
     pub bias: bool,
+}
+
+impl Default for Conv2dConfig {
+    fn default() -> Self {
+        Conv2dConfig {
+            stride: [1, 1],
+            padding: [0, 0],
+            dilation: [1, 1],
+            groups: 1,
+            bias: true,
+        }
+    }
 }
 
 /// 2-D cross-correlation over `[n, c, h, w]` with a `[out, in / groups, kh, kw]` weight.
@@ -30,53 +39,73 @@ pub struct Conv2d {
     pub spec: Conv2dSpec,
 }
 
+fn conv_weights(
+    module: &'static str,
+    channels: [usize; 2],
+    kernel: [usize; 2],
+    config: Conv2dConfig,
+    seed: u64,
+    dtype: DType,
+    device: &Device,
+) -> NnResult<Conv2d> {
+    let [in_channels, out_channels] = channels;
+    let Conv2dConfig {
+        stride,
+        padding,
+        dilation,
+        groups,
+        bias,
+    } = config;
+    let invalid = |field| NnError::InvalidConfig { module, field };
+    if groups == 0 || in_channels % groups != 0 || out_channels % groups != 0 {
+        return Err(invalid("groups"));
+    }
+    if kernel.contains(&0) || stride.contains(&0) || dilation.contains(&0) {
+        return Err(invalid("kernel, stride or dilation"));
+    }
+    let spec = Conv2dSpec {
+        stride,
+        padding,
+        dilation,
+        groups,
+    };
+    let per_group = in_channels / groups;
+    let bound = 1.0 / ((per_group * kernel[0] * kernel[1]).max(1) as f64).sqrt();
+    let init = Init::Uniform {
+        low: -bound,
+        high: bound,
+    };
+    let shape = [out_channels, per_group, kernel[0], kernel[1]];
+    let weight = init.tensor(&shape, dtype, fold_seed(seed, 0), device)?;
+    let bias = if bias {
+        Some(init.tensor(&[out_channels], dtype, fold_seed(seed, 1), device)?)
+    } else {
+        None
+    };
+    Ok(Conv2d { weight, bias, spec })
+}
+
 impl Conv2d {
     /// Weights and bias drawn uniformly from `±1 / sqrt(fan_in)`, where `fan_in` is
     /// `in_channels / groups * kh * kw`.
     pub fn new(
-        config: &Conv2dConfig,
+        in_channels: usize,
+        out_channels: usize,
+        kernel: [usize; 2],
+        config: Conv2dConfig,
         seed: u64,
         dtype: DType,
         device: &Device,
     ) -> NnResult<Conv2d> {
-        let Conv2dConfig {
-            in_channels,
-            out_channels,
+        conv_weights(
+            "Conv2d",
+            [in_channels, out_channels],
             kernel,
-            stride,
-            padding,
-            dilation,
-            groups,
-            bias,
-        } = *config;
-        let spec = Conv2dSpec {
-            stride,
-            padding,
-            dilation,
-            groups,
-        };
-        if groups == 0 || in_channels % groups != 0 || out_channels % groups != 0 {
-            return Err(TensorError::InvalidWindow {
-                op: "Conv2d",
-                input: vec![in_channels, out_channels],
-                kernel: vec![groups],
-            }
-            .into());
-        }
-        let per_group = in_channels / groups;
-        let bound = 1.0 / ((per_group * kernel[0] * kernel[1]).max(1) as f64).sqrt();
-        let init = Init::Uniform {
-            low: -bound,
-            high: bound,
-        };
-        let shape = [out_channels, per_group, kernel[0], kernel[1]];
-        let weight = init.tensor(&shape, dtype, fold_seed(seed, 0), device)?;
-        let bias = if bias {
-            Some(init.tensor(&[out_channels], dtype, fold_seed(seed, 1), device)?)
-        } else {
-            None
-        };
-        Ok(Conv2d { weight, bias, spec })
+            config,
+            seed,
+            dtype,
+            device,
+        )
     }
 }
 
@@ -102,17 +131,26 @@ impl Module for Conv2d {
     }
 }
 
-/// Shape and options of a [`Conv1d`].
+/// Options of a [`Conv1d`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Conv1dConfig {
-    pub in_channels: usize,
-    pub out_channels: usize,
-    pub kernel: usize,
     pub stride: usize,
     pub padding: usize,
     pub dilation: usize,
     pub groups: usize,
     pub bias: bool,
+}
+
+impl Default for Conv1dConfig {
+    fn default() -> Self {
+        Conv1dConfig {
+            stride: 1,
+            padding: 0,
+            dilation: 1,
+            groups: 1,
+            bias: true,
+        }
+    }
 }
 
 /// 1-D cross-correlation over `[n, c, l]` with a `[out, in / groups, k]` weight.
@@ -128,22 +166,30 @@ impl Conv1d {
     /// Weights and bias drawn uniformly from `±1 / sqrt(fan_in)`, where `fan_in` is
     /// `in_channels / groups * k`.
     pub fn new(
-        config: &Conv1dConfig,
+        in_channels: usize,
+        out_channels: usize,
+        kernel: usize,
+        config: Conv1dConfig,
         seed: u64,
         dtype: DType,
         device: &Device,
     ) -> NnResult<Conv1d> {
         let lifted = Conv2dConfig {
-            in_channels: config.in_channels,
-            out_channels: config.out_channels,
-            kernel: [1, config.kernel],
             stride: [1, config.stride],
             padding: [0, config.padding],
             dilation: [1, config.dilation],
             groups: config.groups,
             bias: config.bias,
         };
-        let inner = Conv2d::new(&lifted, seed, dtype, device)?;
+        let inner = conv_weights(
+            "Conv1d",
+            [in_channels, out_channels],
+            [1, kernel],
+            lifted,
+            seed,
+            dtype,
+            device,
+        )?;
         Ok(Conv1d {
             weight: inner.weight.squeeze(2)?,
             bias: inner.bias,
@@ -207,22 +253,17 @@ mod tests {
         assert_eq!(y.to_vec::<f32>().unwrap(), [4.5, 6.5, 10.5, 12.5]);
         assert_eq!(names(&layer), ["weight", "bias"]);
         let config = Conv2dConfig {
-            in_channels: 3,
-            out_channels: 4,
-            kernel: [3, 3],
-            stride: [1, 1],
-            padding: [0, 0],
-            dilation: [1, 1],
             groups: 2,
-            bias: true,
+            ..Conv2dConfig::default()
         };
-        assert!(Conv2d::new(&config, 1, DType::F32, &cpu).is_err());
-        let config = Conv2dConfig {
-            in_channels: 4,
-            out_channels: 6,
-            ..config
-        };
-        let ok = Conv2d::new(&config, 1, DType::F32, &cpu).unwrap();
+        assert!(matches!(
+            Conv2d::new(3, 4, [3, 3], config, 1, DType::F32, &cpu),
+            Err(NnError::InvalidConfig {
+                module: "Conv2d",
+                field: "groups"
+            })
+        ));
+        let ok = Conv2d::new(4, 6, [3, 3], config, 1, DType::F32, &cpu).unwrap();
         assert_eq!(ok.weight.dims(), [6, 2, 3, 3]);
     }
 
@@ -230,16 +271,12 @@ mod tests {
     fn conv1d_matches_a_hand_computed_correlation_and_finite_differences() {
         let cpu = Device::cpu();
         let config = Conv1dConfig {
-            in_channels: 1,
-            out_channels: 1,
-            kernel: 2,
             stride: 2,
             padding: 1,
-            dilation: 1,
-            groups: 1,
             bias: false,
+            ..Conv1dConfig::default()
         };
-        let mut layer = Conv1d::new(&config, 1, DType::F32, &cpu).unwrap();
+        let mut layer = Conv1d::new(1, 1, 2, config, 1, DType::F32, &cpu).unwrap();
         layer.weight = Tensor::from_vec(vec![1.0f32, 10.0], &[1, 1, 2], &cpu).unwrap();
         let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], &[1, 1, 4], &cpu).unwrap();
         let y = layer.forward(&x).unwrap();
