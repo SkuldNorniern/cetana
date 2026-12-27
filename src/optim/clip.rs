@@ -8,7 +8,7 @@ use crate::trace::{TraceResult, host_op, recording};
 use crate::tree::{self, Tree, TreeError};
 
 /// Added to the norm before `max_norm` is divided by it.
-pub(super) const CLIP_EPS: f64 = 1e-6;
+pub(crate) const CLIP_EPS: f64 = 1e-6;
 
 /// Indices of `tensors` per device, in order of first appearance.
 fn by_device(tensors: &[Tensor]) -> Vec<(Device, Vec<usize>)> {

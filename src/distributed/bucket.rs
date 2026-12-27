@@ -5,7 +5,7 @@ use super::group::Group;
 use super::reduce::ReduceOp;
 use super::work::Work;
 use crate::device::Device;
-use crate::optim::{OptimResult, clip_scale, joint_sum_of_squares, scale_all};
+use crate::optim::{CLIP_EPS, OptimResult, clip_scale, joint_sum_of_squares, scale_all};
 use crate::tensor::{Tensor, TensorResult};
 use crate::trace::{TraceResult, host_op};
 
@@ -164,7 +164,7 @@ pub(super) fn clip_across(
     let floats: Vec<Tensor> = float.iter().map(|&i| tensors[i].clone()).collect();
     let total = joint_sum_of_squares(&floats, &device)?;
     let total = all_reduce_one(group, &total, ReduceOp::Sum)?;
-    let (norm, scale) = clip_scale(&total, max_norm, 1e-6)?;
+    let (norm, scale) = clip_scale(&total, max_norm, CLIP_EPS)?;
     let mut scaled = tensors.to_vec();
     for (i, t) in float.into_iter().zip(scale_all(&floats, &scale)?) {
         scaled[i] = t;
