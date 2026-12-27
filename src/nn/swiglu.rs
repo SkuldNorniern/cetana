@@ -2,6 +2,7 @@ use numina::DType;
 
 use super::error::NnResult;
 use super::functional::swiglu;
+use super::init::fold_seed;
 use super::linear::Linear;
 use super::module::Module;
 use crate::device::Device;
@@ -18,8 +19,8 @@ pub struct SwiGlu {
 }
 
 impl SwiGlu {
-    /// Block from `dim` features through `hidden` and back, seeded with `seed`, `seed + 2`
-    /// and `seed + 4`.
+    /// Block from `dim` features through `hidden` and back, each projection
+    /// seeded with its own [`fold_seed`] of `seed`.
     pub fn new(
         dim: usize,
         hidden: usize,
@@ -28,9 +29,9 @@ impl SwiGlu {
         device: &Device,
     ) -> NnResult<SwiGlu> {
         Ok(SwiGlu {
-            gate: Linear::new(dim, hidden, false, seed, dtype, device)?,
-            up: Linear::new(dim, hidden, false, seed + 2, dtype, device)?,
-            down: Linear::new(hidden, dim, false, seed + 4, dtype, device)?,
+            gate: Linear::new(dim, hidden, false, fold_seed(seed, 0), dtype, device)?,
+            up: Linear::new(dim, hidden, false, fold_seed(seed, 1), dtype, device)?,
+            down: Linear::new(hidden, dim, false, fold_seed(seed, 2), dtype, device)?,
         })
     }
 }
