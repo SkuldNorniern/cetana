@@ -256,7 +256,7 @@ impl Tensor {
     /// Run a fused elementwise kernel over `inputs`, which broadcast to its shape, giving
     /// one tensor per result. On the host or without a device kernel the steps run as
     /// separate operations.
-    pub fn fused(kernel: &Arc<Fused>, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
+    pub(crate) fn fused(kernel: &Arc<Fused>, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
         record_many(
             || Op::Fused(Arc::clone(kernel)),
             inputs,

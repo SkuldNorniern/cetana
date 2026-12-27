@@ -6,7 +6,7 @@ use crate::trace::{Op, record};
 
 impl Tensor {
     /// Join `parts` along dimension 0. They must share dtype, device and trailing dimensions.
-    pub fn cat0(parts: &[Tensor]) -> TensorResult<Tensor> {
+    pub(crate) fn cat0(parts: &[Tensor]) -> TensorResult<Tensor> {
         record(
             || Op::Cat0,
             &parts.iter().collect::<Vec<&Tensor>>(),

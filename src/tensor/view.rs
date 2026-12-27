@@ -248,7 +248,7 @@ impl Tensor {
 
     /// Zero tensor of `dims` with `self` written into the slice `start..end` with `step`
     /// along `axis`: the adjoint of [`slice`](Tensor::slice).
-    pub fn scatter_slice(
+    pub(crate) fn scatter_slice(
         &self,
         dims: &[usize],
         axis: usize,
@@ -300,7 +300,7 @@ impl Tensor {
     /// Zero tensor of `dims` with `parts[i]` written into `ranges[i]` along `axis` and the
     /// results summed: the adjoint of several [`narrow`](Tensor::narrow) views of one
     /// tensor. Disjoint ranges on a device take one zero fill and one copy per part.
-    pub fn scatter_slices(
+    pub(crate) fn scatter_slices(
         parts: &[Tensor],
         dims: &[usize],
         axis: usize,

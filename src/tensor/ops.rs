@@ -7,7 +7,7 @@ use crate::trace::{Op, record};
 
 impl Tensor {
     /// Elementwise `op` with broadcasting; dtypes and devices must match.
-    pub fn binary(&self, op: BinaryOp, rhs: &Tensor) -> TensorResult<Tensor> {
+    pub(crate) fn binary(&self, op: BinaryOp, rhs: &Tensor) -> TensorResult<Tensor> {
         record(
             || Op::Binary(op),
             &[self, rhs],
@@ -24,7 +24,7 @@ impl Tensor {
     }
 
     /// Elementwise `op` with `scalar` converted to this dtype.
-    pub fn binary_scalar(&self, op: BinaryOp, scalar: f64) -> TensorResult<Tensor> {
+    pub(crate) fn binary_scalar(&self, op: BinaryOp, scalar: f64) -> TensorResult<Tensor> {
         record(
             || Op::BinaryScalar(op, scalar),
             &[self],
@@ -39,7 +39,7 @@ impl Tensor {
     }
 
     /// Elementwise `op`.
-    pub fn unary(&self, op: UnaryOp) -> TensorResult<Tensor> {
+    pub(crate) fn unary(&self, op: UnaryOp) -> TensorResult<Tensor> {
         record(
             || Op::Unary(op),
             &[self],
@@ -54,7 +54,7 @@ impl Tensor {
     }
 
     /// Elementwise comparison producing a bool tensor.
-    pub fn compare(&self, op: CompareOp, rhs: &Tensor) -> TensorResult<Tensor> {
+    pub(crate) fn compare(&self, op: CompareOp, rhs: &Tensor) -> TensorResult<Tensor> {
         record(
             || Op::Compare(op),
             &[self, rhs],

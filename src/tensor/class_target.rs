@@ -13,7 +13,7 @@ impl Tensor {
     /// `(local, owned)` for the shard of `rows` classes starting at class `start`: each of
     /// these `I32` ids minus `start` (0 when outside the shard) and an `F32` tensor of 1 where
     /// the id lies in the shard, 0 elsewhere. Not recorded for tracing.
-    pub fn shard_ids(&self, start: usize, rows: usize) -> TensorResult<(Tensor, Tensor)> {
+    pub(crate) fn shard_ids(&self, start: usize, rows: usize) -> TensorResult<(Tensor, Tensor)> {
         let op = "shard_ids";
         if self.dtype() != DType::I32 {
             return Err(TensorError::IndexDType {
@@ -53,7 +53,7 @@ impl Tensor {
     ///
     /// A target outside the classes is an error on the host. A device cannot be asked
     /// without waiting for its queue, so there the target gets a NaN weight.
-    pub fn target_weights(
+    pub(crate) fn target_weights(
         &self,
         classes: usize,
         ignore: Option<i32>,
