@@ -11,7 +11,7 @@ use super::reduce::ReduceOp;
 use super::work::Work;
 use crate::device::Device;
 use crate::tensor::{Tensor, TensorResult};
-use crate::trace::{TraceError, TraceResult, checkpoint, host_op, recording};
+use crate::trace::{TraceError, TraceResult, host_op, recording, remat as traced_remat};
 use crate::tree::{self, Tree, TreeResult, join};
 
 struct Leaf {
@@ -242,7 +242,7 @@ pub(super) fn chain<P: Tree, E: From<TraceError>>(
             f(&full, xs)
         };
         h = if remat && recording() && units[at].layout.is_some() {
-            checkpoint(body)(&h)?
+            traced_remat(body)(&h)?
         } else {
             body(&h)?
         };

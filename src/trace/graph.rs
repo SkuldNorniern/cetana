@@ -247,7 +247,7 @@ pub(crate) enum Op {
     Fused(Arc<Fused>),
     /// A function run as one node whose intermediates are recomputed, not kept, for its
     /// gradient; inputs are the function's arguments then the values it captured. See
-    /// [`checkpoint`](super::checkpoint).
+    /// [`remat`](super::remat()).
     Remat(Body),
     /// [`scan`](super::scan): `body` over `carry` values and one slice of each of `xs`
     /// scanned inputs per step for `length` steps, then the values it captured; gives the

@@ -46,7 +46,7 @@ pub use jacobian::{jacfwd, jacrev};
 #[cfg(test)]
 pub(crate) use jit::flat_jit;
 pub use jit::{Jit, jit};
-pub use remat::checkpoint;
+pub use remat::remat;
 pub use vmap::vmap;
 
 pub(crate) use custom::host_op;

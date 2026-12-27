@@ -6,7 +6,7 @@ use super::error::{NnError, NnResult};
 use super::parametrize::stop_gradient;
 use crate::device::Device;
 use crate::tensor::Tensor;
-use crate::trace::{TraceError, checkpoint, recording};
+use crate::trace::{TraceError, recording, remat};
 
 /// How per-element losses combine into the result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,7 +215,7 @@ pub fn linear_cross_entropy(
     let x = x.reshape(&[rows, features])?;
     let targets = targets.reshape(&[rows])?;
     let chunk = chunk.clamp(1, rows);
-    let piece = checkpoint(|v: &[Tensor]| -> NnResult<Vec<Tensor>> {
+    let piece = remat(|v: &[Tensor]| -> NnResult<Vec<Tensor>> {
         let logits = v[0].matmul(&v[1].transpose(0, 1)?)?;
         let logits = match logits.dtype() {
             DType::BF16 | DType::F16 => logits.to_dtype(DType::F32)?,

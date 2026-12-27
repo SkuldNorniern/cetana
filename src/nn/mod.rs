@@ -49,7 +49,7 @@ pub use group_norm::GroupNorm;
 pub use init::{Init, fold_seed};
 pub use linear::Linear;
 pub use lora::Lora;
-pub use module::{Module, ModuleBox, forward_checkpointed};
+pub use module::{Module, ModuleBox, forward_remat};
 pub use module_dict::ModuleDict;
 pub use norm::{
     BatchNorm1d, BatchNorm2d, BatchStats, InstanceNorm, InstanceNorm1d, InstanceNorm2d, LayerNorm,

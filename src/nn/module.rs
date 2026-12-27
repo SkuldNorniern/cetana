@@ -4,7 +4,7 @@ use std::slice::from_ref;
 
 use super::error::NnResult;
 use crate::tensor::Tensor;
-use crate::trace::checkpoint;
+use crate::trace::remat;
 use crate::tree::{Tree, TreeResult};
 
 /// A layer: a [`Tree`] of parameters with a function of one tensor.
@@ -69,10 +69,9 @@ impl Module for Box<dyn Module> {
 
 /// [`Module::forward`] of `module` with its intermediates recomputed during the backward
 /// pass instead of kept, trading one more forward for activation memory; see
-/// [`checkpoint`]. Outside a gradient it is plain `forward`.
-pub fn forward_checkpointed(module: &dyn Module, x: &Tensor) -> NnResult<Tensor> {
-    let run =
-        checkpoint(|xs: &[Tensor]| -> NnResult<Vec<Tensor>> { Ok(vec![module.forward(&xs[0])?]) });
+/// [`remat`]. Outside a gradient it is plain `forward`.
+pub fn forward_remat(module: &dyn Module, x: &Tensor) -> NnResult<Tensor> {
+    let run = remat(|xs: &[Tensor]| -> NnResult<Vec<Tensor>> { Ok(vec![module.forward(&xs[0])?]) });
     let mut outs = run(from_ref(x))?;
     Ok(outs.remove(0))
 }

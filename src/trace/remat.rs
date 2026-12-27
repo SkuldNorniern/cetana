@@ -34,7 +34,7 @@ pub(crate) fn record_node(
 ///
 /// Values `f` captures from an enclosing trace, such as parameters, become inputs of
 /// the node and receive gradients.
-pub fn checkpoint<E: From<TraceError>>(
+pub fn remat<E: From<TraceError>>(
     f: impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
 ) -> impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E> {
     move |inputs| {
@@ -61,7 +61,7 @@ mod tests {
     use crate::trace::{TraceResult, flat_grad, flat_jit, jvp, trace, vmap};
 
     #[test]
-    fn checkpoint_keeps_values_and_derivatives() {
+    fn remat_keeps_values_and_derivatives() {
         let cpu = Device::cpu();
         let w = tensor(&input(&[3, 3], 1, -1.0, 1.0), DType::F64, &cpu);
         let x = tensor(&input(&[2, 3], 2, -1.0, 1.0), DType::F64, &cpu);
@@ -77,12 +77,12 @@ mod tests {
                 .0;
             Ok(vec![h.tanh()?.add(&v[0])?])
         };
-        let model = |remat: bool| {
+        let model = |rematerialize: bool| {
             move |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
                 let step = |h: &Tensor| -> TraceResult<Tensor> {
                     let inner = |a: &[Tensor]| block(&[a[0].clone(), v[1].clone()]);
-                    let out = if remat {
-                        checkpoint(inner)(from_ref(h))?
+                    let out = if rematerialize {
+                        remat(inner)(from_ref(h))?
                     } else {
                         inner(from_ref(h))?
                     };
@@ -145,8 +145,8 @@ mod tests {
             assert!(bodies_fused);
         }
         let batch = tensor(&input(&[4, 2, 3], 4, -1.0, 1.0), DType::F64, &cpu);
-        let mapped = |remat: bool| {
-            vmap(model(remat), &[Some(0), None], &[0])(&[batch.clone(), w.clone()]).unwrap()
+        let mapped = |rematerialize: bool| {
+            vmap(model(rematerialize), &[Some(0), None], &[0])(&[batch.clone(), w.clone()]).unwrap()
         };
         assert_close(&mapped(true), &mapped(false), 1e-12);
     }

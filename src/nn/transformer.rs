@@ -13,7 +13,7 @@ use super::module::Module;
 use super::norm::{LayerNorm, RMSNorm};
 use crate::device::Device;
 use crate::tensor::{AttentionConfig, Tensor};
-use crate::trace::checkpoint;
+use crate::trace::remat;
 use crate::tree::{Tree, TreeResult, join};
 
 /// Multi-head scaled dot-product self-attention over `[batch, time, embd]` with one fused
@@ -242,7 +242,7 @@ impl BlockNorm {
 
 /// Pre-norm transformer block: `x + attn(ln1(x))`, then `x + down(gelu(up(ln2(x))))`.
 /// With `remat` it recomputes its activations during the backward pass instead of
-/// keeping them; see [`checkpoint`].
+/// keeping them; see [`remat`].
 pub struct TransformerBlock {
     pub ln1: Box<dyn Module>,
     pub attn: CausalSelfAttention,
@@ -379,7 +379,7 @@ impl Tree for TransformerBlock {
 impl Module for TransformerBlock {
     fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
         if self.remat {
-            let run = checkpoint(|xs: &[Tensor]| -> NnResult<Vec<Tensor>> {
+            let run = remat(|xs: &[Tensor]| -> NnResult<Vec<Tensor>> {
                 Ok(vec![self.forward_kept(&xs[0])?])
             });
             return Ok(run(from_ref(x))?.remove(0));
