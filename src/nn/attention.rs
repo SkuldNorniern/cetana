@@ -27,7 +27,7 @@ pub struct AttentionMasks {
 fn additive(mask: &Tensor, dtype: DType) -> NnResult<Tensor> {
     if mask.dtype() == DType::Bool {
         let zeros = Tensor::zeros(mask.dims(), dtype, &mask.device())?;
-        return Ok(mask.masked_fill(&zeros, MASKED)?);
+        return Ok(zeros.masked_fill(mask, MASKED)?);
     }
     Ok(mask.to_dtype(dtype)?)
 }

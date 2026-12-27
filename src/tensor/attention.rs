@@ -136,7 +136,7 @@ fn scores(
     if causal {
         let future =
             Tensor::triangle_mask(e.tq, e.tk, (e.tk - e.tq) as isize + 1, false, &q.device())?;
-        s = future.masked_fill(&s, MASKED)?;
+        s = s.masked_fill(&future, MASKED)?;
     }
     Ok(s)
 }

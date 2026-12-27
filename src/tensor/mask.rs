@@ -25,11 +25,11 @@ impl Tensor {
         Tensor::from_vec(keep, &[rows, cols], device)
     }
 
-    /// `value` with the scalar `fill` where this bool tensor is true; the mask broadcasts
-    /// against `value`.
-    pub fn masked_fill(&self, value: &Tensor, fill: f64) -> TensorResult<Tensor> {
-        let fill = Tensor::full(&[1], fill, value.dtype(), &value.device())?;
-        self.select(&fill, value)
+    /// This tensor with the scalar `fill` where the bool `mask` is true; the mask
+    /// broadcasts against this tensor.
+    pub fn masked_fill(&self, mask: &Tensor, fill: f64) -> TensorResult<Tensor> {
+        let fill = Tensor::full(&[1], fill, self.dtype(), &self.device())?;
+        mask.select(&fill, self)
     }
 
     fn triangle(&self, diagonal: isize, lower: bool) -> TensorResult<Tensor> {

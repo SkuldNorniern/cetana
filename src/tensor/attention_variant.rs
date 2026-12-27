@@ -223,7 +223,7 @@ fn scores(
         s = s.add(&bias)?;
     }
     for mask in hidden(c, e, q)? {
-        s = mask.masked_fill(&s, MASKED)?;
+        s = s.masked_fill(&mask, MASKED)?;
     }
     Ok((s, capped))
 }

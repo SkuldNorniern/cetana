@@ -207,7 +207,7 @@ fn composed_attention(
         let device = q.device();
         let future = Tensor::triangle_mask(tq, tk, (tk - tq) as isize + 1, false, &device)?;
         let zeros = Tensor::zeros(&[tq, tk], q.dtype(), &device)?;
-        scores = scores.add(&future.masked_fill(&zeros, MASKED)?)?;
+        scores = scores.add(&zeros.masked_fill(&future, MASKED)?)?;
     }
     Ok(Some(scores.softmax(3)?.matmul(&v)?))
 }

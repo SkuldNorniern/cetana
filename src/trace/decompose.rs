@@ -95,7 +95,7 @@ fn scores(ins: &[Tensor], mask: Option<&Tensor>, causal: bool, scale: f64) -> Te
         let (tq, tk) = (q.dims()[2], k.dims()[2]);
         let future =
             Tensor::triangle_mask(tq, tk, tk as isize - tq as isize + 1, false, &q.device())?;
-        s = future.masked_fill(&s, MASKED)?;
+        s = s.masked_fill(&future, MASKED)?;
     }
     Ok(s)
 }
