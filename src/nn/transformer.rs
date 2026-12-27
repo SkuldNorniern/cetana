@@ -1,5 +1,4 @@
 use std::hash::{Hash, Hasher};
-use std::slice::from_ref;
 
 use numina::DType;
 
@@ -372,10 +371,7 @@ impl Tree for TransformerBlock {
 impl Module for TransformerBlock {
     fn forward(&self, x: &Tensor) -> NnResult<Tensor> {
         if self.remat {
-            let run = remat(|xs: &[Tensor]| -> NnResult<Vec<Tensor>> {
-                Ok(vec![self.forward_kept(&xs[0])?])
-            });
-            return Ok(run(from_ref(x))?.remove(0));
+            return remat(|x: &Tensor| self.forward_kept(x))(x);
         }
         self.forward_kept(x)
     }
@@ -383,6 +379,8 @@ impl Module for TransformerBlock {
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use super::*;
     use crate::autodiff::check::values;
     use crate::nn::gpu_device;

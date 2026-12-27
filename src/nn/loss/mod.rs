@@ -222,27 +222,23 @@ pub fn linear_cross_entropy(
     let x = x.reshape(&[rows, features])?;
     let targets = targets.reshape(&[rows])?;
     let chunk = chunk.clamp(1, rows);
-    let piece = remat(|v: &[Tensor]| -> NnResult<Vec<Tensor>> {
-        let logits = v[0].matmul(&v[1].transpose(0, 1)?)?;
+    let piece = remat(|(x, w, t): &(Tensor, Tensor, Tensor)| -> NnResult<Tensor> {
+        let logits = x.matmul(&w.transpose(0, 1)?)?;
         let logits = match logits.dtype() {
             DType::BF16 | DType::F16 => logits.to_dtype(DType::F32)?,
             _ => logits,
         };
-        let (per_row, _) = logits.cross_entropy_rows(&v[2])?;
-        Ok(vec![per_row.sum_all()?])
+        let (per_row, _) = logits.cross_entropy_rows(t)?;
+        Ok(per_row.sum_all()?)
     });
     let mut total: Option<Tensor> = None;
     for start in (0..rows).step_by(chunk) {
         let len = chunk.min(rows - start);
-        let args = [
+        let part = piece(&(
             x.narrow(start, len, 0)?,
             weight.clone(),
             targets.narrow(start, len, 0)?,
-        ];
-        let part = piece(&args)?.into_iter().next().ok_or(TraceError::Arity {
-            expected: 1,
-            got: 0,
-        })?;
+        ))?;
         total = Some(match total {
             Some(sum) => sum.add(&part)?,
             None => part,

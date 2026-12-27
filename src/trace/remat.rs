@@ -1,7 +1,9 @@
 use super::error::TraceError;
+use super::flatten::{Shape, flat};
 use super::graph::{Body, Op};
 use super::record::{Recording, record_many, recording};
 use crate::tensor::Tensor;
+use crate::tree::{self, Tree};
 
 /// Trace `f` on `inputs` in a session that turns values of the sessions around it into
 /// extra inputs. Gives the function, its outputs, and the captured outer values its
@@ -34,14 +36,26 @@ pub(crate) fn record_node(
 ///
 /// Values `f` captures from an enclosing trace, such as parameters, become inputs of
 /// the node and receive gradients.
-pub fn remat<E: From<TraceError>>(
-    f: impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E>,
-) -> impl Fn(&[Tensor]) -> Result<Vec<Tensor>, E> {
-    move |inputs| {
+pub fn remat<A: Tree, O: Tree, E: From<TraceError>>(
+    f: impl Fn(&A) -> Result<O, E>,
+) -> impl Fn(&A) -> Result<O, E> {
+    move |args| {
+        let shape = Shape::new();
+        let outs = flat_remat(flat(args, &shape, &f), &tree::leaves(args))?;
+        Ok(shape.rebuild(outs)?)
+    }
+}
+
+/// [`remat`] of `f` over a flat list, run on `inputs`.
+fn flat_remat<E: From<TraceError>>(
+    f: impl FnOnce(&[Tensor]) -> Result<Vec<Tensor>, E>,
+    inputs: &[Tensor],
+) -> Result<Vec<Tensor>, E> {
+    {
         if !recording() {
             return f(inputs);
         }
-        let (body, outs, captures) = trace_closed(&f, inputs)?;
+        let (body, outs, captures) = trace_closed(f, inputs)?;
         let mut args = inputs.to_vec();
         args.extend(captures);
         Ok(record_node(Op::Remat(body), &args, outs)?)
@@ -50,8 +64,6 @@ pub fn remat<E: From<TraceError>>(
 
 #[cfg(test)]
 mod tests {
-    use std::slice::from_ref;
-
     use numina::DType;
 
     use super::*;
@@ -80,13 +92,12 @@ mod tests {
         let model = |rematerialize: bool| {
             move |v: &[Tensor]| -> TraceResult<Vec<Tensor>> {
                 let step = |h: &Tensor| -> TraceResult<Tensor> {
-                    let inner = |a: &[Tensor]| block(&[a[0].clone(), v[1].clone()]);
-                    let out = if rematerialize {
-                        remat(inner)(from_ref(h))?
+                    let inner = |a: &Tensor| Ok(block(&[a.clone(), v[1].clone()])?.remove(0));
+                    if rematerialize {
+                        remat(inner)(h)
                     } else {
-                        inner(from_ref(h))?
-                    };
-                    Ok(out[0].clone())
+                        inner(h)
+                    }
                 };
                 let h = step(&step(&v[0])?)?;
                 Ok(vec![h.mul(&h)?.sum(&[0, 1], false)?])

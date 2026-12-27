@@ -233,7 +233,7 @@ pub(super) fn chain<P: Tree, E: From<TraceError>>(
             f(&full, xs)
         };
         h = if remat && recording() && units[at].layout.is_some() {
-            traced_remat(body)(&h)?
+            traced_remat(|xs: &Vec<Tensor>| body(xs))(&h)?
         } else {
             body(&h)?
         };

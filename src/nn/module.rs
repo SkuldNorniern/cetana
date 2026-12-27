@@ -1,6 +1,5 @@
 use std::any::TypeId;
 use std::hash::{Hash, Hasher};
-use std::slice::from_ref;
 
 use super::error::NnResult;
 use crate::tensor::Tensor;
@@ -77,7 +76,5 @@ impl Module for Box<dyn Module> {
 /// pass instead of kept, trading one more forward for activation memory; see
 /// [`remat`]. Outside a gradient it is plain `forward`.
 pub fn forward_remat(module: &dyn Module, x: &Tensor) -> NnResult<Tensor> {
-    let run = remat(|xs: &[Tensor]| -> NnResult<Vec<Tensor>> { Ok(vec![module.forward(&xs[0])?]) });
-    let mut outs = run(from_ref(x))?;
-    Ok(outs.remove(0))
+    remat(|x: &Tensor| module.forward(x))(x)
 }
