@@ -43,7 +43,7 @@ mod view;
 mod window;
 
 pub(crate) use attention_variant::attention_with_composed;
-pub use attention_variant::{AttentionConfig, AttentionSpec};
+pub use attention_variant::{AttentionConfig, AttentionPath, AttentionSpec};
 #[cfg(test)]
 pub(crate) use bincount::weighted_bincount;
 pub use bytes::{PendingRead, PendingTensor, StagedBytes};

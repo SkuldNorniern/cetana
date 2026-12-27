@@ -4,7 +4,7 @@ use std::mem::discriminant;
 
 use cetana::DType;
 use cetana::device::Device;
-use cetana::nn::functional::{AttentionConfig, attention, attention_with, linear};
+use cetana::nn::functional::{AttentionConfig, attention, linear};
 use cetana::nn::{
     Embedding, KvCache, Linear, Lora, Module, NnError, NnResult, RmsNorm, Rope, RopeAngles, SwiGlu,
     fold_seed,
@@ -124,11 +124,15 @@ impl LlamaAttention {
         let k = self.k_proj.forward(x)?;
         let k = self.split(k, self.kv_heads, self.k_norm.as_ref(), Some(pass))?;
         let v = self.split(self.v_proj.forward(x)?, self.kv_heads, None, None)?;
-        let scale = 1.0 / (self.head_dim as f64).sqrt();
+        let plain = AttentionConfig {
+            causal: true,
+            mask: pass.mask.as_ref(),
+            ..AttentionConfig::default()
+        };
         let attended = match &mut pass.cache {
             Slots::Append(cache) => {
                 let (keys, values) = cache.append(layer, &k, &v)?;
-                attention(&q, &keys, &values, pass.mask.as_ref(), true, scale)?
+                attention(&q, &keys, &values, &plain)?
             }
             Slots::At {
                 cache,
@@ -137,15 +141,12 @@ impl LlamaAttention {
             } => {
                 let (keys, values) = cache.write_at(layer, &k, &v, pos)?;
                 let config = AttentionConfig {
-                    causal: true,
-                    scale,
-                    mask: pass.mask.as_ref(),
                     lengths: Some(lengths),
-                    ..AttentionConfig::default()
+                    ..plain
                 };
-                attention_with(&q, &keys, &values, &config)?
+                attention(&q, &keys, &values, &config)?
             }
-            Slots::None => attention(&q, &k, &v, pass.mask.as_ref(), true, scale)?,
+            Slots::None => attention(&q, &k, &v, &plain)?,
         };
         let merged = attended.permute(&[0, 2, 1, 3])?.contiguous()?.reshape(&[
             dims[0],

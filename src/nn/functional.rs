@@ -11,10 +11,8 @@ pub use super::moe::{
     unpermute,
 };
 use crate::device::Device;
-pub use crate::tensor::AttentionConfig;
+pub use crate::tensor::{AttentionConfig, AttentionPath};
 use crate::tensor::{Conv2dSpec, RandomKind, Tensor};
-
-const MASKED: f64 = -1e30;
 
 /// `x @ w^T + bias` with `w` shaped `[out, in]` and `x` shaped `[.., in]`.
 pub fn linear(x: &Tensor, w: &Tensor, bias: Option<&Tensor>) -> NnResult<Tensor> {
@@ -118,91 +116,25 @@ pub fn layer_norm(x: &Tensor, gamma: &Tensor, beta: &Tensor, eps: f64) -> NnResu
 }
 
 /// Scaled dot-product attention of `q` over `k` and `v`, all shaped
-/// `[batch, heads, time, dim]`. With `causal` query `i` sees keys up to `i + tk - tq`;
-/// `mask`, shaped `[tq, tk]` or `[batch, tq, tk]`, is added to the scores.
-/// Where fused device kernels pay off they run without storing the score matrix;
-/// elsewhere the result is composed of matrix products and a softmax.
+/// `[batch, heads, time, dim]`, under the masks, score changes and path of `config`.
+/// Keys and values may have fewer heads than the queries, a divisor of them.
 pub fn attention(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    mask: Option<&Tensor>,
-    causal: bool,
-    scale: f64,
-) -> NnResult<Tensor> {
-    if !q.attention_is_fused(k)
-        && let Some(out) = composed_attention(q, k, v, mask, causal, scale)?
-    {
-        return Ok(out);
-    }
-    Ok(q.attention(k, v, mask, causal, scale)?.0)
-}
-
-/// [`attention`] with the masks and score changes of `config`: an additive mask, a
-/// sliding window, a softcap, ALiBi slopes and packed sequences. Keys and values may have
-/// fewer heads than the queries; they are read in place, not repeated.
-pub fn attention_with(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
     config: &AttentionConfig<'_>,
 ) -> NnResult<Tensor> {
-    Ok(q.attention_with(k, v, config)?.0)
-}
-
-/// [`attention`] as matrix products and a softmax, or `None` for operands the fused op
-/// rejects with its own error.
-fn composed_attention(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    mask: Option<&Tensor>,
-    causal: bool,
-    scale: f64,
-) -> NnResult<Option<Tensor>> {
-    let (qd, kd) = (q.dims(), k.dims());
-    let valid = qd.len() == 4
-        && kd.len() == 4
-        && v.dims() == kd
-        && qd[0] == kd[0]
-        && qd[3] == kd[3]
-        && kd[1] != 0
-        && qd[1] % kd[1] == 0
-        && !(causal && kd[2] < qd[2])
-        && q.dtype() == k.dtype()
-        && q.dtype() == v.dtype()
-        && mask.is_none_or(|m| {
-            (m.dims() == [qd[2], kd[2]] || m.dims() == [qd[0], qd[2], kd[2]])
-                && m.dtype() == q.dtype()
-                && m.device() == q.device()
-        });
-    if !valid {
-        return Ok(None);
-    }
-    let (tq, tk, group) = (qd[2], kd[2], qd[1] / kd[1]);
-    let (k, v) = if group > 1 {
-        (
-            k.repeat_interleave(group, 1)?,
-            v.repeat_interleave(group, 1)?,
-        )
-    } else {
-        (k.clone(), v.clone())
+    let out = match config.path {
+        AttentionPath::Composed => q.attention_composed(k, v, config)?,
+        AttentionPath::Fused if config.is_plain() => {
+            let scale = config
+                .scale
+                .unwrap_or(1.0 / (q.dims().last().copied().unwrap_or(1) as f64).sqrt());
+            q.attention(k, v, config.mask, config.causal, scale)?.0
+        }
+        AttentionPath::Fused => q.attention_with(k, v, config)?.0,
     };
-    let mut scores = q.matmul(&k.transpose(2, 3)?)?.mul_scalar(scale)?;
-    if let Some(mask) = mask {
-        let mask = match mask.dims().len() {
-            3 => mask.unsqueeze(1)?,
-            _ => mask.clone(),
-        };
-        scores = scores.add(&mask)?;
-    }
-    if causal {
-        let device = q.device();
-        let future = Tensor::triangle_mask(tq, tk, (tk - tq) as isize + 1, false, &device)?;
-        let zeros = Tensor::zeros(&[tq, tk], q.dtype(), &device)?;
-        scores = scores.add(&zeros.masked_fill(&future, MASKED)?)?;
-    }
-    Ok(Some(scores.softmax(3)?.matmul(&v)?))
+    Ok(out)
 }
 
 /// Result of [`batch_norm_train`]: the normalised value and the statistics it used.
@@ -389,20 +321,36 @@ mod tests {
         ];
         let cpu = Device::cpu();
         let bias = Tensor::from_vec(values(25, 153, -1.0, 1.0), &[5, 5], &cpu).unwrap();
-        let masked = |v: &[Tensor]| {
-            let bias = bias.to_dtype(v[0].dtype())?.to(&v[0].device())?;
-            attention(&v[0], &v[1], &v[2], Some(&bias), false, 0.35)
-        };
-        let causal = |v: &[Tensor]| attention(&v[0], &v[1], &v[2], None, true, 0.35);
-        check_numeric(&causal, &all, 1e-5);
-        check_numeric(&masked, &all, 1e-5);
-        check_device(&causal, &all, DType::F32, 1e-3);
-        check_device(&masked, &all, DType::F32, 1e-3);
-        check_device(&causal, &all, DType::BF16, 1e-1);
+        for path in [AttentionPath::Fused, AttentionPath::Composed] {
+            let masked = |v: &[Tensor]| {
+                let bias = bias.to_dtype(v[0].dtype())?.to(&v[0].device())?;
+                let config = AttentionConfig {
+                    scale: Some(0.35),
+                    mask: Some(&bias),
+                    path,
+                    ..Default::default()
+                };
+                attention(&v[0], &v[1], &v[2], &config)
+            };
+            let causal = |v: &[Tensor]| {
+                let config = AttentionConfig {
+                    causal: true,
+                    scale: Some(0.35),
+                    path,
+                    ..Default::default()
+                };
+                attention(&v[0], &v[1], &v[2], &config)
+            };
+            check_numeric(&causal, &all, 1e-5);
+            check_numeric(&masked, &all, 1e-5);
+            check_device(&causal, &all, DType::F32, 1e-3);
+            check_device(&masked, &all, DType::F32, 1e-3);
+            check_device(&causal, &all, DType::BF16, 1e-1);
+        }
     }
 
     #[test]
-    fn composed_attention_matches_the_tensor_op() {
+    fn composed_attention_matches_the_fused_path() {
         let cpu = Device::cpu();
         let t = |dims: &[usize], seed| {
             let n = dims.iter().product();
@@ -418,10 +366,15 @@ mod tests {
         );
         let mask = t(&[2, 3, 5], 163);
         for (mask, causal) in [(None, true), (Some(&mask), false), (Some(&mask), true)] {
-            let want = q.attention(&k, &v, mask, causal, 0.4).unwrap().0;
-            let got = composed_attention(&q, &k, &v, mask, causal, 0.4)
-                .unwrap()
-                .unwrap();
+            let config = |path| AttentionConfig {
+                causal,
+                scale: Some(0.4),
+                mask,
+                path,
+                ..Default::default()
+            };
+            let want = attention(&q, &k, &v, &config(AttentionPath::Fused)).unwrap();
+            let got = attention(&q, &k, &v, &config(AttentionPath::Composed)).unwrap();
             let (got, want) = (got.to_vec::<f32>().unwrap(), want.to_vec::<f32>().unwrap());
             assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-5));
         }
@@ -530,27 +483,27 @@ mod tests {
         let slopes = Tensor::from_slice(&slopes, &[heads], &device)?;
         let config = AttentionConfig {
             causal,
-            scale: 0.4,
+            scale: Some(0.4),
             window,
             softcap: cap,
             alibi: Some(&slopes),
             mask: mask.as_ref(),
             ..Default::default()
         };
-        attention_with(&v[0], &v[1], &v[2], &config)
+        attention(&v[0], &v[1], &v[2], &config)
     }
 
     fn packed(v: &[Tensor], window: Option<usize>, cuts: &[i32]) -> NnResult<Tensor> {
         let cu = ids(cuts, &[cuts.len()], &v[0].device());
         let config = AttentionConfig {
             causal: true,
-            scale: 0.3,
+            scale: Some(0.3),
             window,
             softcap: Some(1.5),
             cu_seqlens: Some(&cu),
             ..Default::default()
         };
-        attention_with(&v[0], &v[1], &v[2], &config)
+        attention(&v[0], &v[1], &v[2], &config)
     }
 
     #[test]
@@ -617,7 +570,7 @@ mod tests {
         );
         let config = AttentionConfig {
             causal: true,
-            scale: 0.3,
+            scale: Some(0.3),
             window,
             softcap: window.map(|_| 4.0),
             alibi: window.map(|_| &slopes),
@@ -625,7 +578,7 @@ mod tests {
             lengths: Some(&lengths),
             ..Default::default()
         };
-        attention_with(&v[0], &v[1], &v[2], &config)
+        attention(&v[0], &v[1], &v[2], &config)
     }
 
     #[test]
@@ -647,7 +600,14 @@ mod tests {
         let plain = |v: &[Tensor]| decode(v, None, &[300, 129]);
         let slid = |v: &[Tensor]| decode(v, Some(140), &[257, 3]);
         let shared = |v: &[Tensor]| decode(v, Some(37), &[200]);
-        let full = |v: &[Tensor]| attention(&v[0], &v[1], &v[2], None, true, 0.3);
+        let full = |v: &[Tensor]| {
+            let config = AttentionConfig {
+                causal: true,
+                scale: Some(0.3),
+                ..Default::default()
+            };
+            attention(&v[0], &v[1], &v[2], &config)
+        };
         let cases: [Case<'_>; 5] = [
             (&cut, &short[..]),
             (&plain, &long[..]),

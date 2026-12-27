@@ -182,7 +182,7 @@ pub(crate) enum Op {
         causal: bool,
         scale: f64,
     },
-    /// [`attention_with`](crate::tensor::Tensor::attention_with) over queries, keys,
+    /// [`attention`](crate::nn::functional::attention) with score changes over queries, keys,
     /// values and the tensors the spec names; gives the output and each row's log-sum-exp.
     AttentionWith(AttentionSpec),
     AttentionWithBackward(AttentionSpec),

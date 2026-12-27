@@ -9,7 +9,7 @@ use crate::nn::functional::{embedding, linear};
 use crate::nn::{
     BlockNorm, CausalSelfAttention, Linear, Module, NnError, NnResult, TransformerBlock, fold_seed,
 };
-use crate::tensor::Tensor;
+use crate::tensor::{AttentionPath, Tensor};
 use crate::trace::{TraceResult, host_op};
 use crate::tree::{Tree, TreeResult, join};
 
@@ -381,6 +381,7 @@ impl TransformerBlock {
             heads: local_heads,
             head_dim: embd / heads,
             max_seq,
+            path: AttentionPath::default(),
         };
         Ok(TransformerBlock {
             ln1: norm.build(embd, dtype, device)?,

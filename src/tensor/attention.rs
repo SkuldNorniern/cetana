@@ -9,14 +9,11 @@ use crate::kernels::{AttentionGrads, AttentionShape, AttentionView, MAX_HEAD_DIM
 use crate::trace::{Op, pair, record_many, triple};
 
 pub(super) const MASKED: f64 = -1e30;
-#[cfg(feature = "gpu")]
-const LARGE_SCORES: usize = 1 << 25;
-
-fn auto(causal: bool, scale: f64) -> RunOptions {
+fn fused(causal: bool, scale: f64) -> RunOptions {
     RunOptions {
         causal,
         scale,
-        fused: None,
+        fused: true,
     }
 }
 
@@ -24,13 +21,13 @@ pub(super) fn invalid(op: &'static str) -> TensorError {
     TensorError::Numina(NuminaError::InvalidOperand { op })
 }
 
-/// How one attention call runs: `fused` forces the device kernels on or off, and `None`
-/// leaves the choice to the size of the problem.
+/// How one attention call runs: `fused` lets operands on a device run the fused kernels
+/// where [`device_supported`] accepts them; otherwise the reference composition runs.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RunOptions {
     pub causal: bool,
     pub scale: f64,
-    pub fused: Option<bool>,
+    pub fused: bool,
 }
 
 /// Extents of attention over `[batch, heads, time, dim]` operands.
@@ -146,8 +143,9 @@ impl Tensor {
     /// `[batch, heads, time, dim]`. `causal` lets query `i` see keys up to `i + tk - tq`;
     /// `mask`, shaped `[tq, tk]`, is added to the scores. Gives the output and each row's
     /// log-sum-exp in `f32`, which [`attention_backward`](Tensor::attention_backward)
-    /// reads. Scores are never stored whole on a device.
-    pub fn attention(
+    /// reads. On a device the fused kernels run where [`device_supported`] accepts the
+    /// dtype and shape, and the scores are never stored whole.
+    pub(crate) fn attention(
         &self,
         k: &Tensor,
         v: &Tensor,
@@ -161,7 +159,7 @@ impl Tensor {
             || Op::Attention { causal, scale },
             &inputs,
             || {
-                let (out, lse) = self.attention_run(k, v, mask, auto(causal, scale))?;
+                let (out, lse) = self.attention_run(k, v, mask, fused(causal, scale))?;
                 Ok(vec![out, lse])
             },
         )?;
@@ -185,7 +183,7 @@ impl Tensor {
         let e = extent("attention", self, k, v)?;
         check_mask("attention", self, mask, e, causal)?;
         #[cfg(feature = "gpu")]
-        if self.on_gpu() && device_supported(self.dtype(), e) && self.fused_pays(e, fused)? {
+        if fused && self.on_gpu() && supported_or_log(self.dtype(), e) {
             let (q, k, v) = (strided(self)?, strided(k)?, strided(v)?);
             let mask = mask.map(dense).transpose()?;
             let (qv, kv, vv) = (view(&q)?, view(&k)?, view(&v)?);
@@ -229,7 +227,7 @@ impl Tensor {
             &inputs,
             || {
                 let (dq, dk, dv) =
-                    self.attention_backward_run(k, v, mask, saved, auto(causal, scale))?;
+                    self.attention_backward_run(k, v, mask, saved, fused(causal, scale))?;
                 Ok(vec![dq, dk, dv])
             },
         )?;
@@ -268,7 +266,7 @@ impl Tensor {
         self.same_dtype("attention_backward", out)?;
         self.same_dtype("attention_backward", dout)?;
         #[cfg(feature = "gpu")]
-        if self.on_gpu() && device_supported(self.dtype(), e) && self.fused_pays(e, fused)? {
+        if fused && self.on_gpu() && supported_or_log(self.dtype(), e) {
             let (q, k, v) = (strided(self)?, strided(k)?, strided(v)?);
             let mask = mask.map(dense).transpose()?;
             let (out, dout, lse) = (interleaved(out)?, interleaved(dout)?, dense(lse)?);
@@ -310,45 +308,28 @@ impl Tensor {
     }
 }
 
-impl Tensor {
-    /// Whether [`attention`](Tensor::attention) on these operands runs the fused device
-    /// kernels rather than composed tensor ops.
-    pub(crate) fn attention_is_fused(&self, k: &Tensor) -> bool {
-        #[cfg(feature = "gpu")]
-        if self.on_gpu() && self.dims().len() == 4 && k.dims().len() == 4 {
-            let e = Extent {
-                batch: self.dims()[0],
-                heads: self.dims()[1],
-                kv_heads: k.dims()[1],
-                tq: self.dims()[2],
-                tk: k.dims()[2],
-                dim: self.dims()[3],
-            };
-            return device_supported(self.dtype(), e) && self.fused_pays(e, None).unwrap_or(false);
-        }
-        let _ = k;
-        false
-    }
-
-    /// Whether the fused kernels should run: always where they use wave matrix
-    /// instructions, otherwise only when the composed scores would be large.
-    #[cfg(feature = "gpu")]
-    fn fused_pays(&self, e: Extent, force: Option<bool>) -> TensorResult<bool> {
-        if let Some(force) = force {
-            return Ok(force);
-        }
-        let wmma = buffer(self)?.gpu().attention_wmma(self.dtype(), e.dim);
-        let scores = e.batch * e.heads * e.tq * e.tk;
-        Ok(wmma || scores >= LARGE_SCORES)
-    }
-}
-
+/// Whether the fused device kernels take operands of `dtype` and extents `e`: `F32` or
+/// `BF16`, a head dim that is a multiple of 8 up to [`MAX_HEAD_DIM`], and at most 65535
+/// batch-head pairs. The rule reads only the dtype and shape, never the problem size.
 #[cfg(feature = "gpu")]
 pub(super) fn device_supported(dtype: DType, e: Extent) -> bool {
     matches!(dtype, DType::F32 | DType::BF16)
         && e.dim <= MAX_HEAD_DIM
         && e.dim % 8 == 0
         && e.batch * e.heads <= 65535
+}
+
+/// [`device_supported`], logging when the reference composition runs instead.
+#[cfg(feature = "gpu")]
+pub(super) fn supported_or_log(dtype: DType, e: Extent) -> bool {
+    let ok = device_supported(dtype, e);
+    if !ok {
+        log::debug!(
+            "attention on {dtype:?} with head dim {} runs the composed reference",
+            e.dim
+        );
+    }
+    ok
 }
 
 #[cfg(feature = "gpu")]
@@ -500,7 +481,7 @@ mod tests {
             let options = RunOptions {
                 causal,
                 scale,
-                fused: Some(*device != Device::cpu()),
+                fused: *device != Device::cpu(),
             };
             let (out, lse) = q.attention_run(&k, &v, mask.as_ref(), options).unwrap();
             let grads = q
@@ -599,7 +580,7 @@ mod tests {
                 RunOptions {
                     causal: true,
                     scale: 0.25,
-                    fused: Some(true),
+                    fused: true,
                 },
             )
             .unwrap();
@@ -616,7 +597,7 @@ mod tests {
                 RunOptions {
                     causal: true,
                     scale: 0.25,
-                    fused: Some(false),
+                    fused: false,
                 },
             )
             .unwrap();

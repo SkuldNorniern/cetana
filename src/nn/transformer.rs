@@ -12,7 +12,7 @@ use super::linear::Linear;
 use super::module::Module;
 use super::norm::{LayerNorm, RmsNorm};
 use crate::device::Device;
-use crate::tensor::{AttentionConfig, Tensor};
+use crate::tensor::{AttentionConfig, AttentionPath, Tensor};
 use crate::trace::remat;
 use crate::tree::{Tree, TreeResult, join};
 
@@ -23,13 +23,15 @@ use crate::tree::{Tree, TreeResult, join};
 ///
 /// `qkv` maps `[batch, time, embd]` to `3 * heads * head_dim` features laid out as query,
 /// key and value blocks of consecutive heads, and `proj` maps the `heads * head_dim`
-/// merged features back; a tensor-parallel rank holds its share of the heads.
+/// merged features back; a tensor-parallel rank holds its share of the heads. `path`
+/// picks how [`functional::attention`] computes the scores.
 pub struct CausalSelfAttention {
     pub qkv: Box<dyn Module>,
     pub proj: Box<dyn Module>,
     pub heads: usize,
     pub head_dim: usize,
     pub max_seq: usize,
+    pub path: AttentionPath,
 }
 
 impl CausalSelfAttention {
@@ -67,11 +69,13 @@ impl CausalSelfAttention {
             heads,
             head_dim: embd / heads,
             max_seq,
+            path: AttentionPath::default(),
         })
     }
 
     /// Attention with `mask` added to the scores before the softmax; it broadcasts against
-    /// `[batch, heads, time, time]`.
+    /// `[batch, heads, time, time]`. A `[time, time]` mask of the input's dtype and device
+    /// goes through [`functional::attention`]; any other is added to composed scores.
     pub fn forward_with_mask(&self, x: &Tensor, mask: &Tensor) -> NnResult<Tensor> {
         self.attend(x, Some(mask))
     }
@@ -128,8 +132,12 @@ impl CausalSelfAttention {
         }
         let (q, k, v) = self.split_heads(x)?;
         let (keys, values) = cache.append(layer, &k, &v)?;
-        let scale = 1.0 / (q.dims()[3] as f64).sqrt();
-        let attended = functional::attention(&q, &keys, &values, None, true, scale)?;
+        let config = AttentionConfig {
+            causal: true,
+            path: self.path,
+            ..AttentionConfig::default()
+        };
+        let attended = functional::attention(&q, &keys, &values, &config)?;
         self.merge_heads(&attended)
     }
 
@@ -151,12 +159,12 @@ impl CausalSelfAttention {
         let (keys, values) = cache.write_at(layer, &k, &v, pos)?;
         let config = AttentionConfig {
             causal: true,
-            scale: 1.0 / (q.dims()[3] as f64).sqrt(),
             mask,
             lengths: Some(lengths),
+            path: self.path,
             ..AttentionConfig::default()
         };
-        let attended = functional::attention_with(&q, &keys, &values, &config)?;
+        let attended = functional::attention(&q, &keys, &values, &config)?;
         self.merge_heads(&attended)
     }
 
@@ -178,7 +186,16 @@ impl CausalSelfAttention {
             {
                 self.compose(&q, &k, &v, mask, scale)?
             }
-            _ => functional::attention(&q, &k, &v, mask, mask.is_none(), scale)?,
+            _ => {
+                let config = AttentionConfig {
+                    causal: mask.is_none(),
+                    scale: Some(scale),
+                    mask,
+                    path: self.path,
+                    ..AttentionConfig::default()
+                };
+                functional::attention(&q, &k, &v, &config)?
+            }
         };
         self.merge_heads(&attended)
     }
@@ -197,6 +214,7 @@ impl Tree for CausalSelfAttention {
             heads: self.heads,
             head_dim: self.head_dim,
             max_seq: self.max_seq,
+            path: self.path,
         })
     }
 
@@ -211,6 +229,7 @@ impl Tree for CausalSelfAttention {
         self.heads.hash(&mut state);
         self.head_dim.hash(&mut state);
         self.max_seq.hash(&mut state);
+        self.path.hash(&mut state);
     }
 }
 

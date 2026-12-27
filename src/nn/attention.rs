@@ -7,7 +7,7 @@ use super::init::fold_seed;
 use super::linear::Linear;
 use super::module::Module;
 use crate::device::Device;
-use crate::tensor::Tensor;
+use crate::tensor::{AttentionConfig, AttentionPath, Tensor};
 use crate::tree::{Tree, TreeResult, join};
 
 const MASKED: f64 = -1e9;
@@ -36,7 +36,8 @@ fn additive(mask: &Tensor, dtype: DType) -> NnResult<Tensor> {
 /// query, key, value and output projections. Keys and values may have their own feature
 /// widths, read from the projection weights. [`forward`](Module::forward) attends `x` to
 /// itself; [`attend`](Self::attend) takes distinct queries and keys and masks, and
-/// [`attend_weights`](Self::attend_weights) also returns the attention weights.
+/// [`attend_weights`](Self::attend_weights) also returns the attention weights. `path`
+/// picks how [`functional::attention`] computes the scores.
 #[derive(Debug, Clone)]
 pub struct MultiheadAttention {
     pub q_proj: Linear,
@@ -44,6 +45,7 @@ pub struct MultiheadAttention {
     pub v_proj: Linear,
     pub out_proj: Linear,
     pub heads: usize,
+    pub path: AttentionPath,
 }
 
 impl MultiheadAttention {
@@ -85,6 +87,7 @@ impl MultiheadAttention {
             v_proj: linear(vdim, 2, embd)?,
             out_proj: linear(embd, 3, embd)?,
             heads,
+            path: AttentionPath::default(),
         })
     }
 
@@ -108,7 +111,8 @@ impl MultiheadAttention {
     }
 
     /// [`attend`](Self::attend) with the softmax weights, shaped `[batch, heads, tq, tk]`,
-    /// or `[batch, tq, tk]` averaged over the heads when `average_heads`.
+    /// or `[batch, tq, tk]` averaged over the heads when `average_heads`. The weights
+    /// need the whole score matrix, so this always runs composed, whatever `path` says.
     pub fn attend_weights(
         &self,
         q: &Tensor,
@@ -182,38 +186,63 @@ impl MultiheadAttention {
             .as_ref()
             .map(|m| additive(m, dtype))
             .transpose()?;
-        let direct =
-            masks.key_padding.is_none() && weights.is_none() && (!masks.causal || tk >= tq);
-        let (attended, weights) = if direct {
-            let out = functional::attention(&q, &k, &v, attn.as_ref(), masks.causal, scale)?;
-            (out, None)
-        } else {
-            let mut scores = q.matmul(&k.transpose(2, 3)?)?.mul_scalar(scale)?;
-            if let Some(attn) = attn {
-                scores = scores.add(&attn)?;
+        let hidden = |device| -> NnResult<Tensor> {
+            let future =
+                Tensor::triangle_mask(tq, tk, (tk + 1) as isize - tq as isize, false, device)?;
+            additive(&future, dtype)
+        };
+        let padding = masks
+            .key_padding
+            .as_ref()
+            .map(|m| -> NnResult<Tensor> { Ok(additive(m, dtype)?.reshape(&[b, 1, tk])?) })
+            .transpose()?;
+        let (attended, weights) = match weights {
+            None => {
+                let mut mask = attn;
+                let causal = masks.causal && tk >= tq;
+                if masks.causal && !causal {
+                    let future = hidden(&q.device())?;
+                    mask = Some(match mask {
+                        Some(m) => m.add(&future)?,
+                        None => future,
+                    });
+                }
+                if let Some(padding) = padding {
+                    let base = match mask {
+                        Some(m) => m,
+                        None => Tensor::zeros(&[tq, tk], dtype, &q.device())?,
+                    };
+                    mask = Some(padding.add(&base)?);
+                }
+                let config = AttentionConfig {
+                    causal,
+                    scale: Some(scale),
+                    mask: mask.as_ref(),
+                    path: self.path,
+                    ..AttentionConfig::default()
+                };
+                (functional::attention(&q, &k, &v, &config)?, None)
             }
-            if masks.causal {
-                let hidden = Tensor::triangle_mask(
-                    tq,
-                    tk,
-                    (tk + 1) as isize - tq as isize,
-                    false,
-                    &scores.device(),
-                )?;
-                scores = scores.add(&additive(&hidden, dtype)?)?;
+            Some(average) => {
+                let mut scores = q.matmul(&k.transpose(2, 3)?)?.mul_scalar(scale)?;
+                if let Some(attn) = attn {
+                    scores = scores.add(&attn)?;
+                }
+                if masks.causal {
+                    scores = scores.add(&hidden(&scores.device())?)?;
+                }
+                if let Some(padding) = padding {
+                    scores = scores.add(&padding.unsqueeze(1)?)?;
+                }
+                let probs = scores.softmax(3)?;
+                let out = probs.matmul(&v)?;
+                let shown = if average {
+                    probs.mean(&[1], false)?
+                } else {
+                    probs
+                };
+                (out, Some(shown))
             }
-            if let Some(padding) = &masks.key_padding {
-                let padding = additive(padding, dtype)?.reshape(&[b, 1, 1, tk])?;
-                scores = scores.add(&padding)?;
-            }
-            let probs = scores.softmax(3)?;
-            let out = probs.matmul(&v)?;
-            let shown = match weights {
-                Some(true) => Some(probs.mean(&[1], false)?),
-                Some(false) => Some(probs),
-                None => None,
-            };
-            (out, shown)
         };
         let merged = attended.permute(&[0, 2, 1, 3])?.contiguous()?.reshape(&[
             b,
@@ -239,6 +268,7 @@ impl Tree for MultiheadAttention {
             v_proj: self.v_proj.rebuild(leaves)?,
             out_proj: self.out_proj.rebuild(leaves)?,
             heads: self.heads,
+            path: self.path,
         })
     }
 
@@ -255,6 +285,7 @@ impl Tree for MultiheadAttention {
         self.v_proj.statics(state);
         self.out_proj.statics(state);
         self.heads.hash(&mut state);
+        self.path.hash(&mut state);
     }
 }
 

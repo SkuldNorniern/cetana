@@ -273,7 +273,7 @@ impl Tensor {
     /// Layer norm over the last axis, scaled by `gamma` and shifted by `beta`, with the
     /// mean and reciprocal standard deviation of each row in `f32` for the backward pass
     /// (`f64` for `f64` input).
-    pub fn layer_norm(
+    pub(crate) fn layer_norm(
         &self,
         gamma: &Tensor,
         beta: &Tensor,
