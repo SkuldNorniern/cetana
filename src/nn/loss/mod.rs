@@ -27,7 +27,7 @@ pub enum Reduction {
     /// Sum of every element divided by the size of the first dimension, as a rank-0 value.
     BatchMean,
     /// One loss per element.
-    None,
+    Elementwise,
 }
 
 impl Reduction {
@@ -39,7 +39,7 @@ impl Reduction {
                 let batch = losses.dims().first().copied().unwrap_or(1);
                 Ok(losses.sum_all()?.div_scalar(batch as f64)?)
             }
-            Reduction::None => Ok(losses),
+            Reduction::Elementwise => Ok(losses),
         }
     }
 }
@@ -318,7 +318,7 @@ pub fn binary_focal_with_logits(
             field: "gamma",
         });
     }
-    let mut losses = bce_with_logits(x, t, Reduction::None)?;
+    let mut losses = bce_with_logits(x, t, Reduction::Elementwise)?;
     if gamma != 0.0 {
         let p = x.sigmoid()?;
         let miss = p.add(t)?.sub(&p.mul(t)?.mul_scalar(2.0)?)?;
@@ -463,7 +463,7 @@ pub fn multilabel_soft_margin(
     weight: Option<&Tensor>,
     reduction: Reduction,
 ) -> NnResult<Tensor> {
-    let mut losses = bce_with_logits(x, t, Reduction::None)?;
+    let mut losses = bce_with_logits(x, t, Reduction::Elementwise)?;
     if let Some(weight) = weight {
         losses = losses.mul(weight)?;
     }
@@ -516,7 +516,7 @@ pub fn huber(
     if delta.is_nan() || delta <= 0.0 {
         return Err(NnError::InvalidBeta { beta: delta });
     }
-    let losses = smooth_l1(prediction, target, delta, Reduction::None)?.mul_scalar(delta)?;
+    let losses = smooth_l1(prediction, target, delta, Reduction::Elementwise)?.mul_scalar(delta)?;
     reduction.apply(losses)
 }
 
@@ -554,7 +554,7 @@ mod tests {
     use crate::device::Device;
     use crate::nn::check::{Input, Op, check_device, check_numeric, grads, input, tensor};
 
-    const REDUCTIONS: [Reduction; 3] = [Reduction::Mean, Reduction::Sum, Reduction::None];
+    const REDUCTIONS: [Reduction; 3] = [Reduction::Mean, Reduction::Sum, Reduction::Elementwise];
 
     fn by(reduction: Reduction) -> NllConfig {
         NllConfig {
@@ -615,8 +615,8 @@ mod tests {
         let x = Tensor::from_vec(vec![-2.0f32, 0.5, 3.0], &[3], &cpu).unwrap();
         let t = Tensor::from_vec(vec![0.0f32, 1.0, 1.0], &[3], &cpu).unwrap();
         let (x, t) = (x, t);
-        let a = bce_with_logits(&x, &t, Reduction::None).unwrap();
-        let b = bce(&x.sigmoid().unwrap(), &t, Reduction::None).unwrap();
+        let a = bce_with_logits(&x, &t, Reduction::Elementwise).unwrap();
+        let b = bce(&x.sigmoid().unwrap(), &t, Reduction::Elementwise).unwrap();
         for (u, v) in a
             .to_vec::<f32>()
             .unwrap()
@@ -689,7 +689,7 @@ mod tests {
         assert!((scalar(&run(Reduction::Mean, None, Some(&weight))) - 1.1).abs() < 1e-6);
         assert!((scalar(&run(Reduction::Mean, Some(1), Some(&weight))) - 1.525).abs() < 1e-6);
         assert!((scalar(&run(Reduction::Sum, None, Some(&weight))) - 6.6).abs() < 1e-5);
-        let rows = run(Reduction::None, Some(1), Some(&weight));
+        let rows = run(Reduction::Elementwise, Some(1), Some(&weight));
         let rows = rows.to_vec::<f32>().unwrap();
         assert!((rows[0] - 6.0).abs() < 1e-6 && rows[1] == 0.0 && (rows[2] - 0.1).abs() < 1e-6);
         let none_left = Tensor::from_slice(&[7i32, 7, 7], &[3], &cpu).unwrap();
@@ -743,7 +743,7 @@ mod tests {
             let lp = lp.to(&gpu).unwrap();
             let bad = bad.to(&gpu).unwrap();
             assert!(check_targets(&bad, 3, None).is_err());
-            let rows = nll(&lp, &bad, &by(Reduction::None)).unwrap();
+            let rows = nll(&lp, &bad, &by(Reduction::Elementwise)).unwrap();
             assert!(rows.to(&cpu).unwrap().to_vec::<f32>().unwrap()[1].is_nan());
             let skipped = Tensor::from_slice(&[0i32, -100], &[2], &cpu)
                 .unwrap()
@@ -928,41 +928,44 @@ mod tests {
 
     #[test]
     fn metric_losses_match_hand_values() {
-        let none = Reduction::None;
+        let elementwise = Reduction::Elementwise;
         let a = hand(&[0.0, 0.0, 1.0, 0.0], &[2, 2]);
         let p = hand(&[3.0, 4.0, 1.0, 0.0], &[2, 2]);
         let n = hand(&[0.0, 1.0, -1.0, 0.0], &[2, 2]);
-        let got = triplet_margin(&a, &p, &n, 1.0, 2.0, none).unwrap();
+        let got = triplet_margin(&a, &p, &n, 1.0, 2.0, elementwise).unwrap();
         near(&got, &[4.999999, 0.0]);
         let y = hand(&[1.0, -1.0], &[2]);
         let (x1, x2) = (hand(&[2.0, 2.0], &[2]), hand(&[1.0, 1.0], &[2]));
         near(
-            &margin_ranking(&x1, &x2, &y, 0.5, none).unwrap(),
+            &margin_ranking(&x1, &x2, &y, 0.5, elementwise).unwrap(),
             &[0.0, 1.5],
         );
         let rows = hand(&[1.0, 0.0, 1.0, 0.0], &[2, 2]);
         let others = hand(&[0.0, 2.0, 3.0, 0.0], &[2, 2]);
         near(
-            &cosine_embedding(&rows, &others, &y, 0.25, none).unwrap(),
+            &cosine_embedding(&rows, &others, &y, 0.25, elementwise).unwrap(),
             &[1.0, 0.75],
         );
         let x = hand(&[0.3, 0.3], &[2]);
-        near(&hinge_embedding(&x, &y, 1.0, none).unwrap(), &[0.3, 0.7]);
+        near(
+            &hinge_embedding(&x, &y, 1.0, elementwise).unwrap(),
+            &[0.3, 0.7],
+        );
         let zero = hand(&[0.0], &[1]);
         let one = hand(&[1.0], &[1]);
-        let got = binary_focal_with_logits(&zero, &one, Some(0.25), 2.0, none).unwrap();
+        let got = binary_focal_with_logits(&zero, &one, Some(0.25), 2.0, elementwise).unwrap();
         near(&got, &[0.25 * 0.25 * 2f64.ln()]);
         let counts = hand(&[3.0], &[1]);
-        let got = poisson_nll(&zero, &counts, true, true, 1e-8, none).unwrap();
+        let got = poisson_nll(&zero, &counts, true, true, 1e-8, elementwise).unwrap();
         near(
             &got,
             &[1.0 + 3.0 * 3f64.ln() - 3.0 + 0.5 * (TAU * 3.0).ln()],
         );
-        let got = gaussian_nll(&one, &zero, &zero, false, 0.5, none).unwrap();
+        let got = gaussian_nll(&one, &zero, &zero, false, 0.5, elementwise).unwrap();
         near(&got, &[0.5 * (0.5f64.ln() + 2.0)]);
         let logits = hand(&[0.0, 0.0], &[1, 2]);
         let labels = hand(&[1.0, 0.0], &[1, 2]);
-        let got = multilabel_soft_margin(&logits, &labels, None, none).unwrap();
+        let got = multilabel_soft_margin(&logits, &labels, None, elementwise).unwrap();
         near(&got, &[2f64.ln()]);
     }
 

@@ -185,7 +185,7 @@ impl Options {
             jit: env::args().any(|a| a == "--jit"),
             master_weights: env::args().any(|a| a == "--master-weights"),
             shard: match flag("--shard").as_deref() {
-                None | Some("none") => Shard::None,
+                None | Some("none") => Shard::Replicated,
                 Some("optimizer") => Shard::Optimizer,
                 Some("parameters") => Shard::Parameters {
                     reshard_after_forward: !env::args().any(|a| a == "--keep-gathered"),
@@ -364,7 +364,7 @@ fn run_parallel(options: &Options) -> Result<(), Failure> {
     if tp > 1 && config.remat {
         return Err(Failure("--remat does not combine with --tp".into()));
     }
-    if options.shard != Shard::None
+    if options.shard != Shard::Replicated
         || options.jit
         || options.grad_scaler
         || options.master_weights
@@ -496,7 +496,7 @@ fn decay(_name: &str, leaf: &Tensor) -> Hyper {
 
 fn train(options: &Options, group: Option<Group>, device: &Device) -> Result<(), Failure> {
     let world = group.as_ref().map_or(1, Group::size);
-    if options.shard != Shard::None && world == 1 {
+    if options.shard != Shard::Replicated && world == 1 {
         return Err(Failure(
             "--shard needs --ddp with more than one rank".into(),
         ));

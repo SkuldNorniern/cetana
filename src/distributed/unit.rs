@@ -40,7 +40,7 @@ struct Layout {
 /// A part of a model that [`DataParallel`](super::DataParallel) runs as one piece, such as
 /// one transformer block.
 ///
-/// Replicated (`Shard::None` and `Shard::Optimizer`), a unit holds the whole tree. With
+/// Replicated (`Shard::Replicated` and `Shard::Optimizer`), a unit holds the whole tree. With
 /// `Shard::Parameters` the leaves of one dtype and device are flattened and packed end to
 /// end, the packed vector padded to a multiple of the group size and cut into one chunk per
 /// rank; a rank keeps only its own, as one 1-D slice per leaf (empty where the leaf lies

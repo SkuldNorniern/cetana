@@ -26,7 +26,7 @@ pub const DEFAULT_PREFETCH: usize = 2;
 #[non_exhaustive]
 pub enum Shard {
     /// Every rank holds everything; gradients are all-reduced (DDP).
-    None,
+    Replicated,
     /// Optimizer state and gradients are split: buckets are reduce-scattered, every rank
     /// steps its slice and the parameters are all-gathered (ZeRO-2).
     Optimizer,
@@ -151,7 +151,7 @@ impl<S: Tree> Tree for DpState<S> {
 /// dp.update(&mut state, &mut units, &grads, &lr)?;
 /// ```
 ///
-/// A plain model works with `Shard::None` and `Shard::Optimizer` after
+/// A plain model works with `Shard::Replicated` and `Shard::Optimizer` after
 /// [`replicate`](Self::replicate). The collectives are graph nodes, so a whole step runs
 /// inside [`jit`](crate::trace::jit). Every rank must run the same steps.
 pub struct DataParallel<O> {
@@ -658,7 +658,7 @@ mod tests {
     const STEPS: usize = 4;
     const CLIP: f64 = 0.5;
     const MODES: [Shard; 4] = [
-        Shard::None,
+        Shard::Replicated,
         Shard::Optimizer,
         Shard::Parameters {
             reshard_after_forward: true,

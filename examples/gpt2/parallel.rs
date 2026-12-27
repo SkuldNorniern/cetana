@@ -316,7 +316,7 @@ pub fn train(
         ..AdamConfig::default()
     })?;
     let optimizer =
-        DataParallel::new(mesh.dp(), adam, Shard::None).bucket_bytes(options.bucket_bytes);
+        DataParallel::new(mesh.dp(), adam, Shard::Replicated).bucket_bytes(options.bucket_bytes);
     let mut stage = optimizer.replicate(&stage)?;
     let mut opt_state = optimizer.init_with(&stage, |_, leaf| match leaf.rank() >= 2 {
         true => Hyper::decay(0.01),

@@ -92,7 +92,7 @@ pub fn ctc(
         }
         Reduction::Sum => Ok(losses.sum_all()?),
         Reduction::BatchMean => Ok(losses.sum_all()?.div_scalar(batch as f64)?),
-        Reduction::None => Ok(losses),
+        Reduction::Elementwise => Ok(losses),
     }
 }
 
@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn gradient_matches_finite_differences_and_device() {
         let lp = input(&[6, 3, 4], 200, -3.0, -0.1);
-        for reduction in [Reduction::Mean, Reduction::None] {
+        for reduction in [Reduction::Mean, Reduction::Elementwise] {
             let config = CtcConfig {
                 reduction,
                 ..CtcConfig::default()
@@ -312,7 +312,7 @@ mod tests {
             let lengths = ids(&[2, 2], &[2], &device);
             let run = |zero_infinity, targets: &Tensor| {
                 let config = CtcConfig {
-                    reduction: Reduction::None,
+                    reduction: Reduction::Elementwise,
                     zero_infinity,
                     ..CtcConfig::default()
                 };
