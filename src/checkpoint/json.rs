@@ -1,15 +1,14 @@
-//! A small JSON reader and writer for configs, tokenizer files, checkpoint headers and
-//! profiler traces.
+//! The JSON reading a safetensors header needs.
 
 use std::error::Error;
-use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::fmt::{Display, Formatter, Result as FmtResult, Write};
 use std::str;
 
 const MAX_DEPTH: usize = 64;
 
 /// A parsed JSON value. Objects keep their members in file order.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Json {
+pub(crate) enum Json {
     Null,
     Bool(bool),
     /// A literal without sign, fraction or exponent, kept exact.
@@ -20,8 +19,9 @@ pub enum Json {
     Object(Vec<(String, Json)>),
 }
 
-/// What went wrong while reading JSON.
+/// What went wrong while reading a JSON header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum JsonSyntax {
     UnexpectedEnd,
     UnexpectedByte(u8),
@@ -33,7 +33,7 @@ pub enum JsonSyntax {
     TrailingData,
 }
 
-/// A JSON syntax error at a byte offset.
+/// A JSON syntax error at a byte offset of a checkpoint header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JsonParseError {
     pub offset: usize,
@@ -48,59 +48,28 @@ impl Display for JsonParseError {
 
 impl Error for JsonParseError {}
 
-impl Display for Json {
-    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        match self {
-            Json::Null => f.write_str("null"),
-            Json::Bool(value) => write!(f, "{value}"),
-            Json::Integer(value) => write!(f, "{value}"),
-            Json::Number(value) if !value.is_finite() => f.write_str("null"),
-            Json::Number(value) => write!(f, "{value}"),
-            Json::String(text) => write_string(f, text),
-            Json::Array(items) => {
-                f.write_str("[")?;
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(",")?;
-                    }
-                    write!(f, "{item}")?;
-                }
-                f.write_str("]")
-            }
-            Json::Object(members) => {
-                f.write_str("{")?;
-                for (i, (key, value)) in members.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(",")?;
-                    }
-                    write_string(f, key)?;
-                    write!(f, ":{value}")?;
-                }
-                f.write_str("}")
-            }
-        }
-    }
-}
-
-fn write_string(f: &mut Formatter<'_>, text: &str) -> FmtResult {
-    f.write_str("\"")?;
+/// Append `text` as a quoted JSON string.
+pub(crate) fn push_string(out: &mut String, text: &str) {
+    out.push('"');
     for c in text.chars() {
         match c {
-            '"' => f.write_str("\\\"")?,
-            '\\' => f.write_str("\\\\")?,
-            '\n' => f.write_str("\\n")?,
-            '\r' => f.write_str("\\r")?,
-            '\t' => f.write_str("\\t")?,
-            c if (c as u32) < 0x20 => write!(f, "\\u{:04x}", c as u32)?,
-            c => write!(f, "{c}")?,
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if u32::from(c) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
         }
     }
-    f.write_str("\"")
+    out.push('"');
 }
 
 impl Json {
     /// Parse one JSON document.
-    pub fn parse(text: &str) -> Result<Json, JsonParseError> {
+    pub(crate) fn parse(text: &str) -> Result<Json, JsonParseError> {
         let mut reader = Reader {
             bytes: text.as_bytes(),
             at: 0,
@@ -114,21 +83,24 @@ impl Json {
     }
 
     /// Member `key` of an object.
-    pub fn get(&self, key: &str) -> Option<&Json> {
+    #[cfg(test)]
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Object(members) => members.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
         }
     }
 
-    pub fn as_str(&self) -> Option<&str> {
+    #[cfg(test)]
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Json::String(s) => Some(s),
             _ => None,
         }
     }
 
-    pub fn as_f64(&self) -> Option<f64> {
+    #[cfg(test)]
+    pub(crate) fn as_f64(&self) -> Option<f64> {
         match self {
             Json::Number(n) => Some(*n),
             Json::Integer(n) => Some(*n as f64),
@@ -137,39 +109,35 @@ impl Json {
     }
 
     /// An [`Integer`](Json::Integer) literal.
-    pub fn as_u64(&self) -> Option<u64> {
+    pub(crate) fn as_u64(&self) -> Option<u64> {
         match self {
             Json::Integer(n) => Some(*n),
             _ => None,
         }
     }
 
-    pub fn as_usize(&self) -> Option<usize> {
+    pub(crate) fn as_usize(&self) -> Option<usize> {
         usize::try_from(self.as_u64()?).ok()
     }
 
-    pub fn as_bool(&self) -> Option<bool> {
+    #[cfg(test)]
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             Json::Bool(b) => Some(*b),
             _ => None,
         }
     }
 
-    pub fn as_array(&self) -> Option<&[Json]> {
+    #[cfg(test)]
+    pub(crate) fn as_array(&self) -> Option<&[Json]> {
         match self {
             Json::Array(items) => Some(items),
             _ => None,
         }
     }
 
-    pub fn as_object(&self) -> Option<&[(String, Json)]> {
-        match self {
-            Json::Object(members) => Some(members),
-            _ => None,
-        }
-    }
-
-    pub fn is_null(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_null(&self) -> bool {
         matches!(self, Json::Null)
     }
 }
@@ -416,7 +384,14 @@ mod tests {
             ),
             ("c".to_string(), Json::String("x\n\u{1}\u{e9}".to_string())),
         ]);
-        assert_eq!(Json::parse(&doc.to_string()).unwrap(), doc);
+        let mut text = String::from("{");
+        push_string(&mut text, "a\"b");
+        text.push_str(":[1.5,7,null],");
+        push_string(&mut text, "c");
+        text.push(':');
+        push_string(&mut text, "x\n\u{1}\u{e9}");
+        text.push('}');
+        assert_eq!(Json::parse(&text).unwrap(), doc);
     }
 
     #[test]

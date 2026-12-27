@@ -2,12 +2,17 @@
 
 mod error;
 mod header;
+mod json;
 mod module;
 mod read;
 mod train;
 mod write;
 
 pub use error::{CheckpointError, CheckpointResult, Field};
+#[cfg(test)]
+pub(crate) use json::Json;
+pub(crate) use json::push_string;
+pub use json::{JsonParseError, JsonSyntax};
 pub use module::{load_tree, save_tree};
 pub use read::{Loaded, load};
 pub use train::{TrainProgress, load_train_state, save_train_state};

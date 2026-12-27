@@ -9,7 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::error::Error;
-use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::fmt::{Display, Formatter, Result as FmtResult, Write};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -19,9 +19,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
+use crate::checkpoint::push_string;
 #[cfg(feature = "gpu")]
 use crate::device::collect_gpu_times;
-use crate::json::Json;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static NEXT_THREAD: AtomicU64 = AtomicU64::new(1);
@@ -346,64 +346,47 @@ pub fn kernel_stats() -> Vec<KernelStat> {
 pub fn trace_json() -> String {
     #[cfg(feature = "gpu")]
     collect_gpu_times();
-    let events: Vec<Json> = with_store(|store| {
-        let mut events: Vec<Json> = store
-            .events
-            .iter()
-            .map(|event| {
-                let mut fields = vec![
-                    ("name".to_string(), Json::String(event.name.clone())),
-                    ("cat".to_string(), Json::String(event.category.to_string())),
-                    ("ph".to_string(), Json::String("X".to_string())),
-                    ("ts".to_string(), Json::Number(event.start_ns as f64 / 1e3)),
-                    (
-                        "dur".to_string(),
-                        Json::Number(event.duration_ns as f64 / 1e3),
-                    ),
-                    ("pid".to_string(), Json::Integer(1)),
-                    ("tid".to_string(), Json::Integer(event.thread)),
-                ];
-                if event.category == "range"
-                    && let Some(&gpu_ns) = store.gpu_ranges.get(&(event.thread, event.start_ns))
-                {
-                    fields.push((
-                        "args".to_string(),
-                        Json::Object(vec![("gpu_ns".to_string(), Json::Integer(gpu_ns))]),
-                    ));
-                }
-                Json::Object(fields)
-            })
-            .collect();
-        for &device in &store.gpu_tracks {
-            events.push(Json::Object(vec![
-                ("name".to_string(), Json::String("thread_name".to_string())),
-                ("ph".to_string(), Json::String("M".to_string())),
-                ("pid".to_string(), Json::Integer(1)),
-                (
-                    "tid".to_string(),
-                    Json::Integer(GPU_TRACK_BASE + device as u64),
-                ),
-                (
-                    "args".to_string(),
-                    Json::Object(vec![(
-                        "name".to_string(),
-                        Json::String(format!(
-                            "GPU {device}: device time, batch positions approximate"
-                        )),
-                    )]),
-                ),
-            ]));
+    let mut out = String::from("{\"traceEvents\":[");
+    with_store(|store| {
+        let mut first = true;
+        let mut open = |out: &mut String| {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push('{');
+        };
+        for event in &store.events {
+            open(&mut out);
+            out.push_str("\"name\":");
+            push_string(&mut out, &event.name);
+            out.push_str(",\"cat\":");
+            push_string(&mut out, event.category);
+            let _ = write!(
+                out,
+                ",\"ph\":\"X\",\"ts\":{},\"dur\":{},\"pid\":1,\"tid\":{}",
+                event.start_ns as f64 / 1e3,
+                event.duration_ns as f64 / 1e3,
+                event.thread
+            );
+            if event.category == "range"
+                && let Some(&gpu_ns) = store.gpu_ranges.get(&(event.thread, event.start_ns))
+            {
+                let _ = write!(out, ",\"args\":{{\"gpu_ns\":{gpu_ns}}}");
+            }
+            out.push('}');
         }
-        events
+        for &device in &store.gpu_tracks {
+            open(&mut out);
+            let _ = write!(
+                out,
+                "\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":1,\"tid\":{},\"args\":{{\"name\":\"GPU {device}: device time, batch positions approximate\"}}}}",
+                GPU_TRACK_BASE + device as u64
+            );
+        }
     });
-    Json::Object(vec![
-        ("traceEvents".to_string(), Json::Array(events)),
-        (
-            "displayTimeUnit".to_string(),
-            Json::String("ms".to_string()),
-        ),
-    ])
-    .to_string()
+    out.push_str("],\"displayTimeUnit\":\"ms\"}");
+    out
 }
 
 pub fn write_trace(path: &Path) -> Result<(), ProfilerError> {
@@ -414,6 +397,7 @@ pub fn write_trace(path: &Path) -> Result<(), ProfilerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checkpoint::Json;
 
     static SERIAL: Mutex<()> = Mutex::new(());
 

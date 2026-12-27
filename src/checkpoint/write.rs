@@ -10,25 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::error::{CheckpointError, CheckpointResult};
 use super::header::{METADATA_KEY, dtype_name};
+use super::json::push_string;
 use crate::tensor::Tensor;
-
-fn push_string(out: &mut String, text: &str) {
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if u32::from(c) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
 
 /// Serialize tensors and metadata into safetensors bytes.
 pub(super) fn encode(

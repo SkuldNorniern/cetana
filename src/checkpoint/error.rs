@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use numina::DType;
 
-use crate::json::JsonParseError;
+use super::json::JsonParseError;
 use crate::nn::NnError;
 use crate::optim::OptimError;
 use crate::tensor::TensorError;

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use numina::DType;
 
 use super::error::{CheckpointError, CheckpointResult, Field};
-use crate::json::Json;
+use super::json::Json;
 
 pub(super) const METADATA_KEY: &str = "__metadata__";
 pub(super) const MAX_HEADER_LEN: u64 = 100_000_000;

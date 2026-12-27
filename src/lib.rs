@@ -3,7 +3,6 @@ pub mod checkpoint;
 pub mod data;
 pub mod device;
 pub mod distributed;
-pub mod json;
 #[cfg(feature = "gpu")]
 mod kernels;
 pub mod nn;
