@@ -45,7 +45,7 @@ impl Hash for LlamaConfig {
         self.rms_norm_eps.to_bits().hash(state);
         self.rope_theta.to_bits().hash(state);
         match self.rope_scaling {
-            RopeScaling::None => 0.hash(state),
+            RopeScaling::Unscaled => 0.hash(state),
             RopeScaling::Linear { factor } => (1, factor.to_bits()).hash(state),
             RopeScaling::Llama3 {
                 factor,
@@ -92,7 +92,7 @@ fn token_ids(value: &Json) -> Option<Vec<i32>> {
 fn rope_scaling(doc: &Json) -> LlamaResult<RopeScaling> {
     let field = "rope_scaling";
     let Some(scaling) = doc.get(field).filter(|v| !v.is_null()) else {
-        return Ok(RopeScaling::None);
+        return Ok(RopeScaling::Unscaled);
     };
     let kind = scaling
         .get("rope_type")
@@ -106,7 +106,7 @@ fn rope_scaling(doc: &Json) -> LlamaResult<RopeScaling> {
             .ok_or(LlamaError::BadField { field })
     };
     match kind {
-        "default" => Ok(RopeScaling::None),
+        "default" => Ok(RopeScaling::Unscaled),
         "linear" => Ok(RopeScaling::Linear {
             factor: number("factor")?,
         }),

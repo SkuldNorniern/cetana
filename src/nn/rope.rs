@@ -15,7 +15,7 @@ use crate::tree::{Tree, TreeResult, join};
 #[non_exhaustive]
 pub enum RopeScaling {
     /// Frequencies as trained.
-    None,
+    Unscaled,
     /// Every frequency divided by `factor`, as positions divided by it.
     Linear { factor: f64 },
     /// Llama 3: low frequencies divided by `factor`, high ones kept, the band between
@@ -31,7 +31,7 @@ pub enum RopeScaling {
 impl RopeScaling {
     fn apply(self, inv_freq: f64) -> f64 {
         match self {
-            RopeScaling::None => inv_freq,
+            RopeScaling::Unscaled => inv_freq,
             RopeScaling::Linear { factor } => inv_freq / factor,
             RopeScaling::Llama3 {
                 factor,
@@ -174,7 +174,7 @@ impl Tree for Rope {
         self.theta.to_bits().hash(&mut state);
         discriminant(&self.scaling).hash(&mut state);
         match self.scaling {
-            RopeScaling::None => {}
+            RopeScaling::Unscaled => {}
             RopeScaling::Linear { factor } => factor.to_bits().hash(&mut state),
             RopeScaling::Llama3 {
                 factor,
@@ -230,7 +230,7 @@ mod tests {
             .collect();
         let pos: Vec<i32> = (0..10).map(|i| (i * 7) % 23).collect();
         let run = |device: &Device| {
-            let rope = Rope::new(16, 24, 100.0, RopeScaling::None, DType::F32, device).unwrap();
+            let rope = Rope::new(16, 24, 100.0, RopeScaling::Unscaled, DType::F32, device).unwrap();
             let x = Tensor::from_vec(data.clone(), &dims, device).unwrap();
             let positions = Tensor::from_slice(&pos, &[2, 5], device).unwrap();
             let y = rope.rotate(&x, &rope.angles(&positions).unwrap()).unwrap();
@@ -248,9 +248,9 @@ mod tests {
             rope.statics(&mut state);
             (state.finish(), rope)
         };
-        let (first, _kept) = key(100.0, RopeScaling::None);
-        assert_eq!(first, key(100.0, RopeScaling::None).0);
-        assert_ne!(first, key(200.0, RopeScaling::None).0);
+        let (first, _kept) = key(100.0, RopeScaling::Unscaled);
+        assert_eq!(first, key(100.0, RopeScaling::Unscaled).0);
+        assert_ne!(first, key(200.0, RopeScaling::Unscaled).0);
         assert_ne!(first, key(100.0, RopeScaling::Linear { factor: 2.0 }).0);
     }
 
@@ -258,7 +258,7 @@ mod tests {
     fn rotation_matches_complex_multiplication() {
         let cpu = Device::cpu();
         let (dim, theta) = (8, 10_000.0);
-        let rope = Rope::new(dim, 16, theta, RopeScaling::None, DType::F32, &cpu).unwrap();
+        let rope = Rope::new(dim, 16, theta, RopeScaling::Unscaled, DType::F32, &cpu).unwrap();
         let data: Vec<f32> = (0..2 * dim).map(|i| (i as f32 * 0.37).sin()).collect();
         let x = Tensor::from_vec(data.clone(), &[1, 2, 1, dim], &cpu).unwrap();
         let positions = Tensor::from_slice(&[3i32, 11], &[1, 2], &cpu).unwrap();
