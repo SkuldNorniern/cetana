@@ -37,9 +37,10 @@ fn with_arg(inputs: &[Tensor], argnum: usize, x: &Tensor) -> Vec<Tensor> {
     all
 }
 
-/// Function giving the Jacobian of `f` with respect to every leaf of its first argument
-/// by forward mode: one Jacobian-vector product per input element, batched with
-/// [`vmap`](super::vmap). The second argument is not differentiated.
+/// Function giving the Jacobian of `f` with respect to every leaf of its first argument,
+/// which must be floating point, by forward mode: one Jacobian-vector product per input
+/// element, batched with [`vmap`](super::vmap). The second argument is not
+/// differentiated.
 ///
 /// The result holds one tree shaped like the first argument per leaf of the output;
 /// each of its leaves is shaped as that output leaf's dimensions followed by its own.
@@ -85,7 +86,10 @@ fn jacobians<P: Tree, A: Tree, O: Tree, E: From<TraceError>>(
     let columns = (0..n)
         .map(|argnum| jacobian(&flat, argnum, &inputs))
         .collect::<Result<Vec<_>, E>>()?;
-    let outputs = columns.first().map_or(0, Vec::len);
+    let outputs = match columns.first() {
+        Some(column) => column.len(),
+        None => flat(&inputs)?.len(),
+    };
     (0..outputs)
         .map(|k| {
             let row = columns.iter().map(|c| c[k].clone()).collect::<Vec<_>>();
