@@ -78,16 +78,33 @@ pub struct RopeAngles {
     pub sin: Tensor,
 }
 
+/// Options of a [`Rope`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RopeConfig {
+    /// Base of the frequencies.
+    pub theta: f64,
+    pub scaling: RopeScaling,
+}
+
+impl Default for RopeConfig {
+    fn default() -> Self {
+        RopeConfig {
+            theta: 10_000.0,
+            scaling: RopeScaling::Unscaled,
+        }
+    }
+}
+
 impl Rope {
     /// Tables for positions below `max_seq` of heads `head_dim` wide, in `dtype`.
     pub fn new(
         head_dim: usize,
         max_seq: usize,
-        theta: f64,
-        scaling: RopeScaling,
+        config: RopeConfig,
         dtype: DType,
         device: &Device,
     ) -> NnResult<Rope> {
+        let RopeConfig { theta, scaling } = config;
         if head_dim == 0 || head_dim % 2 != 0 {
             return Err(NnError::OddRotaryDim { dim: head_dim });
         }
@@ -216,7 +233,17 @@ mod tests {
             .collect();
         let pos: Vec<i32> = (0..10).map(|i| (i * 7) % 23).collect();
         let run = |device: &Device| {
-            let rope = Rope::new(16, 24, 100.0, RopeScaling::Unscaled, DType::F32, device).unwrap();
+            let rope = Rope::new(
+                16,
+                24,
+                RopeConfig {
+                    theta: 100.0,
+                    ..RopeConfig::default()
+                },
+                DType::F32,
+                device,
+            )
+            .unwrap();
             let x = Tensor::from_vec(data.clone(), &dims, device).unwrap();
             let positions = Tensor::from_slice(&pos, &[2, 5], device).unwrap();
             let y = rope.rotate(&x, &rope.angles(&positions).unwrap()).unwrap();
@@ -229,7 +256,14 @@ mod tests {
     #[test]
     fn jit_key_follows_table_values_not_storage() {
         let key = |theta: f64, scaling: RopeScaling| {
-            let rope = Rope::new(8, 16, theta, scaling, DType::F32, &Device::cpu()).unwrap();
+            let rope = Rope::new(
+                8,
+                16,
+                RopeConfig { theta, scaling },
+                DType::F32,
+                &Device::cpu(),
+            )
+            .unwrap();
             let mut state = DefaultHasher::new();
             rope.statics(&mut state);
             (state.finish(), rope)
@@ -243,8 +277,8 @@ mod tests {
     #[test]
     fn rotation_matches_complex_multiplication() {
         let cpu = Device::cpu();
-        let (dim, theta) = (8, 10_000.0);
-        let rope = Rope::new(dim, 16, theta, RopeScaling::Unscaled, DType::F32, &cpu).unwrap();
+        let (dim, theta) = (8, RopeConfig::default().theta);
+        let rope = Rope::new(dim, 16, RopeConfig::default(), DType::F32, &cpu).unwrap();
         let data: Vec<f32> = (0..2 * dim).map(|i| (i as f32 * 0.37).sin()).collect();
         let x = Tensor::from_vec(data.clone(), &[1, 2, 1, dim], &cpu).unwrap();
         let positions = Tensor::from_slice(&[3i32, 11], &[1, 2], &cpu).unwrap();

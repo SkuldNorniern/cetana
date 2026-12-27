@@ -58,7 +58,7 @@ pub use pool::{
     AdaptiveAvgPool2d, AdaptiveMaxPool2d, AvgPool1d, AvgPool2d, Flatten, MaxPool1d, MaxPool2d,
 };
 pub use recurrent::{Gru, Lstm, LstmState, RecurrentConfig, RecurrentWeights};
-pub use rope::{Rope, RopeAngles, RopeScaling};
+pub use rope::{Rope, RopeAngles, RopeConfig, RopeScaling};
 pub use sequential::Sequential;
 pub use swiglu::SwiGlu;
 pub use transformer::{BlockNorm, CausalSelfAttention, TransformerBlock};

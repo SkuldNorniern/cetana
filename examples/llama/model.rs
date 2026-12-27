@@ -6,8 +6,8 @@ use cetana::DType;
 use cetana::device::Device;
 use cetana::nn::functional::{AttentionConfig, attention, linear};
 use cetana::nn::{
-    Embedding, KvCache, Linear, Lora, Module, NnError, NnResult, RmsNorm, Rope, RopeAngles, SwiGlu,
-    fold_seed,
+    Embedding, KvCache, Linear, Lora, Module, NnError, NnResult, RmsNorm, Rope, RopeAngles,
+    RopeConfig, SwiGlu, fold_seed,
 };
 use cetana::tensor::Tensor;
 use cetana::tree::{Mapper, Tree, TreeResult};
@@ -394,8 +394,10 @@ impl Llama {
         let rope = Rope::new(
             c.head_dim,
             options.context,
-            c.rope_theta,
-            c.rope_scaling,
+            RopeConfig {
+                theta: c.rope_theta,
+                scaling: c.rope_scaling,
+            },
             options.dtype,
             device,
         )?;
