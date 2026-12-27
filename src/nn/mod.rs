@@ -5,7 +5,6 @@ mod cache;
 pub(crate) mod check;
 mod conv;
 mod conv_transpose;
-mod ctc;
 mod dropout;
 mod embedding;
 mod embedding_bag;
@@ -16,7 +15,7 @@ mod init;
 mod kda;
 mod linear;
 mod lora;
-mod loss;
+pub mod loss;
 mod module;
 mod module_dict;
 mod moe;
@@ -40,7 +39,6 @@ pub use conv::{Conv1d, Conv1dConfig, Conv2d, Conv2dConfig};
 pub use conv_transpose::{
     ConvTranspose1d, ConvTranspose1dConfig, ConvTranspose2d, ConvTranspose2dConfig,
 };
-pub use ctc::{CtcConfig, ctc_loss};
 pub use dropout::Dropout;
 pub use embedding::Embedding;
 pub use embedding_bag::{BagMode, EmbeddingBag};

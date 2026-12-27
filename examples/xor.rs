@@ -8,7 +8,7 @@ use std::process;
 
 use cetana::checkpoint::{load_tree, save_tree};
 use cetana::nn::NnResult;
-use cetana::nn::functional::{Reduction, mse};
+use cetana::nn::loss::{Reduction, mse};
 use cetana::prelude::*;
 
 struct Failure(String);

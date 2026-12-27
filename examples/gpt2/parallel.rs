@@ -9,7 +9,7 @@ use cetana::distributed::{
     ColumnParallelLinear, DataParallel, Group, Mesh, Pipeline, ReduceOp, Schedule, Shard,
     TensorParallel, VocabParallelEmbedding, vocab_parallel_cross_entropy,
 };
-use cetana::nn::functional::{NllConfig, cross_entropy};
+use cetana::nn::loss::{NllConfig, cross_entropy};
 use cetana::nn::{
     BlockNorm, Embedding, LayerNorm, Linear, Module, NnError, NnResult, TransformerBlock, fold_seed,
 };

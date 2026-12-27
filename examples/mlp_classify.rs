@@ -8,7 +8,7 @@ use std::f32::consts::TAU;
 use std::process;
 
 use cetana::nn::NnResult;
-use cetana::nn::functional::{NllConfig, cross_entropy};
+use cetana::nn::loss::{NllConfig, cross_entropy};
 use cetana::prelude::*;
 
 struct Failure(String);

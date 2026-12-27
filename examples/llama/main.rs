@@ -29,7 +29,7 @@ use std::time::Instant;
 
 use cetana::DType;
 use cetana::device::Device;
-use cetana::nn::functional::{NllConfig, cross_entropy};
+use cetana::nn::loss::{NllConfig, cross_entropy};
 use cetana::optim::{Adam, AdamConfig, Optimizer, clip_grad_norm, lr_tensor};
 use cetana::profiler;
 use cetana::tensor::{SampleConfig, Tensor};

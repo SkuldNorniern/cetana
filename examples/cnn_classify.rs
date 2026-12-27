@@ -9,7 +9,7 @@ use std::hash::Hasher;
 use std::process;
 use std::time::Instant;
 
-use cetana::nn::functional::{NllConfig, cross_entropy};
+use cetana::nn::loss::{NllConfig, cross_entropy};
 use cetana::nn::{AdaptiveAvgPool2d, Conv2dConfig, NnResult};
 use cetana::prelude::*;
 use cetana::tensor::Pool2dSpec;

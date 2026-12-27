@@ -98,7 +98,8 @@ mod tests {
     use super::super::temp_path;
     use super::*;
     use crate::data::{DataLoader, ShuffledSampler, TensorDataset};
-    use crate::nn::functional::{Reduction, dropout, mse};
+    use crate::nn::functional::dropout;
+    use crate::nn::loss::{Reduction, mse};
     use crate::nn::{Activation, Linear, Module, NnResult, Sequential, gpu_device};
     use crate::optim::{
         Adam, AdamConfig, AdamState, Ema, EmaState, GradScaler, Hyper, LrSchedule, OneCycle,

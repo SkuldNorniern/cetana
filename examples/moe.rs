@@ -10,9 +10,9 @@ use std::time::Instant;
 
 use cetana::nn::NnResult;
 use cetana::nn::functional::{
-    Reduction, RouterConfig, RouterScore, dispatch, drop_over_capacity, load_balancing_loss, mse,
-    permute, route, unpermute,
+    RouterConfig, RouterScore, dispatch, drop_over_capacity, permute, route, unpermute,
 };
+use cetana::nn::loss::{Reduction, load_balancing, mse};
 use cetana::prelude::*;
 use cetana::tensor::RandomKind;
 
@@ -58,7 +58,7 @@ fn layer((router, up, down): &Params, x: &Tensor) -> NnResult<(Tensor, Tensor)> 
     let d = dispatch(&experts, EXPERTS)?;
     let h = permute(x, &d)?.grouped_matmul(up, &d.offsets)?.gelu()?;
     let y = h.grouped_matmul(down, &d.offsets)?;
-    let aux = load_balancing_loss(&routing.scores, &experts)?;
+    let aux = load_balancing(&routing.scores, &experts)?;
     Ok((unpermute(&y, &d, &routing.weights)?, aux))
 }
 

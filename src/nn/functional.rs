@@ -1,21 +1,14 @@
-//! Layers and losses as plain functions of tensors, differentiable under
+//! Layers as plain functions of tensors, differentiable under
 //! [`value_and_grad`](crate::trace::value_and_grad).
 
 use numina::DType;
 
 pub use super::conv_transpose::conv_transpose2d;
-pub use super::ctc::{CtcConfig, ctc_loss};
 use super::error::{NnError, NnResult};
 pub use super::kda::kda;
-pub use super::loss::{
-    NllConfig, Reduction, bce, bce_with_logits, binary_focal_loss_with_logits, check_targets,
-    cosine_embedding_loss, cross_entropy, gaussian_nll_loss, hinge_embedding_loss, huber, kl_div,
-    l1, linear_cross_entropy, margin_ranking_loss, mse, multilabel_soft_margin_loss, nll,
-    poisson_nll_loss, smooth_l1, triplet_margin_loss,
-};
 pub use super::moe::{
-    Dispatch, RouterConfig, RouterScore, Routing, dispatch, drop_over_capacity,
-    load_balancing_loss, permute, route, router_z_loss, unpermute,
+    Dispatch, RouterConfig, RouterScore, Routing, dispatch, drop_over_capacity, permute, route,
+    unpermute,
 };
 use crate::device::Device;
 pub use crate::tensor::AttentionConfig;
@@ -350,6 +343,7 @@ mod tests {
     use crate::nn::check::{
         Input, check_device, check_numeric, check_numeric_device, gpu, input, tensor, values,
     };
+    use crate::nn::loss::{NllConfig, Reduction, cross_entropy, mse};
     use crate::trace::value_and_grad;
 
     fn ids(data: &[i32], dims: &[usize], device: &Device) -> Tensor {

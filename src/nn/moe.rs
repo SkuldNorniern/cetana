@@ -174,9 +174,9 @@ pub fn drop_over_capacity(
 /// Load-balancing loss of Switch Transformer: `experts * sum_e f_e p_e`, with `f_e` the
 /// share of assignments in `experts`, `[tokens, k]`, that went to `e` and `p_e` the mean
 /// score of `e` in `scores`, `[tokens, experts]`. One when the load is even.
-pub fn load_balancing_loss(scores: &Tensor, experts: &Tensor) -> NnResult<Tensor> {
+pub fn load_balancing(scores: &Tensor, experts: &Tensor) -> NnResult<Tensor> {
     let (&[_, n], &[tokens, k]) = (scores.dims(), experts.dims()) else {
-        return Err(invalid("load_balancing_loss", scores));
+        return Err(invalid("load_balancing", scores));
     };
     let device = scores.device();
     let flat = experts
@@ -197,7 +197,7 @@ pub fn load_balancing_loss(scores: &Tensor, experts: &Tensor) -> NnResult<Tensor
 }
 
 /// Router z-loss of ST-MoE: the mean over tokens of `logsumexp(logits)^2`.
-pub fn router_z_loss(logits: &Tensor) -> NnResult<Tensor> {
+pub fn router_z(logits: &Tensor) -> NnResult<Tensor> {
     let lse = logits.logsumexp(&[1], false)?;
     Ok(lse.mul(&lse)?.mean_all()?)
 }
@@ -222,7 +222,7 @@ mod tests {
         let h = permute(&v[0], &d)?
             .grouped_matmul(&v[2], &d.offsets)?
             .tanh()?;
-        let aux = load_balancing_loss(&r.scores, &experts)?.mul_scalar(0.1)?;
+        let aux = load_balancing(&r.scores, &experts)?.mul_scalar(0.1)?;
         Ok(unpermute(&h, &d, &r.weights)?.add(&aux)?)
     }
 
@@ -248,7 +248,7 @@ mod tests {
             normalize: true,
         };
         let r = route(&v[0].matmul(&v[1]).unwrap(), None, &config).unwrap();
-        let aux = load_balancing_loss(&r.scores, &r.experts)
+        let aux = load_balancing(&r.scores, &r.experts)
             .unwrap()
             .item::<f64>()
             .unwrap();
@@ -291,10 +291,7 @@ mod tests {
         assert_eq!(d.offsets.to_vec::<i32>().unwrap(), [0, 2, 4, 5]);
         assert_eq!(d.tokens.to_vec::<i32>().unwrap(), [0, 1, 0, 2, 1, 2, 3, 3]);
         let even = Tensor::full(&[4, 3], 1.0 / 3.0, DType::F32, &cpu).unwrap();
-        let loss = load_balancing_loss(&even, &kept)
-            .unwrap()
-            .item::<f32>()
-            .unwrap();
+        let loss = load_balancing(&even, &kept).unwrap().item::<f32>().unwrap();
         assert!((loss - 5.0 / 8.0).abs() < 1e-6);
     }
 }

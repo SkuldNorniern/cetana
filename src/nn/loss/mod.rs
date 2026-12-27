@@ -1,4 +1,9 @@
+//! Losses as plain functions of tensors, differentiable under
+//! [`value_and_grad`](crate::trace::value_and_grad).
+
 use std::f64::consts::TAU;
+
+mod ctc;
 
 use numina::DType;
 
@@ -7,6 +12,9 @@ use super::parametrize::stop_gradient;
 use crate::device::Device;
 use crate::tensor::Tensor;
 use crate::trace::{TraceError, recording, remat};
+
+pub use super::moe::{load_balancing, router_z};
+pub use ctc::{CtcConfig, ctc};
 
 /// How per-element losses combine into the result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,7 +305,7 @@ fn smoothed(
 /// `(1 - p_t)^gamma`, where `p_t = p t + (1 - p)(1 - t)` and `p = sigmoid(x)`, and by
 /// `alpha t + (1 - alpha)(1 - t)` when `alpha` is given. `gamma` must not be negative; below
 /// one the gradient diverges where `p_t` rounds to one.
-pub fn binary_focal_loss_with_logits(
+pub fn binary_focal_with_logits(
     x: &Tensor,
     t: &Tensor,
     alpha: Option<f64>,
@@ -306,7 +314,7 @@ pub fn binary_focal_loss_with_logits(
 ) -> NnResult<Tensor> {
     if gamma.is_nan() || gamma < 0.0 {
         return Err(NnError::InvalidConfig {
-            module: "binary_focal_loss",
+            module: "binary_focal",
             field: "gamma",
         });
     }
@@ -331,7 +339,7 @@ fn distance(a: &Tensor, b: &Tensor, p: f64) -> NnResult<Tensor> {
 
 /// `max(d(anchor, positive) - d(anchor, negative) + margin, 0)` with `d` the `p`-norm of
 /// the difference over the last axis.
-pub fn triplet_margin_loss(
+pub fn triplet_margin(
     anchor: &Tensor,
     positive: &Tensor,
     negative: &Tensor,
@@ -345,7 +353,7 @@ pub fn triplet_margin_loss(
 }
 
 /// `max(0, -y (x1 - x2) + margin)` for `y` of `1` to rank `x1` higher, `-1` for `x2`.
-pub fn margin_ranking_loss(
+pub fn margin_ranking(
     x1: &Tensor,
     x2: &Tensor,
     y: &Tensor,
@@ -362,7 +370,7 @@ fn equals(y: &Tensor, value: f64) -> NnResult<Tensor> {
 
 /// Over rows of `x1` and `x2`, shaped `[n, dim]`: `1 - cos` where `y` is `1`,
 /// `max(0, cos - margin)` where `y` is `-1` and zero elsewhere.
-pub fn cosine_embedding_loss(
+pub fn cosine_embedding(
     x1: &Tensor,
     x2: &Tensor,
     y: &Tensor,
@@ -383,7 +391,7 @@ pub fn cosine_embedding_loss(
 }
 
 /// `x` where `y` is `1` and `max(0, margin - x)` elsewhere, for distances `x`.
-pub fn hinge_embedding_loss(
+pub fn hinge_embedding(
     x: &Tensor,
     y: &Tensor,
     margin: f64,
@@ -396,7 +404,7 @@ pub fn hinge_embedding_loss(
 /// Negative log-likelihood of `target` under normals of mean `input` and variance `var`,
 /// shaped like `input`; `full` keeps the constant `ln(2 pi) / 2`. The variance is floored
 /// at `eps` with the gradient passing through the floor.
-pub fn gaussian_nll_loss(
+pub fn gaussian_nll(
     input: &Tensor,
     target: &Tensor,
     var: &Tensor,
@@ -420,7 +428,7 @@ pub fn gaussian_nll_loss(
 /// Negative log-likelihood of counts `target` under Poisson rates `exp(input)` when
 /// `log_input`, else `input` with `eps` inside the log. `full` adds Stirling's
 /// approximation of `ln(target!)` where `target > 1`.
-pub fn poisson_nll_loss(
+pub fn poisson_nll(
     input: &Tensor,
     target: &Tensor,
     log_input: bool,
@@ -449,7 +457,7 @@ pub fn poisson_nll_loss(
 
 /// [`bce_with_logits`] of `x` against `t`, both `[n, classes]`, times the per-class
 /// `weight` when given, averaged over the classes: one loss per row before the reduction.
-pub fn multilabel_soft_margin_loss(
+pub fn multilabel_soft_margin(
     x: &Tensor,
     t: &Tensor,
     weight: Option<&Tensor>,
@@ -924,40 +932,37 @@ mod tests {
         let a = hand(&[0.0, 0.0, 1.0, 0.0], &[2, 2]);
         let p = hand(&[3.0, 4.0, 1.0, 0.0], &[2, 2]);
         let n = hand(&[0.0, 1.0, -1.0, 0.0], &[2, 2]);
-        let got = triplet_margin_loss(&a, &p, &n, 1.0, 2.0, none).unwrap();
+        let got = triplet_margin(&a, &p, &n, 1.0, 2.0, none).unwrap();
         near(&got, &[4.999999, 0.0]);
         let y = hand(&[1.0, -1.0], &[2]);
         let (x1, x2) = (hand(&[2.0, 2.0], &[2]), hand(&[1.0, 1.0], &[2]));
         near(
-            &margin_ranking_loss(&x1, &x2, &y, 0.5, none).unwrap(),
+            &margin_ranking(&x1, &x2, &y, 0.5, none).unwrap(),
             &[0.0, 1.5],
         );
         let rows = hand(&[1.0, 0.0, 1.0, 0.0], &[2, 2]);
         let others = hand(&[0.0, 2.0, 3.0, 0.0], &[2, 2]);
         near(
-            &cosine_embedding_loss(&rows, &others, &y, 0.25, none).unwrap(),
+            &cosine_embedding(&rows, &others, &y, 0.25, none).unwrap(),
             &[1.0, 0.75],
         );
         let x = hand(&[0.3, 0.3], &[2]);
-        near(
-            &hinge_embedding_loss(&x, &y, 1.0, none).unwrap(),
-            &[0.3, 0.7],
-        );
+        near(&hinge_embedding(&x, &y, 1.0, none).unwrap(), &[0.3, 0.7]);
         let zero = hand(&[0.0], &[1]);
         let one = hand(&[1.0], &[1]);
-        let got = binary_focal_loss_with_logits(&zero, &one, Some(0.25), 2.0, none).unwrap();
+        let got = binary_focal_with_logits(&zero, &one, Some(0.25), 2.0, none).unwrap();
         near(&got, &[0.25 * 0.25 * 2f64.ln()]);
         let counts = hand(&[3.0], &[1]);
-        let got = poisson_nll_loss(&zero, &counts, true, true, 1e-8, none).unwrap();
+        let got = poisson_nll(&zero, &counts, true, true, 1e-8, none).unwrap();
         near(
             &got,
             &[1.0 + 3.0 * 3f64.ln() - 3.0 + 0.5 * (TAU * 3.0).ln()],
         );
-        let got = gaussian_nll_loss(&one, &zero, &zero, false, 0.5, none).unwrap();
+        let got = gaussian_nll(&one, &zero, &zero, false, 0.5, none).unwrap();
         near(&got, &[0.5 * (0.5f64.ln() + 2.0)]);
         let logits = hand(&[0.0, 0.0], &[1, 2]);
         let labels = hand(&[1.0, 0.0], &[1, 2]);
-        let got = multilabel_soft_margin_loss(&logits, &labels, None, none).unwrap();
+        let got = multilabel_soft_margin(&logits, &labels, None, none).unwrap();
         near(&got, &[2f64.ln()]);
     }
 
@@ -982,50 +987,50 @@ mod tests {
         both(
             &|v| {
                 let t = constant(&unit, &v[0]);
-                binary_focal_loss_with_logits(&v[0], &t, Some(0.3), 2.0, Reduction::Mean)
+                binary_focal_with_logits(&v[0], &t, Some(0.3), 2.0, Reduction::Mean)
             },
             from_ref(&a),
         );
         both(
-            &|v| triplet_margin_loss(&v[0], &v[1], &v[2], 1.0, 2.0, Reduction::Mean),
+            &|v| triplet_margin(&v[0], &v[1], &v[2], 1.0, 2.0, Reduction::Mean),
             &[a.clone(), b.clone(), c.clone()],
         );
         both(
             &|v| {
                 let y = signs(&[4, 3], &v[0].device(), v[0].dtype());
-                margin_ranking_loss(&v[0], &v[1], &y, 0.2, Reduction::Sum)
+                margin_ranking(&v[0], &v[1], &y, 0.2, Reduction::Sum)
             },
             &[a.clone(), b.clone()],
         );
         both(
             &|v| {
                 let y = signs(&[4], &v[0].device(), v[0].dtype());
-                cosine_embedding_loss(&v[0], &v[1], &y, 0.1, Reduction::Mean)
+                cosine_embedding(&v[0], &v[1], &y, 0.1, Reduction::Mean)
             },
             &[a.clone(), b.clone()],
         );
         both(
             &|v| {
                 let y = signs(&[4, 3], &v[0].device(), v[0].dtype());
-                hinge_embedding_loss(&v[0], &y, 0.4, Reduction::Mean)
+                hinge_embedding(&v[0], &y, 0.4, Reduction::Mean)
             },
             from_ref(&a),
         );
         both(
-            &|v| gaussian_nll_loss(&v[0], &v[1], &v[2], true, 1e-6, Reduction::Mean),
+            &|v| gaussian_nll(&v[0], &v[1], &v[2], true, 1e-6, Reduction::Mean),
             &[a.clone(), b.clone(), positive.clone()],
         );
         both(
             &|v| {
                 let t = constant(&positive, &v[0]);
-                poisson_nll_loss(&v[0], &t, true, true, 1e-8, Reduction::Mean)
+                poisson_nll(&v[0], &t, true, true, 1e-8, Reduction::Mean)
             },
             from_ref(&a),
         );
         both(
             &|v| {
                 let t = constant(&positive, &v[0]);
-                poisson_nll_loss(&v[0], &t, false, false, 1e-8, Reduction::Mean)
+                poisson_nll(&v[0], &t, false, false, 1e-8, Reduction::Mean)
             },
             from_ref(&positive),
         );
@@ -1033,7 +1038,7 @@ mod tests {
             &|v| {
                 let t = constant(&unit, &v[0]);
                 let w = constant(&positive, &v[0]);
-                multilabel_soft_margin_loss(&v[0], &t, Some(&w), Reduction::Mean)
+                multilabel_soft_margin(&v[0], &t, Some(&w), Reduction::Mean)
             },
             from_ref(&a),
         );

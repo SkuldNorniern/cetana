@@ -400,7 +400,7 @@ mod tests {
     #[cfg(feature = "gpu")]
     use crate::device::devices;
     use crate::nn::Embedding;
-    use crate::nn::functional::{NllConfig, cross_entropy};
+    use crate::nn::loss::{NllConfig, cross_entropy};
     use crate::trace::value_and_grad;
     use crate::tree::{leaves, names};
 

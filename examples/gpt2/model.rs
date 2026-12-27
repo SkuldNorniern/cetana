@@ -5,7 +5,7 @@ use crate::Failure;
 use cetana::DType;
 use cetana::device::Device;
 use cetana::distributed::{DataParallel, DistributedError, Unit};
-use cetana::nn::functional::{NllConfig, cross_entropy, linear_cross_entropy};
+use cetana::nn::loss::{NllConfig, cross_entropy, linear_cross_entropy};
 use cetana::nn::{
     BlockNorm, Embedding, KvCache, LayerNorm, Linear, Module, NnResult, TransformerBlock, fold_seed,
 };

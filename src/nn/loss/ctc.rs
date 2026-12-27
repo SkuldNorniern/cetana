@@ -2,12 +2,12 @@
 
 use numina::DType;
 
-use super::error::{NnError, NnResult};
-use super::loss::Reduction;
+use super::Reduction;
+use crate::nn::error::{NnError, NnResult};
 use crate::tensor::{CtcItems, Tensor, TensorError};
 use crate::trace::{TraceResult, host_op};
 
-/// Settings of [`ctc_loss`].
+/// Settings of [`ctc`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CtcConfig {
     /// Class of the blank.
@@ -39,7 +39,7 @@ impl Default for CtcConfig {
 /// [`log_softmax`](Tensor::log_softmax) gives the usual gradient of the logits. It cannot be
 /// differentiated twice. A device computes in `f32`; a length or label out of bounds is an
 /// error on the host and a NaN loss on a device. A device takes at most 1023 target slots.
-pub fn ctc_loss(
+pub fn ctc(
     log_probs: &Tensor,
     targets: &Tensor,
     input_lengths: &Tensor,
@@ -47,7 +47,7 @@ pub fn ctc_loss(
     config: &CtcConfig,
 ) -> NnResult<Tensor> {
     let invalid = |t: &Tensor| NnError::InvalidInput {
-        module: "ctc_loss",
+        module: "ctc",
         dims: t.dims().to_vec(),
     };
     let &[_, batch, classes] = log_probs.dims() else {
@@ -55,7 +55,7 @@ pub fn ctc_loss(
     };
     if config.blank >= classes || !log_probs.is_float() {
         return Err(NnError::InvalidConfig {
-            module: "ctc_loss",
+            module: "ctc",
             field: "blank",
         });
     }
@@ -234,7 +234,7 @@ mod tests {
             for (slot, &c) in padded.iter_mut().zip(target) {
                 *slot = c as i32;
             }
-            let got = ctc_loss(
+            let got = ctc(
                 &lp,
                 &ids(&padded, &[1, 2], &cpu),
                 &ids(&[4], &[1], &cpu),
@@ -259,7 +259,7 @@ mod tests {
             };
             let op = |v: &[Tensor]| {
                 let [t, i, l] = items(&v[0].device());
-                ctc_loss(&v[0], &t, &i, &l, &config)
+                ctc(&v[0], &t, &i, &l, &config)
             };
             check_numeric(&op, from_ref(&lp), 1e-6);
             check_device(&op, from_ref(&lp), DType::F32, 1e-4);
@@ -288,7 +288,7 @@ mod tests {
                 ids(&[160, 150], &[2], device),
             );
             let loss = |lp: &Tensor, v: &(Tensor, Tensor, Tensor)| {
-                ctc_loss(lp, &v.0, &v.1, &v.2, &CtcConfig::default())
+                ctc(lp, &v.0, &v.1, &v.2, &CtcConfig::default())
             };
             let value = loss(&lp, &items).unwrap();
             let found = grad(loss)(&lp, &items).unwrap();
@@ -316,7 +316,7 @@ mod tests {
                     zero_infinity,
                     ..CtcConfig::default()
                 };
-                let loss = |lp: &Tensor, t: &Tensor| ctc_loss(lp, t, &lengths, &lengths, &config);
+                let loss = |lp: &Tensor, t: &Tensor| ctc(lp, t, &lengths, &lengths, &config);
                 let value = loss(&lp, targets)?;
                 let total = |lp: &Tensor, t: &Tensor| Ok::<_, NnError>(loss(lp, t)?.sum_all()?);
                 let found = grad(total)(&lp, targets)?;
@@ -342,7 +342,7 @@ mod tests {
         devices.extend(gpu_device());
         for device in devices {
             let step = |lp: &Tensor, v: &(Tensor, Tensor, Tensor)| {
-                ctc_loss(lp, &v.0, &v.1, &v.2, &CtcConfig::default())
+                ctc(lp, &v.0, &v.1, &v.2, &CtcConfig::default())
             };
             let compiled =
                 jit(move |(lp, v): &(Tensor, (Tensor, Tensor, Tensor))| grad(step)(lp, v));

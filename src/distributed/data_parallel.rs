@@ -647,7 +647,7 @@ mod tests {
     use super::*;
     use crate::checkpoint::temp_path;
     use crate::distributed::DistributedError;
-    use crate::nn::functional::{Reduction, mse};
+    use crate::nn::loss::{Reduction, mse};
     use crate::nn::{BlockNorm, Module, TransformerBlock};
     use crate::optim::{Sgd, SgdConfig, lr_tensor};
     use crate::trace::{jit, value_and_grad};
