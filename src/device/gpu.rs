@@ -65,10 +65,6 @@ impl Gpu {
         self.device_name.clone()
     }
 
-    pub fn backend(&self) -> BackendPreference {
-        self.backend
-    }
-
     pub fn api(&self) -> DeviceApi {
         self.api
     }
