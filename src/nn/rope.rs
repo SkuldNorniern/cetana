@@ -1,5 +1,6 @@
 use std::f64::consts::PI;
 use std::hash::{Hash, Hasher};
+use std::mem::discriminant;
 
 use numina::DType;
 
@@ -60,11 +61,13 @@ impl RopeScaling {
 #[derive(Debug, Clone)]
 pub struct Rope {
     /// Cosines `[max_seq, head_dim]` in the model dtype.
-    pub cos: Tensor,
+    cos: Tensor,
     /// Sines `[max_seq, head_dim]` in the model dtype.
-    pub sin: Tensor,
+    sin: Tensor,
     /// Frequencies `[1, 1, head_dim]` in `f32`.
-    pub freqs: Tensor,
+    freqs: Tensor,
+    theta: f64,
+    scaling: RopeScaling,
 }
 
 /// Cosines and sines of one batch of positions, `[batch, time, head_dim]`, shared by every
@@ -112,6 +115,8 @@ impl Rope {
             cos: table(cos)?,
             sin: table(sin)?,
             freqs: Tensor::from_vec(both, &[1, 1, head_dim], &Device::cpu())?.to(device)?,
+            theta,
+            scaling,
         })
     }
 
@@ -166,10 +171,26 @@ impl Tree for Rope {
     fn names(&self, _: &str, _: &mut Vec<String>) {}
 
     fn statics(&self, mut state: &mut dyn Hasher) {
-        for table in [&self.cos, &self.sin, &self.freqs] {
-            table.storage_key().hash(&mut state);
-            table.dims().hash(&mut state);
+        self.theta.to_bits().hash(&mut state);
+        discriminant(&self.scaling).hash(&mut state);
+        match self.scaling {
+            RopeScaling::None => {}
+            RopeScaling::Linear { factor } => factor.to_bits().hash(&mut state),
+            RopeScaling::Llama3 {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original_max_position,
+            } => {
+                for value in [factor, low_freq_factor, high_freq_factor] {
+                    value.to_bits().hash(&mut state);
+                }
+                original_max_position.hash(&mut state);
+            }
         }
+        self.cos.dims().hash(&mut state);
+        self.cos.dtype().hash(&mut state);
+        self.cos.device().location().hash(&mut state);
     }
 }
 
@@ -194,6 +215,8 @@ impl Tree for RopeAngles {
 
 #[cfg(test)]
 mod tests {
+    use std::hash::DefaultHasher;
+
     use super::*;
     use crate::nn::gpu_device;
 
@@ -215,6 +238,20 @@ mod tests {
         };
         let (want, got) = (run(&cpu), run(&gpu));
         assert!(want.iter().zip(&got).all(|(w, g)| (w - g).abs() < 1e-5));
+    }
+
+    #[test]
+    fn jit_key_follows_table_values_not_storage() {
+        let key = |theta: f64, scaling: RopeScaling| {
+            let rope = Rope::new(8, 16, theta, scaling, DType::F32, &Device::cpu()).unwrap();
+            let mut state = DefaultHasher::new();
+            rope.statics(&mut state);
+            (state.finish(), rope)
+        };
+        let (first, _kept) = key(100.0, RopeScaling::None);
+        assert_eq!(first, key(100.0, RopeScaling::None).0);
+        assert_ne!(first, key(200.0, RopeScaling::None).0);
+        assert_ne!(first, key(100.0, RopeScaling::Linear { factor: 2.0 }).0);
     }
 
     #[test]
