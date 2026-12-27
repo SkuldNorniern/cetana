@@ -13,6 +13,7 @@ mod error;
 pub mod functional;
 mod group_norm;
 mod init;
+mod kda;
 mod linear;
 mod lora;
 mod loss;
