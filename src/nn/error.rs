@@ -3,7 +3,6 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use numina::DType;
 
-use crate::distributed::DistributedError;
 use crate::tensor::TensorError;
 use crate::trace::TraceError;
 use crate::tree::TreeError;
@@ -14,7 +13,6 @@ use crate::tree::TreeError;
 pub enum NnError {
     Tensor(TensorError),
     Trace(TraceError),
-    Distributed(Box<DistributedError>),
     MissingParameter {
         name: String,
     },
@@ -114,7 +112,6 @@ impl Display for NnError {
         match self {
             NnError::Tensor(error) => write!(f, "tensor error: {error}"),
             NnError::Trace(error) => write!(f, "trace error: {error}"),
-            NnError::Distributed(error) => write!(f, "distributed error: {error}"),
             NnError::MissingParameter { name } => write!(f, "state is missing parameter {name}"),
             NnError::UnexpectedParameter { name } => {
                 write!(f, "state has no parameter named {name}")
@@ -204,7 +201,6 @@ impl Error for NnError {
         match self {
             NnError::Tensor(error) => Some(error),
             NnError::Trace(error) => Some(error),
-            NnError::Distributed(error) => Some(error.as_ref()),
             NnError::Tree(error) => Some(error),
             _ => None,
         }

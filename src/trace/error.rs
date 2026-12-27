@@ -1,9 +1,13 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::io::ErrorKind;
 
 use numina::DType;
 
-use crate::distributed::DistributedError;
+use super::ReduceOp;
+use crate::distributed::{
+    ConfigField, DistributedError, EnvFault, FrameFault, HandshakeFault, IoContext, LinkFault,
+};
 use crate::tensor::TensorError;
 use crate::tree::TreeError;
 
@@ -23,13 +27,91 @@ pub enum NonFinite {
     Inf,
 }
 
+/// Why a collective run as a step of a trace failed: the cases of [`DistributedError`]
+/// that are not another module's error, which a `TraceError` converts back into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CollectiveFault {
+    Io {
+        kind: ErrorKind,
+        context: IoContext,
+        peer: Option<usize>,
+    },
+    Timeout {
+        peer: usize,
+    },
+    PeerClosed {
+        peer: usize,
+    },
+    Handshake {
+        peer: Option<usize>,
+        fault: HandshakeFault,
+    },
+    Frame {
+        peer: usize,
+        fault: FrameFault,
+    },
+    GroupBroken {
+        cause: LinkFault,
+    },
+    GroupClosed,
+    UnsupportedDType {
+        dtype: DType,
+    },
+    UnsupportedReduce {
+        op: ReduceOp,
+        dtype: DType,
+    },
+    ShapeMismatch {
+        expected: Vec<usize>,
+        got: Vec<usize>,
+    },
+    RankOutOfRange {
+        rank: usize,
+        size: usize,
+    },
+    SelfTransfer {
+        rank: usize,
+    },
+    TooManyPeers {
+        cap: usize,
+    },
+    BadConfig {
+        field: ConfigField,
+    },
+    Env {
+        name: &'static str,
+        fault: EnvFault,
+    },
+    NoMicrobatches,
+    LossNotScalar {
+        dims: Vec<usize>,
+    },
+    /// The step around the collective failed with a module or optimizer error, which a
+    /// trace cannot carry. Cetana's own collectives never raise it.
+    Caller,
+}
+
+impl Display for CollectiveFault {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        match DistributedError::from_fault(self.clone()) {
+            Some(error) => error.fmt(f),
+            None => write!(f, "the surrounding step failed"),
+        }
+    }
+}
+
 /// Errors from tracing, transforming or running a [`Graph`](super::Graph).
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum TraceError {
     Tensor(TensorError),
     Tree(TreeError),
-    Distributed(Box<DistributedError>),
+    /// The collective `op` recorded in the trace failed.
+    Collective {
+        op: &'static str,
+        fault: CollectiveFault,
+    },
     Arity {
         expected: usize,
         got: usize,
@@ -108,7 +190,7 @@ impl Display for TraceError {
         match self {
             TraceError::Tensor(error) => write!(f, "tensor error: {error}"),
             TraceError::Tree(error) => write!(f, "tree error: {error}"),
-            TraceError::Distributed(error) => write!(f, "distributed error: {error}"),
+            TraceError::Collective { op, fault } => write!(f, "{op} failed: {fault}"),
             TraceError::Arity { expected, got } => {
                 write!(f, "expected {expected} inputs, got {got}")
             }
@@ -194,7 +276,6 @@ impl Error for TraceError {
         match self {
             TraceError::Tensor(error) => Some(error),
             TraceError::Tree(error) => Some(error),
-            TraceError::Distributed(error) => Some(error.as_ref()),
             _ => None,
         }
     }

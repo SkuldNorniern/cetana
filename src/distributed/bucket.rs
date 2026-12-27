@@ -139,7 +139,10 @@ pub(super) fn all_reduce_one(group: &Group, x: &Tensor, op: ReduceOp) -> TraceRe
     let mut out = host_op(
         "all_reduce",
         from_ref(x),
-        move |xs| Ok(vec![group.all_reduce(&xs[0], op).wait()?]),
+        move |xs| {
+            let out = group.all_reduce(&xs[0], op).wait();
+            Ok(vec![out.map_err(|e| e.in_trace("all_reduce"))?])
+        },
         no_grads,
     )?;
     Ok(out.pop().unwrap_or_else(|| x.clone()))

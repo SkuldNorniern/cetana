@@ -22,7 +22,10 @@ pub struct TensorParallel {
 }
 
 fn all_sum(group: &Group, x: &Tensor) -> TraceResult<Tensor> {
-    Ok(group.all_reduce(x, ReduceOp::Sum).wait()?)
+    group
+        .all_reduce(x, ReduceOp::Sum)
+        .wait()
+        .map_err(|e| e.in_trace("reduce_out"))
 }
 
 fn copy_in_op(group: Group, x: &Tensor) -> TraceResult<Tensor> {
@@ -126,7 +129,10 @@ impl TensorParallel {
         let outs = host_op(
             "all_max",
             from_ref(t),
-            move |v| Ok(vec![group.all_reduce(&v[0], ReduceOp::Max).wait()?]),
+            move |v| {
+                let out = group.all_reduce(&v[0], ReduceOp::Max).wait();
+                Ok(vec![out.map_err(|e| e.in_trace("all_max"))?])
+            },
             |_, _, _| Ok(vec![None]),
         )?;
         Ok(outs.into_iter().next().unwrap_or_else(|| t.clone()))

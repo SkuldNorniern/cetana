@@ -231,9 +231,8 @@ impl<O: Optimizer> DataParallel<O> {
             "dp_broadcast",
             &leaves,
             move |xs| {
-                Ok(wait_all(
-                    xs.iter().map(|x| group.broadcast(x, 0)).collect(),
-                )?)
+                wait_all(xs.iter().map(|x| group.broadcast(x, 0)).collect())
+                    .map_err(|e| e.in_trace("dp_broadcast"))
             },
             no_grads,
         )?;
@@ -271,6 +270,10 @@ impl<O: Optimizer> DataParallel<O> {
     /// every bucket's all-reduce started before the first is waited on; other leaves pass
     /// through. Inside a trace the reduction is one node with no gradient of its own.
     pub fn reduce<P: Tree>(&self, grads: &P) -> DistributedResult<P> {
+        Ok(self.reduce_leaves(grads)?)
+    }
+
+    fn reduce_leaves<P: Tree>(&self, grads: &P) -> TraceResult<P> {
         let mut leaves = tree::leaves(grads);
         if self.group.size() == 1 {
             return Ok(tree::from_leaves(grads, leaves)?);
@@ -287,7 +290,7 @@ impl<O: Optimizer> DataParallel<O> {
         let out = host_op(
             "dp_reduce",
             &inputs,
-            move |xs| Ok(all_reduce_buckets(&group, &sizes, xs)?),
+            move |xs| all_reduce_buckets(&group, &sizes, xs).map_err(|e| e.in_trace("dp_reduce")),
             no_grads,
         )?;
         for (index, reduced) in order.into_iter().zip(out) {
@@ -322,7 +325,7 @@ impl<O: Optimizer> DataParallel<O> {
                 (tree::from_leaves(grads, tree::leaves(grads))?, None)
             }
             (_, max_norm) => {
-                let reduced = self.reduce(grads)?;
+                let reduced = self.reduce_leaves(grads)?;
                 match max_norm {
                     Some(max_norm) => {
                         let (clipped, norm) = clip_grad_norm(&reduced, max_norm)?;
@@ -595,7 +598,7 @@ fn scatter_buckets(
                 .iter()
                 .map(|flat| group.reduce_scatter(flat, ReduceOp::Mean))
                 .collect();
-            Ok(wait_all(works)?)
+            wait_all(works).map_err(|e| e.in_trace("dp_reduce_scatter"))
         },
         no_grads,
     )
@@ -618,7 +621,8 @@ fn gather_buckets(
             let full = if layout.world == 1 {
                 xs.to_vec()
             } else {
-                wait_all(xs.iter().map(|x| group.all_gather(x)).collect())?
+                wait_all(xs.iter().map(|x| group.all_gather(x)).collect())
+                    .map_err(|e| e.in_trace("dp_all_gather"))?
             };
             let mut out = Vec::new();
             for (bucket, flat) in layout.buckets.iter().zip(&full) {

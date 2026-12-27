@@ -92,7 +92,10 @@ impl ExpertParallel {
         let mut offsets = host_op(
             "expert_plan",
             from_ref(&d.offsets),
-            move |xs| Ok(vec![me.plan(&xs[0], slots, &device, &plan)?]),
+            move |xs| {
+                let offsets = me.plan(&xs[0], slots, &device, &plan);
+                Ok(vec![offsets.map_err(|e| e.in_trace("expert_plan"))?])
+            },
             no_grads,
         )?;
         let offsets = offsets.pop().ok_or(DistributedError::GroupClosed)?;
@@ -209,7 +212,8 @@ fn send_op(group: &Group, shared: &Shared, rows: &Tensor, after: &Tensor) -> Tra
                 let kept = xs[0].narrow(0, 0, plan.kept)?;
                 let received = group.all_to_all_v(&kept, &plan.send, &plan.recv).wait()?;
                 Ok(received.index_select(0, &plan.order)?)
-            })?;
+            })
+            .map_err(|e| e.in_trace("expert_send"))?;
             Ok(vec![sorted])
         },
         move |ins, _, gs| match gs.first().cloned().flatten() {
@@ -242,7 +246,8 @@ fn return_op(group: &Group, shared: &Shared, y: &Tensor) -> TraceResult<Tensor> 
                 dims[0] = plan.slots - plan.kept;
                 let dropped = Tensor::zeros(&dims, returned.dtype(), &returned.device())?;
                 Ok(Tensor::cat0(&[returned, dropped])?)
-            })?;
+            })
+            .map_err(|e| e.in_trace("expert_return"))?;
             Ok(vec![full])
         },
         move |ins, _, gs| match gs.first().cloned().flatten() {

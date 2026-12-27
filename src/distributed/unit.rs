@@ -370,7 +370,7 @@ fn finish_gather(
 ) -> TraceResult<Vec<Tensor>> {
     let gathered = match gathering {
         Gathering::Done(packed) => packed,
-        Gathering::Started(works) => wait_all(works)?,
+        Gathering::Started(works) => wait_all(works).map_err(|e| e.in_trace("fsdp_gather"))?,
     };
     let mut out: Vec<Option<Tensor>> = vec![None; indices.len()];
     for ((_, members), flat) in by_kind(layout, indices).iter().zip(&gathered) {
@@ -421,7 +421,7 @@ fn scatter_fulls(
             .iter()
             .map(|p| group.reduce_scatter(p, ReduceOp::Mean))
             .collect();
-        wait_all(works)?
+        wait_all(works).map_err(|e| e.in_trace("fsdp_reduce_scatter"))?
     };
     let mut out: Vec<Option<Tensor>> = vec![None; indices.len()];
     for ((_, members), chunk) in kinds.iter().zip(&reduced) {
