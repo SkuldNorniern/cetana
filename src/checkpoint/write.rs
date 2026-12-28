@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{Error, ErrorKind, Write as _};
 use std::path::Path;
 use std::process;
@@ -118,7 +120,10 @@ pub(super) fn write_atomically(path: &Path, bytes: &[u8]) -> CheckpointResult<()
         file.sync_all()?;
         drop(file);
         fs::rename(&staging, path)?;
-        File::open(parent)?.sync_all()
+        // Windows cannot open a directory as a file, and NTFS journals the rename.
+        #[cfg(unix)]
+        File::open(parent)?.sync_all()?;
+        Ok(())
     })();
     if written.is_err() {
         let _ = fs::remove_file(&staging);
