@@ -18,6 +18,7 @@ mod gemv;
 mod gradient;
 mod grouped;
 mod index;
+mod integer;
 pub(crate) use factor::FACTOR_MAX_DIM;
 mod kda;
 mod launch;

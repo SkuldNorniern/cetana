@@ -18,6 +18,7 @@ mod fused;
 mod gpu;
 mod grouped;
 mod index;
+mod integer;
 mod kda;
 mod linalg;
 mod mask;
@@ -70,6 +71,7 @@ pub(crate) use fused::{clip_factor, scale_many_by, sum_of_squares_tensor};
 pub use fused::{scale_many, sum_of_squares};
 #[cfg(test)]
 pub(crate) use index::{along_axis_dims, select_index};
+pub use integer::IntOp;
 pub(crate) use kda::{KdaSpec, kda_backward_recorded, kda_recorded};
 #[cfg(test)]
 pub(crate) use linalg::identity_like;

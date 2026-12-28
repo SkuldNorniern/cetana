@@ -213,6 +213,7 @@ fn primary_vjp(
         | Op::Random { .. }
         | Op::FoldIn { .. }
         | Op::SampleLogits(_)
+        | Op::IntBinary(_)
         | Op::Compare(_)
         | Op::Classify(_)
         | Op::ArgReduce { .. }

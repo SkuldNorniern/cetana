@@ -155,6 +155,7 @@ fn primitive(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
             Ok(vec![o, s])
         }
         Op::KdaBackward { spec, dstate } => kda_backward_recorded(inputs, spec, *dstate),
+        Op::IntBinary(kind) => one(x?.int_binary(*kind, at(inputs, 1)?)),
         Op::ShortConv => {
             let (y, next) = x?.short_conv(at(inputs, 1)?, at(inputs, 2)?, at(inputs, 3)?)?;
             Ok(vec![y, next])

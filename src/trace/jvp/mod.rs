@@ -155,6 +155,7 @@ pub(crate) fn jvp_rule(
         | Op::Random { .. }
         | Op::FoldIn { .. }
         | Op::SampleLogits(_)
+        | Op::IntBinary(_)
         | Op::Compare(_)
         | Op::Classify(_)
         | Op::ArgReduce { .. }

@@ -9,8 +9,8 @@ use super::error::TraceResult;
 use super::fuse::Fused;
 use crate::device::Device;
 use crate::tensor::{
-    AttentionSpec, Conv2dSpec, FloatClass, KdaSpec, MathOp, Pool2dSpec, RandomKind, SampleConfig,
-    ScanOp, Tensor, Unfold2dSpec,
+    AttentionSpec, Conv2dSpec, FloatClass, IntOp, KdaSpec, MathOp, Pool2dSpec, RandomKind,
+    SampleConfig, ScanOp, Tensor, Unfold2dSpec,
 };
 
 /// Name of one value in a [`Graph`].
@@ -174,6 +174,8 @@ pub(crate) enum Op {
     },
     /// [`rope`](crate::tensor::Tensor::rope) of the input by cosines and sines.
     Rope,
+    /// A wrapping operation on `I64` bits; see [`Tensor::int_binary`].
+    IntBinary(IntOp),
     /// Kimi delta attention; see [`kda`](crate::nn::functional::kda).
     Kda(KdaSpec),
     /// Gradients of [`Op::Kda`], given its inputs, the output gradient and, with
@@ -380,6 +382,7 @@ impl Op {
             Op::LayerNormBackward => "layer_norm_backward",
             Op::RmsNorm { .. } => "rms_norm",
             Op::Rope => "rope",
+            Op::IntBinary(_) => "int_binary",
             Op::Kda(_) => "kda",
             Op::KdaBackward { .. } => "kda_backward",
             Op::ShortConv => "short_conv",
