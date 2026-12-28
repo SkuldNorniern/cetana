@@ -543,7 +543,7 @@ dq{c} = mma(fkt{kb}_{c}, db{kb}, dq{c})",
 }
 
 pub(super) fn dkv_source(d: usize) -> String {
-    let queries = if d > 64 { 32 } else { BLOCK };
+    let queries = 32;
     let pitch = d + 8;
     let dc = d / 16;
     let mut t = Text(String::new());
