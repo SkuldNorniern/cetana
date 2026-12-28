@@ -30,6 +30,7 @@ pub use error::{DeviceError, DeviceResult};
 pub use gpu::Gpu;
 #[cfg(feature = "gpu")]
 pub(crate) use gpu_time::collect_gpu_times;
+pub use numina::DeviceApi;
 pub use placement::{Device, DeviceInfo, devices};
 #[cfg(feature = "gpu")]
 pub use pool::MemoryStats;
