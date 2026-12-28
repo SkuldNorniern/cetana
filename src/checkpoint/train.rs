@@ -28,9 +28,9 @@ pub struct TrainProgress {
     pub epoch: u64,
     /// Batches of that epoch already consumed.
     pub batches_done: u64,
-    /// Seed of the run's random stream, for [`Tensor::random_key`].
+    /// Seed of the run's random stream, for [`Tensor::random_key`](crate::tensor::Tensor::random_key).
     pub rng_seed: u64,
-    /// Next offset of that stream, for [`Tensor::random_key`].
+    /// Next offset of that stream, for [`Tensor::random_key`](crate::tensor::Tensor::random_key).
     pub rng_offset: u64,
 }
 

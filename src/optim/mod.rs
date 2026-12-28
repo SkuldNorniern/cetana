@@ -84,7 +84,7 @@ pub trait Optimizer {
     fn init<P: Tree>(&self, params: &P) -> OptimResult<Self::State>;
 
     /// Like [`init`](Optimizer::init) with each leaf trained as `hyper(name, leaf)` says,
-    /// `name` as from [`Tree::names`].
+    /// `name` as from [`names`](crate::tree::names).
     fn init_with<P: Tree>(
         &self,
         params: &P,

@@ -165,7 +165,7 @@ impl Graph {
     }
 
     /// Merge chains and trees of elementwise operations on `f32` or `bf16` into
-    /// [`Op::Fused`] nodes, one kernel each.
+    /// `fused` nodes, one kernel each.
     pub fn fuse_elementwise(&self) -> Graph {
         let producer: HashMap<ValueId, usize> = self
             .nodes

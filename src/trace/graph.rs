@@ -23,7 +23,7 @@ impl ValueId {
     }
 }
 
-/// Which reduction a [`Op::Reduce`] or a collective performs. Collectives reject `Prod`.
+/// Which reduction a `reduce` node or a collective performs. Collectives reject `Prod`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReduceOp {
