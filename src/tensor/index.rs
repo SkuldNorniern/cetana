@@ -2,6 +2,7 @@ use std::mem::take;
 
 use numina::{Array, DType, Layout, NdArray, NuminaError, Shape, cpu};
 
+use super::bytes::PendingTensor;
 use super::dense::Tensor;
 #[cfg(feature = "gpu")]
 use super::deterministic::is_deterministic;
@@ -103,6 +104,14 @@ impl Tensor {
     /// Rows `rows` of this `[count, dim]` host tensor as one `[rows.len(), dim]` tensor on
     /// `device`, copying only those rows. Eager only.
     pub(crate) fn host_rows(&self, rows: &[i32], device: &Device) -> TensorResult<Tensor> {
+        self.begin_host_rows(rows, device)?.wait()
+    }
+
+    /// Start building `[rows.len(), dim]` on `device` from rows `rows` of this `[count,
+    /// dim]` host tensor. The rows are copied straight into pinned host memory, and on a GPU
+    /// the upload runs on the copy queue until [`PendingTensor::wait`], so launches recorded
+    /// meanwhile overlap it. A row outside the table is an error. Eager only.
+    pub fn begin_host_rows(&self, rows: &[i32], device: &Device) -> TensorResult<PendingTensor> {
         forbid("host_rows")?;
         let &[count, dim] = self.dims() else {
             return Err(NuminaError::RankMismatch {
@@ -112,16 +121,19 @@ impl Tensor {
             .into());
         };
         if !self.is_contiguous() {
-            return self.contiguous()?.host_rows(rows, device);
+            return self.contiguous()?.begin_host_rows(rows, device);
         }
         let width = self.dtype.byte_len(dim)?;
         let start = self.layout.offset() * self.dtype.byte_len(1)?;
         let bytes = self
             .storage
             .host_bytes()
-            .and_then(|bytes| bytes.get(start..start + width * count))
+            .and_then(|bytes| bytes.get(start..start.checked_add(width.checked_mul(count)?)?))
             .ok_or(TensorError::NotHostAccessible)?;
-        let mut out = Vec::with_capacity(width * rows.len());
+        let total = width
+            .checked_mul(rows.len())
+            .ok_or(NuminaError::InvalidOperand { op: "host_rows" })?;
+        let mut out = Tensor::staged_bytes(total, device)?;
         for (at, &row) in rows.iter().enumerate() {
             let row = usize::try_from(row)
                 .ok()
@@ -130,9 +142,10 @@ impl Tensor {
                     index: vec![at],
                     shape: vec![rows.len()],
                 })?;
-            out.extend_from_slice(&bytes[row * width..(row + 1) * width]);
+            out[at * width..(at + 1) * width]
+                .copy_from_slice(&bytes[row * width..(row + 1) * width]);
         }
-        Tensor::from_bytes(self.dtype, &[rows.len(), dim], &out, device)
+        Tensor::begin_from_staged(self.dtype, &[rows.len(), dim], out, device)
     }
 }
 
@@ -316,7 +329,6 @@ mod tests {
     use std::thread;
 
     use super::*;
-    #[cfg(feature = "gpu")]
     use crate::autodiff::check::gpu;
     use crate::device::Device;
     use crate::tensor::{deterministic_guard, is_deterministic, require_deterministic};
@@ -325,6 +337,23 @@ mod tests {
         let n: usize = dims.iter().product();
         let data: Vec<f32> = (0..n).map(|i| i as f32).collect();
         Tensor::from_vec(data, dims, &Device::cpu()).unwrap()
+    }
+
+    #[test]
+    fn host_rows_stage_only_picked_rows() {
+        let table = iota(&[1000, 48]).to_dtype(DType::BF16).unwrap();
+        let rows = [999, 0, 517, 517, 3];
+        let picks = Tensor::from_slice(&rows, &[5], &Device::cpu()).unwrap();
+        let want = table.index_select(&picks, 0).unwrap().to_bytes().unwrap();
+        let mut devices = vec![Device::cpu()];
+        devices.extend(gpu());
+        for device in devices {
+            let got = table.begin_host_rows(&rows, &device).unwrap().wait().unwrap();
+            assert_eq!(got.dims(), [5, 48]);
+            assert_eq!(got.to_bytes().unwrap(), want);
+            assert!(table.begin_host_rows(&[1000], &device).is_err());
+            assert!(table.begin_host_rows(&[-1], &device).is_err());
+        }
     }
 
     #[test]
