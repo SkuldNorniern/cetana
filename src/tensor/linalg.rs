@@ -193,9 +193,37 @@ impl Tensor {
                 if self.on_gpu() {
                     return super::gpu::matmul(self, rhs);
                 }
+                if let Some(out) = self.matmul_by_transposed(rhs)? {
+                    return Ok(out);
+                }
                 Ok(Tensor::from_array(cpu::matmul(self, rhs)?))
             },
         )
+    }
+
+    /// `self @ rhs` on the host as `(rhs^T @ self^T)^T` when `rhs` is the transpose of a
+    /// row-major `[n, k]` matrix and `self` has at most `n` rows, so the host gemm reads the
+    /// matrix in place instead of copying it; each output sums the same products in the
+    /// same order.
+    fn matmul_by_transposed(&self, rhs: &Tensor) -> TensorResult<Option<Tensor>> {
+        let (&[k, n], Some(&last)) = (rhs.dims(), self.dims().last()) else {
+            return Ok(None);
+        };
+        let rows = self.numel() / k.max(1);
+        let rt = rhs.transpose(0, 1)?;
+        if last != k || self.rank() < 2 || rhs.is_contiguous() || !rt.is_contiguous() || rows > n {
+            return Ok(None);
+        }
+        let lhs = self.reshape(&[rows, k])?.transpose(0, 1)?;
+        let out = Tensor::from_array(cpu::matmul(&rt, &lhs)?).transpose(0, 1)?;
+        let mut dims = self.dims().to_vec();
+        if let Some(d) = dims.last_mut() {
+            *d = n;
+        }
+        if dims.len() == 2 {
+            return Ok(Some(out));
+        }
+        Ok(Some(out.reshape(&dims)?))
     }
 
     /// `self.matmul(rhs)` plus `bias`, shaped `[n]` for a product with `n` columns. On a
@@ -548,6 +576,28 @@ mod tests {
             part.add(&identity_like(a).unwrap()).unwrap()
         } else {
             part
+        }
+    }
+
+    #[test]
+    fn transposed_weight_products_match_dense_ones() {
+        let cpu = Device::cpu();
+        let make = |dims: &[usize], seed: u64| {
+            let n = dims.iter().product();
+            let data: Vec<f32> = values(n, seed, -1.0, 1.0)
+                .into_iter()
+                .map(|v| v as f32)
+                .collect();
+            Tensor::from_vec(data, dims, &cpu).unwrap()
+        };
+        let w = make(&[300, 70], 1);
+        let wt = w.transpose(0, 1).unwrap();
+        let dense = wt.contiguous().unwrap();
+        for dims in [vec![1, 70], vec![2, 3, 70], vec![301, 70]] {
+            let x = make(&dims, 2);
+            let got = x.matmul(&wt).unwrap().to_vec::<f32>().unwrap();
+            let want = x.matmul(&dense).unwrap().to_vec::<f32>().unwrap();
+            assert_eq!(got, want);
         }
     }
 
