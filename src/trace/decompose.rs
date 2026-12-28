@@ -7,12 +7,12 @@ use numina::DType;
 use super::error::{TraceError, TraceResult};
 use super::graph::Op;
 use crate::tensor::{
-    Tensor, TensorError, TensorResult, attention_with_composed, short_conv_composed,
+    Tensor, TensorError, TensorResult, attention_composed, attention_with_composed,
+    short_conv_composed,
 };
 
 const GELU_SCALE: f64 = 0.797_884_560_802_865_4;
 const GELU_CUBIC: f64 = 0.044_715;
-const MASKED: f64 = -1e30;
 
 fn at(ins: &[Tensor], index: usize) -> TensorResult<&Tensor> {
     ins.get(index)
@@ -87,46 +87,6 @@ fn layer_norm_backward(ins: &[Tensor]) -> TensorResult<Vec<Tensor>> {
     Ok(vec![dx.reshape(x.dims())?, dgamma, dbeta])
 }
 
-fn scores(ins: &[Tensor], mask: Option<&Tensor>, causal: bool, scale: f64) -> TensorResult<Tensor> {
-    let (q, k) = (at(ins, 0)?, at(ins, 1)?);
-    let mut s = q.matmul(&k.transpose(2, 3)?)?.mul_scalar(scale)?;
-    if let Some(mask) = mask {
-        s = s.add(mask)?;
-    }
-    if causal {
-        let (tq, tk) = (q.dims()[2], k.dims()[2]);
-        let future =
-            Tensor::triangle_mask(tq, tk, tk as isize - tq as isize + 1, false, &q.device())?;
-        s = s.masked_fill(&future, MASKED)?;
-    }
-    Ok(s)
-}
-
-fn attention(ins: &[Tensor], causal: bool, scale: f64) -> TensorResult<Vec<Tensor>> {
-    let s = scores(ins, ins.get(3), causal, scale)?;
-    let top = s.max(&[3], true)?;
-    let shifted = s.sub(&top)?.exp()?;
-    let total = shifted.sum(&[3], true)?;
-    let out = shifted.div(&total)?.matmul(at(ins, 2)?)?;
-    let lse = top.add(&total.log()?)?.squeeze(3)?.to_dtype(DType::F32)?;
-    Ok(vec![out, lse])
-}
-
-fn attention_backward(ins: &[Tensor], causal: bool, scale: f64) -> TensorResult<Vec<Tensor>> {
-    let (q, k, v) = (at(ins, 0)?, at(ins, 1)?, at(ins, 2)?);
-    let (out, lse, dout) = (at(ins, 3)?, at(ins, 4)?, at(ins, 5)?);
-    let s = scores(ins, ins.get(6), causal, scale)?;
-    let lse = lse.to_dtype(q.dtype())?.unsqueeze(3)?;
-    let p = s.sub(&lse)?.exp()?;
-    let dv = p.transpose(2, 3)?.matmul(dout)?;
-    let dp = dout.matmul(&v.transpose(2, 3)?)?;
-    let delta = dout.mul(out)?.sum(&[3], true)?;
-    let ds = p.mul(&dp.sub(&delta)?)?;
-    let dq = ds.matmul(k)?.mul_scalar(scale)?;
-    let dk = ds.transpose(2, 3)?.matmul(q)?.mul_scalar(scale)?;
-    Ok(vec![dq, dk, dv])
-}
-
 fn rms_norm(x: &Tensor, gamma: &Tensor, eps: f64) -> TensorResult<Tensor> {
     let compute = if x.dtype() == DType::F64 {
         DType::F64
@@ -191,8 +151,8 @@ pub(crate) fn decompose(op: &Op, ins: &[Tensor]) -> TraceResult<Vec<Tensor>> {
         Op::RmsNorm { eps } => one(rms_norm(at(ins, 0)?, at(ins, 1)?, *eps)),
         Op::Rope => one(rope(at(ins, 0)?, at(ins, 1)?, at(ins, 2)?)),
         Op::ShortConv => short_conv_composed(ins),
-        Op::Attention { causal, scale } => attention(ins, *causal, *scale),
-        Op::AttentionBackward { causal, scale } => attention_backward(ins, *causal, *scale),
+        Op::Attention { causal, scale } => attention_composed(ins, *causal, *scale, false),
+        Op::AttentionBackward { causal, scale } => attention_composed(ins, *causal, *scale, true),
         Op::AttentionWith(spec) => attention_with_composed(spec, ins, false),
         Op::AttentionWithBackward(spec) => attention_with_composed(spec, ins, true),
         Op::CrossEntropyRows => cross_entropy_rows(at(ins, 0)?, at(ins, 1)?),
@@ -217,4 +177,79 @@ pub(crate) fn decompose(op: &Op, ins: &[Tensor]) -> TraceResult<Vec<Tensor>> {
             }));
         }
     }?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::autodiff::check::values;
+    use crate::device::Device;
+
+    fn random(dims: &[usize], seed: u64) -> Tensor {
+        let n = dims.iter().product();
+        let data: Vec<f32> = values(n, seed, -1.0, 1.0)
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
+        Tensor::from_vec(data, dims, &Device::cpu()).unwrap()
+    }
+
+    fn close(a: &Tensor, b: &Tensor) {
+        assert_eq!(a.dims(), b.dims());
+        let (a, b) = (a.to_vec::<f32>().unwrap(), b.to_vec::<f32>().unwrap());
+        for (x, y) in a.iter().zip(&b) {
+            assert!((x - y).abs() < 1e-5, "{x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn grouped_heads_and_batch_mask_match_repeated_heads() {
+        let (b, h, kvh, tq, tk, d) = (2, 4, 2, 3, 4, 5);
+        let (q, k, v) = (
+            random(&[b, h, tq, d], 1),
+            random(&[b, kvh, tk, d], 2),
+            random(&[b, kvh, tk, d], 3),
+        );
+        let mask = random(&[b, tq, tk], 4);
+        let group = |x: &Tensor| x.repeat_interleave(h / kvh, 1).unwrap();
+        let full = mask
+            .unsqueeze(1)
+            .unwrap()
+            .broadcast_to(&[b, h, tq, tk])
+            .unwrap()
+            .contiguous()
+            .unwrap();
+        let op = Op::Attention {
+            causal: true,
+            scale: 0.4,
+        };
+        let got = decompose(&op, &[q.clone(), k.clone(), v.clone(), mask.clone()]).unwrap();
+        let want = decompose(&op, &[q.clone(), group(&k), group(&v), full.clone()]).unwrap();
+        close(&got[0], &want[0]);
+        close(&got[1], &want[1]);
+
+        let dout = random(&[b, h, tq, d], 5);
+        let back = Op::AttentionBackward {
+            causal: true,
+            scale: 0.4,
+        };
+        let saved = [got[0].clone(), got[1].clone(), dout];
+        let mut ins = vec![q.clone(), k, v];
+        ins.extend(saved.clone());
+        ins.push(mask);
+        let got = decompose(&back, &ins).unwrap();
+        let mut ins = vec![q, group(&ins[1]), group(&ins[2])];
+        ins.extend(saved);
+        ins.push(full);
+        let want = decompose(&back, &ins).unwrap();
+        let fold = |x: &Tensor| {
+            x.reshape(&[b, kvh, h / kvh, tk, d])
+                .unwrap()
+                .sum(&[2], false)
+                .unwrap()
+        };
+        close(&got[0], &want[0]);
+        close(&got[1], &fold(&want[1]));
+        close(&got[2], &fold(&want[2]));
+    }
 }

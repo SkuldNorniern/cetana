@@ -311,6 +311,33 @@ impl Tensor {
     }
 }
 
+/// Attention over `ins` (`q, k, v[, mask]`, or with `backward` `q, k, v, out, lse, dout[,
+/// mask]`) computed from differentiable primitives, matching the fused op's results.
+pub(crate) fn attention_composed(
+    ins: &[Tensor],
+    causal: bool,
+    scale: f64,
+    backward: bool,
+) -> TensorResult<Vec<Tensor>> {
+    let options = RunOptions {
+        causal,
+        scale,
+        fused: false,
+    };
+    let fixed = if backward { 6 } else { 3 };
+    if ins.len() < fixed {
+        return Err(invalid("attention"));
+    }
+    let (q, k, v, mask) = (&ins[0], &ins[1], &ins[2], ins.get(fixed));
+    if backward {
+        let saved = [&ins[3], &ins[4], &ins[5]];
+        let (dq, dk, dv) = q.attention_backward_run(k, v, mask, saved, options)?;
+        return Ok(vec![dq, dk, dv]);
+    }
+    let (out, lse) = q.attention_run(k, v, mask, options)?;
+    Ok(vec![out, lse])
+}
+
 /// Whether the fused device kernels take operands of `dtype` and extents `e`: `F32` or
 /// `BF16`, a head dim that is a multiple of 8 up to [`MAX_HEAD_DIM`], and at most 65535
 /// batch-head pairs. The rule reads only the dtype and shape, never the problem size.

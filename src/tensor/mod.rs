@@ -44,6 +44,7 @@ mod update;
 mod view;
 mod window;
 
+pub(crate) use attention::attention_composed;
 pub(crate) use attention_variant::{
     AttentionConfig, AttentionPath, AttentionSpec, attention_with_composed,
 };
