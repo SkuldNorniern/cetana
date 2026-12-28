@@ -742,6 +742,83 @@ mod tests {
         .reshape(&[n])?)
     }
 
+    fn packed_rows(
+        v: &[Tensor],
+        lengths: &[i32],
+        starts: &[i32],
+        extras: bool,
+    ) -> NnResult<Tensor> {
+        let device = v[0].device();
+        let (batch, heads, tq) = (v[0].dims()[0], v[0].dims()[1], v[0].dims()[2]);
+        let tk = v[1].dims()[2];
+        let lengths = ids(lengths, &[lengths.len()], &device);
+        let starts = ids(starts, &[starts.len()], &device);
+        let slopes: Vec<f32> = (0..heads).map(|h| 0.25f32.powi(h as i32 + 1)).collect();
+        let slopes = Tensor::from_slice(&slopes, &[heads], &device)?;
+        let mask = tensor(
+            &input(&[batch, tq, tk], 190, -1.0, 0.0),
+            v[0].dtype(),
+            &device,
+        );
+        let config = AttentionConfig {
+            causal: true,
+            scale: Some(0.3),
+            window: extras.then_some(100),
+            softcap: extras.then_some(4.0),
+            alibi: extras.then_some(&slopes),
+            mask: extras.then_some(&mask),
+            lengths: Some(&lengths),
+            starts: Some(&starts),
+            ..Default::default()
+        };
+        attention(&v[0], &v[1], &v[2], &config)
+    }
+
+    #[test]
+    fn row_starts_hide_earlier_documents() {
+        let short = [
+            input(&[2, 4, 1, 8], 186, -1.0, 1.0),
+            input(&[2, 2, 10, 8], 187, -1.0, 1.0),
+            input(&[2, 2, 10, 8], 188, -1.0, 1.0),
+        ];
+        let op = |v: &[Tensor]| packed_rows(v, &[9, 7], &[3, 0], false);
+        check_numeric(&op, &short, 1e-5);
+        let cpu = Device::cpu();
+        let ts: Vec<Tensor> = short.iter().map(|i| tensor(i, DType::F32, &cpu)).collect();
+        let got = op(&ts).unwrap();
+        for (b, from, to) in [(0, 3, 9), (1, 0, 7)] {
+            let keys = |t: &Tensor| {
+                t.narrow(b, 1, 0)
+                    .unwrap()
+                    .narrow(from, to - from, 2)
+                    .unwrap()
+            };
+            let config = AttentionConfig {
+                scale: Some(0.3),
+                ..Default::default()
+            };
+            let q = ts[0].narrow(b, 1, 0).unwrap();
+            let want = attention(&q, &keys(&ts[1]), &keys(&ts[2]), &config).unwrap();
+            let (want, got) = (
+                want.to_vec::<f32>().unwrap(),
+                got.narrow(b, 1, 0).unwrap().to_vec::<f32>().unwrap(),
+            );
+            assert!(want.iter().zip(&got).all(|(a, b)| (a - b).abs() < 1e-6));
+        }
+        let Some(device) = gpu() else { return };
+        let long = [
+            input(&[2, 8, 1, 64], 191, -1.0, 1.0),
+            input(&[2, 2, 300, 64], 192, -1.0, 1.0),
+            input(&[2, 2, 300, 64], 193, -1.0, 1.0),
+        ];
+        let plain = |v: &[Tensor]| packed_rows(v, &[300, 200], &[130, 5], false);
+        let all = |v: &[Tensor]| packed_rows(v, &[290, 260], &[230, 129], true);
+        let shared = |v: &[Tensor]| packed_rows(v, &[250], &[70], true);
+        outputs_agree(&plain, &long, &device);
+        outputs_agree(&all, &long, &device);
+        outputs_agree(&shared, &long, &device);
+    }
+
     #[test]
     fn short_conv_matches_loop_steps_and_device() {
         let (b, t, c, w) = (2, 5, 3, 4);

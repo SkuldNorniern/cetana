@@ -16,6 +16,7 @@ pub(crate) const MAX_DECODE_GROUP: usize = 16;
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DecodeVariant {
     pub lengths: bool,
+    pub starts: bool,
     pub mask: bool,
     pub window: usize,
     pub softcap: f32,
@@ -31,6 +32,7 @@ impl DecodeVariant {
             | u64::from(self.softcap > 0.0) << 3
             | u64::from(self.alibi) << 4
             | u64::from(self.paged) << 5
+            | u64::from(self.starts) << 6
     }
 }
 
@@ -48,6 +50,7 @@ pub(crate) struct PageTable<'a> {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DecodeInputs<'a> {
     pub lengths: Option<&'a DeviceBuffer>,
+    pub starts: Option<&'a DeviceBuffer>,
     pub mask: Option<&'a DeviceBuffer>,
     pub slopes: Option<&'a DeviceBuffer>,
     pub pages: Option<PageTable<'a>>,
@@ -62,6 +65,9 @@ fn push(var: &DecodeVariant, split: bool) -> String {
     if var.window > 0 {
         s.push_str(", window: u32");
     }
+    if var.starts {
+        s.push_str(", st_sb: u32");
+    }
     if var.softcap > 0.0 && split {
         s.push_str(", softcap: f32");
     }
@@ -72,12 +78,15 @@ fn push(var: &DecodeVariant, split: bool) -> String {
     s
 }
 
-fn lengths_param(var: &DecodeVariant) -> &'static str {
+fn lengths_param(var: &DecodeVariant) -> String {
+    let mut s = String::new();
     if var.lengths {
-        "lens: device buffer<i32>, "
-    } else {
-        ""
+        s.push_str("lens: device buffer<i32>, ");
     }
+    if var.starts {
+        s.push_str("starts: device buffer<i32>, ");
+    }
+    s
 }
 
 /// Code giving `n`, the visible keys of sequence `b`, and `start`, the first of them.
@@ -91,9 +100,12 @@ let n = min(select(raw < i32(0u32), 0u32, u32(raw)), p.tk)
         "let n = p.tk\n".to_string()
     };
     if var.window > 0 {
-        s.push_str("let start = select(n > p.window, n - p.window, 0u32)\n");
+        s.push_str("let start: u32 = select(n > p.window, n - p.window, 0u32)\n");
     } else {
         s.push_str("let start: u32 = 0u32\n");
+    }
+    if var.starts {
+        s.push_str("let first_key = starts[b * p.st_sb]\nstart = max(start, select(first_key < i32(0u32), 0u32, u32(first_key)))\n");
     }
     s
 }
@@ -318,6 +330,7 @@ impl Gpu {
             || heads % kv_heads != 0
             || !Self::decode_fits(dim, heads / kv_heads)
             || var.lengths != inputs.lengths.is_some()
+            || var.starts != inputs.starts.is_some()
             || var.mask != inputs.mask.is_some()
             || var.alibi != inputs.slopes.is_some()
             || var.paged != inputs.pages.is_some()
@@ -361,6 +374,15 @@ impl Gpu {
         if let Some(lens) = inputs.lengths {
             expect_dtype(op, lens.dtype(), numina::DType::I32)?;
         }
+        let st_sb = match inputs.starts {
+            Some(st) if st.len() == batch => 1,
+            Some(st) if st.len() == 1 => 0,
+            Some(_) => return Err(bad()),
+            None => 0,
+        };
+        if let Some(st) = inputs.starts {
+            expect_dtype(op, st.dtype(), numina::DType::I32)?;
+        }
         if let Some(mask) = inputs.mask {
             expect_dtype(op, mask.dtype(), dtype)?;
             if mask.len() != if batched_mask { batch * tk } else { tk } {
@@ -399,6 +421,9 @@ impl Gpu {
         if var.window > 0 {
             tail.push(word(var.window)?);
         }
+        if var.starts {
+            tail.push(word(st_sb)?);
+        }
         scalars.extend(tail.iter().copied());
         if var.softcap > 0.0 {
             scalars.push(Scalar::F32(var.softcap));
@@ -416,6 +441,7 @@ impl Gpu {
         }
         let mut buffers = vec![q.buf, k.buf, v.buf];
         buffers.extend(inputs.lengths);
+        buffers.extend(inputs.starts);
         buffers.extend(inputs.pages.map(|t| t.buf));
         buffers.extend(inputs.mask);
         buffers.extend(inputs.slopes);
@@ -439,6 +465,7 @@ impl Gpu {
         merge_scalars.push(word(chunks)?);
         merge_scalars.extend(tail);
         let mut buffers: Vec<&DeviceBuffer> = inputs.lengths.into_iter().collect();
+        buffers.extend(inputs.starts);
         buffers.extend([&part, &stats, &out, &lse]);
         self.launch_grid(
             Kernel::new("attn_decode_merge", ty).with(key),

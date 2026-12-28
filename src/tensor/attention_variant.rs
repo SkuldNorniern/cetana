@@ -46,6 +46,9 @@ pub enum AttentionPath {
 ///   `tq` of those positions; causal masks, windows and ALiBi count from there. One query
 ///   per head over a preallocated key-value cache runs as a split-key decode kernel, so a
 ///   recorded step serves every length.
+/// - `starts`, an `I32` `[batch]` or `[1]` read on the device, hides the keys before
+///   `starts[b]` from sequence `b`, so a row can hold several documents with only the
+///   last one seen. It does not move query positions.
 /// - `pages`, `(indices, size)`, lets each query see only the keys of its selected pages
 ///   of `size` keys: page `p` holds keys `p * size .. (p + 1) * size`. `indices` is `I32`
 ///   `[batch, kv_heads or 1, tq, n]` of distinct page numbers; negative entries are
@@ -61,6 +64,7 @@ pub struct AttentionConfig<'a> {
     pub alibi: Option<&'a Tensor>,
     pub cu_seqlens: Option<&'a Tensor>,
     pub lengths: Option<&'a Tensor>,
+    pub starts: Option<&'a Tensor>,
     pub pages: Option<(&'a Tensor, usize)>,
     pub path: AttentionPath,
 }
@@ -71,7 +75,7 @@ fn scale(c: &AttentionConfig<'_>, e: Extent) -> f64 {
 
 /// The recorded form of an [`AttentionConfig`]: its options, and which of its tensors
 /// follow the queries, keys and values as inputs, in the order mask, alibi, cu_seqlens,
-/// lengths, pages.
+/// lengths, starts, pages.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct AttentionSpec {
     pub causal: bool,
@@ -82,6 +86,7 @@ pub(crate) struct AttentionSpec {
     pub alibi: bool,
     pub packed: bool,
     pub lengths: bool,
+    pub starts: bool,
     pub pages: Option<usize>,
 }
 
@@ -93,13 +98,14 @@ impl AttentionConfig<'_> {
             && self.alibi.is_none()
             && self.cu_seqlens.is_none()
             && self.lengths.is_none()
+            && self.starts.is_none()
             && self.pages.is_none()
     }
 
-    /// Whether the visible keys are read on the device: lengths or pages.
+    /// Whether the visible keys are read on the device: lengths, starts or pages.
     #[cfg(feature = "gpu")]
     fn bounded(&self) -> bool {
-        self.lengths.is_some() || self.pages.is_some()
+        self.lengths.is_some() || self.starts.is_some() || self.pages.is_some()
     }
 
     fn spec(&self, q: &Tensor) -> AttentionSpec {
@@ -113,6 +119,7 @@ impl AttentionConfig<'_> {
             alibi: self.alibi.is_some(),
             packed: self.cu_seqlens.is_some(),
             lengths: self.lengths.is_some(),
+            starts: self.starts.is_some(),
             pages: self.pages.map(|(_, size)| size),
         }
     }
@@ -123,6 +130,7 @@ impl AttentionConfig<'_> {
             .chain(self.alibi)
             .chain(self.cu_seqlens)
             .chain(self.lengths)
+            .chain(self.starts)
             .chain(self.pages.map(|(t, _)| t))
     }
 }
@@ -146,6 +154,7 @@ impl AttentionSpec {
             alibi: take(self.alibi)?,
             cu_seqlens: take(self.packed)?,
             lengths: take(self.lengths)?,
+            starts: take(self.starts)?,
             pages: take(self.pages.is_some())?.zip(self.pages),
             path: AttentionPath::Fused,
         })
@@ -179,6 +188,14 @@ fn check(op: &'static str, q: &Tensor, c: &AttentionConfig<'_>, e: Extent) -> Te
         q.same_device(lengths)?;
         let rows = lengths.numel();
         if lengths.dtype() != DType::I32 || (rows != 1 && rows != e.batch) || c.cu_seqlens.is_some()
+        {
+            return Err(invalid(op));
+        }
+    }
+    if let Some(starts) = c.starts {
+        q.same_device(starts)?;
+        let rows = starts.numel();
+        if starts.dtype() != DType::I32 || (rows != 1 && rows != e.batch) || c.cu_seqlens.is_some()
         {
             return Err(invalid(op));
         }
@@ -252,6 +269,13 @@ fn hidden(c: &AttentionConfig<'_>, e: Extent, q: &Tensor) -> TensorResult<Vec<Te
         let one = Tensor::full(&[1], 1.0, DType::F32, &device)?;
         let doc = pos.ge(&starts)?.select(&one, &zero)?.sum(&[1], false)?;
         masks.push(doc.reshape(&[e.tq, 1])?.ne(&doc.reshape(&[1, e.tk])?)?);
+    }
+    if let Some(starts) = c.starts {
+        let n = starts.numel();
+        let first = starts.to_dtype(DType::F32)?.reshape(&[n, 1, 1, 1])?;
+        let cols = Tensor::arange(0.0, e.tk as f64, 1.0, DType::F32, &device)?
+            .reshape(&[1, 1, 1, e.tk])?;
+        masks.push(cols.lt(&first)?);
     }
     if let Some((pages, size)) = c.pages {
         masks.push(unselected(pages, size, e)?);
@@ -354,6 +378,7 @@ impl Tensor {
             let (q, k, v) = (strided(self)?, strided(k)?, strided(v)?);
             let (mask, slopes, _) = device_extras(c)?;
             let lengths = c.lengths.map(dense).transpose()?;
+            let starts = c.starts.map(dense).transpose()?;
             let pages = c.pages.map(|(t, _)| dense(t)).transpose()?;
             let (qv, kv, vv) = (view(&q)?, view(&k)?, view(&v)?);
             let shape = shape_of(e, c.causal, scale(c, e), mask.as_ref());
@@ -368,12 +393,14 @@ impl Tensor {
             };
             let inputs = DecodeInputs {
                 lengths: lengths.as_ref().map(buffer).transpose()?,
+                starts: starts.as_ref().map(buffer).transpose()?,
                 mask: mask.as_ref().map(buffer).transpose()?,
                 slopes: slopes.as_ref().map(buffer).transpose()?,
                 pages: table,
             };
             let var = DecodeVariant {
                 lengths: c.lengths.is_some(),
+                starts: c.starts.is_some(),
                 mask: c.mask.is_some(),
                 window: c.window.unwrap_or(0),
                 softcap: c.softcap.unwrap_or(0.0) as f32,
@@ -411,7 +438,7 @@ impl Tensor {
         }
         #[cfg(feature = "gpu")]
         if self.on_gpu() && c.bounded() {
-            log::debug!("attention_with with lengths or pages runs the composed reference");
+            log::debug!("attention_with with lengths, starts or pages runs the composed reference");
         }
         let (s, _) = scores(self, k, c, e)?;
         let top = s.max(&[3], true)?;
@@ -496,7 +523,7 @@ impl Tensor {
         }
         #[cfg(feature = "gpu")]
         if self.on_gpu() && c.bounded() {
-            log::debug!("attention_with with lengths or pages runs the composed reference");
+            log::debug!("attention_with with lengths, starts or pages runs the composed reference");
         }
         let (s, capped) = scores(self, k, c, e)?;
         let lse = lse.to_dtype(self.dtype())?.unsqueeze(3)?;
