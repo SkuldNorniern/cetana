@@ -19,6 +19,8 @@ pub enum IntOp {
     /// Remainder with the sign of the divisor, as `torch.remainder`; zero for a zero
     /// divisor.
     Rem,
+    /// Remainder of the values read as unsigned 64-bit integers; zero for a zero divisor.
+    RemUnsigned,
 }
 
 impl IntOp {
@@ -27,7 +29,8 @@ impl IntOp {
             IntOp::WrappingMul => a.wrapping_mul(b),
             IntOp::Xor => a ^ b,
             IntOp::ShiftRight => ((a as u64) >> (b & 63)) as i64,
-            IntOp::Rem if b == 0 => 0,
+            IntOp::Rem | IntOp::RemUnsigned if b == 0 => 0,
+            IntOp::RemUnsigned => ((a as u64) % (b as u64)) as i64,
             IntOp::Rem => {
                 let r = a.wrapping_rem(b);
                 if r != 0 && (r < 0) != (b < 0) {
@@ -109,6 +112,13 @@ mod tests {
             (IntOp::Rem, -7, -3, -1),
             (IntOp::Rem, i64::MIN, -1, 0),
             (IntOp::Rem, 5, 0, 0),
+            (
+                IntOp::RemUnsigned,
+                -1,
+                1_000_000_007,
+                (u64::MAX % 1_000_000_007) as i64,
+            ),
+            (IntOp::RemUnsigned, 5, -1, 5),
         ];
         for (op, a, b, want) in cases {
             assert_eq!(op.apply(a, b), want, "{op:?} {a} {b}");
@@ -129,6 +139,7 @@ mod tests {
             IntOp::Xor,
             IntOp::ShiftRight,
             IntOp::Rem,
+            IntOp::RemUnsigned,
         ];
         for op in ops {
             let got = host(&a).int_binary(op, &host(&b)).unwrap();

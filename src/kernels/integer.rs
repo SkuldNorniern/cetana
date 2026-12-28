@@ -34,23 +34,8 @@ r1 = a1 >> s
 }
 ";
 
-/// Remainder with the sign of the divisor, from `|a| mod |b|` by binary long division;
-/// zero for a zero divisor.
-const REM: &str = "let an = a1 >> 31u32
-let bn = b1 >> 31u32
-let x0: u32 = a0
-let x1: u32 = a1
-if an == 1u32 {
-x0 = (a0 ^ 4294967295u32) + 1u32
-x1 = (a1 ^ 4294967295u32) + select(x0 == 0u32, 1u32, 0u32)
-}
-let y0: u32 = b0
-let y1: u32 = b1
-if bn == 1u32 {
-y0 = (b0 ^ 4294967295u32) + 1u32
-y1 = (b1 ^ 4294967295u32) + select(y0 == 0u32, 1u32, 0u32)
-}
-let m0: u32 = 0u32
+/// `m = x mod y` for the unsigned 64-bit `x` and `y` by binary long division.
+const LONG_DIVISION: &str = "let m0: u32 = 0u32
 let m1: u32 = 0u32
 for k in 0..64 {
 let bit = 63u32 - u32(k)
@@ -68,7 +53,27 @@ m0 = m0 - y0
 m1 = m1 - y1 - borrow
 }
 }
-if an != bn && (m0 != 0u32 || m1 != 0u32) {
+";
+
+/// The signs of `a` and `b`, and their magnitudes `x` and `y`.
+const MAGNITUDES: &str = "let an = a1 >> 31u32
+let bn = b1 >> 31u32
+let x0: u32 = a0
+let x1: u32 = a1
+if an == 1u32 {
+x0 = (a0 ^ 4294967295u32) + 1u32
+x1 = (a1 ^ 4294967295u32) + select(x0 == 0u32, 1u32, 0u32)
+}
+let y0: u32 = b0
+let y1: u32 = b1
+if bn == 1u32 {
+y0 = (b0 ^ 4294967295u32) + 1u32
+y1 = (b1 ^ 4294967295u32) + select(y0 == 0u32, 1u32, 0u32)
+}
+";
+
+/// Turns `|a| mod |b|` into the remainder with the sign of the divisor.
+const SIGNED: &str = "if an != bn && (m0 != 0u32 || m1 != 0u32) {
 let borrow = select(y0 < m0, 1u32, 0u32)
 m0 = y0 - m0
 m1 = y1 - m1 - borrow
@@ -77,7 +82,16 @@ if bn == 1u32 {
 m0 = (m0 ^ 4294967295u32) + 1u32
 m1 = (m1 ^ 4294967295u32) + select(m0 == 0u32, 1u32, 0u32)
 }
-let zero = y0 == 0u32 && y1 == 0u32
+";
+
+const UNSIGNED: &str = "let x0 = a0
+let x1 = a1
+let y0 = b0
+let y1 = b1
+";
+
+/// Zero for a zero divisor.
+const RESULT: &str = "let zero = y0 == 0u32 && y1 == 0u32
 let r0 = select(zero, 0u32, m0)
 let r1 = select(zero, 0u32, m1)
 ";
@@ -87,7 +101,8 @@ fn source(op: IntOp) -> String {
         IntOp::WrappingMul => MUL,
         IntOp::Xor => XOR,
         IntOp::ShiftRight => SHIFT,
-        IntOp::Rem => REM,
+        IntOp::Rem => &format!("{MAGNITUDES}{LONG_DIVISION}{SIGNED}{RESULT}"),
+        IntOp::RemUnsigned => &format!("{UNSIGNED}{LONG_DIVISION}{RESULT}"),
     };
     format!(
         "push P {{ n: u32, rs: u32 }}
