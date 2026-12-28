@@ -28,7 +28,7 @@ let lr = lr_tensor(1e-2)?;
 let loss = |net: &Sequential, (x, y): &(Tensor, Tensor)| mse(&net.forward(x)?, y, Reduction::Mean);
 for _ in 0..300 {
     let (_, grads) = value_and_grad(loss)(&net, &batch)?;
-    adam.update(&mut state, &mut net, &grads, &lr)?;
+    adam.update(&mut state, &mut net, &grads, &lr, None)?;
 }
 ```
 
