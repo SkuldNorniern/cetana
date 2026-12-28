@@ -35,6 +35,7 @@ pub enum JsonSyntax {
 
 /// A JSON syntax error at a byte offset of a checkpoint header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct JsonParseError {
     pub offset: usize,
     pub syntax: JsonSyntax,
