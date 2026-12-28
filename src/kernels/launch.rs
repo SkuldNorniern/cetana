@@ -1,6 +1,8 @@
 use zengpu::{Bindings, Scalar};
 
-use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Inline, Kernel, MAX_BINDINGS};
+use crate::device::{
+    DeviceBuffer, DeviceError, DeviceResult, Gpu, Inline, Kernel, MAX_BINDINGS, Source,
+};
 
 pub(crate) const BLOCK: u32 = 256;
 
@@ -17,15 +19,15 @@ pub(crate) fn count(op: &'static str, n: usize) -> DeviceResult<Scalar> {
 impl Gpu {
     /// Like [`Gpu::launch_groups`] over a full `grid`. `source` runs only when `key` has no
     /// compiled pipeline yet.
-    pub(crate) fn launch_grid(
+    pub(crate) fn launch_grid<S: Into<Source>>(
         &self,
         key: Kernel,
-        source: impl FnOnce() -> DeviceResult<String>,
+        source: impl FnOnce() -> DeviceResult<S>,
         buffers: &[&DeviceBuffer],
         scalars: &[Scalar],
         grid: [u32; 3],
     ) -> DeviceResult<()> {
-        let pipeline = self.pipeline_text(key, source)?;
+        let pipeline = self.pipeline(key, source)?;
         let mut indices = Inline::<u32, MAX_BINDINGS>::new(0);
         indices.extend("launch", buffers.iter().map(|b| b.buf.index()))?;
         let bindings = Bindings {
@@ -37,11 +39,11 @@ impl Gpu {
         self.dispatch_profiled(pipeline, bindings, grid)
     }
 
-    /// Run a text kernel with one workgroup of [`BLOCK`] threads per group over dense buffers.
-    pub(crate) fn launch_groups(
+    /// Run a kernel with one workgroup of [`BLOCK`] threads per group over dense buffers.
+    pub(crate) fn launch_groups<S: Into<Source>>(
         &self,
         key: Kernel,
-        source: impl FnOnce() -> DeviceResult<String>,
+        source: impl FnOnce() -> DeviceResult<S>,
         buffers: &[&DeviceBuffer],
         scalars: &[Scalar],
         groups: u32,

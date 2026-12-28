@@ -116,7 +116,7 @@ impl Gpu {
                 .map_err(|_| DeviceError::SizeOverflow { op: "gemv" })
         };
         let tag = if dtype == DType::BF16 { "bf16" } else { "f32" };
-        let pipeline = self.pipeline_text(
+        let pipeline = self.pipeline(
             Kernel::new("gemv", tag).with((m as u64) << 1 | u64::from(bias.is_some())),
             || Ok(source(dtype, m, bias.is_some())),
         )?;

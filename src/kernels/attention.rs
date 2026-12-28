@@ -647,22 +647,21 @@ impl Gpu {
         }
         let keys = if dim <= 64 { 32 } else { 16 };
         let pipeline = match plan.flavor {
-            Some(Flavor::Wave32) => self.pipeline_text(
+            Some(Flavor::Wave32) => self.pipeline(
                 Kernel::new("attn_fwd_wmma", "bf16").with(dim as u64),
                 || Ok(flash::forward_source(dim)),
             )?,
             Some(Flavor::Mma) => self
-                .pipeline_text(Kernel::new("attn_fwd_mma", "bf16").with(dim as u64), || {
+                .pipeline(Kernel::new("attn_fwd_mma", "bf16").with(dim as u64), || {
                     Ok(flash_mma::forward_source(dim))
                 })?,
-            Some(Flavor::Staged) => self.pipeline_text(
+            Some(Flavor::Staged) => self.pipeline(
                 Kernel::new("attn_fwd_staged", "bf16").with(dim as u64),
                 || Ok(flash_staged::forward_source(dim)),
             )?,
-            None => self
-                .pipeline_text(Kernel::new("attn_fwd", plan.ty).with(dim as u64), || {
-                    Ok(forward_source(plan.ty, dim, plan.rows, keys))
-                })?,
+            None => self.pipeline(Kernel::new("attn_fwd", plan.ty).with(dim as u64), || {
+                Ok(forward_source(plan.ty, dim, plan.rows, keys))
+            })?,
         };
         let mask_buf = mask.unwrap_or(views[0].buf);
         let indices = [
@@ -712,7 +711,7 @@ impl Gpu {
         let mut scalars = plan.scalars;
         scalars.push(count(op, chunks)?);
         let pipeline = self
-            .pipeline_text(Kernel::new("attn_split", plan.ty).with(dim as u64), || {
+            .pipeline(Kernel::new("attn_split", plan.ty).with(dim as u64), || {
                 Ok(split_source(plan.ty, dim))
             })?;
         let mask_buf = mask.unwrap_or(views[0].buf);
@@ -738,7 +737,7 @@ impl Gpu {
         ];
         self.dispatch_profiled(pipeline, bindings, grid)?;
         let pipeline = self
-            .pipeline_text(Kernel::new("attn_merge", plan.ty).with(dim as u64), || {
+            .pipeline(Kernel::new("attn_merge", plan.ty).with(dim as u64), || {
                 Ok(merge_source(plan.ty, dim))
             })?;
         let indices = [
@@ -826,18 +825,18 @@ impl Gpu {
         let keys = if dim <= 64 { 32 } else { 16 };
         let pipeline = match plan.flavor {
             Some(Flavor::Wave32) => self
-                .pipeline_text(Kernel::new("attn_dq_wmma", "bf16").with(dim as u64), || {
+                .pipeline(Kernel::new("attn_dq_wmma", "bf16").with(dim as u64), || {
                     Ok(flash::dq_source(dim))
                 })?,
             Some(Flavor::Mma) => self
-                .pipeline_text(Kernel::new("attn_dq_mma", "bf16").with(dim as u64), || {
+                .pipeline(Kernel::new("attn_dq_mma", "bf16").with(dim as u64), || {
                     Ok(flash_mma::dq_source(dim))
                 })?,
-            Some(Flavor::Staged) => self.pipeline_text(
+            Some(Flavor::Staged) => self.pipeline(
                 Kernel::new("attn_dq_staged", "bf16").with(dim as u64),
                 || Ok(flash_staged::dq_source(dim)),
             )?,
-            None => self.pipeline_text(Kernel::new("attn_dq", plan.ty).with(dim as u64), || {
+            None => self.pipeline(Kernel::new("attn_dq", plan.ty).with(dim as u64), || {
                 Ok(dq_source(plan.ty, dim, plan.rows, keys))
             })?,
         };
@@ -870,19 +869,19 @@ impl Gpu {
         self.dispatch_profiled(pipeline, bindings, grid)?;
         let queries = dkv_queries(dim, plan.rows, self.device.compute_caps().shared_bytes);
         let pipeline = match plan.flavor {
-            Some(Flavor::Wave32) => self.pipeline_text(
+            Some(Flavor::Wave32) => self.pipeline(
                 Kernel::new("attn_dkv_wmma", "bf16").with(dim as u64),
                 || Ok(flash::dkv_source(dim)),
             )?,
             Some(Flavor::Mma) => self
-                .pipeline_text(Kernel::new("attn_dkv_mma", "bf16").with(dim as u64), || {
+                .pipeline(Kernel::new("attn_dkv_mma", "bf16").with(dim as u64), || {
                     Ok(flash_mma::dkv_source(dim))
                 })?,
-            Some(Flavor::Staged) => self.pipeline_text(
+            Some(Flavor::Staged) => self.pipeline(
                 Kernel::new("attn_dkv_staged", "bf16").with(dim as u64),
                 || Ok(flash_staged::dkv_source(dim)),
             )?,
-            None => self.pipeline_text(
+            None => self.pipeline(
                 Kernel::new("attn_dkv", plan.ty).with(dim as u64 | (queries as u64) << 32),
                 || Ok(dkv_source(plan.ty, dim, plan.rows, queries)),
             )?,

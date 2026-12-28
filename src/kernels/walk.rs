@@ -4,7 +4,9 @@ use numina::DType;
 use zengpu::{Bindings, Scalar};
 
 use super::launch::{count, groups_for};
-use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Inline, Kernel, MAX_BINDINGS};
+use crate::device::{
+    DeviceBuffer, DeviceError, DeviceResult, Gpu, Inline, Kernel, MAX_BINDINGS, Source,
+};
 
 pub(crate) const MAX_RANK: usize = 8;
 const META_LEN: usize = MAX_RANK * (MAX_OPERANDS + 1) + MAX_OPERANDS;
@@ -204,13 +206,13 @@ pub(crate) fn walk_source(operands: usize) -> String {
 }
 
 impl Gpu {
-    /// Run a text kernel over `walk.numel` threads. Buffers bind in order: `meta`, then
+    /// Run a kernel over `walk.numel` threads. Buffers bind in order: `meta`, then
     /// `buffers`; scalars follow `n` and `rank`.
-    pub(crate) fn launch_walk(
+    pub(crate) fn launch_walk<S: Into<Source>>(
         &self,
         op: &'static str,
         key: Kernel,
-        source: impl FnOnce() -> DeviceResult<String>,
+        source: impl FnOnce() -> DeviceResult<S>,
         walk: &Walk,
         buffers: &[&DeviceBuffer],
         scalars: &[Scalar],
@@ -224,7 +226,7 @@ impl Gpu {
         push.push(op, count(op, walk.numel)?)?;
         push.push(op, Scalar::U32(walk.rank()))?;
         push.extend(op, scalars.iter().copied())?;
-        let pipeline = self.pipeline_text(key, source)?;
+        let pipeline = self.pipeline(key, source)?;
         let bindings = Bindings {
             buffers: indices.as_slice(),
             textures: &[],

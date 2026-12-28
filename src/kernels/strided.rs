@@ -58,7 +58,7 @@ impl Gpu {
             i32::try_from(v).map_err(|_| DeviceError::SizeOverflow { op: "strided_copy" })
         };
         let out = self.alloc_dev_dtype(tiled.batch * tiled.rows * tiled.cols, x.dtype)?;
-        let pipeline = self.pipeline_text(Kernel::new("tiled_copy", ty).alt(shared), || {
+        let pipeline = self.pipeline(Kernel::new("tiled_copy", ty).alt(shared), || {
             Ok(tiled_source(ty, shared))
         })?;
         let indices = [x.buf.index(), out.buf.index()];

@@ -2,6 +2,7 @@ use numina::DType;
 use zengpu::shader::{ZslShader, ZslVariant, zsl};
 
 use super::Gemm;
+use crate::kernels::element::typed;
 
 const KERNEL: ZslShader = zsl!(
     // Square tile one workgroup covers.
@@ -110,18 +111,9 @@ const KERNEL: ZslShader = zsl!(
 /// The tiled product of `dtype` operands stored as `shape` says, adding up in `f64` for `f64` and
 /// in `f32` otherwise.
 pub(super) fn kernel(dtype: DType, shape: &Gemm, tile: u32, bias: bool) -> ZslVariant<'static> {
-    use zengpu::DType::{Bf16, F16, F32, F64};
-    let (stored, acc) = match dtype {
-        DType::F64 => (F64, F64),
-        DType::F16 => (F16, F32),
-        DType::BF16 => (Bf16, F32),
-        _ => (F32, F32),
-    };
-    KERNEL
+    typed(KERNEL, dtype)
         .with("TILE", tile)
         .with("TA", u32::from(shape.a.transposed))
         .with("TB", u32::from(shape.b.transposed))
         .with("BIAS", u32::from(bias))
-        .with("T", stored)
-        .with("ACC", acc)
 }

@@ -1,39 +1,33 @@
 use std::fmt::Write;
 
 use zengpu::Scalar;
+use zengpu::shader::{ZslShader, zsl};
 
-use super::double::{compute_buffer, kernel_text};
+use super::element::{compute_buffer, stored, typed};
 use super::launch::{count, groups_for};
 use super::multi::Span;
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 use numina::DType;
 
-fn fill_source(ty: &str) -> String {
-    format!(
-        "push P {{ n: u32, v: f32 }}
-@workgroup_size(256)
-kernel fill(out: device mut buffer<{ty}>, p: P, id: global_id) {{
-let i = id.x
-if i < p.n {{
-out[i] = p.v
-}}
-}}
-"
-    )
-}
+const FILL: ZslShader = zsl!(
+    type T = f32
+    type ACC = f32
+    push P { n: u32, v: f32 }
+    @workgroup_size(256)
+    kernel fill(out: device mut buffer<T>, p: P, id: global_id) {
+        if id.x < p.n { out[id.x] = ACC(p.v) }
+    }
+);
 
-fn fill_from_source() -> String {
-    "push P { n: u32 }
-@workgroup_size(256)
-kernel fill_from(v: device buffer<f64>, out: device mut buffer<f64>, p: P, id: global_id) {
-let i = id.x
-if i < p.n {
-out[i] = v[0u32]
-}
-}
-"
-    .to_owned()
-}
+/// [`FILL`] with a value `f32` cannot hold, read from a buffer.
+const FILL_FROM: ZslShader = zsl!(
+    type T = f64
+    push P { n: u32 }
+    @workgroup_size(256)
+    kernel fill_from(v: device buffer<T>, out: device mut buffer<T>, p: P, id: global_id) {
+        if id.x < p.n { out[id.x] = v[0] }
+    }
+);
 
 /// Parts one [`Gpu::place_many_dev`] launch copies: a kernel gets at most 32 parameters.
 pub(crate) const PLACE_SLOTS: usize = 10;
@@ -148,7 +142,7 @@ impl Gpu {
             let scalar = self.upload_dev_bytes(DType::F64, &value.to_le_bytes())?;
             return self.launch_groups(
                 Kernel::new("fill_from", ty),
-                || Ok(fill_from_source()),
+                || Ok(FILL_FROM.with("T", stored(dtype))),
                 &[&scalar, out],
                 &[count(op, out.len)?],
                 groups_for(op, out.len)?,
@@ -156,7 +150,7 @@ impl Gpu {
         }
         self.launch_groups(
             Kernel::new("fill", ty),
-            || Ok(kernel_text(ty, fill_source(ty))),
+            || Ok(typed(FILL, dtype)),
             &[out],
             &[count(op, out.len)?, Scalar::F32(value as f32)],
             groups_for(op, out.len)?,

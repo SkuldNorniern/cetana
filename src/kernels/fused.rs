@@ -92,11 +92,11 @@ fn source(kernel: &Fused) -> DeviceResult<String> {
             Step::Binary(op, a, b) => {
                 float_result(
                     &mut body,
-                    substitute(&binary_expression(*op)?, &name(*a), &name(*b)),
+                    substitute(binary_expression(*op)?, &name(*a), &name(*b)),
                 );
             }
             Step::BinaryScalar(op, a, _) => {
-                let expr = substitute(&binary_expression(*op)?, &name(*a), &format!("p.s{scalar}"));
+                let expr = substitute(binary_expression(*op)?, &name(*a), &format!("p.s{scalar}"));
                 scalar += 1;
                 float_result(&mut body, expr);
             }

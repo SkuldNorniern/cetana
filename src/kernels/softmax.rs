@@ -1,20 +1,52 @@
+use zengpu::shader::{ZslShader, zsl};
 use zengpu::{Bindings, Scalar};
 
-use super::double::{compute_buffer, kernel_text};
+use super::element::{compute_buffer, typed};
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 
-const NAN_BITS: &str = "bitcast_f32(2143289344u32)";
-
-fn rows_source(ty: &str, log: bool) -> String {
-    let write = if log {
-        "(v - m) - log(total)"
-    } else {
-        "exp(v - m) / total"
-    };
-    format!(
-        "push P {{ rows: u32, n: u32, base: u32 }}\n@workgroup_size(256)\nkernel softmax_rows(x: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet r = group_id().x\nlet lane = local_id().x\nlet row = p.base + r * p.n\nlet chunks = (p.n + 255u32) / 256u32\nlet local_m: f32 = bitcast_f32(4286578688u32)\nlet nan: f32 = 0.0\nfor c in 0..chunks {{\nlet j = lane + c * 256u32\nif j < p.n {{\nlet v = x[row + j]\nlocal_m = select(v > local_m, v, local_m)\nnan = select(isnan(v), 1.0, nan)\n}}\n}}\nlet top = workgroup_reduce_max(local_m)\nlet bad = workgroup_reduce_max(nan)\nlet m = select(bad > 0.5, {NAN_BITS}, top)\nlet local_sum: f32 = 0.0\nfor c in 0..chunks {{\nlet j = lane + c * 256u32\nif j < p.n {{\nlocal_sum = local_sum + exp(x[row + j] - m)\n}}\n}}\nlet total = workgroup_reduce_add(local_sum)\nfor c in 0..chunks {{\nlet j = lane + c * 256u32\nif j < p.n {{\nlet v = x[row + j]\nout[r * p.n + j] = {write}\n}}\n}}\n}}\n"
-    )
-}
+const ROWS: ZslShader = zsl!(
+    const LOG: u32 = 0
+    type T = f32
+    type ACC = f32
+    push P { rows: u32, n: u32, base: u32 }
+    @workgroup_size(256)
+    kernel softmax_rows(x: device buffer<T>, out: device mut buffer<T>, p: P) {
+        let r = group_id().x
+        let lane = local_id().x
+        let row = p.base + r * p.n
+        let chunks = (p.n + 255) / 256
+        let local_m = ACC(bitcast_f32(0xff800000))
+        let nan: ACC = 0.0
+        for c in 0..chunks {
+            let j = lane + c * 256
+            if j < p.n {
+                let v = x[row + j]
+                local_m = select(v > local_m, v, local_m)
+                nan = select(isnan(v), 1.0, nan)
+            }
+        }
+        let top = workgroup_reduce_max(local_m)
+        let bad = workgroup_reduce_max(nan)
+        let m = select(bad > 0.5, ACC(bitcast_f32(0x7fc00000)), top)
+        let local_sum: ACC = 0.0
+        for c in 0..chunks {
+            let j = lane + c * 256
+            if j < p.n { local_sum = local_sum + exp(x[row + j] - m) }
+        }
+        let total = workgroup_reduce_add(local_sum)
+        for c in 0..chunks {
+            let j = lane + c * 256
+            if j < p.n {
+                let v = x[row + j]
+                if LOG == 1 {
+                    out[r * p.n + j] = (v - m) - log(total)
+                } else {
+                    out[r * p.n + j] = exp(v - m) / total
+                }
+            }
+        }
+    }
+);
 
 impl Gpu {
     /// Softmax or log-softmax of each of `rows` rows of `n` elements starting at `base` of `x`.
@@ -38,8 +70,8 @@ impl Gpu {
             return Ok(out);
         }
         let pipeline = self
-            .pipeline_text(Kernel::new("softmax_rows", ty).with(u64::from(log)), || {
-                Ok(kernel_text(ty, rows_source(ty, log)))
+            .pipeline(Kernel::new("softmax_rows", ty).with(u64::from(log)), || {
+                Ok(typed(ROWS, dtype).with("LOG", u32::from(log)))
             })?;
         let bindings = Bindings {
             buffers: &[x.buf.index(), out.buf.index()],

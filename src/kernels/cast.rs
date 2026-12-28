@@ -1,6 +1,6 @@
 use numina::DType;
 
-use super::double::compute_buffer;
+use super::element::compute_buffer;
 use super::launch::{count, groups_for};
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, elem_bytes};
 
@@ -39,7 +39,7 @@ const DOUBLE_PROBE: &str = "push P { n: u32 }
 kernel double_probe(x: device mut buffer<f64>, p: P, id: global_id) {
 let i = id.x
 if i < p.n {
-x[i] = x[i] + 1.0f64
+x[i] = x[i] + 1.0
 }
 }
 ";
@@ -48,7 +48,7 @@ impl Gpu {
     /// `Ok` when kernels on this device can read and write `f64` buffers; a device without
     /// `shaderFloat64` refuses the probe at pipeline creation.
     pub(crate) fn require_double(&self) -> DeviceResult<()> {
-        self.pipeline_text(Kernel::new("double_probe", "f64"), || {
+        self.pipeline(Kernel::new("double_probe", "f64"), || {
             Ok(DOUBLE_PROBE.to_owned())
         })
         .map(|_| ())
@@ -58,7 +58,7 @@ impl Gpu {
     /// `Ok` when kernels on this device can read and write `f16` buffers; Vulkan needs
     /// 16-bit storage and `shaderFloat16`, so building a small kernel decides.
     pub(crate) fn require_half(&self) -> DeviceResult<()> {
-        self.pipeline_text(Kernel::new("half_probe", "f16"), || {
+        self.pipeline(Kernel::new("half_probe", "f16"), || {
             Ok(HALF_PROBE.to_owned())
         })
         .map(|_| ())

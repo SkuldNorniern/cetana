@@ -489,7 +489,7 @@ impl Gpu {
             let blocks = rows.div_ceil(w.waves()).min(BACKWARD_BLOCKS);
             let parts = self.alloc_dev_dtype(blocks * 2 * n, DType::F32)?;
             let counts = self.split_counts()?;
-            let pipeline = self.pipeline_text(
+            let pipeline = self.pipeline(
                 Kernel::new("layer_norm_backward", ty).with((n as u64) << 8 | w.lanes as u64),
                 || Ok(wave_backward_source(ty, &w)),
             )?;

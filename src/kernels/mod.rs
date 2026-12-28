@@ -4,7 +4,7 @@ mod broadcast;
 mod cast;
 mod compare;
 mod conv;
-mod double;
+mod element;
 mod elementwise;
 mod flash;
 mod flash_mma;

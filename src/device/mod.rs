@@ -44,10 +44,10 @@ pub(crate) use buffer::{elem_bytes, write_epoch};
 pub(crate) use error::{expect_dtype, expect_len};
 #[cfg(feature = "gpu")]
 pub(crate) use inline::{Inline, MAX_BINDINGS};
-#[cfg(feature = "gpu")]
-#[cfg(feature = "gpu")]
-pub(crate) use pipeline::Kernel;
 #[cfg(all(test, feature = "gpu"))]
 pub(crate) use pipeline::with_cuda_kernels;
+#[cfg(feature = "gpu")]
+#[cfg(feature = "gpu")]
+pub(crate) use pipeline::{Kernel, Source};
 #[cfg(feature = "gpu")]
 pub(crate) use recording::Recording;

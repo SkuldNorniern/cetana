@@ -61,6 +61,25 @@ impl Display for Kernel {
     }
 }
 
+/// What a pipeline is built from.
+pub(crate) enum Source {
+    Text(String),
+    /// A `zsl!` kernel with its parameters set.
+    Variant(ZslVariant<'static>),
+}
+
+impl From<String> for Source {
+    fn from(text: String) -> Source {
+        Source::Text(text)
+    }
+}
+
+impl From<ZslVariant<'static>> for Source {
+    fn from(variant: ZslVariant<'static>) -> Source {
+        Source::Variant(variant)
+    }
+}
+
 impl Gpu {
     pub(crate) fn cached_pipeline(&self, key: Kernel) -> Option<PipelineHandle> {
         self.pipelines
@@ -70,39 +89,21 @@ impl Gpu {
             .copied()
     }
 
-    /// Compiled pipeline for the ZSL text `source` builds, cached under `key`. `source`
-    /// runs only when the pipeline is not cached yet.
-    pub(crate) fn pipeline_text(
+    /// Compiled pipeline for `source`, cached under `key`. `source` runs only when the pipeline
+    /// is not cached yet.
+    pub(crate) fn pipeline<S: Into<Source>>(
         &self,
         key: Kernel,
-        source: impl FnOnce() -> DeviceResult<String>,
-    ) -> DeviceResult<PipelineHandle> {
-        self.pipeline(key, || {
-            Ok(create_zsl_pipeline(self.device.as_dyn(), &source()?)?)
-        })
-    }
-
-    /// As [`Gpu::pipeline_text`], for a `zsl!` kernel with its parameters set.
-    pub(crate) fn pipeline_variant(
-        &self,
-        key: Kernel,
-        variant: impl FnOnce() -> ZslVariant<'static>,
-    ) -> DeviceResult<PipelineHandle> {
-        self.pipeline(
-            key,
-            || Ok(variant().compute_pipeline(self.device.as_dyn())?),
-        )
-    }
-
-    fn pipeline(
-        &self,
-        key: Kernel,
-        build: impl FnOnce() -> DeviceResult<PipelineHandle>,
+        source: impl FnOnce() -> DeviceResult<S>,
     ) -> DeviceResult<PipelineHandle> {
         if let Some(pipeline) = self.cached_pipeline(key) {
             return Ok(pipeline);
         }
-        let pipeline = build()?;
+        let device = self.device.as_dyn();
+        let pipeline = match source()?.into() {
+            Source::Text(text) => create_zsl_pipeline(device, &text)?,
+            Source::Variant(variant) => variant.compute_pipeline(device)?,
+        };
         self.pipelines
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

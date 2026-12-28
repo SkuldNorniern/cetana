@@ -1,7 +1,7 @@
 use numina::DType;
 use zengpu::{BackendPreference, Bindings, Scalar};
 
-use super::double::compute_buffer;
+use super::element::compute_buffer;
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype};
 
 mod tiled;
@@ -969,7 +969,7 @@ impl Gpu {
         };
         let pipeline = match self.cached_pipeline(name) {
             Some(pipeline) => pipeline,
-            None if wmma => self.pipeline_text(name, || {
+            None if wmma => self.pipeline(name, || {
                 Ok(wmma_source(
                     ta,
                     tb,
@@ -980,8 +980,8 @@ impl Gpu {
                     backend == BackendPreference::Cuda,
                 ))
             })?,
-            None => self.pipeline_variant(name, || {
-                tiled::kernel(dtype, &shape, tile as u32, bias.is_some())
+            None => self.pipeline(name, || {
+                Ok(tiled::kernel(dtype, &shape, tile as u32, bias.is_some()))
             })?,
         };
         let mut scalars = vec![

@@ -1,7 +1,7 @@
 use numina::DType;
 use std::slice;
 
-use super::double::{compute_buffer, kernel_text};
+use super::element::compute_buffer;
 use super::walk::{Operand, Walk, float_buffer, walk_source};
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype};
 use crate::tensor::{FloatClass, MathOp};
@@ -72,13 +72,10 @@ impl Gpu {
         let out = self.alloc_dev_dtype(walk.numel, dtype)?;
         if walk.numel != 0 {
             let source = || {
-                Ok(kernel_text(
-                    ty,
-                    format!(
-                        "push P {{ n: u32, rank: u32 }}\n@workgroup_size(256)\nkernel math(meta: device buffer<i32>, a: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}let v = a[u32(o0)]\n{}out[i] = y\n}}\n}}\n",
-                        walk_source(1),
-                        body(op)
-                    ),
+                Ok(format!(
+                    "push P {{ n: u32, rank: u32 }}\n@workgroup_size(256)\nkernel math(meta: device buffer<i32>, a: device buffer<{ty}>, out: device mut buffer<{ty}>, p: P, id: global_id) {{\nlet i = id.x\nif i < p.n {{\n{}let v = a[u32(o0)]\n{}out[i] = y\n}}\n}}\n",
+                    walk_source(1),
+                    body(op)
                 ))
             };
             let key = Kernel::new("math", ty).with(op as u64);
