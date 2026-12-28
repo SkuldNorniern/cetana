@@ -1223,37 +1223,45 @@ pub(super) mod tests {
     #[test]
     fn tcp_peer_death_is_an_error_not_a_hang() {
         let master = free_addr();
-        let started = Instant::now();
+        let timeout = Duration::from_secs(60);
         let results: Vec<_> = thread::scope(|scope| {
             let handles: Vec<_> = (0..3)
                 .map(|rank| {
                     scope.spawn(move || {
                         let config = Config {
-                            timeout: Duration::from_secs(3),
+                            timeout,
                             streams: 1,
                             ..Config::new(master, rank, 3, [9; 32])
                         };
                         let group = Group::join(&config, &[Device::cpu()]).unwrap().remove(0);
+                        group.barrier().wait().unwrap();
                         if rank == 2 {
                             return None;
                         }
                         let n = 1 << 16;
                         let x = Tensor::from_vec(f32_data(rank, n), &[n], &Device::cpu()).unwrap();
-                        Some(group.all_reduce(&x, ReduceOp::Sum).wait().err())
+                        let started = Instant::now();
+                        let error = group.all_reduce(&x, ReduceOp::Sum).wait().err();
+                        Some((error, started.elapsed()))
                     })
                 })
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        assert!(started.elapsed() < Duration::from_secs(15));
         for result in results.into_iter().take(2) {
-            assert!(matches!(
-                result,
-                Some(Some(
-                    DistributedError::Collective(CollectiveFault::PeerClosed { .. })
-                        | DistributedError::Collective(CollectiveFault::Timeout { .. })
-                ))
-            ));
+            let Some((error, elapsed)) = result else {
+                panic!("a surviving rank returned nothing");
+            };
+            assert!(
+                matches!(
+                    error,
+                    Some(DistributedError::Collective(
+                        CollectiveFault::PeerClosed { .. }
+                    ))
+                ),
+                "{error:?}"
+            );
+            assert!(elapsed < timeout / 4, "{elapsed:?}");
         }
     }
 
