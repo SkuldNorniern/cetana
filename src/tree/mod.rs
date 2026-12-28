@@ -37,8 +37,12 @@ pub use error::{TreeError, TreeResult};
 /// ```
 pub trait Tree {
     /// A copy of `self` with every leaf passed through `m`, in the same order every call.
-    /// When `m` only collects leaves or names the copy is thrown away, so its leaves and
-    /// containers may be placeholders.
+    ///
+    /// When [`Mapper::collecting`] is true, as under [`leaves`] and [`names`], the copy
+    /// is thrown away and what [`Mapper::field`] returns are placeholders: scalar tensors
+    /// and empty containers. Take sizes and flags from `self`, never from those values,
+    /// and do not fail because of them: an error while collecting cuts the list short.
+    /// [`map`], [`zip_map`] and [`from_leaves`] only ever see real values.
     fn fields(&self, m: &mut Mapper<'_>) -> TreeResult<Self>
     where
         Self: Sized;
@@ -97,8 +101,9 @@ impl<'a> Mapper<'a> {
         out
     }
 
-    /// Whether the value [`Tree::fields`] returns is thrown away.
-    pub(crate) fn collecting(&self) -> bool {
+    /// Whether the value [`Tree::fields`] returns is thrown away, so the values
+    /// [`field`](Self::field) returns are placeholders.
+    pub fn collecting(&self) -> bool {
         !matches!(self.mode, Mode::Rebuild(_))
     }
 
@@ -131,7 +136,8 @@ pub fn join(prefix: &str, name: &str) -> String {
 /// The leaves of `tree`.
 pub fn leaves<T: Tree>(tree: &T) -> Vec<Tensor> {
     let mut out = Vec::new();
-    let _ = tree.fields(&mut Mapper::collect(Mode::Leaves(&mut out)));
+    let done = tree.fields(&mut Mapper::collect(Mode::Leaves(&mut out)));
+    debug_assert!(done.is_ok(), "Tree::fields failed while collecting leaves");
     out
 }
 
@@ -143,10 +149,11 @@ pub fn leaf_count<T: Tree>(tree: &T) -> usize {
 /// The leaf names of `tree`.
 pub fn names<T: Tree>(tree: &T) -> Vec<String> {
     let mut out = Vec::new();
-    let _ = tree.fields(&mut Mapper::collect(Mode::Names {
+    let done = tree.fields(&mut Mapper::collect(Mode::Names {
         path: String::new(),
         out: &mut out,
     }));
+    debug_assert!(done.is_ok(), "Tree::fields failed while collecting names");
     out
 }
 
