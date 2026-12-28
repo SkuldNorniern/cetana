@@ -1,68 +1,110 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::File;
+#[cfg(test)]
+use std::io::Cursor;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::str;
+
+use numina::DType;
 
 use super::error::{CheckpointError, CheckpointResult};
 use super::header::{self, MAX_HEADER_LEN};
 use crate::device::Device;
-use crate::tensor::Tensor;
+use crate::tensor::{PendingTensor, Tensor};
 
 /// Tensors and string metadata of a checkpoint.
 pub type Loaded = (BTreeMap<String, Tensor>, BTreeMap<String, String>);
 
 /// Read a safetensors file and place every tensor on `device`.
+///
+/// The file is read one tensor at a time, never whole: on a GPU straight into pinned memory
+/// whose upload overlaps reading the next tensor.
 pub fn load(path: impl AsRef<Path>, device: &Device) -> CheckpointResult<Loaded> {
     let path = path.as_ref();
-    let bytes = fs::read(path).map_err(|source| CheckpointError::Io {
+    let io = |source| CheckpointError::Io {
         path: path.to_path_buf(),
         source,
-    })?;
-    parse(&bytes, device)
+    };
+    let file = File::open(path).map_err(io)?;
+    let len = file.metadata().map_err(io)?.len();
+    read(file, len, device, &io)
 }
 
+/// [`load`] from the bytes of a whole file in memory.
+#[cfg(test)]
 pub(super) fn parse(bytes: &[u8], device: &Device) -> CheckpointResult<Loaded> {
-    let Some((prefix, rest)) = bytes.split_first_chunk::<8>() else {
-        return Err(CheckpointError::FileTooShort { len: bytes.len() });
+    let io = |source| CheckpointError::Io {
+        path: Default::default(),
+        source,
     };
-    let header_len = u64::from_le_bytes(*prefix);
+    read(Cursor::new(bytes), bytes.len() as u64, device, &io)
+}
+
+fn read(
+    mut src: impl Read + Seek,
+    file_len: u64,
+    device: &Device,
+    io: &dyn Fn(io::Error) -> CheckpointError,
+) -> CheckpointResult<Loaded> {
+    let file_len = usize::try_from(file_len).unwrap_or(usize::MAX);
+    let mut prefix = [0u8; 8];
+    if file_len < prefix.len() {
+        return Err(CheckpointError::FileTooShort { len: file_len });
+    }
+    src.read_exact(&mut prefix).map_err(io)?;
+    let header_len = u64::from_le_bytes(prefix);
     if header_len > MAX_HEADER_LEN {
         return Err(CheckpointError::HeaderTooLarge {
             header_len,
             limit: MAX_HEADER_LEN,
         });
     }
-    let truncated = CheckpointError::HeaderTruncated {
-        header_len,
-        file_len: bytes.len(),
-    };
-    let Ok(header_len) = usize::try_from(header_len) else {
-        return Err(truncated);
-    };
-    if header_len > rest.len() {
-        return Err(truncated);
-    }
-    let (json, data) = rest.split_at(header_len);
-    let json = str::from_utf8(json).map_err(|_| CheckpointError::HeaderNotUtf8)?;
-    let header = header::parse(json, data.len())?;
+    let rest = file_len - prefix.len();
+    let json_len = usize::try_from(header_len)
+        .ok()
+        .filter(|&n| n <= rest)
+        .ok_or(CheckpointError::HeaderTruncated {
+            header_len,
+            file_len,
+        })?;
+    let mut json = vec![0; json_len];
+    src.read_exact(&mut json).map_err(io)?;
+    let json = str::from_utf8(&json).map_err(|_| CheckpointError::HeaderNotUtf8)?;
+    let header = header::parse(json, rest - json_len)?;
+    let base = (prefix.len() + json_len) as u64;
     let mut tensors = BTreeMap::new();
+    let mut pending: Option<(String, PendingTensor)> = None;
     for entry in header.entries {
-        let tensor = Tensor::from_bytes(
-            entry.dtype,
-            &entry.shape,
-            &data[entry.begin..entry.end],
-            device,
-        )?;
-        tensors.insert(entry.name, tensor);
+        let mut bytes = Tensor::staged_bytes(entry.end - entry.begin, device)?;
+        src.seek(SeekFrom::Start(base + entry.begin as u64))
+            .map_err(io)?;
+        src.read_exact(&mut bytes).map_err(io)?;
+        let next = if entry.dtype == DType::Bool {
+            let host = Tensor::from_bytes(entry.dtype, &entry.shape, &bytes, &Device::cpu())?;
+            PendingTensor::Ready(host.to(device)?)
+        } else {
+            Tensor::begin_from_staged(entry.dtype, &entry.shape, bytes, device)?
+        };
+        if let Some((name, t)) = pending.replace((entry.name, next)) {
+            tensors.insert(name, t.wait()?);
+        }
+    }
+    if let Some((name, t)) = pending {
+        tensors.insert(name, t.wait()?);
     }
     Ok((tensors, header.metadata))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use numina::DType;
 
     use super::*;
+    use crate::autodiff::check::gpu;
+    use crate::checkpoint::temp_path;
 
     fn file(json: &str, data: &[u8]) -> Vec<u8> {
         let mut json = json.to_owned();
@@ -184,6 +226,28 @@ mod tests {
             let _ = parse(&bytes, &cpu);
             let _ = parse(&bytes[..cut], &cpu);
         }
+    }
+
+    #[test]
+    fn file_loads_tensor_by_tensor_on_every_device() {
+        let path = temp_path("stream.safetensors");
+        fs::write(&path, file(TWO, &two_data())).unwrap();
+        let mut devices = vec![Device::cpu()];
+        devices.extend(gpu());
+        for device in devices {
+            let (tensors, metadata) = load(&path, &device).unwrap();
+            assert_eq!(metadata["format"], "pt");
+            let a = tensors["a"].to(&Device::cpu()).unwrap();
+            assert_eq!(a.to_vec::<f32>().unwrap(), [1.5, -2.0]);
+            let b = tensors["b"].to(&Device::cpu()).unwrap();
+            assert_eq!(b.to_vec::<bool>().unwrap(), [true, false]);
+        }
+        let mut cut = file(TWO, &two_data());
+        cut.pop();
+        fs::write(&path, cut).unwrap();
+        let err = load(&path, &Device::cpu()).unwrap_err();
+        assert!(matches!(err, CheckpointError::OutOfRange { .. }));
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]

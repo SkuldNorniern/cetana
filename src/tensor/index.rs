@@ -348,7 +348,11 @@ mod tests {
         let mut devices = vec![Device::cpu()];
         devices.extend(gpu());
         for device in devices {
-            let got = table.begin_host_rows(&rows, &device).unwrap().wait().unwrap();
+            let got = table
+                .begin_host_rows(&rows, &device)
+                .unwrap()
+                .wait()
+                .unwrap();
             assert_eq!(got.dims(), [5, 48]);
             assert_eq!(got.to_bytes().unwrap(), want);
             assert!(table.begin_host_rows(&[1000], &device).is_err());
