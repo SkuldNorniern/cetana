@@ -73,22 +73,11 @@ impl CausalSelfAttention {
     }
 
     /// Attention with `mask` added to the scores before the softmax; it broadcasts against
-    /// `[batch, heads, time, time]`. A `[time, time]` mask of the input's dtype and device
-    /// goes through [`functional::attention`]; any other is added to composed scores.
+    /// `[batch, heads, time, time]` and has the input's dtype and device. Every mask goes
+    /// through [`functional::attention`] on `path`; one that is neither `[time, time]`
+    /// nor `[batch, time, time]` runs with the heads folded into the batch.
     pub fn forward_with_mask(&self, x: &Tensor, mask: &Tensor) -> NnResult<Tensor> {
         self.attend(x, Some(mask))
-    }
-
-    fn compose(
-        &self,
-        q: &Tensor,
-        k: &Tensor,
-        v: &Tensor,
-        mask: &Tensor,
-        scale: f64,
-    ) -> NnResult<Tensor> {
-        let scores = q.matmul(&k.transpose(2, 3)?)?.mul_scalar(scale)?;
-        Ok(scores.add(mask)?.softmax(3)?.matmul(v)?)
     }
 
     /// Queries, keys and values of `x`, each `[batch, heads, time, head_dim]`.
@@ -168,33 +157,37 @@ impl CausalSelfAttention {
     }
 
     fn attend(&self, x: &Tensor, mask: Option<&Tensor>) -> NnResult<Tensor> {
-        let t = x.dims()[1];
         let (q, k, v) = self.split_heads(x)?;
-        let scale = 1.0 / (q.dims()[3] as f64).sqrt();
+        let (b, h, t, d) = (q.dims()[0], q.dims()[1], q.dims()[2], q.dims()[3]);
         if mask.is_none() && t > self.max_seq {
             return Err(NnError::SequenceTooLong {
                 len: t,
                 max: self.max_seq,
             });
         }
+        let config = AttentionConfig {
+            causal: mask.is_none(),
+            mask,
+            path: self.path,
+            ..AttentionConfig::default()
+        };
         let attended = match mask {
-            Some(mask)
-                if mask.dims() != [t, t]
-                    || mask.dtype() != x.dtype()
-                    || mask.device() != x.device() =>
-            {
-                self.compose(&q, &k, &v, mask, scale)?
+            Some(mask) if mask.dims() != [t, t] && mask.dims() != [b, t, t] => {
+                let folded = mask.broadcast_to(&[b, h, t, t])?.reshape(&[b * h, t, t])?;
+                let fold = |x: &Tensor| x.reshape(&[b * h, 1, t, d]);
+                let (q, k, v) = (fold(&q)?, fold(&k)?, fold(&v)?);
+                functional::attention(
+                    &q,
+                    &k,
+                    &v,
+                    &AttentionConfig {
+                        mask: Some(&folded),
+                        ..config
+                    },
+                )?
+                .reshape(&[b, h, t, d])?
             }
-            _ => {
-                let config = AttentionConfig {
-                    causal: mask.is_none(),
-                    scale: Some(scale),
-                    mask,
-                    path: self.path,
-                    ..AttentionConfig::default()
-                };
-                functional::attention(&q, &k, &v, &config)?
-            }
+            _ => functional::attention(&q, &k, &v, &config)?,
         };
         self.merge_heads(&attended)
     }
@@ -472,6 +465,17 @@ mod tests {
         let open = Tensor::zeros(&[5, 5], DType::F32, &cpu).unwrap();
         let free = host(&attn.forward_with_mask(&x, &open).unwrap());
         assert_ne!(free[..head], a[..head]);
+        let per_head: Vec<f32> = (0..2 * 5 * 5).map(|i| (i % 7) as f32 * 0.3 - 1.0).collect();
+        let per_head = Tensor::from_vec(per_head, &[1, 2, 5, 5], &cpu).unwrap();
+        let (q, k, v) = attn.split_heads(&x).unwrap();
+        let scores = q.matmul(&k.transpose(2, 3).unwrap()).unwrap();
+        let scores = scores.mul_scalar(0.5).unwrap().add(&per_head).unwrap();
+        let attended = scores.softmax(3).unwrap().matmul(&v).unwrap();
+        let want = host(&attn.merge_heads(&attended).unwrap());
+        let got = host(&attn.forward_with_mask(&x, &per_head).unwrap());
+        for (g, w) in got.iter().zip(&want) {
+            assert!((g - w).abs() < 1e-5, "{g} vs {w}");
+        }
         let long = input(2, 7, 8, &cpu);
         assert!(matches!(
             attn.forward(&long),
