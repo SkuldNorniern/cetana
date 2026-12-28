@@ -1,5 +1,6 @@
+#[cfg(not(windows))]
 use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::channel;
 use std::thread::{self, sleep};
@@ -90,11 +91,27 @@ fn refused(peer: Option<usize>, fault: HandshakeFault) -> DistributedError {
     DistributedError::Handshake { peer, fault }
 }
 
+#[cfg(not(windows))]
+fn fill_random(out: &mut [u8]) -> io::Result<()> {
+    io::Read::read_exact(&mut File::open("/dev/urandom")?, out)
+}
+
+#[cfg(windows)]
+fn fill_random(out: &mut [u8]) -> io::Result<()> {
+    #[link(name = "bcryptprimitives", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn ProcessPrng(data: *mut u8, len: usize) -> i32;
+    }
+    // SAFETY: `out` is writable for `out.len()` bytes.
+    match unsafe { ProcessPrng(out.as_mut_ptr(), out.len()) } {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
 fn random<const N: usize>() -> DistributedResult<[u8; N]> {
     let mut out = [0u8; N];
-    File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut out))
-        .map_err(|error| map_io(error, IoContext::Handshake, None))?;
+    fill_random(&mut out).map_err(|error| map_io(error, IoContext::Handshake, None))?;
     Ok(out)
 }
 
@@ -550,7 +567,7 @@ fn gather_table(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::io::{Read, Write};
 
     use super::*;
 
