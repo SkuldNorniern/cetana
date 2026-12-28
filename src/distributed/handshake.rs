@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 #[cfg(not(windows))]
 use std::fs::File;
 use std::io::{self, ErrorKind};
@@ -500,19 +501,17 @@ fn gather_table(
     deadline: Instant,
 ) -> FaultResult<Table> {
     let processes = config.processes;
-    let mut entries: Vec<Option<(SocketAddr, usize, TcpStream)>> =
-        (0..processes).map(|_| None).collect();
+    let entries: RefCell<Vec<Option<(SocketAddr, usize, TcpStream)>>> =
+        RefCell::new((0..processes).map(|_| None).collect());
     let mut joined = 1;
     if processes > 1 {
-        let missing = {
-            let filled: Vec<bool> = vec![false; processes];
-            move || {
-                filled
-                    .iter()
-                    .skip(1)
-                    .position(|f| !f)
-                    .map_or(0, |at| at + 1)
-            }
+        let missing = || {
+            entries
+                .borrow()
+                .iter()
+                .skip(1)
+                .position(Option::is_none)
+                .map_or(0, |at| at + 1)
         };
         serve_handshakes(
             listener,
@@ -532,6 +531,7 @@ fn gather_table(
                     warn!("process {from} brought {to} devices");
                     return false;
                 }
+                let mut entries = entries.borrow_mut();
                 if entries[from].is_some() {
                     warn!("process {from} tried to join twice");
                     return false;
@@ -549,7 +549,7 @@ fn gather_table(
         devices: vec![devices],
     };
     let mut streams = Vec::new();
-    for entry in entries.into_iter().skip(1) {
+    for entry in entries.into_inner().into_iter().skip(1) {
         let (addr, count, stream) = entry.ok_or(refused(None, HandshakeFault::BadTable))?;
         table.addrs.push(addr);
         table.devices.push(count);
