@@ -33,6 +33,7 @@ mod row_update;
 mod sample;
 mod scan;
 mod scatter;
+mod short_conv;
 mod slice_write;
 mod sort;
 mod statistics;
@@ -86,6 +87,7 @@ pub use scan::ScanOp;
 pub use scatter::ScatterReduce;
 #[cfg(test)]
 pub(crate) use scatter::scatter_reduce;
+pub(crate) use short_conv::short_conv_composed;
 #[cfg(test)]
 pub(crate) use statistics::{finite_max, reduced_count, reduced_dims, variance_divisor};
 pub(crate) use storage::Storage;

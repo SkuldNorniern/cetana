@@ -378,6 +378,7 @@ fn primary_vjp(
         Op::LayerNormBackward
         | Op::RmsNorm { .. }
         | Op::Rope
+        | Op::ShortConv
         | Op::AttentionBackward { .. }
         | Op::AttentionWithBackward(_)
         | Op::GroupedMatmulWeight

@@ -174,6 +174,8 @@ pub(crate) enum Op {
     },
     /// [`rope`](crate::tensor::Tensor::rope) of the input by cosines and sines.
     Rope,
+    /// One step of a depthwise causal convolution; see [`Tensor::short_conv`].
+    ShortConv,
     /// Scaled dot-product attention over `[batch, heads, time, dim]` queries, keys and
     /// values with an optional `[tq, tk]` additive mask as a fourth input; gives the output
     /// and the log-sum-exp of each row.
@@ -370,6 +372,7 @@ impl Op {
             Op::LayerNormBackward => "layer_norm_backward",
             Op::RmsNorm { .. } => "rms_norm",
             Op::Rope => "rope",
+            Op::ShortConv => "short_conv",
             Op::Attention { .. } => "attention",
             Op::AttentionBackward { .. } => "attention_backward",
             Op::AttentionWith(_) => "attention_with",

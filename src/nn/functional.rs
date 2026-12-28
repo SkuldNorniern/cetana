@@ -137,6 +137,20 @@ pub fn attention(
     Ok(out)
 }
 
+/// One step of a depthwise causal convolution of `x`, `[batch, time, channels]`, by
+/// `weight`, `[channels, width]`, continuing from `ring`, `[batch, width - 1, channels]`,
+/// the inputs before `x`. A set element of `reset`, `Bool [batch, time]`, starts a new
+/// document there, hiding earlier inputs. Gives the output and the next ring; one kernel
+/// on a device.
+pub fn short_conv(
+    x: &Tensor,
+    weight: &Tensor,
+    ring: &Tensor,
+    reset: &Tensor,
+) -> NnResult<(Tensor, Tensor)> {
+    Ok(x.short_conv(weight, ring, reset)?)
+}
+
 /// Result of [`batch_norm_train`]: the normalised value and the statistics it used.
 #[derive(Debug)]
 pub struct BatchNorm {
@@ -715,6 +729,76 @@ mod tests {
         outputs_agree(&heads, &long, &device);
         outputs_agree(&rows, &long, &device);
         outputs_agree(&odd, &long, &device);
+    }
+
+    fn conv_step(v: &[Tensor], starts: &[bool]) -> NnResult<Tensor> {
+        let reset = Tensor::from_slice(starts, &[2, starts.len() / 2], &v[0].device())?;
+        let (y, next) = short_conv(&v[0], &v[1], &v[2], &reset)?;
+        let n = y.numel() + next.numel();
+        Ok(Tensor::cat(
+            &[y.reshape(&[y.numel()])?, next.reshape(&[next.numel()])?],
+            0,
+        )?
+        .reshape(&[n])?)
+    }
+
+    #[test]
+    fn short_conv_matches_loop_steps_and_device() {
+        let (b, t, c, w) = (2, 5, 3, 4);
+        let all = [
+            input(&[b, t, c], 180, -1.0, 1.0),
+            input(&[c, w], 181, -1.0, 1.0),
+            input(&[b, w - 1, c], 182, -1.0, 1.0),
+        ];
+        let starts = [
+            false, false, true, false, false, true, false, false, false, true,
+        ];
+        let op = |v: &[Tensor]| conv_step(v, &starts);
+        check_numeric(&op, &all, 1e-6);
+        let cpu = Device::cpu();
+        let ts: Vec<Tensor> = all.iter().map(|i| tensor(i, DType::F32, &cpu)).collect();
+        let got = op(&ts).unwrap().to_vec::<f32>().unwrap();
+        let [x, wt, ring] = [0, 1, 2].map(|i| ts[i].to_vec::<f32>().unwrap());
+        let mut want = vec![0.0f32; got.len()];
+        for bb in 0..b {
+            let mut hist: Vec<Vec<f32>> = (0..w - 1)
+                .map(|j| ring[(bb * (w - 1) + j) * c..][..c].to_vec())
+                .collect();
+            for tt in 0..t {
+                if starts[bb * t + tt] {
+                    hist.iter_mut().for_each(|h| h.fill(0.0));
+                }
+                hist.push(x[(bb * t + tt) * c..][..c].to_vec());
+                for ch in 0..c {
+                    want[(bb * t + tt) * c + ch] = (0..w)
+                        .map(|j| hist[hist.len() - w + j][ch] * wt[ch * w + j])
+                        .sum();
+                }
+                hist.remove(0);
+            }
+            for (j, h) in hist.iter().enumerate() {
+                want[b * t * c + (bb * (w - 1) + j) * c..][..c].copy_from_slice(h);
+            }
+        }
+        assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6));
+        check_device(&op, &all, DType::F32, 1e-4);
+        check_device(&op, &all, DType::BF16, 5e-2);
+        let Some(device) = gpu() else { return };
+        let long = [
+            input(&[3, 1, 96], 183, -1.0, 1.0),
+            input(&[96, 4], 184, -1.0, 1.0),
+            input(&[3, 3, 96], 185, -1.0, 1.0),
+        ];
+        let step = |v: &[Tensor]| {
+            let reset = Tensor::from_slice(&[false, true, false], &[3, 1], &v[0].device())?;
+            let (y, next) = short_conv(&v[0], &v[1], &v[2], &reset)?;
+            Ok(Tensor::cat(
+                &[y.reshape(&[288])?, next.reshape(&[864])?],
+                0,
+            )?)
+        };
+        outputs_agree(&step, &long, &device);
+        outputs_agree(&op, &all, &device);
     }
 
     #[test]

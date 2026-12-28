@@ -33,6 +33,7 @@ mod rope;
 mod row_update;
 mod sample;
 mod scan;
+mod short_conv;
 mod softmax;
 mod sort;
 mod strided;

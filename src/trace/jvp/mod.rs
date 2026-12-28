@@ -337,6 +337,7 @@ pub(crate) fn jvp_rule(
         | Op::LayerNormBackward
         | Op::RmsNorm { .. }
         | Op::Rope
+        | Op::ShortConv
         | Op::Attention { .. }
         | Op::AttentionBackward { .. }
         | Op::AttentionWith(_)
