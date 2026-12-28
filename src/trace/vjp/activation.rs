@@ -52,6 +52,7 @@ pub(crate) fn math_vjp(op: MathOp, x: &Tensor, out: &Tensor, g: &Tensor) -> Tens
         }
         MathOp::Log1p => g.div(&x.add_scalar(1.0)?),
         MathOp::Expm1 => g.mul(&out.add_scalar(1.0)?),
+        MathOp::Softplus => g.mul(&x.sigmoid()?),
         MathOp::Sign | MathOp::Floor | MathOp::Ceil | MathOp::Round => {
             Tensor::zeros(x.dims(), x.dtype(), &x.device())
         }

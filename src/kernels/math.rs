@@ -38,6 +38,7 @@ fn body(op: MathOp) -> String {
         MathOp::Floor => "let y = floor(v)\n".into(),
         MathOp::Ceil => "let y = ceil(v)\n".into(),
         MathOp::Round => "let y = round_even(v)\n".into(),
+        MathOp::Softplus => "let u = exp(0.0 - abs(v))\nlet w = 1.0 + u\nlet l = select(w == 1.0, u, log(w) * u / (w - 1.0))\nlet y = max(v, 0.0) + l\n".into(),
     }
 }
 

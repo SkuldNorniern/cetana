@@ -28,6 +28,8 @@ pub enum MathOp {
     Ceil,
     /// Nearest integer, ties to even.
     Round,
+    /// `ln(1 + e^x)`, without overflow for large `x`.
+    Softplus,
 }
 
 /// Float classification tests that give a bool tensor.
@@ -51,6 +53,7 @@ impl MathOp {
             MathOp::Floor => "floor",
             MathOp::Ceil => "ceil",
             MathOp::Round => "round",
+            MathOp::Softplus => "softplus",
         }
     }
 
@@ -67,6 +70,7 @@ impl MathOp {
             MathOp::Floor => x.floor(),
             MathOp::Ceil => x.ceil(),
             MathOp::Round => x.round_ties_even(),
+            MathOp::Softplus => x.max(0.0) + (-x.abs()).exp().ln_1p(),
         }
     }
 }
@@ -241,6 +245,11 @@ impl Tensor {
         self.math(MathOp::Expm1)
     }
 
+    /// `ln(1 + e^x)`.
+    pub fn softplus(&self) -> TensorResult<Tensor> {
+        self.math(MathOp::Softplus)
+    }
+
     /// Sign of each element; NaN stays NaN.
     pub fn sign(&self) -> TensorResult<Tensor> {
         self.math(MathOp::Sign)
@@ -281,6 +290,7 @@ impl Tensor {
 mod tests {
     use super::*;
     use crate::autodiff::check::{gpu, values};
+    use crate::nn::check::{check_device, check_numeric, input};
 
     #[test]
     fn erf_matches_reference_values() {
@@ -300,7 +310,7 @@ mod tests {
         assert!(erf(f64::NAN).is_nan());
     }
 
-    const OPS: [MathOp; 9] = [
+    const OPS: [MathOp; 10] = [
         MathOp::Erf,
         MathOp::Erfc,
         MathOp::GeluErf,
@@ -310,6 +320,7 @@ mod tests {
         MathOp::Floor,
         MathOp::Ceil,
         MathOp::Round,
+        MathOp::Softplus,
     ];
 
     fn edge_values() -> Vec<f32> {
@@ -355,6 +366,15 @@ mod tests {
                 "element {i}: {a} vs {b}"
             );
         }
+    }
+
+    #[test]
+    fn softplus_gradient_matches_differences_and_device() {
+        let x = [input(&[4, 5], 7, -25.0, 25.0)];
+        let op = |v: &[Tensor]| Ok(v[0].softplus()?.mul(&v[0])?);
+        check_numeric(&op, &x, 1e-6);
+        check_device(&op, &x, DType::F32, 1e-4);
+        check_device(&op, &x, DType::BF16, 3e-2);
     }
 
     #[test]
