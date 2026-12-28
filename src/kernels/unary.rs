@@ -5,6 +5,10 @@ use super::element::compute_buffer;
 use super::walk::{Operand, Walk, walk_source};
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 
+/// Tanh GELU of `x`.
+pub(super) const GELU: &str =
+    "0.5 * x * (1.0 + tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))";
+
 pub(super) fn expression(op: UnaryOp) -> DeviceResult<&'static str> {
     Ok(match op {
         UnaryOp::Neg => "-x",
@@ -17,7 +21,7 @@ pub(super) fn expression(op: UnaryOp) -> DeviceResult<&'static str> {
         UnaryOp::Tanh => "tanh(x)",
         UnaryOp::Sigmoid => "1.0 / (1.0 + exp(0.0 - x))",
         UnaryOp::Relu => "select(x < 0.0, 0.0, x)",
-        UnaryOp::Gelu => "0.5 * x * (1.0 + tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))",
+        UnaryOp::Gelu => GELU,
         UnaryOp::Silu => "x / (1.0 + exp(0.0 - x))",
         _ => return Err(DeviceError::NoKernelForOp { op: "unary" }),
     })

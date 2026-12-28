@@ -76,6 +76,29 @@ let bw = b4[(b_base + kk) / {width}u32]
 }
 
 impl Gpu {
+    /// Whether [`Gpu::gemv_dev`] takes the product `shape` of `dtype` operands.
+    pub(crate) fn gemv_fits(&self, shape: &Gemm, dtype: DType) -> bool {
+        if dtype == DType::F16 {
+            return false;
+        }
+        let width = if dtype == DType::BF16 { 8 } else { 4 };
+        let Gemm { m, n, k, .. } = *shape;
+        let aligned = |op: &super::gemm::GemmOperand, strides: usize| {
+            op.offset % width == 0 && op.ld % width == 0 && strides % width == 0
+        };
+        shape.batch[1] == 1
+            && !shape.a.transposed
+            && shape.b.transposed
+            && (1..=MAX_ROWS).contains(&m)
+            && k % width == 0
+            && k >= 4 * width
+            && shape.b.batch_strides[1] == 0
+            && aligned(&shape.a, shape.a.batch_strides[0])
+            && aligned(&shape.b, shape.b.batch_strides[0])
+            && self.bf16_fragment_kernels()
+            && u32::try_from(m * n * shape.batch[0]).is_ok()
+    }
+
     /// Product of at most [`MAX_ROWS`] rows of `a` with `b` stored transposed, as in a
     /// linear layer's decode step, with a wave per output column. Returns `false` and
     /// leaves `c` alone when the operands do not fit the kernel.
@@ -88,28 +111,10 @@ impl Gpu {
         bias: Option<GemmBias<'_>>,
     ) -> DeviceResult<bool> {
         let dtype = a.dtype();
-        if dtype == DType::F16 {
+        if !self.gemv_fits(shape, dtype) {
             return Ok(false);
         }
-        let width = if dtype == DType::BF16 { 8 } else { 4 };
         let Gemm { m, n, k, .. } = *shape;
-        let aligned = |op: &super::gemm::GemmOperand, strides: usize| {
-            op.offset % width == 0 && op.ld % width == 0 && strides % width == 0
-        };
-        let fits = shape.batch[1] == 1
-            && !shape.a.transposed
-            && shape.b.transposed
-            && (1..=MAX_ROWS).contains(&m)
-            && k % width == 0
-            && k >= 4 * width
-            && shape.b.batch_strides[1] == 0
-            && aligned(&shape.a, shape.a.batch_strides[0])
-            && aligned(&shape.b, shape.b.batch_strides[0])
-            && self.bf16_fragment_kernels()
-            && u32::try_from(m * n * shape.batch[0]).is_ok();
-        if !fits {
-            return Ok(false);
-        }
         let word = |v: usize| {
             u32::try_from(v)
                 .map(Scalar::U32)

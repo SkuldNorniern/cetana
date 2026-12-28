@@ -38,6 +38,16 @@ out[row + j] = {write}
     )
 }
 
+/// Lines setting `{v}s` to the slope of tanh GELU at `{v}`, through `{v}2` and `{v}t`.
+pub(super) fn gelu_slope(v: &str) -> String {
+    format!(
+        "let {v}2 = {v} * {v}
+let {v}t = tanh(0.7978845608028654 * ({v} + 0.044715 * {v}2 * {v}))
+let {v}s = 0.5 * (1.0 + {v}t) + 0.5 * {v} * (1.0 - {v}t * {v}t) * 0.7978845608028654 * (1.0 + 3.0 * 0.044715 * {v}2)
+"
+    )
+}
+
 fn gelu_source(ty: &str) -> String {
     format!(
         "push P {{ n: u32 }}
@@ -46,13 +56,11 @@ kernel gelu_backward(x: device buffer<{ty}>, dy: device buffer<{ty}>, out: devic
 let i = id.x
 if i < p.n {{
 let v = x[i]
-let v2 = v * v
-let t = tanh(0.7978845608028654 * (v + 0.044715 * v2 * v))
-let slope = 0.5 * (1.0 + t) + 0.5 * v * (1.0 - t * t) * 0.7978845608028654 * (1.0 + 3.0 * 0.044715 * v2)
-out[i] = dy[i] * slope
+{}out[i] = dy[i] * vs
 }}
 }}
-"
+",
+        gelu_slope("v")
     )
 }
 
