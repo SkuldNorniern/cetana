@@ -69,7 +69,9 @@ let gv = 0u32",
 }
 
 /// Rows `BLOCK` of a `[rows, d]` operand staged into `dst`, row-major with `pitch`, and
-/// optionally transposed into `dst_t` with `pitch_t`; rows at or past `limit` are zero.
+/// optionally transposed into `dst_t` with `pitch_t`; rows at or past `limit` are zero. A
+/// transposing stage puts neighbouring lanes on neighbouring rows, so its scalar stores land
+/// in distinct banks.
 pub(super) struct Stage<'a> {
     pub(super) rows: usize,
     pub(super) src: &'a str,
@@ -103,9 +105,21 @@ pub(super) fn stage(t: &mut Text, s: &Stage<'_>) {
     if total % THREADS != 0 {
         t.line(format!("if idx < {total}u32 {{"));
     }
+    let (r, c0) = if s.dst_t.is_some() {
+        let rows = s.rows;
+        (
+            format!("idx % {rows}u32"),
+            format!("(idx / {rows}u32) * 8u32"),
+        )
+    } else {
+        (
+            format!("idx / {per}u32"),
+            format!("(idx - r * {per}u32) * 8u32"),
+        )
+    };
     t.line(format!(
-        "let r = idx / {per}u32
-let c0 = (idx - r * {per}u32) * 8u32
+        "let r = {r}
+let c0 = {c0}
 let row = {first} + r
 if row < {limit}{guard} {{
 let w = {src}4[({base} + row * {stride} + c0) / 8u32]",
