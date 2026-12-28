@@ -56,6 +56,15 @@ CETANA_MASTER_ADDR=10.0.0.1:29500 CETANA_WORLD_SIZE=2 CETANA_RANK=0 \
 CETANA_JOIN_TOKEN=<hex> cargo run --release --example gpt2 --features gpu -- --ddp join:2
 ```
 
+## Across backends
+
+CPU, HIP, CUDA and Vulkan agree to a tolerance, not bit for bit: kernels pick different tile orders per device and HIP uses the hardware `exp`, so sums round differently. On one training step of a small transformer, against the CPU, the loss matches to 1e-5 relative in f32 and 2e-3 in bf16, each gradient to 1e-5 (f32) or 5e-2 (bf16) of its largest element, and each updated weight to `lr` plus f32 rounding, or `3 * lr` plus one bf16 ulp (Adam's first step can flip the sign of a near-zero gradient). Check two machines with:
+
+```sh
+cargo run --release --example parity --features gpu -- --device hip --dtype bf16 --dump hip.safetensors
+cargo run --release --example parity --features cuda -- --device cuda --dtype bf16 --compare hip.safetensors
+```
+
 ## Limits
 
 - gpt2 6x384 bf16 on one RX 9060 XT: ~153k tokens/s with `--jit`, ~149k eager (PyTorch 2.9 ROCm ~98k, `torch.compile` ~121k).
