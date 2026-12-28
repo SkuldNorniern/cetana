@@ -94,7 +94,11 @@ impl Gpu {
         }
         let submission = self.device.submit_write_buffer(buf, 0, bytes)?;
         let mut writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
-        writes.retain(|w| !matches!(w.poll(), Ok(SubmissionStatus::Complete)));
+        let done = writes
+            .iter()
+            .take_while(|w| matches!(w.poll(), Ok(SubmissionStatus::Complete)))
+            .count();
+        writes.drain(..done);
         if writes.len() >= MAX_WRITES {
             writes.remove(0).wait(Duration::MAX)?;
         }
