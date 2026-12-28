@@ -1,8 +1,8 @@
 //! Kimi delta attention.
 
 use super::error::NnResult;
-use crate::tensor::{Tensor, TensorError, kda as forward, kda_backward};
-use crate::trace::{TraceResult, host_op};
+use crate::tensor::{KdaSpec, Tensor, kda_recorded};
+use crate::trace::forbid_read;
 
 /// Kimi delta attention: the gated delta rule with a decay per key channel, as fla's
 /// `chunk_kda`. Gives the output `o` and the final state.
@@ -32,8 +32,8 @@ use crate::trace::{TraceResult, host_op};
 /// does, the decay inside a chunk taken as differences of its running sums so nothing
 /// overflows; shorter calls, decode among them, run the token-by-token recurrence. Both keep
 /// every sum in the state's precision, and the backward pass recomputes what it needs from
-/// the inputs. Traced as one host node: [`jit`](crate::trace::jit) replays it, and only
-/// reverse mode differentiates it.
+/// the inputs. Traced as one node: a [`jit`](crate::trace::jit) step replays its kernels
+/// with the rest of the step, and only reverse mode differentiates it.
 #[allow(clippy::too_many_arguments)]
 pub fn kda(
     q: &Tensor,
@@ -45,74 +45,17 @@ pub fn kda(
     cu_seqlens: Option<&Tensor>,
     scale: Option<f64>,
 ) -> NnResult<(Tensor, Tensor)> {
-    let mut inputs = vec![q.clone(), k.clone(), v.clone(), g.clone(), beta.clone()];
-    inputs.extend(initial_state.cloned());
-    let cu = cu_seqlens.cloned();
-    let back = cu.clone();
-    let outs = host_op(
-        "kda",
-        &inputs,
-        move |x| {
-            let (o, state) = forward(
-                [&x[0], &x[1], &x[2], &x[3], &x[4]],
-                x.get(5),
-                cu.as_ref(),
-                scale,
-            )?;
-            Ok(vec![o, state])
-        },
-        move |ins, outs, gs| gradient(ins, outs, gs, back.clone(), scale),
-    )?;
-    let mut outs = outs.into_iter();
-    match (outs.next(), outs.next()) {
-        (Some(o), Some(state)) => Ok((o, state)),
-        _ => Err(missing().into()),
+    if let Some(cu) = cu_seqlens {
+        forbid_read("kda", cu)?;
     }
-}
-
-fn missing() -> TensorError {
-    TensorError::NotDifferentiable { op: "kda" }
-}
-
-fn gradient(
-    ins: &[Tensor],
-    outs: &[Tensor],
-    gs: &[Option<Tensor>],
-    cu: Option<Tensor>,
-    scale: Option<f64>,
-) -> TraceResult<Vec<Option<Tensor>>> {
-    let dout = match &gs[0] {
-        Some(g) => g.clone(),
-        None => Tensor::zeros(outs[0].dims(), outs[0].dtype(), &outs[0].device())?,
+    let spec = KdaSpec {
+        scale,
+        state: initial_state.is_some(),
+        cu_seqlens: cu_seqlens.cloned(),
     };
-    let has_state = ins.len() == 6;
-    let has_dstate = gs[1].is_some();
-    let mut args = ins.to_vec();
-    args.push(dout);
-    args.extend(gs[1].clone());
-    let grads = host_op(
-        "kda_backward",
-        &args,
-        move |x| {
-            let state = has_state.then(|| &x[5]);
-            let at = if has_state { 6 } else { 5 };
-            let dstate = has_dstate.then(|| &x[at + 1]);
-            let (grads, dstate) = kda_backward(
-                [&x[0], &x[1], &x[2], &x[3], &x[4]],
-                state,
-                cu.as_ref(),
-                scale,
-                (&x[at], dstate),
-            )?;
-            let mut out = grads.to_vec();
-            out.extend(dstate);
-            Ok(out)
-        },
-        |_, _, _| Err(missing().into()),
-    )?;
-    let mut grads: Vec<Option<Tensor>> = grads.into_iter().map(Some).collect();
-    grads.resize(ins.len(), None);
-    Ok(grads)
+    let mut inputs = vec![q, k, v, g, beta];
+    inputs.extend(initial_state);
+    Ok(kda_recorded(&inputs, &spec)?)
 }
 
 #[cfg(test)]
@@ -121,7 +64,8 @@ mod tests {
 
     use super::*;
     use crate::device::Device;
-    use crate::nn::check::{check_device, check_numeric, input, values};
+    use crate::nn::check::{check_device, check_numeric, gpu, input, values};
+    use crate::trace::jit;
 
     #[test]
     fn kda_matches_finite_differences() {
@@ -160,5 +104,51 @@ mod tests {
         let mut plain = inputs([2, 4, 2, 3, 2], 2, 170);
         plain.pop();
         check_numeric(&batched, &plain, 1e-5);
+    }
+
+    #[test]
+    fn jitted_decode_step_replays_kda_on_device() {
+        let Some(device) = gpu() else {
+            return;
+        };
+        let make = |dims: &[usize], seed, lo, hi| {
+            let n = dims.iter().product();
+            Tensor::from_vec(values(n, seed, lo, hi), dims, &Device::cpu())
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+        };
+        let step = |x: &Vec<Tensor>| -> NnResult<Vec<Tensor>> {
+            let (o, s) = kda(&x[0], &x[1], &x[2], &x[3], &x[4], Some(&x[5]), None, None)?;
+            Ok(vec![o.mul_scalar(2.0)?, s])
+        };
+        let compiled = jit(step);
+        let mut state = make(&[2, 2, 4, 3], 300, -1.0, 1.0);
+        let mut host_state = state.clone();
+        for seed in 0..6u64 {
+            let at = 310 + 10 * seed;
+            let t = if seed < 3 { 1 } else { 70 };
+            let host = vec![
+                make(&[2, t, 2, 4], at, -1.0, 1.0),
+                make(&[2, t, 2, 4], at + 1, -0.5, 0.5),
+                make(&[2, t, 2, 3], at + 2, -1.0, 1.0),
+                make(&[2, t, 2, 4], at + 3, -0.3, -0.01),
+                make(&[2, t, 2], at + 4, 0.2, 1.8),
+            ];
+            let mut args: Vec<Tensor> = host.iter().map(|t| t.to(&device).unwrap()).collect();
+            args.push(state.to(&device).unwrap());
+            let got = compiled.call(&args).unwrap();
+            let mut want_args = host.clone();
+            want_args.push(host_state.clone());
+            let want = step(&want_args).unwrap();
+            for (g, w) in got.iter().zip(&want) {
+                let g = g.to(&Device::cpu()).unwrap().to_vec::<f32>().unwrap();
+                let w = w.to_vec::<f32>().unwrap();
+                assert!(g.iter().zip(&w).all(|(a, b)| (a - b).abs() < 1e-4));
+            }
+            state = got[1].to(&Device::cpu()).unwrap();
+            host_state = want[1].clone();
+        }
+        assert_eq!((compiled.compiles(), compiled.replays()), (2, 2));
     }
 }

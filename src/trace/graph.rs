@@ -9,8 +9,8 @@ use super::error::TraceResult;
 use super::fuse::Fused;
 use crate::device::Device;
 use crate::tensor::{
-    AttentionSpec, Conv2dSpec, FloatClass, MathOp, Pool2dSpec, RandomKind, SampleConfig, ScanOp,
-    Tensor, Unfold2dSpec,
+    AttentionSpec, Conv2dSpec, FloatClass, KdaSpec, MathOp, Pool2dSpec, RandomKind, SampleConfig,
+    ScanOp, Tensor, Unfold2dSpec,
 };
 
 /// Name of one value in a [`Graph`].
@@ -174,6 +174,14 @@ pub(crate) enum Op {
     },
     /// [`rope`](crate::tensor::Tensor::rope) of the input by cosines and sines.
     Rope,
+    /// Kimi delta attention; see [`kda`](crate::nn::functional::kda).
+    Kda(KdaSpec),
+    /// Gradients of [`Op::Kda`], given its inputs, the output gradient and, with
+    /// `dstate`, the final state gradient.
+    KdaBackward {
+        spec: KdaSpec,
+        dstate: bool,
+    },
     /// One step of a depthwise causal convolution; see [`Tensor::short_conv`].
     ShortConv,
     /// Scaled dot-product attention over `[batch, heads, time, dim]` queries, keys and
@@ -372,6 +380,8 @@ impl Op {
             Op::LayerNormBackward => "layer_norm_backward",
             Op::RmsNorm { .. } => "rms_norm",
             Op::Rope => "rope",
+            Op::Kda(_) => "kda",
+            Op::KdaBackward { .. } => "kda_backward",
             Op::ShortConv => "short_conv",
             Op::Attention { .. } => "attention",
             Op::AttentionBackward { .. } => "attention_backward",

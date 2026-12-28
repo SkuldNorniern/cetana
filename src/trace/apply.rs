@@ -4,7 +4,7 @@ use super::control::run_body;
 use super::error::TraceResult;
 use super::graph::{Op, ReduceOp};
 use super::record::record_node_with;
-use crate::tensor::{Tensor, TensorError, TensorResult};
+use crate::tensor::{Tensor, TensorError, TensorResult, kda_backward_recorded, kda_recorded};
 
 fn at<'a>(inputs: &[&'a Tensor], index: usize) -> TensorResult<&'a Tensor> {
     inputs
@@ -150,6 +150,11 @@ fn primitive(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
         }
         Op::RmsNorm { eps } => one(x?.rms_norm(at(inputs, 1)?, *eps)),
         Op::Rope => one(x?.rope(at(inputs, 1)?, at(inputs, 2)?)),
+        Op::Kda(spec) => {
+            let (o, s) = kda_recorded(inputs, spec)?;
+            Ok(vec![o, s])
+        }
+        Op::KdaBackward { spec, dstate } => kda_backward_recorded(inputs, spec, *dstate),
         Op::ShortConv => {
             let (y, next) = x?.short_conv(at(inputs, 1)?, at(inputs, 2)?, at(inputs, 3)?)?;
             Ok(vec![y, next])

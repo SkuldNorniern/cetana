@@ -147,7 +147,7 @@ pub(crate) fn jvp_rule(
     let t = |at: usize| ts.get(at).cloned().flatten();
     let one = |r: TensorResult<Tensor>| r.map(|t| vec![Some(t)]);
     Ok(match op {
-        Op::Host(_) | Op::WriteSliceAt { .. } => {
+        Op::Host(_) | Op::WriteSliceAt { .. } | Op::Kda(_) | Op::KdaBackward { .. } => {
             return Err(TensorError::NotDifferentiable { op: op.name() }.into());
         }
         Op::Input(_)

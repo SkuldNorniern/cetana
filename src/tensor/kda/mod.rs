@@ -9,7 +9,7 @@ use crate::device::Device;
 use crate::device::{DeviceBuffer, DeviceError};
 #[cfg(feature = "gpu")]
 use crate::kernels::{KDA_MAX_DIM, KdaShape};
-use crate::trace::forbid;
+use crate::trace::{Op, forbid, pair, record_many};
 
 mod chunked;
 
@@ -24,6 +24,77 @@ const CHUNKED_FROM: usize = CHUNK;
 
 fn invalid() -> TensorError {
     TensorError::Numina(NuminaError::InvalidOperand { op: OP })
+}
+
+/// The recorded form of a [`kda`] call: its scale, whether an initial state follows the
+/// five inputs, and the sequence offsets, held on the host.
+#[derive(Debug, Clone)]
+pub(crate) struct KdaSpec {
+    pub scale: Option<f64>,
+    pub state: bool,
+    pub cu_seqlens: Option<Tensor>,
+}
+
+type Split<'a> = ([&'a Tensor; 5], Option<&'a Tensor>, &'a [&'a Tensor]);
+
+impl KdaSpec {
+    /// The five inputs, the initial state and the inputs after them.
+    fn split<'a>(&self, ins: &'a [&'a Tensor]) -> TensorResult<Split<'a>> {
+        let fixed = 5 + usize::from(self.state);
+        let (&[q, k, v, g, beta], rest) = ins.split_at_checked(5).ok_or(invalid())? else {
+            return Err(invalid());
+        };
+        let state = self.state.then(|| rest.first().copied()).flatten();
+        if self.state && state.is_none() {
+            return Err(invalid());
+        }
+        Ok(([q, k, v, g, beta], state, &ins[fixed.min(ins.len())..]))
+    }
+}
+
+/// [`kda`] over `ins`, the five inputs and the initial state when `spec` has one,
+/// recorded as one node whose launches a jitted step replays.
+pub(crate) fn kda_recorded(ins: &[&Tensor], spec: &KdaSpec) -> TensorResult<(Tensor, Tensor)> {
+    let outs = record_many(
+        || Op::Kda(spec.clone()),
+        ins,
+        || {
+            let (x, state, _) = spec.split(ins)?;
+            let (o, s) = kda(x, state, spec.cu_seqlens.as_ref(), spec.scale)?;
+            Ok(vec![o, s])
+        },
+    )?;
+    pair(outs)
+}
+
+/// [`kda_backward`] over the inputs of [`kda_recorded`] followed by the output gradient
+/// and, with `dstate`, the final state gradient, recorded as one node. Gives the input
+/// gradients and, when `spec` has an initial state, its gradient.
+pub(crate) fn kda_backward_recorded(
+    ins: &[&Tensor],
+    spec: &KdaSpec,
+    dstate: bool,
+) -> TensorResult<Vec<Tensor>> {
+    record_many(
+        || Op::KdaBackward {
+            spec: spec.clone(),
+            dstate,
+        },
+        ins,
+        || {
+            let (x, state, rest) = spec.split(ins)?;
+            let (&dout, ds) = match rest {
+                [dout] if !dstate => (dout, None),
+                [dout, ds] if dstate => (dout, Some(*ds)),
+                _ => return Err(invalid()),
+            };
+            let (grads, dh0) =
+                kda_backward(x, state, spec.cu_seqlens.as_ref(), spec.scale, (dout, ds))?;
+            let mut out = grads.to_vec();
+            out.extend(dh0);
+            Ok(out)
+        },
+    )
 }
 
 /// Extents of one call: `tokens` counts every token of the batch, `spans` holds the

@@ -15,7 +15,7 @@ use super::decompose::decompose;
 use super::error::TraceResult;
 use super::grad::{is_float, pull};
 use super::graph::Op;
-use crate::tensor::{Tensor, TensorError, TensorResult};
+use crate::tensor::{KdaSpec, Tensor, TensorError, TensorResult, kda_backward_recorded};
 pub(crate) use activation::{atan2_vjp, math_vjp, unary_vjp};
 use conv::conv2d_vjp;
 use elementwise::where_vjp;
@@ -115,7 +115,10 @@ pub(crate) fn vjp_rule(
         Op::CustomVjp { .. } | Op::CustomJvp { .. } => {
             return custom_vjp_rule(op, ins, outs, gs, need);
         }
-        Op::While { .. } => return Err(TensorError::NotDifferentiable { op: op.name() }.into()),
+        Op::While { .. } | Op::KdaBackward { .. } => {
+            return Err(TensorError::NotDifferentiable { op: op.name() }.into());
+        }
+        Op::Kda(spec) => return Ok(kda_vjp(spec, ins, outs, gs)?),
         Op::Host(rule) => return (rule.backward)(ins, outs, gs),
         Op::Slogdet | Op::Qr | Op::Eigh | Op::Svd => return Ok(factor_vjp(op, ins, outs, gs)?),
         _ => {}
@@ -135,6 +138,31 @@ pub(crate) fn vjp_rule(
         Some(grads) => Ok(grads),
         None => decomposed(op, ins, gs, need),
     }
+}
+
+/// Gradients of Kimi delta attention from the cotangents of its output and final state.
+fn kda_vjp(
+    spec: &KdaSpec,
+    ins: &[Tensor],
+    outs: &[Tensor],
+    gs: &[Option<Tensor>],
+) -> TensorResult<Vec<Option<Tensor>>> {
+    if gs.iter().all(Option::is_none) {
+        return Ok(vec![None; ins.len()]);
+    }
+    let o = arg(outs, 0)?;
+    let dout = match gs.first().cloned().flatten() {
+        Some(g) => g,
+        None => Tensor::zeros(o.dims(), o.dtype(), &o.device())?,
+    };
+    let dstate = gs.get(1).cloned().flatten();
+    let mut args: Vec<&Tensor> = ins.iter().collect();
+    args.push(&dout);
+    args.extend(dstate.as_ref());
+    let grads = kda_backward_recorded(&args, spec, dstate.is_some())?;
+    let mut grads: Vec<Option<Tensor>> = grads.into_iter().map(Some).collect();
+    grads.resize(ins.len(), None);
+    Ok(grads)
 }
 
 /// Gradients of the several-output factorizations from any subset of output cotangents.
@@ -398,6 +426,8 @@ fn primary_vjp(
         | Op::Qr
         | Op::Eigh
         | Op::Svd
+        | Op::Kda(_)
+        | Op::KdaBackward { .. }
         | Op::Host(_) => return Ok(None),
     }
     .map(Some)?)
