@@ -97,6 +97,12 @@ impl Error for OptimError {
     }
 }
 
+impl From<numina::NuminaError> for OptimError {
+    fn from(error: numina::NuminaError) -> Self {
+        OptimError::Tensor(error.into())
+    }
+}
+
 impl From<TensorError> for OptimError {
     fn from(error: TensorError) -> Self {
         OptimError::Tensor(error)

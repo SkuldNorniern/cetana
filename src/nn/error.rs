@@ -232,6 +232,12 @@ impl From<TreeError> for NnError {
     }
 }
 
+impl From<numina::NuminaError> for NnError {
+    fn from(error: numina::NuminaError) -> Self {
+        NnError::Tensor(error.into())
+    }
+}
+
 impl From<TensorError> for NnError {
     fn from(error: TensorError) -> Self {
         NnError::Tensor(error)

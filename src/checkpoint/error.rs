@@ -204,6 +204,12 @@ impl Error for CheckpointError {
     }
 }
 
+impl From<numina::NuminaError> for CheckpointError {
+    fn from(error: numina::NuminaError) -> Self {
+        CheckpointError::Tensor(error.into())
+    }
+}
+
 impl From<TensorError> for CheckpointError {
     fn from(error: TensorError) -> Self {
         CheckpointError::Tensor(error)
