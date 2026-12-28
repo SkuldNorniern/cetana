@@ -572,21 +572,34 @@ fn join(
 
 /// Map `f`, written for one example, over a batch.
 ///
-/// `in_axes` gives, for the name of each leaf of the argument as
-/// [`names`](crate::tree::names) lists it, the axis that holds the batch, or `None` to
-/// share that leaf between examples; a lone tensor's name is empty. `out_axes` gives
-/// the batch axis of each leaf of the result by name. `f` is traced once per example
+/// `in_axes` gets the index and name of each leaf of the argument, in the order
+/// [`names`](crate::tree::names) lists them, and gives the axis that holds the batch,
+/// or `None` to share that leaf between examples; a lone tensor's name is empty.
+/// `out_axes` gives the batch axis of each leaf of the result the same way, so a flat
+/// list can index a slice of axes: `|i, _| axes[i]`. `f` is traced once per example
 /// signature and replayed with per-operation batching rules; operations without a rule
 /// run once per example and are stacked, which is correct but slow.
 pub fn vmap<A: Tree, O: Tree, E: From<TraceError>>(
     f: impl Fn(&A) -> Result<O, E>,
-    in_axes: impl Fn(&str) -> Option<usize>,
-    out_axes: impl Fn(&str) -> usize,
+    in_axes: impl Fn(usize, &str) -> Option<usize>,
+    out_axes: impl Fn(usize, &str) -> usize,
 ) -> impl Fn(&A) -> Result<O, E> {
     let mapped = Vmapped::new(f);
-    let out_axes = move |out: &O| tree::names(out).iter().map(|n| out_axes(n)).collect();
+    let out_axes = move |out: &O| {
+        let names = tree::names(out);
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| out_axes(i, n))
+            .collect()
+    };
     move |args| {
-        let axes: Vec<_> = tree::names(args).iter().map(|n| in_axes(n)).collect();
+        let names = tree::names(args);
+        let axes: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| in_axes(i, n))
+            .collect();
         mapped.call(args, &axes, &out_axes)
     }
 }
@@ -681,13 +694,13 @@ mod tests {
                 rand(&[3], 4, &device),
             ];
             let want = stacked(&rich, &inputs, &in_axes);
-            let got = flat_vmap(rich, &in_axes, &[0; 5])(&inputs).unwrap();
+            let got =
+                vmap(|v: &Vec<Tensor>| rich(v), |i, _| in_axes[i], |_, _| 0)(&inputs).unwrap();
             assert_close(&got, &want, tol);
-            let at = |n: &str| n.parse::<usize>().unwrap();
             let moved = vmap(
                 |v: &Vec<Tensor>| rich(v),
-                |n| in_axes[at(n)],
-                |n| out_axes[at(n)],
+                |i, _| in_axes[i],
+                |i, _| out_axes[i],
             )(&inputs)
             .unwrap();
             assert_eq!(moved[1].dims(), [2, 2, 4]);
@@ -726,7 +739,7 @@ mod tests {
         ];
         let in_axes = [Some(0), None, Some(0), None, None];
         let want = stacked(&f, &inputs, &in_axes);
-        let got = flat_vmap(f, &in_axes, &[0; 4])(&inputs).unwrap();
+        let got = vmap(|v: &Vec<Tensor>| f(v), |i, _| in_axes[i], |_, _| 0)(&inputs).unwrap();
         assert_close(&got, &want, 0.0);
     }
 

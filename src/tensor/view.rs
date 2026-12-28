@@ -514,8 +514,8 @@ mod tests {
             assert_eq!(host(&tangent), [total]);
             let rows = vmap(
                 |x: &Tensor| grad(|x: &Tensor, (): &()| half(x))(x, &()),
-                |_| Some(0),
-                |_| 0,
+                |_, _| Some(0),
+                |_, _| 0,
             )(&x)
             .unwrap();
             assert_eq!(host(&rows), want);
