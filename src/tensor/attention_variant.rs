@@ -32,7 +32,8 @@ pub enum AttentionPath {
 ///
 /// - `causal` lets query `i` see keys up to `i + tk - tq`.
 /// - `scale` multiplies the scores; `None` is `1 / sqrt(dim)`.
-/// - `mask`, `[tq, tk]` or `[batch, tq, tk]` in the query dtype, is added to the scores.
+/// - `mask`, `[tq, tk]`, `[batch, tq, tk]` or `[batch, heads, tq, tk]` in the query dtype,
+///   is added to the scores.
 /// - `window` keeps the keys fewer than `window` positions before each query (with
 ///   `causal`), or within `window` positions either side of it (without).
 /// - `softcap` maps each scaled score `s` to `softcap * tanh(s / softcap)` before the mask.
@@ -402,6 +403,7 @@ impl Tensor {
                 lengths: c.lengths.is_some(),
                 starts: c.starts.is_some(),
                 mask: c.mask.is_some(),
+                mask_heads: heads_mask(c),
                 window: c.window.unwrap_or(0),
                 softcap: c.softcap.unwrap_or(0.0) as f32,
                 alibi: c.alibi.is_some(),
@@ -610,10 +612,16 @@ fn device_extras(c: &AttentionConfig<'_>) -> TensorResult<Extras> {
 }
 
 #[cfg(feature = "gpu")]
+fn heads_mask(c: &AttentionConfig<'_>) -> bool {
+    c.mask.is_some_and(|m| m.rank() == 4)
+}
+
+#[cfg(feature = "gpu")]
 fn variant(c: &AttentionConfig<'_>) -> AttentionVariant {
     AttentionVariant {
         causal: c.causal,
         mask: c.mask.is_some(),
+        mask_heads: heads_mask(c),
         window: c.window.unwrap_or(0),
         softcap: c.softcap.unwrap_or(0.0) as f32,
         alibi: c.alibi.is_some(),

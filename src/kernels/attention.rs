@@ -39,7 +39,38 @@ pub(crate) struct AttentionShape {
     pub dim: usize,
     pub causal: bool,
     pub scale: f32,
-    pub batched_mask: bool,
+    pub mask: MaskLayout,
+}
+
+/// How an additive mask of `[tq, tk]` rows spreads over the batch and heads: one for all,
+/// one per sequence, or one per sequence and query head.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum MaskLayout {
+    #[default]
+    Shared,
+    Batch,
+    Head,
+}
+
+impl MaskLayout {
+    /// Elements between the masks of consecutive sequences, or of consecutive
+    /// sequence-head pairs for [`MaskLayout::Head`], for `rows` by `tk` each.
+    pub(super) fn stride(self, rows: usize, tk: usize) -> usize {
+        match self {
+            MaskLayout::Shared => 0,
+            MaskLayout::Batch | MaskLayout::Head => rows * tk,
+        }
+    }
+
+    /// Elements of the mask.
+    pub(super) fn len(self, batch: usize, heads: usize, rows: usize, tk: usize) -> Option<usize> {
+        let per = rows.checked_mul(tk)?;
+        match self {
+            MaskLayout::Shared => Some(per),
+            MaskLayout::Batch => batch.checked_mul(per),
+            MaskLayout::Head => batch.checked_mul(heads)?.checked_mul(per),
+        }
+    }
 }
 
 use flash::PUSH;
@@ -51,7 +82,7 @@ let bh = group_id().y
 let b = bh / p.heads
 let h = bh - b * p.heads
 let kh = h / p.group
-let m_base = b * p.m_sb
+let m_base = select(mask_heads == 1u32, bh, b) * p.m_sb
 let shift = p.tk - p.tq
 let q_base = p.q_off + b * p.q_sb + h * p.q_sh
 let k_base = p.k_off + b * p.k_sb + kh * p.k_sh
@@ -66,6 +97,7 @@ fn forward_source(ty: &str, d: usize, rows: usize, keys: usize) -> String {
 kernel attn_fwd(q: device buffer<{ty}>, k: device buffer<{ty}>, v: device buffer<{ty}>, mask: device buffer<{ty}>, out: device mut buffer<{ty}>, lse: device mut buffer<f32>, p: P, id: global_id) {{
 shared ks: array<f32, {kv}>
 shared vs: array<f32, {kv}>
+let mask_heads = (p.flags >> 2u32) & 1u32
 {PROLOGUE}{layout}let row = group_id().x * {rows}u32 + tid
 let qr: array<f32, {d}>
 let o: array<f32, {d}>
@@ -195,6 +227,7 @@ fn dq_source(ty: &str, d: usize, rows: usize, keys: usize) -> String {
 kernel attn_dq(q: device buffer<{ty}>, k: device buffer<{ty}>, v: device buffer<{ty}>, mask: device buffer<{ty}>, dout: device buffer<{ty}>, lse: device buffer<f32>, delta: device buffer<f32>, dq: device mut buffer<{ty}>, p: P, id: global_id) {{
 shared ks: array<f32, {kv}>
 shared vs: array<f32, {kv}>
+let mask_heads = (p.flags >> 2u32) & 1u32
 {PROLOGUE}{layout}let row = group_id().x * {rows}u32 + tid
 let qr: array<f32, {d}>
 let dor: array<f32, {d}>
@@ -289,6 +322,7 @@ shared qs: array<f32, {qd}>
 shared dos: array<f32, {qd}>
 shared ls: array<f32, {queries}>
 shared dls: array<f32, {queries}>
+let mask_heads = (p.flags >> 2u32) & 1u32
 {PROLOGUE}{layout}let col = group_id().x * {rows}u32 + tid
 let dka: array<f32, {d}>
 let dva: array<f32, {d}>
@@ -458,7 +492,7 @@ impl Gpu {
             dim,
             causal,
             scale,
-            batched_mask,
+            mask: layout,
         } = *shape;
         let bad = || DeviceError::InvalidShape { op };
         if dim == 0
@@ -488,8 +522,7 @@ impl Gpu {
         }
         if let Some(mask) = mask {
             expect_dtype(op, mask.dtype(), dtype)?;
-            let rows = if batched_mask { batch * tq } else { tq };
-            if mask.len() != rows * tk {
+            if Some(mask.len()) != layout.len(batch, heads, tq, tk) {
                 return Err(bad());
             }
         }
@@ -499,13 +532,17 @@ impl Gpu {
             count(op, tk)?,
             Scalar::F32(scale),
             Scalar::U32(u32::from(causal)),
-            Scalar::U32(u32::from(mask.is_some()) | u32::from(packed) << 1),
+            Scalar::U32(
+                u32::from(mask.is_some())
+                    | u32::from(packed) << 1
+                    | u32::from(layout == MaskLayout::Head) << 2,
+            ),
         ];
         for view in [q, k, v] {
             scalars.extend(words(op, view)?);
         }
         scalars.push(count(op, heads / kv_heads)?);
-        scalars.push(count(op, if batched_mask { tq * tk } else { 0 })?);
+        scalars.push(count(op, layout.stride(tq, tk))?);
         // The layout is the device's own, not that of `kernel_backend()`; only HIP's staged
         // test run differs.
         let flavor = self.attention_wmma(dtype, dim).then(|| {
@@ -557,6 +594,7 @@ impl Gpu {
             };
             let var = DecodeVariant {
                 mask: mask.is_some(),
+                mask_heads: mask.is_some() && shape.mask == MaskLayout::Head,
                 ..DecodeVariant::default()
             };
             return self.attention_decode_dev(views, inputs, shape, &var);

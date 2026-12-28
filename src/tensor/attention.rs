@@ -5,7 +5,7 @@ use super::error::{TensorError, TensorResult};
 #[cfg(feature = "gpu")]
 use super::gpu::{buffer, dense, wrap};
 #[cfg(feature = "gpu")]
-use crate::kernels::{AttentionGrads, AttentionShape, AttentionView, MAX_HEAD_DIM};
+use crate::kernels::{AttentionGrads, AttentionShape, AttentionView, MAX_HEAD_DIM, MaskLayout};
 use crate::trace::{Op, pair, record_many, triple};
 
 pub(super) const MASKED: f64 = -1e30;
@@ -78,7 +78,10 @@ pub(super) fn check_mask(
         return Err(invalid(op));
     }
     if let Some(mask) = mask {
-        if mask.dims() != [e.tq, e.tk] && mask.dims() != [e.batch, e.tq, e.tk] {
+        if mask.dims() != [e.tq, e.tk]
+            && mask.dims() != [e.batch, e.tq, e.tk]
+            && mask.dims() != [e.batch, e.heads, e.tq, e.tk]
+        {
             return Err(invalid(op));
         }
         q.same_device(mask)?;
@@ -106,7 +109,7 @@ pub(super) fn fold_kv(x: Tensor, e: Extent) -> TensorResult<Tensor> {
     x.reshape(&[b, e.kv_heads, group, t, d])?.sum(&[2], false)
 }
 
-/// A `[batch, tq, tk]` mask shaped to broadcast over heads.
+/// A `[batch, tq, tk]` mask shaped to broadcast over heads; others as they are.
 pub(super) fn batch_mask(mask: &Tensor) -> TensorResult<Tensor> {
     if mask.dims().len() == 3 {
         mask.unsqueeze(1)
@@ -141,7 +144,7 @@ fn scores(
 impl Tensor {
     /// Scaled dot-product attention of `self`, the queries, over `k` and `v`, all shaped
     /// `[batch, heads, time, dim]`. `causal` lets query `i` see keys up to `i + tk - tq`;
-    /// `mask`, shaped `[tq, tk]`, is added to the scores. Gives the output and each row's
+    /// `mask`, shaped as in [`AttentionConfig`], is added to the scores. Gives the output and each row's
     /// log-sum-exp in `f32`, which [`attention_backward`](Tensor::attention_backward)
     /// reads. On a device the fused kernels run where [`device_supported`] accepts the
     /// dtype and shape, and the scores are never stored whole.
@@ -348,7 +351,11 @@ pub(super) fn shape_of(
         dim: e.dim,
         causal,
         scale: scale as f32,
-        batched_mask: mask.is_some_and(|m| m.dims().len() == 3),
+        mask: match mask.map(|m| m.dims().len()) {
+            Some(3) => MaskLayout::Batch,
+            Some(4) => MaskLayout::Head,
+            _ => MaskLayout::Shared,
+        },
     }
 }
 

@@ -1,6 +1,8 @@
 use zengpu::hal::Scalar;
 
-use super::attention::{AttentionShape, AttentionView, MAX_GROUPS_Y, MAX_HEAD_DIM, NEG, fits};
+use super::attention::{
+    AttentionShape, AttentionView, MAX_GROUPS_Y, MAX_HEAD_DIM, MaskLayout, NEG, fits,
+};
 use super::launch::count;
 use super::walk::float_buffer;
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype};
@@ -18,6 +20,7 @@ pub(crate) struct DecodeVariant {
     pub lengths: bool,
     pub starts: bool,
     pub mask: bool,
+    pub mask_heads: bool,
     pub window: usize,
     pub softcap: f32,
     pub alibi: bool,
@@ -33,6 +36,7 @@ impl DecodeVariant {
             | u64::from(self.alibi) << 4
             | u64::from(self.paged) << 5
             | u64::from(self.starts) << 6
+            | u64::from(self.mask_heads) << 7
     }
 }
 
@@ -57,7 +61,7 @@ pub(crate) struct DecodeInputs<'a> {
 }
 
 fn push(var: &DecodeVariant, split: bool) -> String {
-    let mut s = String::from("push P { heads: u32, kv_heads: u32, tk: u32, len_sb: u32");
+    let mut s = String::from("push P { heads: u32, kv_heads: u32, tk: u32");
     if split {
         s.push_str(", scale: f32, q_off: u32, q_sb: u32, q_sh: u32, k_off: u32, k_sb: u32, k_sh: u32, k_st: u32, v_off: u32, v_sb: u32, v_sh: u32, v_st: u32, m_sb: u32");
     }
@@ -65,14 +69,11 @@ fn push(var: &DecodeVariant, split: bool) -> String {
     if var.window > 0 {
         s.push_str(", window: u32");
     }
-    if var.starts {
-        s.push_str(", st_sb: u32");
-    }
     if var.softcap > 0.0 && split {
         s.push_str(", softcap: f32");
     }
     if var.paged && split {
-        s.push_str(", npages: u32, page: u32, p_sb: u32, p_sh: u32");
+        s.push_str(", npages: u32, page: u32, p_sb: u32");
     }
     s.push_str(" }");
     s
@@ -89,13 +90,24 @@ fn lengths_param(var: &DecodeVariant) -> String {
     s
 }
 
+/// Which of the lengths and starts hold one entry per sequence rather than one for all.
+#[derive(Clone, Copy)]
+struct PerRow {
+    lengths: bool,
+    starts: bool,
+}
+
+fn row_of(per_row: bool) -> &'static str {
+    if per_row { "b" } else { "0u32" }
+}
+
 /// Code giving `n`, the visible keys of sequence `b`, and `start`, the first of them.
-fn visible(var: &DecodeVariant) -> String {
+fn visible(var: &DecodeVariant, rows: PerRow) -> String {
     let mut s = if var.lengths {
-        "let raw = lens[b * p.len_sb]
+        "let raw = lens[{at}]
 let n = min(select(raw < i32(0u32), 0u32, u32(raw)), p.tk)
 "
-        .to_string()
+        .replace("{at}", row_of(rows.lengths))
     } else {
         "let n = p.tk\n".to_string()
     };
@@ -105,7 +117,7 @@ let n = min(select(raw < i32(0u32), 0u32, u32(raw)), p.tk)
         s.push_str("let start: u32 = 0u32\n");
     }
     if var.starts {
-        s.push_str("let first_key = starts[b * p.st_sb]\nstart = max(start, select(first_key < i32(0u32), 0u32, u32(first_key)))\n");
+        s.push_str(&format!("let first_key = starts[{}]\nstart = max(start, select(first_key < i32(0u32), 0u32, u32(first_key)))\n", row_of(rows.starts)));
     }
     s
 }
@@ -121,7 +133,7 @@ let ok = key < n && key >= start
     }
     "let vi = first + tid
 let slot = min(vi / p.page, p.npages - 1u32)
-let pg = pages[b * p.p_sb + kh * p.p_sh + slot]
+let pg = pages[b * p.p_sb + kh * select(p.p_sb == p.npages, 0u32, p.npages) + slot]
 let held = vi < vt && pg >= i32(0u32) && u32(max(pg, i32(0u32))) < (p.tk + p.page - 1u32) / p.page
 let key = select(held, u32(max(pg, i32(0u32))) * p.page + vi - slot * p.page, p.tk)
 let ok = held && key < n && key >= start
@@ -129,7 +141,7 @@ let ok = held && key < n && key >= start
     .to_string()
 }
 
-fn split_source(ty: &str, d: usize, group: usize, var: &DecodeVariant) -> String {
+fn split_source(ty: &str, d: usize, group: usize, var: &DecodeVariant, rows: PerRow) -> String {
     let mut params = String::new();
     if var.paged {
         params.push_str("pages: device buffer<i32>, ");
@@ -145,7 +157,11 @@ fn split_source(ty: &str, d: usize, group: usize, var: &DecodeVariant) -> String
         score.push_str("s = p.softcap * tanh(s / p.softcap)\n");
     }
     if var.mask {
-        score.push_str("s = s + mask[b * p.m_sb + kr]\n");
+        score.push_str(if var.mask_heads {
+            "s = s + mask[(b * p.heads + kh * {group}u32 + g) * p.m_sb + kr]\n"
+        } else {
+            "s = s + mask[b * p.m_sb + kr]\n"
+        });
     }
     if var.alibi {
         score.push_str("s = s + slopes[kh * {group}u32 + g] * (f32(key) - f32(n - 1u32))\n");
@@ -229,7 +245,7 @@ part[((row0 + g) * p.chunks + c) * {d}u32 + tid] = acc[g]
         push = push(var, true),
         lens = lengths_param(var),
         pn = group * CHUNK,
-        visible = visible(var),
+        visible = visible(var, rows),
         qloads = qn.div_ceil(CHUNK),
         key_of = key_of(var),
         live = if var.paged {
@@ -241,7 +257,7 @@ part[((row0 + g) * p.chunks + c) * {d}u32 + tid] = acc[g]
     )
 }
 
-fn merge_source(ty: &str, d: usize, var: &DecodeVariant) -> String {
+fn merge_source(ty: &str, d: usize, var: &DecodeVariant, rows: PerRow) -> String {
     format!(
         "{push}
 @workgroup_size({CHUNK})
@@ -281,7 +297,7 @@ lse[row] = mx + log(safe)
         } else {
             format!(
                 "{}let c0 = start / {CHUNK}u32\nlet c1 = (n + {}u32) / {CHUNK}u32\n",
-                visible(var),
+                visible(var, rows),
                 CHUNK - 1
             )
         },
@@ -321,7 +337,7 @@ impl Gpu {
             tk,
             dim,
             scale,
-            batched_mask,
+            mask: layout,
             ..
         } = *shape;
         let bad = || DeviceError::InvalidShape { op };
@@ -332,6 +348,7 @@ impl Gpu {
             || var.lengths != inputs.lengths.is_some()
             || var.starts != inputs.starts.is_some()
             || var.mask != inputs.mask.is_some()
+            || var.mask_heads != (var.mask && layout == MaskLayout::Head)
             || var.alibi != inputs.slopes.is_some()
             || var.paged != inputs.pages.is_some()
             || !(var.softcap >= 0.0 && var.softcap.is_finite())
@@ -365,27 +382,25 @@ impl Gpu {
         {
             return Err(bad());
         }
-        let len_sb = match inputs.lengths {
-            Some(lens) if lens.len() == batch => 1,
-            Some(lens) if lens.len() == 1 => 0,
-            Some(_) => return Err(bad()),
-            None => 0,
+        let per_row = |b: Option<&DeviceBuffer>| match b {
+            Some(b) if b.len() == batch => Ok(true),
+            Some(b) if b.len() == 1 => Ok(false),
+            Some(_) => Err(bad()),
+            None => Ok(false),
+        };
+        let per = PerRow {
+            lengths: per_row(inputs.lengths)?,
+            starts: per_row(inputs.starts)?,
         };
         if let Some(lens) = inputs.lengths {
             expect_dtype(op, lens.dtype(), numina::DType::I32)?;
         }
-        let st_sb = match inputs.starts {
-            Some(st) if st.len() == batch => 1,
-            Some(st) if st.len() == 1 => 0,
-            Some(_) => return Err(bad()),
-            None => 0,
-        };
         if let Some(st) = inputs.starts {
             expect_dtype(op, st.dtype(), numina::DType::I32)?;
         }
         if let Some(mask) = inputs.mask {
             expect_dtype(op, mask.dtype(), dtype)?;
-            if mask.len() != if batched_mask { batch * tk } else { tk } {
+            if Some(mask.len()) != layout.len(batch, heads, 1, tk) {
                 return Err(bad());
             }
         }
@@ -403,7 +418,7 @@ impl Gpu {
         let part = self.alloc_dev_dtype(rows * chunks.max(1) * dim, numina::DType::F32)?;
         let stats = self.alloc_dev_dtype(rows * chunks.max(1) * 2, numina::DType::F32)?;
         let word = |v: usize| count(op, v);
-        let head = [word(heads)?, word(kv_heads)?, word(tk)?, word(len_sb)?];
+        let head = [word(heads)?, word(kv_heads)?, word(tk)?];
         let mut scalars = head.to_vec();
         scalars.push(Scalar::F32(scale));
         scalars.extend([word(q.offset)?, word(q.strides[0])?, word(q.strides[1])?]);
@@ -415,27 +430,18 @@ impl Gpu {
                 word(view.strides[2])?,
             ]);
         }
-        scalars.push(word(if batched_mask { tk } else { 0 })?);
+        scalars.push(word(layout.stride(1, tk))?);
         scalars.push(word(chunks)?);
         let mut tail = Vec::new();
         if var.window > 0 {
             tail.push(word(var.window)?);
-        }
-        if var.starts {
-            tail.push(word(st_sb)?);
         }
         scalars.extend(tail.iter().copied());
         if var.softcap > 0.0 {
             scalars.push(Scalar::F32(var.softcap));
         }
         if let Some(t) = inputs.pages {
-            let sh = if t.heads == 1 { 0 } else { t.count };
-            scalars.extend([
-                word(t.count)?,
-                word(t.size)?,
-                word(t.heads * t.count)?,
-                word(sh)?,
-            ]);
+            scalars.extend([word(t.count)?, word(t.size)?, word(t.heads * t.count)?]);
             word(span)?;
             word(tk + t.size)?;
         }
@@ -446,12 +452,16 @@ impl Gpu {
         buffers.extend(inputs.mask);
         buffers.extend(inputs.slopes);
         buffers.extend([&part, &stats]);
-        let key = dim as u64 | (group as u64) << 8 | var.flags() << 16;
+        let key = dim as u64
+            | (group as u64) << 8
+            | var.flags() << 16
+            | u64::from(per.lengths) << 32
+            | u64::from(per.starts) << 33;
         let too_big = || DeviceError::SizeOverflow { op };
         if chunks > 0 {
             self.launch_grid(
                 Kernel::new("attn_decode", ty).with(key),
-                || Ok(split_source(ty, dim, group, var)),
+                || Ok(split_source(ty, dim, group, var, per)),
                 &buffers,
                 &scalars,
                 [
@@ -469,7 +479,7 @@ impl Gpu {
         buffers.extend([&part, &stats, &out, &lse]);
         self.launch_grid(
             Kernel::new("attn_decode_merge", ty).with(key),
-            || Ok(merge_source(ty, dim, var)),
+            || Ok(merge_source(ty, dim, var, per)),
             &buffers,
             &merge_scalars,
             [u32::try_from(rows).map_err(|_| too_big())?, 1, 1],

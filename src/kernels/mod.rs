@@ -41,7 +41,9 @@ mod unary;
 mod update;
 mod walk;
 
-pub(crate) use attention::{AttentionGrads, AttentionShape, AttentionView, MAX_HEAD_DIM};
+pub(crate) use attention::{
+    AttentionGrads, AttentionShape, AttentionView, MAX_HEAD_DIM, MaskLayout,
+};
 pub(crate) use attention_variant::{AttentionVariant, VariantInputs};
 pub(crate) use ctc::CtcShape;
 pub(crate) use decode::{DecodeInputs, DecodeVariant, PageTable};

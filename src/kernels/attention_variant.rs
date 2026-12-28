@@ -1,8 +1,8 @@
 use zengpu::hal::Scalar;
 
 use super::attention::{
-    AttentionShape, AttentionView, MAX_GROUPS_Y, MAX_HEAD_DIM, NEG, PROLOGUE, delta_source,
-    dkv_queries, fits, words,
+    AttentionShape, AttentionView, MAX_GROUPS_Y, MAX_HEAD_DIM, MaskLayout, NEG, PROLOGUE,
+    delta_source, dkv_queries, fits, words,
 };
 use super::launch::{count, groups_for};
 use super::walk::float_buffer;
@@ -16,6 +16,7 @@ use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect
 pub(crate) struct AttentionVariant {
     pub causal: bool,
     pub mask: bool,
+    pub mask_heads: bool,
     pub window: usize,
     pub softcap: f32,
     pub alibi: bool,
@@ -30,6 +31,7 @@ impl AttentionVariant {
             | u64::from(self.packed) << 3
             | u64::from(self.causal) << 4
             | u64::from(self.mask) << 5
+            | u64::from(self.mask_heads) << 6
     }
 }
 
@@ -207,6 +209,7 @@ fn forward_source(ty: &str, d: usize, rows: usize, keys: usize, var: &AttentionV
 kernel attn_fwd_var(q: device buffer<{ty}>, k: device buffer<{ty}>, v: device buffer<{ty}>, {params}out: device mut buffer<{ty}>, lse: device mut buffer<f32>, p: P, id: global_id) {{
 shared ks: array<f32, {kv}>
 shared vs: array<f32, {kv}>
+let mask_heads = {heads}u32
 {PROLOGUE}let row = group_id().x * {rows}u32 + tid
 {range}{rdoc}let qr: array<f32, {d}>
 let o: array<f32, {d}>
@@ -263,6 +266,7 @@ lse[bh * p.tq + row] = m + log(max(denom, 1.0e-30))
 }}
 ",
         push = push(var),
+        heads = u32::from(var.mask_heads),
         params = params(var, ty),
         kv = keys * d,
         range = key_range(var, rows),
@@ -281,6 +285,7 @@ fn dq_source(ty: &str, d: usize, rows: usize, keys: usize, var: &AttentionVarian
 kernel attn_dq_var(q: device buffer<{ty}>, k: device buffer<{ty}>, v: device buffer<{ty}>, {params}dout: device buffer<{ty}>, lse: device buffer<f32>, delta: device buffer<f32>, dq: device mut buffer<{ty}>, p: P, id: global_id) {{
 shared ks: array<f32, {kv}>
 shared vs: array<f32, {kv}>
+let mask_heads = {heads}u32
 {PROLOGUE}let row = group_id().x * {rows}u32 + tid
 {range}{rdoc}let qr: array<f32, {d}>
 let dor: array<f32, {d}>
@@ -325,6 +330,7 @@ dq[(bh * p.tq + row) * {d}u32 + d] = acc[d] * p.scale
 }}
 ",
         push = push(var),
+        heads = u32::from(var.mask_heads),
         params = params(var, ty),
         kv = keys * d,
         range = key_range(var, rows),
@@ -380,6 +386,7 @@ shared qs: array<f32, {qd}>
 shared dos: array<f32, {qd}>
 shared ls: array<f32, {queries}>
 shared dls: array<f32, {queries}>
+let mask_heads = {heads}u32
 {PROLOGUE}let col = group_id().x * {rows}u32 + tid
 {range}{cdoc}let dka: array<f32, {d}>
 let dva: array<f32, {d}>
@@ -451,6 +458,7 @@ dv[(bh * p.tk + col) * {d}u32 + d] = dva[d]
 }}
 ",
         push = push(var),
+        heads = u32::from(var.mask_heads),
         params = params(var, ty),
         kr = rows * pitch,
         qd = queries * d,
@@ -490,7 +498,7 @@ impl Gpu {
             dim,
             causal,
             scale,
-            batched_mask,
+            mask: layout,
         } = *shape;
         let bad = || DeviceError::InvalidShape { op };
         if dim == 0
@@ -501,6 +509,7 @@ impl Gpu {
             || heads % kv_heads != 0
             || var.causal != causal
             || var.mask != inputs.mask.is_some()
+            || var.mask_heads != (layout == MaskLayout::Head)
             || var.alibi != inputs.slopes.is_some()
             || var.packed != inputs.cu_seqlens.is_some()
             || (var.packed && (batch != 1 || tq != tk))
@@ -525,8 +534,7 @@ impl Gpu {
         }
         if let Some(mask) = inputs.mask {
             expect_dtype(op, mask.dtype(), dtype)?;
-            let rows = if batched_mask { batch * tq } else { tq };
-            if mask.len() != rows * tk {
+            if Some(mask.len()) != layout.len(batch, heads, tq, tk) {
                 return Err(bad());
             }
         }
@@ -554,7 +562,7 @@ impl Gpu {
             scalars.extend(words(op, view)?);
         }
         scalars.push(count(op, heads / kv_heads)?);
-        scalars.push(count(op, if batched_mask { tq * tk } else { 0 })?);
+        scalars.push(count(op, layout.stride(tq, tk))?);
         if var.window > 0 {
             scalars.push(count(op, var.window)?);
         }

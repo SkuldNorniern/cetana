@@ -729,6 +729,32 @@ mod tests {
         outputs_agree(&heads, &long, &device);
         outputs_agree(&rows, &long, &device);
         outputs_agree(&odd, &long, &device);
+        let every = |v: &[Tensor]| {
+            let device = v[0].device();
+            let pages = ids(&per_head, &[2, 2, 1, 5], &device);
+            let lengths = ids(&[290, 260], &[2], &device);
+            let starts = ids(&[20, 100], &[2], &device);
+            let slopes = Tensor::from_slice(&[0.1f32; 8], &[8], &device)?;
+            let bias = tensor(
+                &input(&[2, 8, 1, 300], 204, -1.0, 0.0),
+                v[0].dtype(),
+                &device,
+            );
+            let config = AttentionConfig {
+                causal: true,
+                scale: Some(0.3),
+                mask: Some(&bias),
+                window: Some(200),
+                softcap: Some(4.0),
+                alibi: Some(&slopes),
+                lengths: Some(&lengths),
+                starts: Some(&starts),
+                pages: Some((&pages, 16)),
+                ..Default::default()
+            };
+            attention(&v[0], &v[1], &v[2], &config)
+        };
+        outputs_agree(&every, &long, &device);
     }
 
     fn conv_step(v: &[Tensor], starts: &[bool]) -> NnResult<Tensor> {
@@ -817,6 +843,84 @@ mod tests {
         outputs_agree(&plain, &long, &device);
         outputs_agree(&all, &long, &device);
         outputs_agree(&shared, &long, &device);
+    }
+
+    fn head_biased(
+        v: &[Tensor],
+        window: Option<usize>,
+        lengths: Option<&[i32]>,
+    ) -> NnResult<Tensor> {
+        let device = v[0].device();
+        let (batch, heads, tq) = (v[0].dims()[0], v[0].dims()[1], v[0].dims()[2]);
+        let tk = v[1].dims()[2];
+        let bias = tensor(
+            &input(&[batch, heads, tq, tk], 194, -2.0, 1.0),
+            v[0].dtype(),
+            &device,
+        );
+        let lengths = lengths.map(|l| ids(l, &[l.len()], &device));
+        let config = AttentionConfig {
+            causal: true,
+            scale: Some(0.3),
+            mask: Some(&bias),
+            window,
+            lengths: lengths.as_ref(),
+            ..Default::default()
+        };
+        attention(&v[0], &v[1], &v[2], &config)
+    }
+
+    #[test]
+    fn per_head_bias_matches_each_head_and_device() {
+        let small = [
+            input(&[2, 4, 5, 8], 195, -1.0, 1.0),
+            input(&[2, 2, 6, 8], 196, -1.0, 1.0),
+            input(&[2, 2, 6, 8], 197, -1.0, 1.0),
+        ];
+        let plain = |v: &[Tensor]| head_biased(v, None, None);
+        let slid = |v: &[Tensor]| head_biased(v, Some(3), None);
+        check_numeric(&plain, &small, 1e-5);
+        check_numeric(&slid, &small, 1e-5);
+        let cpu = Device::cpu();
+        let ts: Vec<Tensor> = small.iter().map(|i| tensor(i, DType::F32, &cpu)).collect();
+        let got = plain(&ts).unwrap();
+        let bias = tensor(&input(&[2, 4, 5, 6], 194, -2.0, 1.0), DType::F32, &cpu);
+        for h in 0..4 {
+            let kv = |t: &Tensor| t.narrow(h / 2, 1, 1).unwrap();
+            let mask = bias.narrow(h, 1, 1).unwrap().squeeze(1).unwrap();
+            let config = AttentionConfig {
+                causal: true,
+                scale: Some(0.3),
+                mask: Some(&mask),
+                ..Default::default()
+            };
+            let q = ts[0].narrow(h, 1, 1).unwrap();
+            let want = attention(&q, &kv(&ts[1]), &kv(&ts[2]), &config).unwrap();
+            let (want, got) = (
+                want.to_vec::<f32>().unwrap(),
+                got.narrow(h, 1, 1).unwrap().to_vec::<f32>().unwrap(),
+            );
+            assert!(want.iter().zip(&got).all(|(a, b)| (a - b).abs() < 1e-6));
+        }
+        let wide = [
+            input(&[2, 4, 70, 64], 198, -1.0, 1.0),
+            input(&[2, 2, 70, 64], 199, -1.0, 1.0),
+            input(&[2, 2, 70, 64], 200, -1.0, 1.0),
+        ];
+        let slid = |v: &[Tensor]| head_biased(v, Some(30), None);
+        for (dtype, tol) in [(DType::F32, 2e-3), (DType::BF16, 6e-2)] {
+            check_device(&plain, &wide, dtype, tol);
+            check_device(&slid, &wide, dtype, tol);
+        }
+        let Some(device) = gpu() else { return };
+        let long = [
+            input(&[2, 8, 1, 64], 201, -1.0, 1.0),
+            input(&[2, 2, 300, 64], 202, -1.0, 1.0),
+            input(&[2, 2, 300, 64], 203, -1.0, 1.0),
+        ];
+        let step = |v: &[Tensor]| head_biased(v, None, Some(&[300, 140]));
+        outputs_agree(&step, &long, &device);
+        outputs_agree(&plain, &wide, &device);
     }
 
     #[test]

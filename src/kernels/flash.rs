@@ -56,7 +56,7 @@ let bh = group_id().y
 let b = bh / p.heads
 let h = bh - b * p.heads
 let kh = h / p.group
-let m_base = b * p.m_sb
+let m_base = select((p.flags & 4u32) != 0u32, bh, b) * p.m_sb
 let shift = p.tk - p.tq
 let q_base = p.q_off + b * p.q_sb + h * p.q_sh
 let k_base = p.k_off + b * p.k_sb + kh * p.k_sh
