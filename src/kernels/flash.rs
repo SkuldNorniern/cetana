@@ -1,7 +1,8 @@
 //! Attention on wave matrix instructions for `bf16`. A wave owns 16 queries (forward and
 //! `dq`) or 16 keys (`dk`, `dv`). The forward and `dq` kernels hold scores transposed, a lane
 //! holding one query and eight keys, so the softmax statistics are lane-local and the
-//! probabilities feed the next product from registers.
+//! probabilities feed the next product from registers. Exponentials use the hardware
+//! `fast_exp`, a few ulp from `exp`, since the probabilities are rounded to `bf16` anyway.
 
 pub(super) const WAVES: usize = 4;
 pub(super) const THREADS: usize = 32 * WAVES;
@@ -327,7 +328,7 @@ v{kb}_{i} = select(ok{kb}_{i}, v{kb}_{i}, {NEG})"
     t.line(
         "tmax = max(tmax, subgroup_shuffle_xor(tmax, 16u32))
 let mn = max(m, tmax)
-let alpha = exp(m - mn)
+let alpha = fast_exp(m - mn)
 denom = denom * alpha",
     );
     for c in 0..dc {
@@ -344,7 +345,7 @@ denom = denom * alpha",
         let mut vals = Vec::new();
         for i in 0..8 {
             t.line(format!(
-                "let pj{kb}_{i} = select(v{kb}_{i} > -1.0e29, exp(v{kb}_{i} - mn), 0.0)
+                "let pj{kb}_{i} = select(v{kb}_{i} > -1.0e29, fast_exp(v{kb}_{i} - mn), 0.0)
 denom = denom + pj{kb}_{i}"
             ));
             vals.push(format!("pj{kb}_{i}"));
@@ -525,7 +526,7 @@ dp{kb} = mma(fv{kb}_{c}, fg{c}, dp{kb})",
             whole_tile("q0 + wave * 16u32", 16, &format!("j0 + {}u32", kb * 16), 16)
         ));
         for i in 0..8 {
-            t.line(format!("pj{kb}_{i} = exp(sc{kb}_{i} - lr)"));
+            t.line(format!("pj{kb}_{i} = fast_exp(sc{kb}_{i} - lr)"));
         }
         t.line("} else {");
         for i in 0..8 {
@@ -541,7 +542,7 @@ dp{kb} = mma(fv{kb}_{c}, fg{c}, dp{kb})",
             );
             t.line(format!(
                 "let ok{kb}_{i} = key{kb}_{i} < p.tk && qrow < p.tq && (p.causal == 0u32 || key{kb}_{i} <= qrow + shift)
-pj{kb}_{i} = select(ok{kb}_{i}, exp(sc{kb}_{i} - lr), 0.0)"
+pj{kb}_{i} = select(ok{kb}_{i}, fast_exp(sc{kb}_{i} - lr), 0.0)"
             ));
         }
         t.line("}");
@@ -730,7 +731,9 @@ let pj{qb}_{i}: f32 = 0.0",
             whole_tile(&format!("q0 + {}u32", qb * 16), 16, "k0 + wave * 16u32", 16)
         ));
         for i in 0..8 {
-            t.line(format!("pj{qb}_{i} = exp(sc{qb}_{i} - ls[ql{qb}_{i}])"));
+            t.line(format!(
+                "pj{qb}_{i} = fast_exp(sc{qb}_{i} - ls[ql{qb}_{i}])"
+            ));
         }
         t.line("} else {");
         for i in 0..8 {
@@ -743,7 +746,7 @@ let pj{qb}_{i}: f32 = 0.0",
             );
             t.line(format!(
                 "let ok{qb}_{i} = key < p.tk && qi{qb}_{i} < p.tq && (p.causal == 0u32 || key <= qi{qb}_{i} + shift)
-pj{qb}_{i} = select(ok{qb}_{i}, exp(sc{qb}_{i} - ls[ql{qb}_{i}]), 0.0)"
+pj{qb}_{i} = select(ok{qb}_{i}, fast_exp(sc{qb}_{i} - ls[ql{qb}_{i}]), 0.0)"
             ));
         }
         t.line("}");
