@@ -59,6 +59,22 @@ pub(crate) enum RuleStep {
         beta2: f32,
         keep: f32,
     },
+    /// `w * keep + g * rest`: a moving average of `g` kept in `w`.
+    Blend {
+        keep: f32,
+        rest: f32,
+    },
+    /// `w * keep - g * lr` for a finished direction `g`.
+    Apply {
+        lr: f32,
+        keep: f32,
+    },
+    /// Muon's momentum in the one slot, and its update direction, Nesterov or not, written
+    /// to `w`.
+    MuonMomentum {
+        momentum: f32,
+        nesterov: bool,
+    },
 }
 
 impl RuleStep {
@@ -67,7 +83,8 @@ impl RuleStep {
             RuleStep::RmsProp {
                 momentum, centered, ..
             } => 1 + usize::from(centered) + usize::from(momentum > 0.0),
-            RuleStep::Adagrad { .. } | RuleStep::Lion { .. } => 1,
+            RuleStep::Adagrad { .. } | RuleStep::Lion { .. } | RuleStep::MuonMomentum { .. } => 1,
+            RuleStep::Blend { .. } | RuleStep::Apply { .. } => 0,
         }
     }
 
@@ -78,6 +95,9 @@ impl RuleStep {
             } => u64::from(centered) | u64::from(momentum > 0.0) << 1,
             RuleStep::Adagrad { .. } => 4,
             RuleStep::Lion { .. } => 5,
+            RuleStep::Blend { .. } => 6,
+            RuleStep::Apply { .. } => 7,
+            RuleStep::MuonMomentum { nesterov, .. } => 8 | u64::from(nesterov) << 4,
         }
     }
 
@@ -98,6 +118,9 @@ impl RuleStep {
                 beta2,
                 keep,
             } => vec![lr, beta1, beta2, keep],
+            RuleStep::Blend { keep, rest } => vec![keep, rest],
+            RuleStep::Apply { lr, keep } => vec![lr, keep],
+            RuleStep::MuonMomentum { momentum, .. } => vec![momentum],
         }
     }
 
@@ -106,6 +129,9 @@ impl RuleStep {
             RuleStep::RmsProp { .. } => &["lr", "alpha", "eps", "momentum", "l2"],
             RuleStep::Adagrad { .. } => &["rate", "eps", "l2"],
             RuleStep::Lion { .. } => &["lr", "beta1", "beta2", "keep"],
+            RuleStep::Blend { .. } => &["keep", "rest"],
+            RuleStep::Apply { .. } => &["lr", "keep"],
+            RuleStep::MuonMomentum { .. } => &["momentum"],
         };
         let mut push = String::from("push P { n: u32");
         for name in names {
@@ -172,6 +198,22 @@ w[i] = wv * p.keep - dir * p.lr
 s0[i] = m * p.beta2 + gv * (1.0 - p.beta2)
 ",
             ),
+            RuleStep::Blend { .. } => String::from("w[i] = wv * p.keep + g[i] * p.rest\n"),
+            RuleStep::Apply { .. } => String::from("w[i] = wv * p.keep - g[i] * p.lr\n"),
+            RuleStep::MuonMomentum { nesterov, .. } => {
+                let dir = if nesterov {
+                    "gv * (1.0 - p.momentum) + buf * p.momentum"
+                } else {
+                    "buf"
+                };
+                format!(
+                    "let gv = g[i]
+let buf = s0[i] * p.momentum + gv * (1.0 - p.momentum)
+s0[i] = buf
+w[i] = {dir}
+"
+                )
+            }
         };
         format!(
             "{push}

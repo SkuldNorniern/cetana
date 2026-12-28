@@ -665,7 +665,7 @@ mod tests {
     fn fused_composed_and_host_updates_agree() {
         let Some(gpu) = gpu_device() else { return };
         let values: Vec<f32> = (0..24).map(|i| (i as f32 * 0.37).sin()).collect();
-        fn check<R: UpdateRule>(rule: R, decay: f64, gpu: &Device, values: &[f32]) {
+        fn check<R: UpdateRule>(rule: R, decay: f64, gpu: &Device, values: &[f32], dims: &[usize]) {
             let optimizer = RuleOptimizer::new(rule).unwrap();
             let mut results = Vec::new();
             for (device, on_device) in [
@@ -673,7 +673,7 @@ mod tests {
                 (gpu.clone(), true),
                 (Device::cpu(), false),
             ] {
-                let mut w = make(values, &[4, 6], &device);
+                let mut w = make(values, dims, &device);
                 let mut state = optimizer.init_with(&w, |_, _| Hyper::decay(decay)).unwrap();
                 let mut lr = lr_tensor(1e-2).unwrap();
                 if on_device {
@@ -698,18 +698,24 @@ mod tests {
                 centered: true,
                 ..RmsPropConfig::default()
             };
-            check(rms, decay, &gpu, &values);
-            check(RmsPropConfig::default(), decay, &gpu, &values);
+            check(rms, decay, &gpu, &values, &[4, 6]);
+            check(RmsPropConfig::default(), decay, &gpu, &values, &[4, 6]);
             let ada = AdagradConfig {
                 lr_decay: 0.1,
                 initial_accumulator: 0.2,
                 ..AdagradConfig::default()
             };
-            check(ada, decay, &gpu, &values);
-            check(LionConfig::default(), decay, &gpu, &values);
-            check(AdafactorConfig::default(), decay, &gpu, &values);
-            check(RowAdagradConfig::default(), decay, &gpu, &values);
-            check(MuonConfig::default(), decay, &gpu, &values);
+            check(ada, decay, &gpu, &values, &[4, 6]);
+            check(LionConfig::default(), decay, &gpu, &values, &[4, 6]);
+            check(AdafactorConfig::default(), decay, &gpu, &values, &[4, 6]);
+            check(AdafactorConfig::default(), decay, &gpu, &values, &[24]);
+            let plain = MuonConfig {
+                nesterov: false,
+                ..MuonConfig::default()
+            };
+            check(plain, decay, &gpu, &values, &[4, 6]);
+            check(RowAdagradConfig::default(), decay, &gpu, &values, &[4, 6]);
+            check(MuonConfig::default(), decay, &gpu, &values, &[4, 6]);
         }
     }
 

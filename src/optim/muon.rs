@@ -1,8 +1,8 @@
 use numina::DType;
 
 use super::error::{OptimError, OptimResult, require};
-use super::rule::{RuleOptimizer, StepHyper, UpdateRule, decay_keep, slot};
-use crate::tensor::Tensor;
+use super::rule::{HostStep, RuleOptimizer, StepHyper, UpdateRule, decay_keep, slot};
+use crate::tensor::{RuleUpdate, Tensor};
 
 /// How [`Muon`] scales the learning rate for an `[a, b]` matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,5 +142,34 @@ impl UpdateRule for MuonConfig {
         let decayed = w.mul(&decay_keep(hyper)?)?;
         let rate = hyper.lr.mul_scalar(self.lr_factor(a, b))?;
         Ok(decayed.sub(&update.mul(&rate)?)?)
+    }
+
+    fn update_in_place(
+        &self,
+        w: &Tensor,
+        grad: &Tensor,
+        state: &[Option<Tensor>],
+        hyper: &HostStep,
+    ) -> OptimResult<bool> {
+        let &[a, b] = w.dims() else {
+            return Ok(false);
+        };
+        let momentum = slot(state, 0, SLOTS[0])?;
+        if !momentum.updates_in_place() {
+            return Ok(false);
+        }
+        let direction = Tensor::zeros(&[a, b], DType::F32, &w.device())?;
+        let carry = RuleUpdate::MuonMomentum {
+            momentum: self.momentum,
+            nesterov: self.nesterov,
+        };
+        direction.rule_update_(grad, &[&momentum], &carry)?;
+        let update = self.orthogonalize(&direction)?;
+        let apply = RuleUpdate::Apply {
+            lr: hyper.lr * self.lr_factor(a, b),
+            keep: 1.0 - hyper.lr * hyper.weight_decay,
+        };
+        w.rule_update_(&update, &[], &apply)?;
+        Ok(true)
     }
 }

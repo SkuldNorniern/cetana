@@ -106,6 +106,21 @@ pub(crate) enum RuleUpdate {
         beta2: f64,
         keep: f64,
     },
+    /// `w * keep + grad * rest`.
+    Blend {
+        keep: f64,
+        rest: f64,
+    },
+    /// `w * keep - grad * lr`.
+    Apply {
+        lr: f64,
+        keep: f64,
+    },
+    /// The momentum slot updated, and the update direction written to `w`.
+    MuonMomentum {
+        momentum: f64,
+        nesterov: bool,
+    },
 }
 
 #[cfg(feature = "gpu")]
@@ -142,6 +157,18 @@ impl RuleUpdate {
                 beta1: beta1 as f32,
                 beta2: beta2 as f32,
                 keep: keep as f32,
+            },
+            RuleUpdate::Blend { keep, rest } => RuleStep::Blend {
+                keep: keep as f32,
+                rest: rest as f32,
+            },
+            RuleUpdate::Apply { lr, keep } => RuleStep::Apply {
+                lr: lr as f32,
+                keep: keep as f32,
+            },
+            RuleUpdate::MuonMomentum { momentum, nesterov } => RuleStep::MuonMomentum {
+                momentum: momentum as f32,
+                nesterov,
             },
         }
     }
