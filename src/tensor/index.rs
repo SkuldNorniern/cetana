@@ -170,6 +170,9 @@ impl Tensor {
         if self.on_gpu() {
             return super::gpu::gather(self, axis, index);
         }
+        if let Some(out) = self.gather_host_bytes(axis, index)? {
+            return Ok(out);
+        }
         let values = float_values("gather", self)?;
         let indices = index_values(index)?;
         let (base, step, len) = axis_offsets(self.dims(), axis, index.dims())?;
@@ -179,6 +182,36 @@ impl Tensor {
             out.push(values[offset + j * step as usize]);
         }
         from_values(out, index.dims(), self.dtype())
+    }
+
+    /// [`gather`](Tensor::gather) of a row-major host tensor copying only the picked
+    /// elements' bytes, so a large table is never read whole.
+    fn gather_host_bytes(&self, axis: usize, index: &Tensor) -> TensorResult<Option<Tensor>> {
+        let Some(bytes) = self.storage.host_bytes() else {
+            return Ok(None);
+        };
+        if !self.is_contiguous() {
+            return Ok(None);
+        }
+        let width = self.dtype.byte_len(1)?;
+        let start = self.layout.offset() * width;
+        let indices = index_values(index)?;
+        let (base, step, len) = axis_offsets(self.dims(), axis, index.dims())?;
+        let mut out = vec![0u8; indices.len() * width];
+        for (position, (offset, &j)) in base.offsets().zip(&indices).enumerate() {
+            let j = resolve(j, len, position, index.dims(), axis)?;
+            let at = start + (offset + j * step as usize) * width;
+            let src = bytes
+                .get(at..at + width)
+                .ok_or(TensorError::NotHostAccessible)?;
+            out[position * width..(position + 1) * width].copy_from_slice(src);
+        }
+        Ok(Some(Tensor::from_bytes(
+            self.dtype,
+            index.dims(),
+            &out,
+            &Device::cpu(),
+        )?))
     }
 
     /// Zero tensor of `dims` with each element of `self` added at `index` along `axis`.
@@ -337,6 +370,34 @@ mod tests {
         let n: usize = dims.iter().product();
         let data: Vec<f32> = (0..n).map(|i| i as f32).collect();
         Tensor::from_vec(data, dims, &Device::cpu()).unwrap()
+    }
+
+    #[test]
+    fn host_gather_copies_picked_elements_of_any_dtype() {
+        let cpu = Device::cpu();
+        let ids: Vec<i64> = (0..12).map(|i| i * 1_000_000_007).collect();
+        let table = Tensor::from_vec(ids.clone(), &[4, 3], &cpu).unwrap();
+        let picks = Tensor::from_slice(&[3i32, 0, 3], &[3], &cpu).unwrap();
+        let got = table
+            .index_select(&picks, 0)
+            .unwrap()
+            .to_vec::<i64>()
+            .unwrap();
+        let want: Vec<i64> = [3, 0, 3]
+            .iter()
+            .flat_map(|&r| ids[r * 3..r * 3 + 3].to_vec())
+            .collect();
+        assert_eq!(got, want);
+        let half = iota(&[4, 3]).to_dtype(DType::BF16).unwrap();
+        let cols = half.index_select(&picks.narrow(0, 2, 0).unwrap(), 1);
+        assert!(cols.is_err());
+        let cols = half
+            .index_select(&Tensor::from_slice(&[2i32, 0], &[2], &cpu).unwrap(), 1)
+            .unwrap();
+        assert_eq!(
+            cols.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap(),
+            [2.0, 0.0, 5.0, 3.0, 8.0, 6.0, 11.0, 9.0]
+        );
     }
 
     #[test]
