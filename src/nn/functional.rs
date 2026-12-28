@@ -616,18 +616,105 @@ mod tests {
             (&full, &long[..]),
         ];
         for (op, inputs) in cases {
-            for (dtype, tol) in [(DType::F32, 1e-4), (DType::BF16, 3e-2)] {
-                let run = |device: &Device| {
-                    let ts: Vec<Tensor> = inputs.iter().map(|i| tensor(i, dtype, device)).collect();
-                    let out = op(&ts).unwrap().to(&Device::cpu()).unwrap();
-                    out.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap()
-                };
-                let (want, got) = (run(&Device::cpu()), run(&device));
-                for (a, b) in want.iter().zip(&got) {
-                    assert!((a - b).abs() < tol, "{dtype:?}: {a} {b}");
-                }
+            outputs_agree(op, inputs, &device);
+        }
+    }
+
+    fn outputs_agree(
+        op: &dyn Fn(&[Tensor]) -> NnResult<Tensor>,
+        inputs: &[Input],
+        device: &Device,
+    ) {
+        for (dtype, tol) in [(DType::F32, 1e-4), (DType::BF16, 3e-2)] {
+            let run = |device: &Device| {
+                let ts: Vec<Tensor> = inputs.iter().map(|i| tensor(i, dtype, device)).collect();
+                let out = op(&ts).unwrap().to(&Device::cpu()).unwrap();
+                out.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap()
+            };
+            let (want, got) = (run(&Device::cpu()), run(device));
+            for (a, b) in want.iter().zip(&got) {
+                assert!((a - b).abs() < tol, "{dtype:?}: {a} {b}");
             }
         }
+    }
+
+    fn paged(
+        v: &[Tensor],
+        table: &[i32],
+        heads: usize,
+        size: usize,
+        lengths: Option<&[i32]>,
+    ) -> NnResult<Tensor> {
+        let device = v[0].device();
+        let (batch, tq) = (v[0].dims()[0], v[0].dims()[2]);
+        let n = table.len() / (batch * heads * tq);
+        let pages = ids(table, &[batch, heads, tq, n], &device);
+        let lengths = lengths.map(|l| ids(l, &[l.len()], &device));
+        let config = AttentionConfig {
+            causal: lengths.is_some(),
+            scale: Some(0.3),
+            softcap: lengths.as_ref().map(|_| 4.0),
+            lengths: lengths.as_ref(),
+            pages: Some((&pages, size)),
+            ..Default::default()
+        };
+        attention(&v[0], &v[1], &v[2], &config)
+    }
+
+    #[test]
+    fn paged_attention_matches_gathered_pages_and_device() {
+        let cpu = Device::cpu();
+        let small = [
+            input(&[2, 4, 2, 8], 171, -1.0, 1.0),
+            input(&[2, 2, 12, 8], 172, -1.0, 1.0),
+            input(&[2, 2, 12, 8], 173, -1.0, 1.0),
+        ];
+        let table = [3, 0, 3, 0, 1, -1, 1, -1];
+        let pick = |v: &[Tensor]| paged(v, &table, 1, 3, None);
+        check_numeric(&pick, &small, 1e-5);
+        let ts: Vec<Tensor> = small.iter().map(|i| tensor(i, DType::F32, &cpu)).collect();
+        let got = pick(&ts).unwrap();
+        let row = |t: &Tensor, b: usize| t.narrow(b, 1, 0).unwrap();
+        let keys = |t: &Tensor, b: usize, at: &[usize]| {
+            let parts: Vec<Tensor> = at
+                .iter()
+                .map(|&s| row(t, b).narrow(s, 3, 2).unwrap())
+                .collect();
+            Tensor::cat(&parts, 2).unwrap()
+        };
+        for (b, at) in [(0, &[9, 0][..]), (1, &[3][..])] {
+            let config = AttentionConfig {
+                scale: Some(0.3),
+                ..Default::default()
+            };
+            let want = attention(
+                &row(&ts[0], b),
+                &keys(&ts[1], b, at),
+                &keys(&ts[2], b, at),
+                &config,
+            )
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+            let got = row(&got, b).to_vec::<f32>().unwrap();
+            assert!(want.iter().zip(&got).all(|(a, b)| (a - b).abs() < 1e-6));
+        }
+        let Some(device) = gpu() else { return };
+        let long = [
+            input(&[2, 8, 1, 64], 174, -1.0, 1.0),
+            input(&[2, 2, 300, 64], 175, -1.0, 1.0),
+            input(&[2, 2, 300, 64], 176, -1.0, 1.0),
+        ];
+        let per_head = [
+            18, 0, 7, -1, 3, 2, 40, 11, 5, -1, 6, 1, 7, -1, -1, 0, 4, 8, 2, 3,
+        ];
+        let shared = [17, 9, 2, 0, -1, 12, 3, 30];
+        let heads = |v: &[Tensor]| paged(v, &per_head, 2, 16, Some(&[300, 129]));
+        let rows = |v: &[Tensor]| paged(v, &shared, 1, 16, None);
+        let odd = |v: &[Tensor]| paged(v, &shared, 1, 37, Some(&[250]));
+        outputs_agree(&heads, &long, &device);
+        outputs_agree(&rows, &long, &device);
+        outputs_agree(&odd, &long, &device);
     }
 
     #[test]

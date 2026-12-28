@@ -12,7 +12,7 @@ pub(crate) const MAX_DECODE_GROUP: usize = 16;
 
 /// What a decode kernel is compiled for, besides the head width and the query heads per
 /// key head: the number of visible keys held on the device per sequence, an additive mask
-/// row, a sliding window, a softcap and ALiBi slopes.
+/// row, a sliding window, a softcap, ALiBi slopes and a table of selected key pages.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DecodeVariant {
     pub lengths: bool,
@@ -20,6 +20,7 @@ pub(crate) struct DecodeVariant {
     pub window: usize,
     pub softcap: f32,
     pub alibi: bool,
+    pub paged: bool,
 }
 
 impl DecodeVariant {
@@ -29,7 +30,18 @@ impl DecodeVariant {
             | u64::from(self.window > 0) << 2
             | u64::from(self.softcap > 0.0) << 3
             | u64::from(self.alibi) << 4
+            | u64::from(self.paged) << 5
     }
+}
+
+/// `I32` page numbers, `[batch, heads, 1, count]` with `heads` 1 or the key heads, each
+/// naming the keys `p * size .. (p + 1) * size`; negative entries are padding.
+#[derive(Clone, Copy)]
+pub(crate) struct PageTable<'a> {
+    pub buf: &'a DeviceBuffer,
+    pub heads: usize,
+    pub count: usize,
+    pub size: usize,
 }
 
 /// Buffers a decode kernel reads besides the queries, keys and values.
@@ -38,6 +50,7 @@ pub(crate) struct DecodeInputs<'a> {
     pub lengths: Option<&'a DeviceBuffer>,
     pub mask: Option<&'a DeviceBuffer>,
     pub slopes: Option<&'a DeviceBuffer>,
+    pub pages: Option<PageTable<'a>>,
 }
 
 fn push(var: &DecodeVariant, split: bool) -> String {
@@ -51,6 +64,9 @@ fn push(var: &DecodeVariant, split: bool) -> String {
     }
     if var.softcap > 0.0 && split {
         s.push_str(", softcap: f32");
+    }
+    if var.paged && split {
+        s.push_str(", npages: u32, page: u32, p_sb: u32, p_sh: u32");
     }
     s.push_str(" }");
     s
@@ -82,8 +98,30 @@ let n = min(select(raw < i32(0u32), 0u32, u32(raw)), p.tk)
     s
 }
 
+/// Code giving `key`, the key thread `tid` reads, and `ok`, whether it is visible, and
+/// filling `keys` with each thread's key or `p.tk` when hidden.
+fn key_of(var: &DecodeVariant) -> String {
+    if !var.paged {
+        return "let key = first + tid
+let ok = key < n && key >= start
+"
+        .to_string();
+    }
+    "let vi = first + tid
+let slot = min(vi / p.page, p.npages - 1u32)
+let pg = pages[b * p.p_sb + kh * p.p_sh + slot]
+let held = vi < vt && pg >= i32(0u32) && u32(max(pg, i32(0u32))) < (p.tk + p.page - 1u32) / p.page
+let key = select(held, u32(max(pg, i32(0u32))) * p.page + vi - slot * p.page, p.tk)
+let ok = held && key < n && key >= start
+"
+    .to_string()
+}
+
 fn split_source(ty: &str, d: usize, group: usize, var: &DecodeVariant) -> String {
     let mut params = String::new();
+    if var.paged {
+        params.push_str("pages: device buffer<i32>, ");
+    }
     if var.mask {
         params.push_str(&format!("mask: device buffer<{ty}>, "));
     }
@@ -108,13 +146,14 @@ fn split_source(ty: &str, d: usize, group: usize, var: &DecodeVariant) -> String
 kernel attn_decode(q: device buffer<{ty}>, k: device buffer<{ty}>, v: device buffer<{ty}>, {lens}{params}part: device mut buffer<f32>, stats: device mut buffer<f32>, p: P, id: global_id) {{
 shared qs: array<f32, {qn}>
 shared ps: array<f32, {pn}>
+shared keys: array<u32, {CHUNK}>
 let tid = local_id().x
 let c = group_id().x
 let bk = group_id().y
 let b = bk / p.kv_heads
 let kh = bk - b * p.kv_heads
 {visible}let first = c * {CHUNK}u32
-if first < n && first + {CHUNK}u32 > start {{
+{live} {{
 let qb = p.q_off + b * p.q_sb + kh * {group}u32 * p.q_sh
 for i in 0..{qloads}u32 {{
 let idx = tid + i * {CHUNK}u32
@@ -124,10 +163,9 @@ let dd = idx - g * {d}u32
 qs[idx] = q[qb + g * p.q_sh + dd]
 }}
 }}
+{key_of}let kr = min(key, p.tk - 1u32)
+keys[tid] = select(ok, kr, p.tk)
 barrier()
-let key = first + tid
-let ok = key < n && key >= start
-let kr = min(key, p.tk - 1u32)
 let kb = p.k_off + b * p.k_sb + kh * p.k_sh + kr * p.k_st
 let sc: array<f32, {group}>
 for g in 0..{group}u32 {{
@@ -160,11 +198,13 @@ for g in 0..{group}u32 {{
 acc[g] = 0.0
 }}
 let vb = p.v_off + b * p.v_sb + kh * p.v_sh + tid
-let cnt = min({CHUNK}u32, n - first)
-for j in 0..cnt {{
-let vv = v[vb + (first + j) * p.v_st]
+for j in 0..{CHUNK}u32 {{
+let kj = keys[j]
+if kj < p.tk {{
+let vv = v[vb + kj * p.v_st]
 for g in 0..{group}u32 {{
 acc[g] = acc[g] + ps[g * {CHUNK}u32 + j] * vv
+}}
 }}
 }}
 for g in 0..{group}u32 {{
@@ -179,6 +219,13 @@ part[((row0 + g) * p.chunks + c) * {d}u32 + tid] = acc[g]
         pn = group * CHUNK,
         visible = visible(var),
         qloads = qn.div_ceil(CHUNK),
+        key_of = key_of(var),
+        live = if var.paged {
+            "let vt = p.npages * p.page\nif first < vt"
+        } else {
+            "if first < n && first + {CHUNK}u32 > start"
+        }
+        .replace("{CHUNK}", &CHUNK.to_string()),
     )
 }
 
@@ -190,8 +237,7 @@ kernel attn_decode_merge({lens}part: device buffer<f32>, stats: device buffer<f3
 let row = group_id().x
 let tid = local_id().x
 let b = row / p.heads
-{visible}let c0 = start / {CHUNK}u32
-let c1 = (n + {last}u32) / {CHUNK}u32
+{range}
 let used = c1 - min(c0, c1)
 let base = row * p.chunks + c0
 let mx: f32 = {NEG}
@@ -218,8 +264,15 @@ lse[row] = mx + log(safe)
 ",
         push = push(var, false),
         lens = lengths_param(var),
-        visible = visible(var),
-        last = CHUNK - 1,
+        range = if var.paged {
+            "let c0: u32 = 0u32\nlet c1 = p.chunks\n".to_string()
+        } else {
+            format!(
+                "{}let c0 = start / {CHUNK}u32\nlet c1 = (n + {}u32) / {CHUNK}u32\n",
+                visible(var),
+                CHUNK - 1
+            )
+        },
     )
 }
 
@@ -267,12 +320,26 @@ impl Gpu {
             || var.lengths != inputs.lengths.is_some()
             || var.mask != inputs.mask.is_some()
             || var.alibi != inputs.slopes.is_some()
+            || var.paged != inputs.pages.is_some()
             || !(var.softcap >= 0.0 && var.softcap.is_finite())
         {
             return Err(bad());
         }
         let group = heads / kv_heads;
-        let chunks = tk.div_ceil(CHUNK);
+        let span = match inputs.pages {
+            Some(t) => {
+                expect_dtype(op, t.buf.dtype(), numina::DType::I32)?;
+                if t.size == 0
+                    || (t.heads != 1 && t.heads != kv_heads)
+                    || Some(t.buf.len()) != batch.checked_mul(t.heads * t.count)
+                {
+                    return Err(bad());
+                }
+                t.count.checked_mul(t.size).ok_or(bad())?
+            }
+            None => tk,
+        };
+        let chunks = span.div_ceil(CHUNK);
         let rows = batch.checked_mul(heads).ok_or(bad())?;
         if batch * kv_heads > MAX_GROUPS_Y
             || rows
@@ -336,8 +403,20 @@ impl Gpu {
         if var.softcap > 0.0 {
             scalars.push(Scalar::F32(var.softcap));
         }
+        if let Some(t) = inputs.pages {
+            let sh = if t.heads == 1 { 0 } else { t.count };
+            scalars.extend([
+                word(t.count)?,
+                word(t.size)?,
+                word(t.heads * t.count)?,
+                word(sh)?,
+            ]);
+            word(span)?;
+            word(tk + t.size)?;
+        }
         let mut buffers = vec![q.buf, k.buf, v.buf];
         buffers.extend(inputs.lengths);
+        buffers.extend(inputs.pages.map(|t| t.buf));
         buffers.extend(inputs.mask);
         buffers.extend(inputs.slopes);
         buffers.extend([&part, &stats]);

@@ -43,7 +43,7 @@ mod walk;
 pub(crate) use attention::{AttentionGrads, AttentionShape, AttentionView, MAX_HEAD_DIM};
 pub(crate) use attention_variant::{AttentionVariant, VariantInputs};
 pub(crate) use ctc::CtcShape;
-pub(crate) use decode::{DecodeInputs, DecodeVariant};
+pub(crate) use decode::{DecodeInputs, DecodeVariant, PageTable};
 pub(crate) use elementwise::PLACE_SLOTS;
 pub(crate) use gemm::{Gemm, GemmBias, GemmEpilogue, GemmOperand};
 pub(crate) use grouped::GroupedWeight;
