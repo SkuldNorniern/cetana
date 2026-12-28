@@ -1093,7 +1093,11 @@ mod tests {
             }
         };
         check_gemm(&gpu)?;
-        with_cuda_kernels(|| check_gemm(&gpu))
+        // They address fragment elements by thread, as only HIP and CUDA lay them out.
+        if gpu.bf16_fragment_kernels() {
+            with_cuda_kernels(|| check_gemm(&gpu))?;
+        }
+        Ok(())
     }
 
     fn check_gemm(gpu: &Gpu) -> DeviceResult<()> {
