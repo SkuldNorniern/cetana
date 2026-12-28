@@ -627,4 +627,168 @@ mod tests {
         let got = host(&norm.forward(&x).unwrap());
         assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-5));
     }
+
+    #[cfg(feature = "gpu")]
+    mod parity {
+        use numina::DeviceApi;
+
+        use super::*;
+        use crate::nn::loss::{NllConfig, cross_entropy};
+        use crate::nn::{Embedding, LayerNorm};
+        use crate::optim::{Adam, AdamConfig, Optimizer, lr_tensor};
+
+        type Gpt = (
+            (Embedding, Embedding),
+            Vec<TransformerBlock>,
+            LayerNorm,
+            Linear,
+        );
+        type Leaves = Vec<(String, Vec<f32>)>;
+
+        const LR: f64 = 1e-3;
+
+        fn tiny_gpt(dtype: DType) -> Gpt {
+            let cpu = Device::cpu();
+            let blocks = (0..2)
+                .map(|i| {
+                    TransformerBlock::new(64, 4, 16, BlockNorm::Layer(1e-5), 20 + i, dtype, &cpu)
+                })
+                .collect::<NnResult<_>>()
+                .unwrap();
+            (
+                (
+                    Embedding::new(96, 64, 1, dtype, &cpu).unwrap(),
+                    Embedding::new(16, 64, 2, dtype, &cpu).unwrap(),
+                ),
+                blocks,
+                LayerNorm::new(64, 1e-5, dtype, &cpu).unwrap(),
+                Linear::new(64, 96, false, 3, dtype, &cpu).unwrap(),
+            )
+        }
+
+        fn gpt_loss(m: &Gpt, (ids, pos, targets): &(Tensor, Tensor, Tensor)) -> NnResult<Tensor> {
+            let x = m.0.0.lookup(ids)?.add(&m.0.1.lookup(pos)?)?;
+            let logits = m.3.forward(&m.2.forward(&m.1.forward(&x)?)?)?;
+            cross_entropy(
+                &logits.to_dtype(DType::F32)?,
+                targets,
+                &NllConfig::default(),
+            )
+        }
+
+        /// Loss, gradients and Adam-updated parameters of one step on `device`, as `f32`.
+        fn train_step(dtype: DType, device: &Device) -> (f32, Leaves, Leaves) {
+            let ids: Vec<i32> = (0..32).map(|i| (i * 37 + 11) % 96).collect();
+            let targets: Vec<i32> = (0..32).map(|i| (i * 53 + 5) % 96).collect();
+            let batch = (
+                Tensor::from_vec(ids, &[2, 16], device).unwrap(),
+                Tensor::from_vec((0..16).collect::<Vec<i32>>(), &[1, 16], device).unwrap(),
+                Tensor::from_vec(targets, &[2, 16], device).unwrap(),
+            );
+            let mut model = moved(&tiny_gpt(dtype), device);
+            let (loss, grads) = value_and_grad(gpt_loss)(&model, &batch).unwrap();
+            let adam = Adam::new(AdamConfig::default()).unwrap();
+            let mut state = adam.init(&model).unwrap();
+            let lr = lr_tensor(LR).unwrap();
+            adam.update(&mut state, &mut model, &grads, &lr, None)
+                .unwrap();
+            let flat = |tree: &Gpt| -> Leaves {
+                let values = leaves(tree).into_iter().map(|t| {
+                    let t = t.to(&Device::cpu()).unwrap().to_dtype(DType::F32).unwrap();
+                    t.to_vec::<f32>().unwrap()
+                });
+                names(tree).into_iter().zip(values).collect()
+            };
+            let loss = loss.to(&Device::cpu()).unwrap().item::<f32>().unwrap();
+            (loss, flat(&grads), flat(&model))
+        }
+
+        fn max_diff(got: &[f32], want: &[f32]) -> f64 {
+            let diffs = got.iter().zip(want).map(|(g, w)| (g - w).abs() as f64);
+            diffs.fold(0.0, f64::max)
+        }
+
+        /// Largest over leaves of `max |got - want| / max |want|`, and the leaf it is in.
+        fn worst_leaf(got: &Leaves, want: &Leaves) -> (f64, String) {
+            let error = |g: &[f32], w: &[f32]| {
+                let scale = w.iter().map(|v| v.abs() as f64).fold(0.0, f64::max);
+                max_diff(g, w) / scale.max(1e-12)
+            };
+            let errors = got
+                .iter()
+                .zip(want)
+                .map(|(g, w)| (error(&g.1, &w.1), g.0.clone()));
+            errors.fold((0.0, String::new()), |a, b| if b.0 > a.0 { b } else { a })
+        }
+
+        fn cosine(got: &Leaves, want: &Leaves) -> f64 {
+            let pairs = got.iter().zip(want).flat_map(|(g, w)| g.1.iter().zip(&w.1));
+            let (mut dot, mut gg, mut ww) = (0f64, 0f64, 0f64);
+            for (&g, &w) in pairs {
+                dot += g as f64 * w as f64;
+                gg += g as f64 * g as f64;
+                ww += w as f64 * w as f64;
+            }
+            dot / (gg.sqrt() * ww.sqrt()).max(1e-30)
+        }
+
+        /// Asserts `got` within the cross-backend tolerance of `want`: relative loss error,
+        /// per-leaf gradient error relative to the leaf's largest value, gradient cosine, and
+        /// per-leaf parameter error as a share of `slack * lr` plus `ulp` of the leaf's largest
+        /// weight. Adam's first step moves each weight by about `lr * sign(grad)`, so an element
+        /// whose gradient is near zero may flip and land `2 * lr` away.
+        fn assert_close(dtype: DType, got: &(f32, Leaves, Leaves), want: &(f32, Leaves, Leaves)) {
+            let (loss_tol, grad_tol, cos_tol, slack, ulp) = match dtype {
+                DType::F32 => (1e-5, 1e-5, 1e-9, 1.0, 2f64.powi(-20)),
+                _ => (2e-3, 5e-2, 5e-4, 3.0, 2f64.powi(-7)),
+            };
+            let loss = ((got.0 - want.0) / want.0).abs() as f64;
+            let (grad, leaf) = worst_leaf(&got.1, &want.1);
+            let cos = 1.0 - cosine(&got.1, &want.1);
+            let param = got.2.iter().zip(&want.2).map(|(g, w)| {
+                let scale = w.1.iter().map(|v| v.abs() as f64).fold(0.0, f64::max);
+                max_diff(&g.1, &w.1) / (slack * LR + ulp * scale)
+            });
+            let param = param.fold(0.0, f64::max);
+            println!(
+                "{dtype:?}: loss {loss:.1e} grad {grad:.1e} ({leaf}) 1-cos {cos:.1e} param {param:.2}"
+            );
+            assert!(loss <= loss_tol, "{dtype:?} loss error {loss:e}");
+            assert!(
+                grad <= grad_tol,
+                "{dtype:?} gradient error {grad:e} in {leaf}"
+            );
+            assert!(cos <= cos_tol, "{dtype:?} gradient 1 - cosine {cos:e}");
+            assert!(param <= 1.0, "{dtype:?} parameter error {param} of bound");
+        }
+
+        #[test]
+        fn training_step_matches_cpu_on_every_backend() {
+            let apis = [
+                DeviceApi::Hip,
+                DeviceApi::Cuda,
+                DeviceApi::Metal,
+                DeviceApi::Vulkan,
+            ];
+            let gpus: Vec<Device> = apis
+                .into_iter()
+                .filter_map(|api| Device::gpu_on(api, 0).ok())
+                .collect();
+            if gpus.is_empty() {
+                println!("skipping training_step_matches_cpu_on_every_backend: no gpu");
+            }
+            for dtype in [DType::F32, DType::BF16] {
+                let want = train_step(dtype, &Device::cpu());
+                let runs: Vec<_> = gpus.iter().map(|d| train_step(dtype, d)).collect();
+                for (i, got) in runs.iter().enumerate() {
+                    println!("{:?} vs cpu", gpus[i]);
+                    assert_close(dtype, got, &want);
+                    for (j, other) in runs.iter().enumerate().skip(i + 1) {
+                        println!("{:?} vs {:?}", gpus[i], gpus[j]);
+                        assert_close(dtype, got, other);
+                    }
+                }
+            }
+        }
+    }
 }
