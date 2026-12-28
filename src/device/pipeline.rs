@@ -225,8 +225,7 @@ impl Gpu {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         pending.push(submission);
         if pending.len() >= MAX_PENDING {
-            let writes = wait_all(&mut self.writes.lock().unwrap_or_else(PoisonError::into_inner));
-            return writes.and(wait_all(&mut pending));
+            return retire_oldest(&mut pending, MAX_PENDING / 2);
         }
         Ok(())
     }
@@ -324,11 +323,20 @@ pub(super) struct Queued {
 const MAX_QUEUED: usize = 64;
 const MAX_PENDING: usize = 32;
 
-fn wait_all(pending: &mut Vec<Submission>) -> zengpu::Result<()> {
-    let result = match pending.last() {
-        Some(last) => last.wait(Duration::MAX),
-        None => Ok(()),
+/// Waits until at most `keep` submissions are pending, so the device still has the newest
+/// queued while the host waits.
+fn retire_oldest(pending: &mut Vec<Submission>, keep: usize) -> zengpu::Result<()> {
+    let done = pending.len().saturating_sub(keep);
+    let Some(last) = done.checked_sub(1) else {
+        return Ok(());
     };
-    let rest: zengpu::Result<()> = pending.drain(..).try_for_each(|s| s.wait(Duration::MAX));
+    let result = pending[last].wait(Duration::MAX);
+    let rest: zengpu::Result<()> = pending
+        .drain(..done)
+        .try_for_each(|s| s.wait(Duration::MAX));
     result.and(rest)
+}
+
+fn wait_all(pending: &mut Vec<Submission>) -> zengpu::Result<()> {
+    retire_oldest(pending, 0)
 }
