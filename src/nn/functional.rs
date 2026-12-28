@@ -11,7 +11,7 @@ pub use super::moe::{
     unpermute,
 };
 use crate::device::Device;
-pub use crate::tensor::{AttentionConfig, AttentionPath};
+pub use crate::tensor::attention_variant::{AttentionConfig, AttentionPath};
 use crate::tensor::{Conv2dSpec, RandomKind, Tensor};
 
 /// `x @ w^T + bias` with `w` shaped `[out, in]` and `x` shaped `[.., in]`.

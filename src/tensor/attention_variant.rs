@@ -67,7 +67,7 @@ fn scale(c: &AttentionConfig<'_>, e: Extent) -> f64 {
 /// follow the queries, keys and values as inputs, in the order mask, alibi, cu_seqlens,
 /// lengths.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AttentionSpec {
+pub(crate) struct AttentionSpec {
     pub causal: bool,
     pub scale: f64,
     pub window: Option<usize>,

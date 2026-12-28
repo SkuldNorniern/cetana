@@ -1,5 +1,5 @@
 mod attention;
-mod attention_variant;
+pub(crate) mod attention_variant;
 mod bincount;
 mod bytes;
 mod class_target;
@@ -42,8 +42,9 @@ mod update;
 mod view;
 mod window;
 
-pub(crate) use attention_variant::attention_with_composed;
-pub use attention_variant::{AttentionConfig, AttentionPath, AttentionSpec};
+pub(crate) use attention_variant::{
+    AttentionConfig, AttentionPath, AttentionSpec, attention_with_composed,
+};
 #[cfg(test)]
 pub(crate) use bincount::weighted_bincount;
 pub use bytes::{PendingRead, PendingTensor, StagedBytes};
