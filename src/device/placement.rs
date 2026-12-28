@@ -30,7 +30,14 @@ impl Device {
 
     #[cfg(feature = "gpu")]
     pub fn gpu(ordinal: usize) -> Result<Self, DeviceError> {
-        registry::open(ordinal).map(Device::Gpu)
+        registry::open(None, ordinal).map(Device::Gpu)
+    }
+
+    /// The `ordinal`-th adapter of the backend `api`, whatever `CETANA_BACKEND` says, so one
+    /// process can hold devices of several backends.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_on(api: DeviceApi, ordinal: usize) -> Result<Self, DeviceError> {
+        registry::open(Some(api), ordinal).map(Device::Gpu)
     }
 
     #[cfg(feature = "gpu")]
@@ -92,20 +99,32 @@ mod registry {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
+    use numina::DeviceApi;
+
     use super::{DeviceError, Gpu};
+    use crate::device::adapter::preferred_api;
 
-    static OPEN: OnceLock<Mutex<HashMap<usize, Weak<Gpu>>>> = OnceLock::new();
+    type Open = HashMap<(DeviceApi, usize), Weak<Gpu>>;
 
-    pub(super) fn open(ordinal: usize) -> Result<Arc<Gpu>, DeviceError> {
+    static OPEN: OnceLock<Mutex<Open>> = OnceLock::new();
+
+    pub(super) fn open(api: Option<DeviceApi>, ordinal: usize) -> Result<Arc<Gpu>, DeviceError> {
+        let key = (
+            match api {
+                Some(api) => api,
+                None => preferred_api()?,
+            },
+            ordinal,
+        );
         let mut open = OPEN
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(gpu) = open.get(&ordinal).and_then(Weak::upgrade) {
+        if let Some(gpu) = open.get(&key).and_then(Weak::upgrade) {
             return Ok(gpu);
         }
-        let gpu = Gpu::with_adapter(ordinal)?;
-        open.insert(ordinal, Arc::downgrade(&gpu));
+        let gpu = Gpu::with_adapter(Some(key.0), ordinal)?;
+        open.insert(key, Arc::downgrade(&gpu));
         Ok(gpu)
     }
 }
@@ -130,6 +149,7 @@ mod tests {
         let a = Device::gpu(info.ordinal).unwrap();
         let b = Device::default_gpu().unwrap();
         assert_eq!(a, b);
+        assert_eq!(a, Device::gpu_on(info.backend, info.ordinal).unwrap());
         assert_eq!(
             a.location(),
             Location::Device {
