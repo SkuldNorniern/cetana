@@ -11,6 +11,7 @@ pub(crate) mod check;
 mod control;
 mod custom;
 mod decompose;
+mod epilogue;
 mod error;
 mod flatten;
 mod forward;
@@ -30,6 +31,7 @@ mod vmap;
 pub use anomaly::{AnomalyGuard, detect_anomaly, detect_anomaly_guard};
 pub use control::{cond, scan, while_loop};
 pub use custom::{custom_jvp, custom_vjp};
+pub(crate) use epilogue::Epilogue;
 pub use error::{AnomalyPhase, NonFinite, TraceError, TraceResult};
 #[cfg(test)]
 pub(crate) use forward::flat_jvp;

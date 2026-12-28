@@ -1,8 +1,9 @@
 use numina::DType;
 
 use super::{buffer, dense, unsupported, wrap};
-use crate::kernels::{Gemm, GemmBias, GemmOperand};
+use crate::kernels::{Gemm, GemmBias, GemmEpilogue, GemmOperand};
 use crate::tensor::{Tensor, TensorError, TensorResult};
+use crate::trace::Epilogue;
 
 pub(in crate::tensor) fn matmul(a: &Tensor, b: &Tensor) -> TensorResult<Tensor> {
     matmul_bias(a, b, None)
@@ -67,6 +68,81 @@ pub(in crate::tensor) fn matmul_bias(
         }
     };
     finish(wrap(out, &dims)?, fused.is_some())
+}
+
+/// `a @ b` plus `bias` with `epilogue` applied, in the gemm's own store when the kernel
+/// allows it, otherwise as separate operations.
+pub(in crate::tensor) fn matmul_epilogue(
+    a: &Tensor,
+    b: &Tensor,
+    bias: Option<&Tensor>,
+    epilogue: Epilogue,
+    x: Option<&Tensor>,
+) -> TensorResult<Vec<Tensor>> {
+    if let Some(out) = fused_epilogue(a, b, bias, epilogue, x)? {
+        return Ok(out);
+    }
+    epilogue.evaluate(matmul_bias(a, b, bias)?, x)
+}
+
+fn fused_epilogue(
+    a: &Tensor,
+    b: &Tensor,
+    bias: Option<&Tensor>,
+    epilogue: Epilogue,
+    x: Option<&Tensor>,
+) -> TensorResult<Option<Vec<Tensor>>> {
+    let (ra, rb) = (a.rank(), b.rank());
+    let bf16 = |t: &Tensor| t.dtype == DType::BF16 && t.on_gpu();
+    if ra < 2 || rb < 2 || !bf16(a) || !bf16(b) || bias.is_some_and(|t| !bf16(t)) {
+        return Ok(None);
+    }
+    let (m, k, n) = (a.dims()[ra - 2], a.dims()[ra - 1], b.dims()[rb - 1]);
+    if k != b.dims()[rb - 2] || (rb != 2 && a.dims()[..ra - 2] != b.dims()[..rb - 2]) {
+        return Ok(None);
+    }
+    let mut dims = a.dims()[..ra - 2].to_vec();
+    dims.extend([m, n]);
+    a.same_device(b)?;
+    if let Some(t) = bias {
+        a.same_device(t)?;
+    }
+    let Some(shape) = gemm_plan(a, b) else {
+        return Ok(None);
+    };
+    let bias = match bias {
+        None => None,
+        Some(t) => match t.layout.strides() {
+            [s] if *s >= 0 && t.dims() == [n] => Some(GemmBias {
+                buf: buffer(t)?,
+                offset: t.layout.offset(),
+                stride: *s as usize,
+            }),
+            _ => return Ok(None),
+        },
+    };
+    let operand = match x {
+        None => None,
+        Some(x) if bf16(x) && x.dims() == dims && x.is_contiguous() => {
+            a.same_device(x)?;
+            Some((buffer(x)?, x.layout.offset()))
+        }
+        Some(_) => return Ok(None),
+    };
+    let fused = GemmEpilogue {
+        kind: epilogue,
+        operand,
+    };
+    let gpu = buffer(a)?.gpu();
+    let Some((out, kept)) = gpu.gemm_epilogue_dev(buffer(a)?, buffer(b)?, shape, bias, fused)?
+    else {
+        return Ok(None);
+    };
+    let out = wrap(out, &dims)?;
+    Ok(Some(match kept {
+        Some(kept) => vec![wrap(kept, &dims)?, out],
+        None => vec![out],
+    }))
 }
 
 /// Adjacent axes merged where every stride list walks them contiguously; unit axes drop.

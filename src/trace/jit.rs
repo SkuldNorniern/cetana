@@ -98,7 +98,8 @@ fn compile(traced: &Graph) -> Result<Graph, TraceError> {
         .any(|info| !matches!(info.device, Device::Cpu));
     Ok(if on_device {
         optimized
-            .map_bodies(&|body| body.fuse_elementwise())
+            .map_bodies(&|body| body.fuse_epilogues().fuse_elementwise())
+            .fuse_epilogues()
             .fuse_elementwise()
     } else {
         optimized

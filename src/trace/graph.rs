@@ -4,6 +4,7 @@ use std::sync::Arc;
 use numina::DType;
 use numina::cpu::{BinaryOp, CompareOp, UnaryOp};
 
+use super::epilogue::Epilogue;
 use super::error::TraceResult;
 use super::fuse::Fused;
 use crate::device::Device;
@@ -247,6 +248,13 @@ pub(crate) enum Op {
     SampleLogits(SampleConfig),
     /// Elementwise steps compiled into one kernel by [`Graph::fuse_elementwise`].
     Fused(Arc<Fused>),
+    /// A product with `epilogue` applied before the store, made by
+    /// [`Graph::fuse_epilogues`]: inputs are the operands, the bias when `bias`, then the
+    /// epilogue's second operand.
+    MatmulEpilogue {
+        bias: bool,
+        epilogue: Epilogue,
+    },
     /// A function run as one node whose intermediates are recomputed, not kept, for its
     /// gradient; inputs are the function's arguments then the values it captured. See
     /// [`remat`](super::remat()).
@@ -388,6 +396,7 @@ impl Op {
             Op::FoldIn { .. } => "fold_in",
             Op::SampleLogits(_) => "sample_logits",
             Op::Fused(_) => "fused",
+            Op::MatmulEpilogue { .. } => "matmul_epilogue",
             Op::Remat(_) => "remat",
             Op::ScanLoop { .. } => "scan",
             Op::Cond { .. } => "cond",

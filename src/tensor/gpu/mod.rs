@@ -22,7 +22,7 @@ pub(super) use elementwise::{
     atan2, binary, binary_scalar, cast, classify, compare, fused, math, select, unary,
 };
 pub(super) use index::{gather, scatter_add, scatter_slice, scatter_slices};
-pub(super) use matmul::{matmul, matmul_bias};
+pub(super) use matmul::{matmul, matmul_bias, matmul_epilogue};
 pub(super) use pool::{
     adaptive_pool, adaptive_pool_backward, avg_pool, avg_pool_backward, max_pool, max_pool_backward,
 };

@@ -2,7 +2,10 @@ use numina::DType;
 use zengpu::{BackendPreference, Bindings, Scalar};
 
 use super::element::compute_buffer;
+use super::gradient::gelu_slope;
+use super::unary::GELU;
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype};
+use crate::trace::Epilogue;
 
 mod tiled;
 
@@ -73,6 +76,41 @@ impl GemmBias<'_> {
                 .checked_mul(self.stride)
                 .and_then(|v| v.checked_add(self.offset))
                 .is_some_and(|last| last < self.buf.len() && u32::try_from(last).is_ok())
+    }
+}
+
+/// An [`Epilogue`] for [`Gpu::gemm_epilogue_dev`] and its second operand, stored like the
+/// product from `offset` on.
+#[derive(Clone, Copy)]
+pub(crate) struct GemmEpilogue<'a> {
+    pub kind: Epilogue,
+    pub operand: Option<(&'a DeviceBuffer, usize)>,
+}
+
+/// Stores `v`, the sum at `at` with its bias, through `epilogue`: the epilogue reads `v`
+/// rounded to `bf16` as a plain store leaves it, computes as the separate kernel does, and
+/// writes `c`; a kept product goes to `y2`, the second operand comes from `x2`.
+fn epilogue_store(epilogue: Option<Epilogue>, at: &str) -> String {
+    let Some(kind) = epilogue else {
+        return format!("c[{at}] = v\n");
+    };
+    let rounded = format!("let r = bitcast_f32({} << 16u32)\n", bf16_bits("v"));
+    match kind {
+        Epilogue::Gelu { keep } => {
+            let kept = if keep {
+                format!("y2[{at}] = v\n")
+            } else {
+                String::new()
+            };
+            format!("{kept}{rounded}let x = r\nc[{at}] = {GELU}\n")
+        }
+        Epilogue::GeluBackward => format!(
+            "{rounded}let g = x2[p.e_off + {at}]\n{}c[{at}] = r * gs\n",
+            gelu_slope("g")
+        ),
+        Epilogue::Residual => {
+            format!("{rounded}let x = x2[p.e_off + {at}]\nlet y = r\nc[{at}] = x + y\n")
+        }
     }
 }
 
@@ -348,7 +386,13 @@ fn split_count(blocks: usize, k_tiles: usize, compute_units: usize) -> usize {
 /// Stores accumulator `acc` covering rows `row` and columns `col` of the wave's output through
 /// the wave's 16 by 16 tile of `cs`, never touching a fragment element: lane `lo` writes eight
 /// columns of row `lo`.
-fn staged_store(acc: &str, row: &str, col: &str, bias_add: &str) -> String {
+fn staged_store(
+    acc: &str,
+    row: &str,
+    col: &str,
+    bias_add: &str,
+    epilogue: Option<Epilogue>,
+) -> String {
     let mut out = format!(
         "barrier()
 frag_store(cs, wave * {CS}u32, {CP}u32, {acc})
@@ -367,9 +411,9 @@ if row_{acc} < p.m {{
             "if col_{acc} + {e}u32 < p.n {{
 let col = col_{acc} + {e}u32
 let v = bitcast_f32({word}_{acc}.{comp})
-{bias_add}c[z * p.m * p.n + row_{acc} * p.n + col] = v
-}}
-"
+{bias_add}{}}}
+",
+            epilogue_store(epilogue, &format!("z * p.m * p.n + row_{acc} * p.n + col"))
         ));
     }
     out.push_str("}\n");
@@ -586,6 +630,7 @@ fn wmma_source(
     staged: bool,
     pipelined: bool,
     quad: bool,
+    epilogue: Option<Epilogue>,
 ) -> String {
     let out = if split { "f32" } else { "bf16" };
     let (bm, bn) = (tile.bm, tile.bn);
@@ -752,6 +797,7 @@ fn wmma_source(
                     &format!("block_row + wave_row + {}u32", i * 16),
                     &format!("block_col + wave_col + {}u32", j * 16),
                     store_bias,
+                    epilogue,
                 ));
                 continue;
             }
@@ -761,12 +807,12 @@ let row = block_row + wave_row + {}u32 + frag_row(acc{i}_{j}, e)
 let col = block_col + wave_col + {}u32 + frag_col(acc{i}_{j}, e)
 let v = frag_get(acc{i}_{j}, e)
 if row < p.m && col < p.n {{
-{store_bias}c[z * p.m * p.n + row * p.n + col] = v
-}}
+{store_bias}{}}}
 }}
 ",
                 i * 16,
-                j * 16
+                j * 16,
+                epilogue_store(epilogue, "z * p.m * p.n + row * p.n + col")
             ));
         }
     }
@@ -830,10 +876,15 @@ barrier()
     } else {
         ""
     };
+    let (e_field, epilogue_param) = match epilogue {
+        Some(Epilogue::Gelu { keep: true }) => ("", "y2: device mut buffer<bf16>, "),
+        Some(kind) if kind.operand() => (", e_off: u32", "x2: device buffer<bf16>, "),
+        _ => ("", ""),
+    };
     format!(
-        "push P {{ m: u32, n: u32, k: u32, n1: u32, a_off: u32, a_s0: u32, a_s1: u32, a_ld: u32, b_off: u32, b_s0: u32, b_s1: u32, b_ld: u32, splits: u32, ks: u32, bias_off: u32, bias_st: u32 }}
+        "push P {{ m: u32, n: u32, k: u32, n1: u32, a_off: u32, a_s0: u32, a_s1: u32, a_ld: u32, b_off: u32, b_s0: u32, b_s1: u32, b_ld: u32, splits: u32, ks: u32, bias_off: u32, bias_st: u32{e_field} }}
 {cu_mode}@workgroup_size({threads})
-kernel gemm(a: device buffer<bf16>, b: device buffer<bf16>, c: device mut buffer<{out}>, {bias_param}a4: device buffer<u32x4>, b4: device buffer<u32x4>, {quad_param}{split_param}p: P) {{
+kernel gemm(a: device buffer<bf16>, b: device buffer<bf16>, c: device mut buffer<{out}>, {bias_param}a4: device buffer<u32x4>, b4: device buffer<u32x4>, {quad_param}{split_param}{epilogue_param}p: P) {{
 shared a_s: array<bf16, {}>
 shared b_s: array<bf16, {}>
 {last_decl}view a_s4: array<u32x4> = a_s
@@ -883,6 +934,33 @@ impl Gpu {
         shape: Gemm,
         bias: Option<GemmBias<'_>>,
     ) -> DeviceResult<DeviceBuffer> {
+        self.gemm_run(a, b, shape, bias, None)?
+            .map(|(c, _)| c)
+            .ok_or(DeviceError::InvalidShape { op: "gemm" })
+    }
+
+    /// [`Gpu::gemm_bias_dev`] for `bf16` with `epilogue` in the store: the epilogue's
+    /// result and, for a kept [`Epilogue::Gelu`], the product. `None` when the product
+    /// takes a kernel without epilogues.
+    pub(crate) fn gemm_epilogue_dev(
+        &self,
+        a: &DeviceBuffer,
+        b: &DeviceBuffer,
+        shape: Gemm,
+        bias: Option<GemmBias<'_>>,
+        epilogue: GemmEpilogue<'_>,
+    ) -> DeviceResult<Option<(DeviceBuffer, Option<DeviceBuffer>)>> {
+        self.gemm_run(a, b, shape, bias, Some(epilogue))
+    }
+
+    fn gemm_run(
+        &self,
+        a: &DeviceBuffer,
+        b: &DeviceBuffer,
+        shape: Gemm,
+        bias: Option<GemmBias<'_>>,
+        epilogue: Option<GemmEpilogue<'_>>,
+    ) -> DeviceResult<Option<(DeviceBuffer, Option<DeviceBuffer>)>> {
         let op = "gemm";
         let Gemm { m, n, k, .. } = shape;
         let dtype = a.dtype();
@@ -913,21 +991,6 @@ impl Gpu {
         {
             return Err(DeviceError::InvalidShape { op });
         }
-        let c = self.alloc_dev_dtype(c_len, dtype)?;
-        if c_len == 0 || k == 0 {
-            if k == 0 && c_len != 0 {
-                if bias.is_some() {
-                    return Err(DeviceError::InvalidShape { op });
-                }
-                self.zero_dev(&c)?;
-            }
-            return Ok(c);
-        }
-        if self.gemv_dev(a, b, &c, &shape, bias)? {
-            return Ok(c);
-        }
-        let word = |v: usize| u32::try_from(v).map(Scalar::U32).map_err(|_| too_big());
-        let tag = compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
         let (ta, tb) = (shape.a.transposed, shape.b.transposed);
         let big = dtype != DType::F64
             && shape.batch[0] * shape.batch[1] * m.div_ceil(128) * n.div_ceil(128) >= 96;
@@ -937,13 +1000,6 @@ impl Gpu {
             self.kernel_backend(),
             BackendPreference::Hip | BackendPreference::Cuda
         );
-        let name_bits = u64::from(ta)
-            | u64::from(tb) << 1
-            | u64::from(big) << 2
-            | u64::from(bias.is_some()) << 3
-            | u64::from(self.kernel_backend() == BackendPreference::Cuda) << 5
-            | u64::from(staged) << 6;
-        let name = Kernel::new("gemm", tag).with(name_bits);
         let tile = if big { 128 } else { 64 };
         let wmma = dtype == DType::BF16 && self.bf16_wmma();
         let backend = self.kernel_backend();
@@ -963,14 +1019,63 @@ impl Gpu {
         let ks = k_tiles.div_ceil(splits);
         let splits = k_tiles.div_ceil(ks.max(1)).max(1);
         let split = splits > 1;
+        // Quad stores hard-code the mma.sync register layout, so only a real CUDA device
+        // takes them; CUDA kernels checked on HIP store through `frag_row`/`frag_col`.
+        let quad = wmma && quad_stores(&layout, staged, self.backend == BackendPreference::Cuda);
+        if let Some(epilogue) = epilogue {
+            if !wmma || split || quad || c_len == 0 || k == 0 || self.gemv_fits(&shape, dtype) {
+                return Ok(None);
+            }
+            if let Some((x, offset)) = epilogue.operand {
+                expect_dtype(op, x.dtype(), dtype)?;
+                let end = offset.checked_add(c_len).ok_or_else(too_big)?;
+                if end > x.len() || u32::try_from(end).is_err() {
+                    return Err(DeviceError::InvalidShape { op });
+                }
+            }
+            if epilogue.operand.is_some() != epilogue.kind.operand() {
+                return Err(DeviceError::InvalidShape { op });
+            }
+        }
+        let c = self.alloc_dev_dtype(c_len, dtype)?;
+        let kept = match epilogue.map(|e| e.kind) {
+            Some(Epilogue::Gelu { keep: true }) => Some(self.alloc_dev_dtype(c_len, dtype)?),
+            _ => None,
+        };
+        if c_len == 0 || k == 0 {
+            if k == 0 && c_len != 0 {
+                if bias.is_some() {
+                    return Err(DeviceError::InvalidShape { op });
+                }
+                self.zero_dev(&c)?;
+            }
+            return Ok(Some((c, kept)));
+        }
+        if self.gemv_dev(a, b, &c, &shape, bias)? {
+            return Ok(Some((c, kept)));
+        }
+        let word = |v: usize| u32::try_from(v).map(Scalar::U32).map_err(|_| too_big());
+        let tag = compute_buffer(dtype).ok_or(DeviceError::UnsupportedDType { dtype })?;
+        let epilogue_code = match epilogue.map(|e| e.kind) {
+            None => 0,
+            Some(Epilogue::Gelu { keep: false }) => 1,
+            Some(Epilogue::Gelu { keep: true }) => 2,
+            Some(Epilogue::GeluBackward) => 3,
+            Some(Epilogue::Residual) => 4,
+        };
+        let name_bits = u64::from(ta)
+            | u64::from(tb) << 1
+            | u64::from(big) << 2
+            | u64::from(bias.is_some()) << 3
+            | u64::from(self.kernel_backend() == BackendPreference::Cuda) << 5
+            | u64::from(staged) << 6
+            | epilogue_code << 7;
+        let name = Kernel::new("gemm", tag).with(name_bits);
         let name = if split {
             name.with(name_bits | 1 << 4)
         } else {
             name
         };
-        // Quad stores hard-code the mma.sync register layout, so only a real CUDA device
-        // takes them; CUDA kernels checked on HIP store through `frag_row`/`frag_col`.
-        let quad = wmma && quad_stores(&layout, staged, self.backend == BackendPreference::Cuda);
         let pipeline = match self.cached_pipeline(name) {
             Some(pipeline) => pipeline,
             None if wmma => self.pipeline(name, || {
@@ -983,6 +1088,7 @@ impl Gpu {
                     staged,
                     backend == BackendPreference::Cuda,
                     quad,
+                    epilogue.map(|e| e.kind),
                 ))
             })?,
             None => self.pipeline(name, || {
@@ -1031,6 +1137,13 @@ impl Gpu {
         if split {
             indices.extend([c.buf.index(), self.split_counts()?.index()]);
         }
+        if let Some(kept) = &kept {
+            indices.push(kept.buf.index());
+        }
+        if let Some((x, offset)) = epilogue.and_then(|e| e.operand) {
+            indices.push(x.buf.index());
+            scalars.push(word(offset)?);
+        }
         let bindings = Bindings {
             buffers: &indices,
             textures: &[],
@@ -1043,7 +1156,7 @@ impl Gpu {
             u32::try_from(entries * splits).map_err(|_| too_big())?,
         ];
         self.dispatch_profiled(pipeline, bindings, grid)?;
-        Ok(c)
+        Ok(Some((c, kept)))
     }
 }
 

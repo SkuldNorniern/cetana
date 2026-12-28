@@ -233,5 +233,6 @@ fn primitive(op: &Op, inputs: &[&Tensor]) -> TensorResult<Vec<Tensor>> {
         Op::FoldIn { data } => one(Tensor::random_fold_in(x?, *data)),
         Op::SampleLogits(config) => one(x?.sample_logits_at(config, at(inputs, 1)?)),
         Op::Fused(kernel) => Tensor::fused(kernel, inputs),
+        Op::MatmulEpilogue { bias, epilogue } => Tensor::matmul_epilogue(inputs, *bias, *epilogue),
     }
 }

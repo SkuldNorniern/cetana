@@ -198,6 +198,16 @@ pub(crate) fn decompose(op: &Op, ins: &[Tensor]) -> TraceResult<Vec<Tensor>> {
             let refs: Vec<&Tensor> = ins.iter().collect();
             kernel.evaluate(&refs)
         }
+        Op::MatmulEpilogue { bias, epilogue } => {
+            let (a, b) = (at(ins, 0)?, at(ins, 1)?);
+            let y = if *bias {
+                a.matmul_bias(b, at(ins, 2)?)?
+            } else {
+                a.matmul(b)?
+            };
+            let x = epilogue.operand().then(|| ins.last()).flatten();
+            epilogue.evaluate(y, x)
+        }
         _ => {
             return Err(TraceError::Tensor(TensorError::NotDifferentiable {
                 op: op.name(),

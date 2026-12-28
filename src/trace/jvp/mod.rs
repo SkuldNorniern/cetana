@@ -345,7 +345,8 @@ pub(crate) fn jvp_rule(
         | Op::SoftmaxBackward { .. }
         | Op::CrossEntropyRows
         | Op::CrossEntropyBackward
-        | Op::Fused(_) => return decomposed(op, ins, ts),
+        | Op::Fused(_)
+        | Op::MatmulEpilogue { .. } => return decomposed(op, ins, ts),
         Op::Remat(body) => push(|xs: &[Tensor]| body.0.run(xs), ins, ts)?.1,
         Op::ScanLoop { .. } => return scan_loop_jvp(op, ins, ts),
         Op::Cond { .. } => return cond_jvp(op, ins, ts),

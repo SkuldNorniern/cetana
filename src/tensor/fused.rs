@@ -11,7 +11,7 @@ use crate::device::Device;
 use crate::kernels::{NormVector, Span, scale_slots};
 #[cfg(feature = "gpu")]
 use crate::trace::recording;
-use crate::trace::{Fused, Op, forbid_read, pair, record, record_many, triple};
+use crate::trace::{Epilogue, Fused, Op, forbid_read, pair, record, record_many, triple};
 
 /// `(rows, n)` of a tensor viewed as rows over its last axis.
 fn rows_of(op: &'static str, t: &Tensor) -> TensorResult<(usize, usize)> {
@@ -266,6 +266,43 @@ impl Tensor {
                     return super::gpu::fused(kernel, inputs);
                 }
                 kernel.evaluate(inputs)
+            },
+        )
+    }
+
+    /// The product of the first two `inputs`, plus the third as a bias when `bias`, with
+    /// `epilogue` applied, its second operand last. On the host or without a device kernel
+    /// the epilogue runs as separate operations.
+    pub(crate) fn matmul_epilogue(
+        inputs: &[&Tensor],
+        bias: bool,
+        epilogue: Epilogue,
+    ) -> TensorResult<Vec<Tensor>> {
+        record_many(
+            || Op::MatmulEpilogue { bias, epilogue },
+            inputs,
+            || {
+                let wanted = 2 + usize::from(bias) + usize::from(epilogue.operand());
+                let (&[a, b, ..], true) = (inputs, inputs.len() == wanted) else {
+                    return Err(TensorError::Numina(NuminaError::InvalidOperand {
+                        op: "matmul epilogue",
+                    }));
+                };
+                let bias = if bias { Some(inputs[2]) } else { None };
+                let x = if epilogue.operand() {
+                    inputs.last().copied()
+                } else {
+                    None
+                };
+                #[cfg(feature = "gpu")]
+                if a.on_gpu() {
+                    return super::gpu::matmul_epilogue(a, b, bias, epilogue, x);
+                }
+                let y = match bias {
+                    Some(bias) => a.matmul_bias(b, bias)?,
+                    None => a.matmul(b)?,
+                };
+                epilogue.evaluate(y, x)
             },
         )
     }

@@ -45,7 +45,7 @@ pub(crate) use attention_variant::{AttentionVariant, VariantInputs};
 pub(crate) use ctc::CtcShape;
 pub(crate) use decode::{DecodeInputs, DecodeVariant};
 pub(crate) use elementwise::PLACE_SLOTS;
-pub(crate) use gemm::{Gemm, GemmBias, GemmOperand};
+pub(crate) use gemm::{Gemm, GemmBias, GemmEpilogue, GemmOperand};
 pub(crate) use grouped::GroupedWeight;
 pub(crate) use kda::{KDA_MAX_DIM, KdaShape};
 pub(crate) use math::has_double_form;

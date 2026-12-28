@@ -385,6 +385,7 @@ fn primary_vjp(
         | Op::SoftmaxBackward { .. }
         | Op::CrossEntropyBackward
         | Op::Fused(_)
+        | Op::MatmulEpilogue { .. }
         | Op::Remat(_)
         | Op::ScanLoop { .. }
         | Op::Cond { .. }
