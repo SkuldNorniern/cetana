@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
@@ -15,6 +16,7 @@ const META_CAP: usize = 4096;
 /// Host writes kept in flight before the oldest is waited for.
 const MAX_WRITES: usize = 64;
 
+#[cfg(test)]
 static WRITE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Stamp that every later in-place write to any buffer will exceed.
@@ -41,13 +43,17 @@ pub struct DeviceBuffer {
     pub(crate) dtype: DType,
     pub(crate) byte_size: usize,
     pub(crate) gpu: Arc<Gpu>,
+    #[cfg(test)]
     modified: AtomicU64,
 }
 
 impl DeviceBuffer {
     pub(crate) fn note_write(&self) {
-        let stamp = WRITE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
-        self.modified.store(stamp, Ordering::Release);
+        #[cfg(test)]
+        {
+            let stamp = WRITE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+            self.modified.store(stamp, Ordering::Release);
+        }
     }
 
     /// True when an in-place write landed after `epoch` was read from [`write_epoch`].
@@ -216,6 +222,7 @@ impl Gpu {
             dtype,
             byte_size,
             gpu,
+            #[cfg(test)]
             modified: AtomicU64::new(0),
         })
     }
