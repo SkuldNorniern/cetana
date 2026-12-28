@@ -24,7 +24,7 @@ pub struct TensorParallel {
 fn all_sum(group: &Group, x: &Tensor) -> TraceResult<Tensor> {
     group
         .all_reduce(x, ReduceOp::Sum)
-        .wait()
+        .finish()
         .map_err(|e| e.in_trace("reduce_out"))
 }
 
@@ -130,7 +130,7 @@ impl TensorParallel {
             "all_max",
             from_ref(t),
             move |v| {
-                let out = group.all_reduce(&v[0], ReduceOp::Max).wait();
+                let out = group.all_reduce(&v[0], ReduceOp::Max).finish();
                 Ok(vec![out.map_err(|e| e.in_trace("all_max"))?])
             },
             |_, _, _| Ok(vec![None]),

@@ -1,4 +1,4 @@
-use super::error::{ConfigField, DistributedError, DistributedResult};
+use super::error::{CollectiveFault, ConfigField, DistributedResult};
 use super::group::Group;
 
 /// One rank's place in a data × pipeline × tensor grid over a group, with a group for each
@@ -22,9 +22,10 @@ impl Mesh {
             || tp == 0
             || dp.checked_mul(pp).and_then(|n| n.checked_mul(tp)) != Some(group.size())
         {
-            return Err(DistributedError::BadConfig {
+            return Err(CollectiveFault::BadConfig {
                 field: ConfigField::Mesh,
-            });
+            }
+            .into());
         }
         let rank = group.rank();
         let coords = [rank / (pp * tp), rank / tp % pp, rank % tp];

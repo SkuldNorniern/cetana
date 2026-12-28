@@ -2,7 +2,7 @@ use std::env::var;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 
-use super::error::{ConfigField, DistributedError, DistributedResult, EnvFault};
+use super::error::{CollectiveFault, ConfigField, DistributedError, DistributedResult, EnvFault};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_STREAMS: usize = 4;
@@ -68,7 +68,7 @@ impl Config {
     }
 
     pub(super) fn validate(&self) -> DistributedResult<()> {
-        let bad = |field| Err(DistributedError::BadConfig { field });
+        let bad = |field| Err(CollectiveFault::BadConfig { field }.into());
         if self.processes == 0 || self.processes > MAX_PROCESSES {
             return bad(ConfigField::Processes);
         }

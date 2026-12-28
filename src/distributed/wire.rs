@@ -4,7 +4,7 @@ use std::net::TcpStream;
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{AeadInOut, KeyInit, Nonce, Tag as AeadTag};
 
-use super::error::{DistributedError, DistributedResult, FrameFault, IoContext};
+use super::error::{CollectiveFault, FaultResult, FrameFault, IoContext};
 
 const FRAME_MAGIC: [u8; 4] = *b"CTNF";
 pub(super) const HEADER_LEN: usize = 28;
@@ -110,10 +110,10 @@ impl FrameCipher {
     }
 }
 
-pub(super) fn map_io(error: IoError, context: IoContext, peer: Option<usize>) -> DistributedError {
+pub(super) fn map_io(error: IoError, context: IoContext, peer: Option<usize>) -> CollectiveFault {
     match (error.kind(), peer) {
         (ErrorKind::WouldBlock | ErrorKind::TimedOut, Some(peer)) => {
-            DistributedError::Timeout { peer }
+            CollectiveFault::Timeout { peer }
         }
         (
             ErrorKind::UnexpectedEof
@@ -121,8 +121,8 @@ pub(super) fn map_io(error: IoError, context: IoContext, peer: Option<usize>) ->
             | ErrorKind::ConnectionAborted
             | ErrorKind::BrokenPipe,
             Some(peer),
-        ) => DistributedError::PeerClosed { peer },
-        (kind, peer) => DistributedError::Io {
+        ) => CollectiveFault::PeerClosed { peer },
+        (kind, peer) => CollectiveFault::Io {
             kind,
             context,
             peer,
@@ -135,7 +135,7 @@ pub(super) fn read_exact(
     buf: &mut [u8],
     context: IoContext,
     peer: Option<usize>,
-) -> DistributedResult<()> {
+) -> FaultResult<()> {
     stream
         .read_exact(buf)
         .map_err(|error| map_io(error, context, peer))
@@ -146,7 +146,7 @@ pub(super) fn write_all(
     buf: &[u8],
     context: IoContext,
     peer: Option<usize>,
-) -> DistributedResult<()> {
+) -> FaultResult<()> {
     stream
         .write_all(buf)
         .map_err(|error| map_io(error, context, peer))

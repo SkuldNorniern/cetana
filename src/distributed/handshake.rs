@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use log::warn;
 
 use super::config::Config;
-use super::error::{DistributedError, DistributedResult, HandshakeFault, IoContext};
+use super::error::{CollectiveFault, FaultResult, HandshakeFault, IoContext};
 use super::sha256::{ct_eq, hmac_sha256};
 use super::wire::{FrameCipher, map_io, read_exact, write_all};
 
@@ -87,8 +87,8 @@ impl Session {
     }
 }
 
-fn refused(peer: Option<usize>, fault: HandshakeFault) -> DistributedError {
-    DistributedError::Handshake { peer, fault }
+fn refused(peer: Option<usize>, fault: HandshakeFault) -> CollectiveFault {
+    CollectiveFault::Handshake { peer, fault }
 }
 
 #[cfg(not(windows))]
@@ -109,13 +109,13 @@ fn fill_random(out: &mut [u8]) -> io::Result<()> {
     }
 }
 
-fn random<const N: usize>() -> DistributedResult<[u8; N]> {
+fn random<const N: usize>() -> FaultResult<[u8; N]> {
     let mut out = [0u8; N];
     fill_random(&mut out).map_err(|error| map_io(error, IoContext::Handshake, None))?;
     Ok(out)
 }
 
-pub(super) fn link_id() -> DistributedResult<[u8; LINK_ID_LEN]> {
+pub(super) fn link_id() -> FaultResult<[u8; LINK_ID_LEN]> {
     random()
 }
 
@@ -160,7 +160,7 @@ fn encode_fields(config: &Config, intro: &Intro) -> [u8; FIELDS_LEN] {
     out
 }
 
-fn decode_fields(config: &Config, raw: &[u8]) -> DistributedResult<Intro> {
+fn decode_fields(config: &Config, raw: &[u8]) -> FaultResult<Intro> {
     let from = u32_at(raw, 7);
     let purpose = match raw[0] & !SEALED {
         1 => Purpose::Join,
@@ -186,7 +186,7 @@ fn decode_fields(config: &Config, raw: &[u8]) -> DistributedResult<Intro> {
     })
 }
 
-fn check_hello(raw: &[u8], peer: Option<usize>) -> DistributedResult<()> {
+fn check_hello(raw: &[u8], peer: Option<usize>) -> FaultResult<()> {
     if raw[..4] != HELLO_MAGIC {
         return Err(refused(peer, HandshakeFault::BadMagic));
     }
@@ -196,7 +196,7 @@ fn check_hello(raw: &[u8], peer: Option<usize>) -> DistributedResult<()> {
     Ok(())
 }
 
-pub(super) fn arm(stream: &TcpStream, timeout: Option<Duration>) -> DistributedResult<()> {
+pub(super) fn arm(stream: &TcpStream, timeout: Option<Duration>) -> FaultResult<()> {
     let io = |error| map_io(error, IoContext::Configure, None);
     stream.set_nonblocking(false).map_err(io)?;
     stream.set_nodelay(true).map_err(io)?;
@@ -212,12 +212,12 @@ pub(super) fn connect_handshake(
     server: usize,
     intro: Intro,
     deadline: Instant,
-) -> DistributedResult<(TcpStream, Session)> {
+) -> FaultResult<(TcpStream, Session)> {
     let peer = Some(server);
     let mut stream = loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(DistributedError::Timeout { peer: server });
+            return Err(CollectiveFault::Timeout { peer: server });
         }
         match TcpStream::connect_timeout(&addr, left.min(Duration::from_secs(2))) {
             Ok(stream) => break stream,
@@ -260,7 +260,7 @@ pub(super) fn connect_handshake(
     let mut reply = [0u8; REPLY_LEN];
     match read_exact(&mut stream, &mut reply, IoContext::Handshake, peer) {
         Ok(()) => {}
-        Err(DistributedError::PeerClosed { .. }) => {
+        Err(CollectiveFault::PeerClosed { .. }) => {
             return Err(refused(peer, HandshakeFault::AuthFailed));
         }
         Err(error) => return Err(error),
@@ -278,7 +278,7 @@ pub(super) fn accept_handshake(
     mut stream: TcpStream,
     config: &Config,
     budget: Duration,
-) -> DistributedResult<Joined> {
+) -> FaultResult<Joined> {
     arm(&stream, Some(budget))?;
     let ip = stream.peer_addr().map(|addr| addr.ip()).ok();
     let server_nonce: [u8; NONCE_LEN] = random()?;
@@ -326,7 +326,7 @@ pub(super) fn serve_handshakes(
     waiting_for: &dyn Fn() -> usize,
     stop: &dyn Fn() -> bool,
     on_peer: &mut dyn FnMut(Joined) -> bool,
-) -> DistributedResult<()> {
+) -> FaultResult<()> {
     listener
         .set_nonblocking(true)
         .map_err(|error| map_io(error, IoContext::Configure, None))?;
@@ -377,7 +377,7 @@ pub(super) fn serve_handshakes(
             }
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(DistributedError::Timeout {
+            return Err(CollectiveFault::Timeout {
                 peer: waiting_for(),
             });
         }
@@ -418,7 +418,7 @@ fn encode_table(table: &Table) -> Vec<u8> {
     out
 }
 
-fn read_table(stream: &mut TcpStream, processes: usize) -> DistributedResult<Table> {
+fn read_table(stream: &mut TcpStream, processes: usize) -> FaultResult<Table> {
     let peer = Some(0);
     let bad = || refused(peer, HandshakeFault::BadTable);
     let mut head = [0u8; 8];
@@ -457,10 +457,7 @@ fn read_table(stream: &mut TcpStream, processes: usize) -> DistributedResult<Tab
 
 /// Join the processes of `config`, bringing `devices` devices, and return the listener
 /// this process keeps for connections from other ranks with the table of every process.
-pub(super) fn rendezvous(
-    config: &Config,
-    devices: usize,
-) -> DistributedResult<(TcpListener, Table)> {
+pub(super) fn rendezvous(config: &Config, devices: usize) -> FaultResult<(TcpListener, Table)> {
     let deadline = Instant::now() + config.timeout;
     if config.rank == 0 {
         let listener = TcpListener::bind(config.master)
@@ -501,7 +498,7 @@ fn gather_table(
     config: &Config,
     devices: usize,
     deadline: Instant,
-) -> DistributedResult<Table> {
+) -> FaultResult<Table> {
     let processes = config.processes;
     let mut entries: Vec<Option<(SocketAddr, usize, TcpStream)>> =
         (0..processes).map(|_| None).collect();
@@ -586,7 +583,7 @@ mod tests {
         }
     }
 
-    fn serve(config: Config) -> (SocketAddr, thread::JoinHandle<DistributedResult<Joined>>) {
+    fn serve(config: Config) -> (SocketAddr, thread::JoinHandle<FaultResult<Joined>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
@@ -617,10 +614,10 @@ mod tests {
     fn wrong_token_or_settings_are_refused() {
         let (addr, server) = serve(config([7; 32]));
         let client = connect_handshake(addr, &config([8; 32]), 3, intro(), deadline());
-        let auth = |r: &DistributedResult<_>| {
+        let auth = |r: &FaultResult<_>| {
             matches!(
                 r,
-                Err(DistributedError::Handshake {
+                Err(CollectiveFault::Handshake {
                     fault: HandshakeFault::AuthFailed,
                     ..
                 })
@@ -635,7 +632,7 @@ mod tests {
         assert!(connect_handshake(addr, &loose, 3, intro(), deadline()).is_err());
         assert!(matches!(
             server.join().unwrap(),
-            Err(DistributedError::Handshake {
+            Err(CollectiveFault::Handshake {
                 fault: HandshakeFault::Mismatch,
                 ..
             })
@@ -651,7 +648,7 @@ mod tests {
         raw.write_all(&[0x55; JOIN_LEN]).unwrap();
         assert!(matches!(
             server.join().unwrap(),
-            Err(DistributedError::Handshake {
+            Err(CollectiveFault::Handshake {
                 fault: HandshakeFault::BadMagic,
                 ..
             })

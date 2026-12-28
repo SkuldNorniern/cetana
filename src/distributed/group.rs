@@ -12,7 +12,8 @@ use super::algorithm::{self, Ring};
 use super::comm::Comm;
 use super::config::Config;
 use super::error::{
-    ConfigField, DistributedError, DistributedResult, FrameFault, IoContext, LinkFault,
+    CollectiveFault, CollectiveResult, ConfigField, DistributedResult, FaultResult, FrameFault,
+    IoContext, LinkFault,
 };
 use super::handshake::rendezvous;
 use super::process::{Process, Topology};
@@ -101,14 +102,14 @@ impl Plan {
     }
 
     /// Global rank of group rank `rank`, which must not be this one.
-    fn peer(&self, rank: usize) -> DistributedResult<usize> {
+    fn peer(&self, rank: usize) -> FaultResult<usize> {
         if rank == self.rank {
-            return Err(DistributedError::SelfTransfer { rank });
+            return Err(CollectiveFault::SelfTransfer { rank });
         }
         self.members
             .get(rank)
             .copied()
-            .ok_or(DistributedError::RankOutOfRange {
+            .ok_or(CollectiveFault::RankOutOfRange {
                 rank,
                 size: self.size(),
             })
@@ -116,7 +117,7 @@ impl Plan {
 }
 
 /// A worker's channels plus the first fault that left the group out of step; once set,
-/// every collective fails with [`DistributedError::GroupBroken`].
+/// every collective fails with [`CollectiveFault::GroupBroken`].
 struct Worker {
     comm: Comm,
     plan: Arc<Plan>,
@@ -126,10 +127,10 @@ struct Worker {
 impl Worker {
     fn run<T>(
         &mut self,
-        op: impl FnOnce(&mut Comm, &Plan) -> DistributedResult<T>,
-    ) -> DistributedResult<T> {
+        op: impl FnOnce(&mut Comm, &Plan) -> CollectiveResult<T>,
+    ) -> CollectiveResult<T> {
         if let Some(cause) = self.broken {
-            return Err(DistributedError::GroupBroken { cause });
+            return Err(CollectiveFault::GroupBroken { cause }.into());
         }
         let result = op(&mut self.comm, &self.plan);
         if let Err(error) = &result {
@@ -165,7 +166,7 @@ pub struct Group {
     shared: Arc<Shared>,
 }
 
-fn configure(error: IoError) -> DistributedError {
+fn configure(error: IoError) -> CollectiveFault {
     map_io(error, IoContext::Configure, None)
 }
 
@@ -247,9 +248,10 @@ impl Group {
 
     fn local_with(devices: &[Device], timeout: Duration) -> DistributedResult<Vec<Group>> {
         if devices.is_empty() {
-            return Err(DistributedError::BadConfig {
+            return Err(CollectiveFault::BadConfig {
                 field: ConfigField::Devices,
-            });
+            }
+            .into());
         }
         let process = Arc::new(Process::local(devices.len(), timeout));
         let members: Arc<[usize]> = (0..devices.len()).collect();
@@ -278,9 +280,10 @@ impl Group {
     pub fn join(config: &Config, devices: &[Device]) -> DistributedResult<Vec<Group>> {
         config.validate()?;
         if devices.is_empty() {
-            return Err(DistributedError::BadConfig {
+            return Err(CollectiveFault::BadConfig {
                 field: ConfigField::Devices,
-            });
+            }
+            .into());
         }
         let (listener, table) = rendezvous(config, devices.len())?;
         let first: usize = table.devices[..config.rank].iter().sum();
@@ -348,7 +351,7 @@ impl Group {
         let rank = picked
             .iter()
             .position(|&r| r == plan.rank)
-            .ok_or(DistributedError::GroupClosed)?;
+            .ok_or(CollectiveFault::GroupClosed)?;
         let members: Arc<[usize]> = picked.iter().map(|&r| plan.members[r]).collect();
         self.child(members, rank)
     }
@@ -362,7 +365,7 @@ impl Group {
 
     fn submit<T: Send + 'static>(
         &self,
-        run: impl FnOnce(&mut Comm, &Plan) -> DistributedResult<T> + Send + 'static,
+        run: impl FnOnce(&mut Comm, &Plan) -> CollectiveResult<T> + Send + 'static,
     ) -> Work<T> {
         let (tx, rx) = channel();
         let job: Job = Box::new(move |worker| {
@@ -378,7 +381,7 @@ impl Group {
     /// upload runs on a second thread, so the next collective does not wait for the copy.
     fn submit_staged(
         &self,
-        run: impl FnOnce(&mut Comm, &Plan) -> DistributedResult<(PendingTensor, DType)> + Send + 'static,
+        run: impl FnOnce(&mut Comm, &Plan) -> CollectiveResult<(PendingTensor, DType)> + Send + 'static,
     ) -> Work<Tensor> {
         let (tx, rx) = channel();
         let completions = self.shared.completions.clone();
@@ -510,10 +513,11 @@ impl Group {
         self.submit_staged(move |comm, plan| {
             let rows = t.dims().first().copied().unwrap_or(0);
             if rows % plan.size() != 0 {
-                return Err(DistributedError::ShapeMismatch {
+                return Err(CollectiveFault::ShapeMismatch {
                     expected: vec![rows - rows % plan.size()],
                     got: t.dims().to_vec(),
-                });
+                }
+                .into());
             }
             let counts = vec![rows / plan.size(); plan.size()];
             exchange(comm, plan, &t, read, &counts, &counts)
@@ -527,10 +531,11 @@ impl Group {
         self.submit(move |comm, plan| {
             width(t.dtype())?;
             if root >= plan.size() {
-                return Err(DistributedError::RankOutOfRange {
+                return Err(CollectiveFault::RankOutOfRange {
                     rank: root,
                     size: plan.size(),
-                });
+                }
+                .into());
             }
             if plan.size() == 1 {
                 return Ok(t);
@@ -554,12 +559,13 @@ impl Group {
             let code = DTYPES
                 .iter()
                 .position(|&d| d == t.dtype())
-                .ok_or(DistributedError::UnsupportedDType { dtype: t.dtype() })?;
+                .ok_or(CollectiveFault::UnsupportedDType { dtype: t.dtype() })?;
             if t.dims().len() > POINT_DIMS {
-                return Err(DistributedError::ShapeMismatch {
+                return Err(CollectiveFault::ShapeMismatch {
                     expected: vec![0; POINT_DIMS],
                     got: t.dims().to_vec(),
-                });
+                }
+                .into());
             }
             let mut header = [0u8; POINT_HEADER];
             header[0] = code as u8;
@@ -569,7 +575,7 @@ impl Group {
             }
             comm.send(peer, Op::Point, &header)?;
             comm.send(peer, Op::Point, &t.to_bytes()?)?;
-            comm.flush()
+            Ok(comm.flush()?)
         })
     }
 
@@ -582,17 +588,18 @@ impl Group {
             let peer = plan.peer(src)?;
             let mut header = [0u8; POINT_HEADER];
             comm.recv_into(peer, Op::Point, &mut header)?;
-            let malformed = DistributedError::Frame {
+            let malformed = CollectiveFault::Frame {
                 peer,
                 fault: FrameFault::Malformed,
             };
             let dtype = *DTYPES.get(usize::from(header[0])).ok_or(malformed)?;
             let rank = usize::from(header[1]);
             if rank > POINT_DIMS {
-                return Err(DistributedError::Frame {
+                return Err(CollectiveFault::Frame {
                     peer,
                     fault: FrameFault::Malformed,
-                });
+                }
+                .into());
             }
             let mut dims = Vec::with_capacity(rank);
             let mut numel = 1usize;
@@ -600,7 +607,7 @@ impl Group {
                 let mut word = [0u8; 8];
                 word.copy_from_slice(&header[2 + 8 * at..10 + 8 * at]);
                 let dim = usize::try_from(u64::from_le_bytes(word)).unwrap_or(usize::MAX);
-                numel = numel.checked_mul(dim).ok_or(DistributedError::Frame {
+                numel = numel.checked_mul(dim).ok_or(CollectiveFault::Frame {
                     peer,
                     fault: FrameFault::Malformed,
                 })?;
@@ -608,7 +615,7 @@ impl Group {
             }
             let len = width(dtype)?
                 .checked_mul(numel)
-                .ok_or(DistributedError::Frame {
+                .ok_or(CollectiveFault::Frame {
                     peer,
                     fault: FrameFault::TooLarge,
                 })?;
@@ -627,7 +634,7 @@ impl Group {
             if plan.size() == 1 {
                 return Ok(());
             }
-            algorithm::barrier(comm, plan.ring())
+            Ok(algorithm::barrier(comm, plan.ring())?)
         })
     }
 }
@@ -641,7 +648,7 @@ fn all_reduce(
     t: &Tensor,
     read: PendingRead,
     op: ReduceOp,
-) -> DistributedResult<PendingTensor> {
+) -> CollectiveResult<PendingTensor> {
     let mut bytes = read.wait()?;
     let size = plan.size();
     let pair = t.dtype() == DType::BF16 && size == 2;
@@ -698,7 +705,7 @@ fn reduce_scatter(
     t: &Tensor,
     read: PendingRead,
     op: ReduceOp,
-) -> DistributedResult<(PendingTensor, DType)> {
+) -> CollectiveResult<(PendingTensor, DType)> {
     let mut bytes = read.wait()?;
     let widened = t.dtype() == DType::BF16;
     let wire = wire_dtype(t.dtype());
@@ -735,7 +742,7 @@ fn all_gather(
     plan: &Plan,
     t: &Tensor,
     read: PendingRead,
-) -> DistributedResult<(PendingTensor, DType)> {
+) -> CollectiveResult<(PendingTensor, DType)> {
     let per = t.dtype().byte_len(t.numel())?;
     let size = plan.size();
     let device = t.device();
@@ -756,22 +763,23 @@ fn all_gather(
 }
 
 /// Bytes of one row of `t`, which must have at least one dimension.
-fn row_bytes(t: &Tensor) -> DistributedResult<usize> {
+fn row_bytes(t: &Tensor) -> CollectiveResult<usize> {
     let Some((_, rest)) = t.dims().split_first() else {
-        return Err(DistributedError::ShapeMismatch {
+        return Err(CollectiveFault::ShapeMismatch {
             expected: vec![0],
             got: Vec::new(),
-        });
+        }
+        .into());
     };
     Ok(t.dtype().byte_len(rest.iter().product())?)
 }
 
-fn decode_counts(plan: &Plan, bytes: &[u8]) -> DistributedResult<Vec<usize>> {
+fn decode_counts(plan: &Plan, bytes: &[u8]) -> FaultResult<Vec<usize>> {
     (0..plan.size())
         .map(|i| {
             let mut word = [0u8; 8];
             word.copy_from_slice(&bytes[8 * i..8 * i + 8]);
-            usize::try_from(u64::from_le_bytes(word)).map_err(|_| DistributedError::Frame {
+            usize::try_from(u64::from_le_bytes(word)).map_err(|_| CollectiveFault::Frame {
                 peer: plan.members[i],
                 fault: FrameFault::TooLarge,
             })
@@ -780,7 +788,7 @@ fn decode_counts(plan: &Plan, bytes: &[u8]) -> DistributedResult<Vec<usize>> {
 }
 
 /// Where the rows of each rank start in a buffer of all of them, with the total last.
-fn byte_starts(plan: &Plan, rows: &[usize], row: usize) -> DistributedResult<Vec<usize>> {
+fn byte_starts(plan: &Plan, rows: &[usize], row: usize) -> FaultResult<Vec<usize>> {
     let mut starts = Vec::with_capacity(rows.len() + 1);
     let mut at = 0usize;
     starts.push(0);
@@ -789,7 +797,7 @@ fn byte_starts(plan: &Plan, rows: &[usize], row: usize) -> DistributedResult<Vec
             .checked_mul(row)
             .and_then(|bytes| at.checked_add(bytes))
             .filter(|&end| end <= isize::MAX as usize)
-            .ok_or(DistributedError::Frame {
+            .ok_or(CollectiveFault::Frame {
                 peer: plan.members[i],
                 fault: FrameFault::TooLarge,
             })?;
@@ -807,16 +815,17 @@ fn exchange(
     read: Option<TensorResult<PendingRead>>,
     send: &[usize],
     recv: &[usize],
-) -> DistributedResult<(PendingTensor, DType)> {
+) -> CollectiveResult<(PendingTensor, DType)> {
     width(t.dtype())?;
     let row = row_bytes(t)?;
     let size = plan.size();
     let total: usize = send.iter().sum();
     if send.len() != size || recv.len() != size || total != t.dims()[0] {
-        return Err(DistributedError::ShapeMismatch {
+        return Err(CollectiveFault::ShapeMismatch {
             expected: vec![t.dims()[0]; size],
             got: send.to_vec(),
-        });
+        }
+        .into());
     }
     let out_starts = byte_starts(plan, send, row)?;
     let in_starts = byte_starts(plan, recv, row)?;
@@ -830,10 +839,11 @@ fn exchange(
     };
     let me = plan.rank;
     if recv[me] != send[me] {
-        return Err(DistributedError::ShapeMismatch {
+        return Err(CollectiveFault::ShapeMismatch {
             expected: vec![send[me]],
             got: vec![recv[me]],
-        });
+        }
+        .into());
     }
     all[in_starts[me]..in_starts[me + 1]].copy_from_slice(&own[out_starts[me]..out_starts[me + 1]]);
     for step in 1..size {
@@ -866,6 +876,7 @@ pub(super) mod tests {
     use super::*;
     #[cfg(feature = "gpu")]
     use crate::device::devices;
+    use crate::distributed::DistributedError;
 
     const OPS: [ReduceOp; 4] = [ReduceOp::Sum, ReduceOp::Mean, ReduceOp::Max, ReduceOp::Min];
 
@@ -996,7 +1007,9 @@ pub(super) mod tests {
         for (t, op) in [(&z, ReduceOp::Mean), (&x, ReduceOp::Prod)] {
             assert!(matches!(
                 group.all_reduce(t, op).wait(),
-                Err(DistributedError::UnsupportedReduce { .. })
+                Err(DistributedError::Collective(
+                    CollectiveFault::UnsupportedReduce { .. }
+                ))
             ));
         }
         let b = x.to_dtype(DType::BF16).unwrap();
@@ -1067,11 +1080,15 @@ pub(super) mod tests {
         }
         assert!(matches!(
             group.send(&make(0, 0), rank).wait(),
-            Err(DistributedError::SelfTransfer { .. })
+            Err(DistributedError::Collective(
+                CollectiveFault::SelfTransfer { .. }
+            ))
         ));
         assert!(matches!(
             group.recv(world + 3).wait(),
-            Err(DistributedError::RankOutOfRange { .. })
+            Err(DistributedError::Collective(
+                CollectiveFault::RankOutOfRange { .. }
+            ))
         ));
     }
 
@@ -1166,8 +1183,18 @@ pub(super) mod tests {
             let joiner = scope.spawn(|| Group::join(&config(1, [2; 32]), &[Device::cpu()]).err());
             (host.join().unwrap(), joiner.join().unwrap())
         });
-        assert!(matches!(joiner, Some(DistributedError::Handshake { .. })));
-        assert!(matches!(host, Some(DistributedError::Timeout { .. })));
+        assert!(matches!(
+            joiner,
+            Some(DistributedError::Collective(
+                CollectiveFault::Handshake { .. }
+            ))
+        ));
+        assert!(matches!(
+            host,
+            Some(DistributedError::Collective(
+                CollectiveFault::Timeout { .. }
+            ))
+        ));
     }
 
     #[test]
@@ -1179,14 +1206,16 @@ pub(super) mod tests {
         let x = Tensor::from_vec(vec![1.0f32; 8], &[8], &Device::cpu()).unwrap();
         assert!(matches!(
             survivor.all_reduce(&x, ReduceOp::Sum).wait(),
-            Err(DistributedError::Timeout { .. })
+            Err(DistributedError::Collective(
+                CollectiveFault::Timeout { .. }
+            ))
         ));
         let started = Instant::now();
         assert!(matches!(
             survivor.barrier().wait(),
-            Err(DistributedError::GroupBroken {
+            Err(DistributedError::Collective(CollectiveFault::GroupBroken {
                 cause: LinkFault::Timeout
-            })
+            }))
         ));
         assert!(started.elapsed() < Duration::from_millis(250));
     }
@@ -1221,7 +1250,8 @@ pub(super) mod tests {
             assert!(matches!(
                 result,
                 Some(Some(
-                    DistributedError::PeerClosed { .. } | DistributedError::Timeout { .. }
+                    DistributedError::Collective(CollectiveFault::PeerClosed { .. })
+                        | DistributedError::Collective(CollectiveFault::Timeout { .. })
                 ))
             ));
         }

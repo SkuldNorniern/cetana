@@ -1,15 +1,11 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
-use std::io::ErrorKind;
 
 use numina::DType;
 
-use super::ReduceOp;
 #[cfg(feature = "gpu")]
 use crate::device::DeviceError;
-use crate::distributed::{
-    ConfigField, DistributedError, EnvFault, FrameFault, HandshakeFault, IoContext, LinkFault,
-};
+use crate::distributed::CollectiveFault;
 use crate::tensor::TensorError;
 use crate::tree::TreeError;
 
@@ -27,80 +23,6 @@ pub enum AnomalyPhase {
 pub enum NonFinite {
     Nan,
     Inf,
-}
-
-/// Why a collective run as a step of a trace failed: the cases of [`DistributedError`]
-/// that are not another module's error, which a `TraceError` converts back into.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum CollectiveFault {
-    Io {
-        kind: ErrorKind,
-        context: IoContext,
-        peer: Option<usize>,
-    },
-    Timeout {
-        peer: usize,
-    },
-    PeerClosed {
-        peer: usize,
-    },
-    Handshake {
-        peer: Option<usize>,
-        fault: HandshakeFault,
-    },
-    Frame {
-        peer: usize,
-        fault: FrameFault,
-    },
-    GroupBroken {
-        cause: LinkFault,
-    },
-    GroupClosed,
-    UnsupportedDType {
-        dtype: DType,
-    },
-    UnsupportedReduce {
-        op: ReduceOp,
-        dtype: DType,
-    },
-    ShapeMismatch {
-        expected: Vec<usize>,
-        got: Vec<usize>,
-    },
-    RankOutOfRange {
-        rank: usize,
-        size: usize,
-    },
-    SelfTransfer {
-        rank: usize,
-    },
-    TooManyPeers {
-        cap: usize,
-    },
-    BadConfig {
-        field: ConfigField,
-    },
-    Env {
-        name: &'static str,
-        fault: EnvFault,
-    },
-    NoMicrobatches,
-    LossNotScalar {
-        dims: Vec<usize>,
-    },
-    /// The step around the collective failed with a module or optimizer error, which a
-    /// trace cannot carry. Cetana's own collectives never raise it.
-    Caller,
-}
-
-impl Display for CollectiveFault {
-    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        match DistributedError::from_fault(self.clone()) {
-            Some(error) => error.fmt(f),
-            None => write!(f, "the surrounding step failed"),
-        }
-    }
 }
 
 /// Errors from tracing, transforming or running a [`Graph`](super::Graph).

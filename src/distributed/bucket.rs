@@ -1,6 +1,6 @@
 use std::slice::from_ref;
 
-use super::error::DistributedResult;
+use super::error::CollectiveResult;
 use super::group::Group;
 use super::reduce::ReduceOp;
 use super::work::Work;
@@ -18,11 +18,11 @@ pub(super) fn no_grads(
 }
 
 /// Wait for every one of `works`, failing with the first error once all are done.
-pub(super) fn wait_all(works: Vec<Work<Tensor>>) -> DistributedResult<Vec<Tensor>> {
+pub(super) fn wait_all(works: Vec<Work<Tensor>>) -> CollectiveResult<Vec<Tensor>> {
     let mut out = Vec::with_capacity(works.len());
     let mut first_error = None;
     for work in works {
-        match work.wait() {
+        match work.finish() {
             Ok(tensor) => out.push(tensor),
             Err(error) => {
                 first_error.get_or_insert(error);
@@ -112,7 +112,7 @@ pub(super) fn all_reduce_buckets(
     group: &Group,
     sizes: &[usize],
     xs: &[Tensor],
-) -> DistributedResult<Vec<Tensor>> {
+) -> CollectiveResult<Vec<Tensor>> {
     let mut works = Vec::with_capacity(sizes.len());
     let mut at = 0;
     for &size in sizes {
@@ -140,7 +140,7 @@ pub(super) fn all_reduce_one(group: &Group, x: &Tensor, op: ReduceOp) -> TraceRe
         "all_reduce",
         from_ref(x),
         move |xs| {
-            let out = group.all_reduce(&xs[0], op).wait();
+            let out = group.all_reduce(&xs[0], op).finish();
             Ok(vec![out.map_err(|e| e.in_trace("all_reduce"))?])
         },
         no_grads,

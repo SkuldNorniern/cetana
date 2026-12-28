@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use super::error::{DistributedError, DistributedResult, FrameFault, IoContext};
+use super::error::{CollectiveFault, FaultResult, FrameFault, IoContext};
 use super::wire::{
     FrameCipher, HEADER_LEN, Op, PIECE, SEAL_LEN, decode_header, encode_header, map_io, read_exact,
     stripe, write_all,
@@ -32,15 +32,15 @@ enum ReadFault {
 }
 
 impl ReadFault {
-    fn error(self, peer: usize) -> DistributedError {
+    fn error(self, peer: usize) -> CollectiveFault {
         match self {
-            ReadFault::Closed => DistributedError::PeerClosed { peer },
-            ReadFault::Io(kind) => DistributedError::Io {
+            ReadFault::Closed => CollectiveFault::PeerClosed { peer },
+            ReadFault::Io(kind) => CollectiveFault::Io {
                 kind,
                 context: IoContext::ReadFrame,
                 peer: Some(peer),
             },
-            ReadFault::Frame(fault) => DistributedError::Frame { peer, fault },
+            ReadFault::Frame(fault) => CollectiveFault::Frame { peer, fault },
         }
     }
 }
@@ -120,7 +120,7 @@ pub(super) struct TcpChannel {
     sockets: Vec<TcpStream>,
     writers: Vec<Sender<Command>>,
     spare: Arc<Mutex<Vec<Vec<u8>>>>,
-    failure: Arc<Mutex<Option<DistributedError>>>,
+    failure: Arc<Mutex<Option<CollectiveFault>>>,
     inboxes: Vec<Arc<Inbox>>,
 }
 
@@ -137,7 +137,7 @@ fn run_writer(
     cipher: Option<FrameCipher>,
     commands: Receiver<Command>,
     spare: Arc<Mutex<Vec<Vec<u8>>>>,
-    failure: Arc<Mutex<Option<DistributedError>>>,
+    failure: Arc<Mutex<Option<CollectiveFault>>>,
     peer: usize,
 ) {
     let mut seq = 0u64;
@@ -156,7 +156,7 @@ fn run_writer(
                 Some(cipher) => cipher
                     .seal(seq, &header, &mut payload)
                     .map(|tag| payload.extend_from_slice(&tag))
-                    .map_err(|fault| DistributedError::Frame { peer, fault }),
+                    .map_err(|fault| CollectiveFault::Frame { peer, fault }),
                 None => Ok(()),
             };
             seq += 1;
@@ -179,10 +179,10 @@ fn run_writer(
     }
 }
 
-fn read_fault(error: DistributedError) -> ReadFault {
+fn read_fault(error: CollectiveFault) -> ReadFault {
     match error {
-        DistributedError::Io { kind, .. } => ReadFault::Io(kind),
-        DistributedError::Frame { fault, .. } => ReadFault::Frame(fault),
+        CollectiveFault::Io { kind, .. } => ReadFault::Io(kind),
+        CollectiveFault::Frame { fault, .. } => ReadFault::Frame(fault),
         _ => ReadFault::Closed,
     }
 }
@@ -223,11 +223,7 @@ fn run_reader(mut socket: TcpStream, cipher: Option<FrameCipher>, inbox: Arc<Inb
 
 impl TcpChannel {
     /// Start a writer and a reader thread per stream to `peer`.
-    pub(super) fn new(
-        me: usize,
-        peer: usize,
-        streams: Vec<Stream>,
-    ) -> DistributedResult<TcpChannel> {
+    pub(super) fn new(me: usize, peer: usize, streams: Vec<Stream>) -> FaultResult<TcpChannel> {
         let io = |error| map_io(error, IoContext::Configure, Some(peer));
         let spare = Arc::new(Mutex::new(Vec::new()));
         let failure = Arc::new(Mutex::new(None));
@@ -265,7 +261,7 @@ impl TcpChannel {
         Ok(channel_out)
     }
 
-    fn take_failure(&self) -> DistributedResult<()> {
+    fn take_failure(&self) -> FaultResult<()> {
         match self
             .failure
             .lock()
@@ -277,13 +273,13 @@ impl TcpChannel {
         }
     }
 
-    fn command(&self, stream: usize, command: Command) -> DistributedResult<()> {
+    fn command(&self, stream: usize, command: Command) -> FaultResult<()> {
         self.take_failure()?;
         self.writers
             .get(stream)
-            .ok_or(DistributedError::GroupClosed)?
+            .ok_or(CollectiveFault::GroupClosed)?
             .send(command)
-            .map_err(|_| DistributedError::PeerClosed { peer: self.peer })
+            .map_err(|_| CollectiveFault::PeerClosed { peer: self.peer })
     }
 
     fn streams_for(&self, len: usize) -> usize {
@@ -296,7 +292,7 @@ impl TcpChannel {
 
     /// Queue `data` as one message on `lane`, striped over the streams; never blocks on
     /// the network.
-    pub(super) fn send(&self, lane: u64, op: Op, data: &[u8]) -> DistributedResult<()> {
+    pub(super) fn send(&self, lane: u64, op: Op, data: &[u8]) -> FaultResult<()> {
         let count = self.streams_for(data.len());
         for stream in 0..count {
             let (start, end) = stripe(data.len(), count, stream);
@@ -321,25 +317,25 @@ impl TcpChannel {
     }
 
     /// Block until everything queued so far was written, reporting a write failure.
-    pub(super) fn flush(&self) -> DistributedResult<()> {
+    pub(super) fn flush(&self) -> FaultResult<()> {
         let (tx, rx) = channel();
         for stream in 0..self.writers.len() {
             self.command(stream, Command::Flush(tx.clone()))?;
         }
         for _ in 0..self.writers.len() {
             rx.recv()
-                .map_err(|_| DistributedError::PeerClosed { peer: self.peer })?;
+                .map_err(|_| CollectiveFault::PeerClosed { peer: self.peer })?;
         }
         self.take_failure()
     }
 
     /// The receiving end of `lane`; each lane is taken once.
-    pub(super) fn incoming(self: &Arc<Self>, lane: u64) -> DistributedResult<TcpIn> {
+    pub(super) fn incoming(self: &Arc<Self>, lane: u64) -> FaultResult<TcpIn> {
         let queues = self
             .inboxes
             .iter()
-            .map(|inbox| inbox.take(lane).ok_or(DistributedError::GroupClosed))
-            .collect::<DistributedResult<Vec<_>>>()?;
+            .map(|inbox| inbox.take(lane).ok_or(CollectiveFault::GroupClosed))
+            .collect::<FaultResult<Vec<_>>>()?;
         Ok(TcpIn {
             channel: Arc::clone(self),
             queues,
@@ -360,8 +356,8 @@ impl TcpIn {
         op: Op,
         len: usize,
         timeout: Duration,
-        f: &mut dyn FnMut(usize, &[u8]) -> DistributedResult<()>,
-    ) -> DistributedResult<()> {
+        f: &mut dyn FnMut(usize, &[u8]) -> FaultResult<()>,
+    ) -> FaultResult<()> {
         let peer = self.channel.peer;
         let count = self.channel.streams_for(len);
         for (stream, queue) in self.queues.iter().enumerate().take(count) {
@@ -372,15 +368,15 @@ impl TcpIn {
                     Ok(Ok(frame)) => frame,
                     Ok(Err(fault)) => return Err(fault.error(peer)),
                     Err(RecvTimeoutError::Timeout) => {
-                        return Err(DistributedError::Timeout { peer });
+                        return Err(CollectiveFault::Timeout { peer });
                     }
                     Err(RecvTimeoutError::Disconnected) => {
-                        return Err(DistributedError::PeerClosed { peer });
+                        return Err(CollectiveFault::PeerClosed { peer });
                     }
                 };
                 let expected = PIECE.min(end - offset);
                 if tag != op as u8 || payload.len() != expected {
-                    return Err(DistributedError::Frame {
+                    return Err(CollectiveFault::Frame {
                         peer,
                         fault: FrameFault::TagMismatch,
                     });

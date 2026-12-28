@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use log::warn;
 
 use super::config::Config;
-use super::error::{DistributedError, DistributedResult, IoContext};
+use super::error::{CollectiveFault, FaultResult, IoContext};
 use super::handshake::{
     Intro, LINK_ID_LEN, Purpose, arm, connect_handshake, link_id, serve_handshakes,
 };
@@ -92,7 +92,7 @@ impl Process {
         listener: TcpListener,
         addrs: Vec<SocketAddr>,
         devices: &[usize],
-    ) -> DistributedResult<Process> {
+    ) -> FaultResult<Process> {
         let net = Arc::new(Net {
             config: config.clone(),
             addrs,
@@ -123,8 +123,8 @@ impl Process {
 
     /// The connection between local rank `me` and remote rank `peer`, opened on first use:
     /// the lower rank dials, the higher one waits for it.
-    pub(super) fn tcp(&self, me: usize, peer: usize) -> DistributedResult<Arc<TcpChannel>> {
-        let net = self.net.as_ref().ok_or(DistributedError::RankOutOfRange {
+    pub(super) fn tcp(&self, me: usize, peer: usize) -> FaultResult<Arc<TcpChannel>> {
+        let net = self.net.as_ref().ok_or(CollectiveFault::RankOutOfRange {
             rank: peer,
             size: self.topology.world(),
         })?;
@@ -133,7 +133,7 @@ impl Process {
             if !open.contains_key(&(me, peer))
                 && open.keys().filter(|(rank, _)| *rank == me).count() >= PEER_CAP
             {
-                return Err(DistributedError::TooManyPeers { cap: PEER_CAP });
+                return Err(CollectiveFault::TooManyPeers { cap: PEER_CAP });
             }
             Arc::clone(open.entry((me, peer)).or_default())
         };
@@ -153,7 +153,7 @@ impl Process {
 }
 
 impl Net {
-    fn dial(&self, me: usize, peer: usize, process: usize) -> DistributedResult<Vec<Stream>> {
+    fn dial(&self, me: usize, peer: usize, process: usize) -> FaultResult<Vec<Stream>> {
         let deadline = Instant::now() + self.config.timeout;
         let link = link_id()?;
         let addr = self.addrs[process];
@@ -176,7 +176,7 @@ impl Net {
             .collect()
     }
 
-    fn wait(&self, me: usize, peer: usize) -> DistributedResult<Vec<Stream>> {
+    fn wait(&self, me: usize, peer: usize) -> FaultResult<Vec<Stream>> {
         let deadline = Instant::now() + self.config.timeout;
         let mut arriving = self.arriving.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
@@ -188,7 +188,7 @@ impl Net {
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(DistributedError::Timeout { peer });
+                return Err(CollectiveFault::Timeout { peer });
             }
             arriving = self
                 .arrived

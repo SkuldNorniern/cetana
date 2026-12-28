@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::error::{DistributedError, DistributedResult};
+use super::error::{CollectiveFault, FaultResult};
 use super::mailbox::{MemIn, MemOut};
 use super::process::Process;
 use super::tcp::{TcpChannel, TcpIn};
@@ -41,7 +41,7 @@ impl Comm {
         }
     }
 
-    fn out(&mut self, peer: usize) -> DistributedResult<&Out> {
+    fn out(&mut self, peer: usize) -> FaultResult<&Out> {
         if !self.outs.contains_key(&peer) {
             let out = if self.process.is_local(peer) {
                 Out::Mem(self.process.mailbox.outgoing(self.me, peer, self.lane)?)
@@ -50,10 +50,10 @@ impl Comm {
             };
             self.outs.insert(peer, out);
         }
-        self.outs.get(&peer).ok_or(DistributedError::GroupClosed)
+        self.outs.get(&peer).ok_or(CollectiveFault::GroupClosed)
     }
 
-    fn inc(&mut self, peer: usize) -> DistributedResult<&In> {
+    fn inc(&mut self, peer: usize) -> FaultResult<&In> {
         if !self.ins.contains_key(&peer) {
             let inc = if self.process.is_local(peer) {
                 In::Mem(self.process.mailbox.incoming(peer, self.me, self.lane)?)
@@ -62,11 +62,11 @@ impl Comm {
             };
             self.ins.insert(peer, inc);
         }
-        self.ins.get(&peer).ok_or(DistributedError::GroupClosed)
+        self.ins.get(&peer).ok_or(CollectiveFault::GroupClosed)
     }
 
     /// Queue `data` for global rank `peer` as one message; returns once it is copied out.
-    pub(super) fn send(&mut self, peer: usize, op: Op, data: &[u8]) -> DistributedResult<()> {
+    pub(super) fn send(&mut self, peer: usize, op: Op, data: &[u8]) -> FaultResult<()> {
         let lane = self.lane;
         match self.out(peer)? {
             Out::Mem(out) => out.send(op, data),
@@ -80,8 +80,8 @@ impl Comm {
         peer: usize,
         op: Op,
         len: usize,
-        f: &mut dyn FnMut(usize, &[u8]) -> DistributedResult<()>,
-    ) -> DistributedResult<()> {
+        f: &mut dyn FnMut(usize, &[u8]) -> FaultResult<()>,
+    ) -> FaultResult<()> {
         let timeout = self.process.timeout;
         match self.inc(peer)? {
             In::Mem(inc) => inc.recv(op, len, timeout, f),
@@ -90,12 +90,7 @@ impl Comm {
     }
 
     /// Receive one message from `peer` into `buf`.
-    pub(super) fn recv_into(
-        &mut self,
-        peer: usize,
-        op: Op,
-        buf: &mut [u8],
-    ) -> DistributedResult<()> {
+    pub(super) fn recv_into(&mut self, peer: usize, op: Op, buf: &mut [u8]) -> FaultResult<()> {
         self.recv(peer, op, buf.len(), &mut |at, piece| {
             buf[at..at + piece.len()].copy_from_slice(piece);
             Ok(())
@@ -103,7 +98,7 @@ impl Comm {
     }
 
     /// Block until every message queued for a remote peer was written.
-    pub(super) fn flush(&mut self) -> DistributedResult<()> {
+    pub(super) fn flush(&mut self) -> FaultResult<()> {
         for out in self.outs.values() {
             if let Out::Tcp(channel) = out {
                 channel.flush()?;

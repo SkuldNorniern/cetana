@@ -11,7 +11,7 @@ use crate::device::DeviceError;
 use crate::nn::NnError;
 use crate::optim::OptimError;
 use crate::tensor::TensorError;
-use crate::trace::{CollectiveFault, ReduceOp, TraceError};
+use crate::trace::{ReduceOp, TraceError};
 use crate::tree::TreeError;
 
 /// Step of a transport that an I/O failure happened in.
@@ -83,16 +83,10 @@ pub enum EnvFault {
     Malformed,
 }
 
-/// Errors from groups, collectives and the parallel strategies built on them.
-#[derive(Debug)]
+/// Why a transfer, a collective or the setup of a group failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum DistributedError {
-    Tensor(TensorError),
-    Trace(TraceError),
-    Tree(TreeError),
-    Optim(OptimError),
-    Nn(NnError),
-    Checkpoint(CheckpointError),
+pub enum CollectiveFault {
     Io {
         kind: ErrorKind,
         context: IoContext,
@@ -145,19 +139,10 @@ pub enum DistributedError {
     BadConfig {
         field: ConfigField,
     },
-    Env {
-        name: &'static str,
-        fault: EnvFault,
-    },
-    NoMicrobatches,
-    /// The last pipeline stage returned something other than one value.
-    LossNotScalar {
-        dims: Vec<usize>,
-    },
 }
 
-impl DistributedError {
-    /// The fault this error leaves a group in, when it interrupted a transfer.
+impl CollectiveFault {
+    /// The fault this leaves a group in, when it interrupted a transfer.
     pub(super) fn link_fault(&self) -> Option<LinkFault> {
         match self {
             Self::Timeout { .. } => Some(LinkFault::Timeout),
@@ -169,106 +154,9 @@ impl DistributedError {
     }
 }
 
-impl DistributedError {
-    /// This error as raised by the collective step `op` of a trace.
-    pub(crate) fn in_trace(self, op: &'static str) -> TraceError {
-        let fault = match self {
-            Self::Tensor(error) => return TraceError::Tensor(error),
-            Self::Trace(error) => return error,
-            Self::Tree(error) => return TraceError::Tree(error),
-            Self::Nn(NnError::Tensor(error))
-            | Self::Optim(OptimError::Tensor(error))
-            | Self::Checkpoint(CheckpointError::Tensor(error)) => {
-                return TraceError::Tensor(error);
-            }
-            Self::Nn(NnError::Trace(error)) | Self::Optim(OptimError::Trace(error)) => {
-                return error;
-            }
-            Self::Nn(NnError::Tree(error))
-            | Self::Optim(OptimError::Tree(error))
-            | Self::Checkpoint(CheckpointError::Tree(error)) => return TraceError::Tree(error),
-            Self::Nn(_) | Self::Optim(_) | Self::Checkpoint(_) => CollectiveFault::Caller,
-            Self::Io {
-                kind,
-                context,
-                peer,
-            } => CollectiveFault::Io {
-                kind,
-                context,
-                peer,
-            },
-            Self::Timeout { peer } => CollectiveFault::Timeout { peer },
-            Self::PeerClosed { peer } => CollectiveFault::PeerClosed { peer },
-            Self::Handshake { peer, fault } => CollectiveFault::Handshake { peer, fault },
-            Self::Frame { peer, fault } => CollectiveFault::Frame { peer, fault },
-            Self::GroupBroken { cause } => CollectiveFault::GroupBroken { cause },
-            Self::GroupClosed => CollectiveFault::GroupClosed,
-            Self::UnsupportedDType { dtype } => CollectiveFault::UnsupportedDType { dtype },
-            Self::UnsupportedReduce { op, dtype } => {
-                CollectiveFault::UnsupportedReduce { op, dtype }
-            }
-            Self::ShapeMismatch { expected, got } => {
-                CollectiveFault::ShapeMismatch { expected, got }
-            }
-            Self::RankOutOfRange { rank, size } => CollectiveFault::RankOutOfRange { rank, size },
-            Self::SelfTransfer { rank } => CollectiveFault::SelfTransfer { rank },
-            Self::TooManyPeers { cap } => CollectiveFault::TooManyPeers { cap },
-            Self::BadConfig { field } => CollectiveFault::BadConfig { field },
-            Self::Env { name, fault } => CollectiveFault::Env { name, fault },
-            Self::NoMicrobatches => CollectiveFault::NoMicrobatches,
-            Self::LossNotScalar { dims } => CollectiveFault::LossNotScalar { dims },
-        };
-        TraceError::Collective { op, fault }
-    }
-}
-
-impl DistributedError {
-    /// The error `fault` stands for, unless it is [`CollectiveFault::Caller`].
-    pub(crate) fn from_fault(fault: CollectiveFault) -> Option<Self> {
-        Some(match fault {
-            CollectiveFault::Io {
-                kind,
-                context,
-                peer,
-            } => Self::Io {
-                kind,
-                context,
-                peer,
-            },
-            CollectiveFault::Timeout { peer } => Self::Timeout { peer },
-            CollectiveFault::PeerClosed { peer } => Self::PeerClosed { peer },
-            CollectiveFault::Handshake { peer, fault } => Self::Handshake { peer, fault },
-            CollectiveFault::Frame { peer, fault } => Self::Frame { peer, fault },
-            CollectiveFault::GroupBroken { cause } => Self::GroupBroken { cause },
-            CollectiveFault::GroupClosed => Self::GroupClosed,
-            CollectiveFault::UnsupportedDType { dtype } => Self::UnsupportedDType { dtype },
-            CollectiveFault::UnsupportedReduce { op, dtype } => {
-                Self::UnsupportedReduce { op, dtype }
-            }
-            CollectiveFault::ShapeMismatch { expected, got } => {
-                Self::ShapeMismatch { expected, got }
-            }
-            CollectiveFault::RankOutOfRange { rank, size } => Self::RankOutOfRange { rank, size },
-            CollectiveFault::SelfTransfer { rank } => Self::SelfTransfer { rank },
-            CollectiveFault::TooManyPeers { cap } => Self::TooManyPeers { cap },
-            CollectiveFault::BadConfig { field } => Self::BadConfig { field },
-            CollectiveFault::Env { name, fault } => Self::Env { name, fault },
-            CollectiveFault::NoMicrobatches => Self::NoMicrobatches,
-            CollectiveFault::LossNotScalar { dims } => Self::LossNotScalar { dims },
-            CollectiveFault::Caller => return None,
-        })
-    }
-}
-
-impl Display for DistributedError {
+impl Display for CollectiveFault {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
-            Self::Tensor(error) => write!(f, "tensor error: {error}"),
-            Self::Trace(error) => write!(f, "trace error: {error}"),
-            Self::Tree(error) => write!(f, "tree error: {error}"),
-            Self::Optim(error) => write!(f, "optimizer error: {error}"),
-            Self::Nn(error) => write!(f, "module error: {error}"),
-            Self::Checkpoint(error) => write!(f, "checkpoint error: {error}"),
             Self::Io {
                 kind,
                 context,
@@ -305,6 +193,98 @@ impl Display for DistributedError {
                 )
             }
             Self::BadConfig { field } => write!(f, "invalid {field:?}"),
+        }
+    }
+}
+
+impl Error for CollectiveFault {}
+
+pub(super) type FaultResult<T> = StdResult<T, CollectiveFault>;
+
+/// What a collective run on a group's worker fails with: a fault of the transfer, or of the
+/// tensors moved to and from the host around it.
+#[derive(Debug)]
+pub(crate) enum CollectiveError {
+    Tensor(TensorError),
+    Fault(CollectiveFault),
+}
+
+impl CollectiveError {
+    pub(super) fn link_fault(&self) -> Option<LinkFault> {
+        match self {
+            Self::Fault(fault) => fault.link_fault(),
+            Self::Tensor(_) => None,
+        }
+    }
+
+    /// This error as raised by the collective step `op` of a trace.
+    pub(crate) fn in_trace(self, op: &'static str) -> TraceError {
+        match self {
+            Self::Tensor(error) => TraceError::Tensor(error),
+            Self::Fault(fault) => TraceError::Collective { op, fault },
+        }
+    }
+}
+
+impl From<TensorError> for CollectiveError {
+    fn from(error: TensorError) -> Self {
+        Self::Tensor(error)
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl From<DeviceError> for CollectiveError {
+    fn from(error: DeviceError) -> Self {
+        Self::Tensor(error.into())
+    }
+}
+
+impl From<numina::NuminaError> for CollectiveError {
+    fn from(error: numina::NuminaError) -> Self {
+        Self::Tensor(error.into())
+    }
+}
+
+impl From<CollectiveFault> for CollectiveError {
+    fn from(fault: CollectiveFault) -> Self {
+        Self::Fault(fault)
+    }
+}
+
+pub(super) type CollectiveResult<T> = StdResult<T, CollectiveError>;
+
+/// Errors from groups, collectives and the parallel strategies built on them.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum DistributedError {
+    Tensor(TensorError),
+    Trace(TraceError),
+    Tree(TreeError),
+    Optim(OptimError),
+    Nn(NnError),
+    Checkpoint(CheckpointError),
+    Collective(CollectiveFault),
+    Env {
+        name: &'static str,
+        fault: EnvFault,
+    },
+    NoMicrobatches,
+    /// The last pipeline stage returned something other than one value.
+    LossNotScalar {
+        dims: Vec<usize>,
+    },
+}
+
+impl Display for DistributedError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        match self {
+            Self::Tensor(error) => write!(f, "tensor error: {error}"),
+            Self::Trace(error) => write!(f, "trace error: {error}"),
+            Self::Tree(error) => write!(f, "tree error: {error}"),
+            Self::Optim(error) => write!(f, "optimizer error: {error}"),
+            Self::Nn(error) => write!(f, "module error: {error}"),
+            Self::Checkpoint(error) => write!(f, "checkpoint error: {error}"),
+            Self::Collective(fault) => fault.fmt(f),
             Self::Env { name, fault } => write!(f, "environment variable {name}: {fault:?}"),
             Self::NoMicrobatches => write!(f, "a pipeline step needs at least one microbatch"),
             Self::LossNotScalar { dims } => {
@@ -327,6 +307,21 @@ impl Error for DistributedError {
             Self::Nn(error) => Some(error),
             Self::Checkpoint(error) => Some(error),
             _ => None,
+        }
+    }
+}
+
+impl From<CollectiveFault> for DistributedError {
+    fn from(fault: CollectiveFault) -> Self {
+        Self::Collective(fault)
+    }
+}
+
+impl From<CollectiveError> for DistributedError {
+    fn from(error: CollectiveError) -> Self {
+        match error {
+            CollectiveError::Tensor(error) => Self::Tensor(error),
+            CollectiveError::Fault(fault) => Self::Collective(fault),
         }
     }
 }
@@ -355,12 +350,7 @@ impl From<TraceError> for DistributedError {
         match error {
             TraceError::Tensor(error) => Self::Tensor(error),
             TraceError::Tree(error) => Self::Tree(error),
-            TraceError::Collective { op, fault } => {
-                Self::from_fault(fault).unwrap_or(Self::Trace(TraceError::Collective {
-                    op,
-                    fault: CollectiveFault::Caller,
-                }))
-            }
+            TraceError::Collective { fault, .. } => Self::Collective(fault),
             error => Self::Trace(error),
         }
     }
@@ -405,10 +395,10 @@ mod tests {
 
     #[test]
     fn collective_fault_survives_trace() {
-        let traced = DistributedError::Frame {
+        let traced = CollectiveError::Fault(CollectiveFault::Frame {
             peer: 2,
             fault: FrameFault::TagMismatch,
-        }
+        })
         .in_trace("all_reduce");
         assert!(matches!(
             traced,
@@ -419,10 +409,10 @@ mod tests {
         ));
         assert!(matches!(
             DistributedError::from(traced),
-            DistributedError::Frame {
+            DistributedError::Collective(CollectiveFault::Frame {
                 peer: 2,
                 fault: FrameFault::TagMismatch
-            }
+            })
         ));
     }
 }

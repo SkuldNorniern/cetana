@@ -42,8 +42,8 @@ mod work;
 pub use config::Config;
 pub use data_parallel::{DEFAULT_BUCKET_BYTES, DEFAULT_PREFETCH, DataParallel, DpState, Shard};
 pub use error::{
-    ConfigField, DistributedError, DistributedResult, EnvFault, FrameFault, HandshakeFault,
-    IoContext, LinkFault,
+    CollectiveFault, ConfigField, DistributedError, DistributedResult, EnvFault, FrameFault,
+    HandshakeFault, IoContext, LinkFault,
 };
 pub use expert_parallel::{ExpertParallel, ExpertRoute};
 pub use group::Group;

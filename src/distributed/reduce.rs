@@ -1,23 +1,23 @@
 use numina::DType;
 
-use super::error::{DistributedError, DistributedResult, FrameFault};
+use super::error::{CollectiveFault, FaultResult, FrameFault};
 pub use crate::trace::ReduceOp;
 
 /// Element width in bytes for the dtypes collectives carry.
-pub(super) fn width(dtype: DType) -> DistributedResult<usize> {
+pub(super) fn width(dtype: DType) -> FaultResult<usize> {
     match dtype {
         DType::F32 | DType::I32 => Ok(4),
         DType::BF16 => Ok(2),
         DType::I64 => Ok(8),
-        dtype => Err(DistributedError::UnsupportedDType { dtype }),
+        dtype => Err(CollectiveFault::UnsupportedDType { dtype }),
     }
 }
 
-pub(super) fn check_reduce(op: ReduceOp, dtype: DType) -> DistributedResult<()> {
+pub(super) fn check_reduce(op: ReduceOp, dtype: DType) -> FaultResult<()> {
     width(dtype)?;
     match (op, dtype) {
         (ReduceOp::Mean, DType::I32 | DType::I64) | (ReduceOp::Prod, _) => {
-            Err(DistributedError::UnsupportedReduce { op, dtype })
+            Err(CollectiveFault::UnsupportedReduce { op, dtype })
         }
         _ => Ok(()),
     }
@@ -101,9 +101,9 @@ pub(super) fn combine_bytes(
     src: &[u8],
     dtype: DType,
     op: ReduceOp,
-) -> DistributedResult<()> {
+) -> FaultResult<()> {
     if dst.len() != src.len() {
-        return Err(DistributedError::Frame {
+        return Err(CollectiveFault::Frame {
             peer: 0,
             fault: FrameFault::TagMismatch,
         });
@@ -144,7 +144,7 @@ pub(super) fn combine_bytes(
         (DType::I64, ReduceOp::Min) => {
             fold(dst, src, i64::from_le_bytes, i64::to_le_bytes, i64::min)
         }
-        (dtype, op) => return Err(DistributedError::UnsupportedReduce { op, dtype }),
+        (dtype, op) => return Err(CollectiveFault::UnsupportedReduce { op, dtype }),
     }
     Ok(())
 }

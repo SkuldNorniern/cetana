@@ -1,7 +1,7 @@
 use numina::DType;
 
 use super::comm::Comm;
-use super::error::DistributedResult;
+use super::error::FaultResult;
 use super::reduce::{ReduceOp, chunk_bounds, combine_bytes, scale_mean_f32};
 use super::wire::Op;
 
@@ -37,7 +37,7 @@ pub(super) fn reduce_scatter(
     dtype: DType,
     op: ReduceOp,
     bounds: Bounds<'_>,
-) -> DistributedResult<()> {
+) -> FaultResult<()> {
     let n = ring.size();
     for step in 0..n.saturating_sub(1) {
         let send = bounds((ring.at + 2 * n - 1 - step) % n);
@@ -60,7 +60,7 @@ pub(super) fn all_gather(
     ring: Ring<'_>,
     buf: &mut [u8],
     bounds: Bounds<'_>,
-) -> DistributedResult<()> {
+) -> FaultResult<()> {
     let n = ring.size();
     for step in 0..n.saturating_sub(1) {
         let send = bounds((ring.at + n - step) % n);
@@ -81,7 +81,7 @@ pub(super) fn all_reduce(
     op: ReduceOp,
     es: usize,
     divisor: Option<usize>,
-) -> DistributedResult<()> {
+) -> FaultResult<()> {
     let n = buf.len() / es;
     let parts = ring.size();
     let bounds = |i: usize| {
@@ -109,7 +109,7 @@ pub(super) fn hierarchical_all_reduce(
     op: ReduceOp,
     es: usize,
     divisor: Option<usize>,
-) -> DistributedResult<()> {
+) -> FaultResult<()> {
     let n = buf.len() / es;
     let parts = local.size();
     let bounds = |i: usize| {
@@ -128,7 +128,7 @@ pub(super) fn broadcast(
     ring: Ring<'_>,
     buf: &mut [u8],
     root: usize,
-) -> DistributedResult<()> {
+) -> FaultResult<()> {
     if ring.at != root {
         comm.recv_into(ring.prev(), Op::Broadcast, buf)?;
     }
@@ -139,7 +139,7 @@ pub(super) fn broadcast(
 }
 
 /// Two token laps around the ring: all arrived, then all released.
-pub(super) fn barrier(comm: &mut Comm, ring: Ring<'_>) -> DistributedResult<()> {
+pub(super) fn barrier(comm: &mut Comm, ring: Ring<'_>) -> FaultResult<()> {
     for _ in 0..2 {
         if ring.at == 0 {
             comm.send(ring.next(), Op::Barrier, &[])?;

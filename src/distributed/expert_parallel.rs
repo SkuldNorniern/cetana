@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use numina::DType;
 
 use super::bucket::no_grads;
-use super::error::{ConfigField, DistributedError, DistributedResult};
+use super::error::{
+    CollectiveFault, CollectiveResult, ConfigField, DistributedResult, FaultResult,
+};
 use super::group::Group;
 use crate::device::Device;
 use crate::nn::functional::Dispatch;
@@ -53,9 +55,10 @@ type Shared = Arc<Mutex<Option<Plan>>>;
 impl ExpertParallel {
     pub fn new(group: &Group, experts: usize) -> DistributedResult<ExpertParallel> {
         if experts == 0 || experts % group.size() != 0 {
-            return Err(DistributedError::BadConfig {
+            return Err(CollectiveFault::BadConfig {
                 field: ConfigField::Experts,
-            });
+            }
+            .into());
         }
         Ok(ExpertParallel {
             group: group.clone(),
@@ -98,7 +101,7 @@ impl ExpertParallel {
             },
             no_grads,
         )?;
-        let offsets = offsets.pop().ok_or(DistributedError::GroupClosed)?;
+        let offsets = offsets.pop().ok_or(CollectiveFault::GroupClosed)?;
         let sorted = send_op(&self.group, &shared, rows, &offsets)?;
         Ok((
             sorted,
@@ -124,30 +127,31 @@ impl ExpertParallel {
         slots: usize,
         device: &Device,
         shared: &Shared,
-    ) -> DistributedResult<Tensor> {
+    ) -> CollectiveResult<Tensor> {
         let (size, local) = (self.group.size(), self.local_experts());
         let offsets = offsets.to_dtype(DType::I64)?.to_vec::<i64>()?;
         if offsets.len() != self.experts + 1 {
-            return Err(DistributedError::ShapeMismatch {
+            return Err(CollectiveFault::ShapeMismatch {
                 expected: vec![self.experts + 1],
                 got: vec![offsets.len()],
-            });
+            }
+            .into());
         }
         let counts: Vec<i64> = offsets.windows(2).map(|w| w[1] - w[0]).collect();
         let kept = count(offsets[self.experts])?;
         let send = counts
             .chunks(local)
             .map(|c| count(c.iter().sum()))
-            .collect::<DistributedResult<Vec<_>>>()?;
+            .collect::<FaultResult<Vec<_>>>()?;
         let mine = Tensor::from_vec(counts, &[self.experts], &Device::cpu())?;
         let matrix = self
             .group
             .all_to_all(&mine)
-            .wait()?
+            .finish()?
             .to_vec::<i64>()?
             .into_iter()
             .map(count)
-            .collect::<DistributedResult<Vec<usize>>>()?;
+            .collect::<FaultResult<Vec<usize>>>()?;
         let recv: Vec<usize> = matrix.chunks(local).map(|c| c.iter().sum()).collect();
         let total: usize = recv.iter().sum();
         let mut starts = Vec::with_capacity(size);
@@ -182,18 +186,18 @@ impl ExpertParallel {
     }
 }
 
-fn count(n: i64) -> DistributedResult<usize> {
-    usize::try_from(n).map_err(|_| DistributedError::BadConfig {
+fn count(n: i64) -> FaultResult<usize> {
+    usize::try_from(n).map_err(|_| CollectiveFault::BadConfig {
         field: ConfigField::Counts,
     })
 }
 
 fn with_plan<T>(
     shared: &Shared,
-    f: impl FnOnce(&Plan) -> DistributedResult<T>,
-) -> DistributedResult<T> {
+    f: impl FnOnce(&Plan) -> CollectiveResult<T>,
+) -> CollectiveResult<T> {
     let plan = shared.lock().unwrap_or_else(PoisonError::into_inner);
-    f(plan.as_ref().ok_or(DistributedError::GroupClosed)?)
+    f(plan.as_ref().ok_or(CollectiveFault::GroupClosed)?)
 }
 
 /// The kept rows of `rows` sent to the owners of their experts and sorted by local expert;
@@ -210,7 +214,7 @@ fn send_op(group: &Group, shared: &Shared, rows: &Tensor, after: &Tensor) -> Tra
             let (group, shared) = &forward;
             let sorted = with_plan(shared, |plan| {
                 let kept = xs[0].narrow(0, plan.kept, 0)?;
-                let received = group.all_to_all_v(&kept, &plan.send, &plan.recv).wait()?;
+                let received = group.all_to_all_v(&kept, &plan.send, &plan.recv).finish()?;
                 Ok(received.index_select(&plan.order, 0)?)
             })
             .map_err(|e| e.in_trace("expert_send"))?;
@@ -238,7 +242,7 @@ fn return_op(group: &Group, shared: &Shared, y: &Tensor) -> TraceResult<Tensor> 
             let (group, shared) = &forward;
             let full = with_plan(shared, |plan| {
                 let sent = xs[0].index_select(&plan.inverse, 0)?;
-                let returned = group.all_to_all_v(&sent, &plan.recv, &plan.send).wait()?;
+                let returned = group.all_to_all_v(&sent, &plan.recv, &plan.send).finish()?;
                 if plan.kept == plan.slots {
                     return Ok(returned);
                 }
