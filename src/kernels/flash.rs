@@ -178,6 +178,15 @@ fn frag_set_all(t: &mut Text, frag: &str, vals: &[String]) {
     }
 }
 
+/// Whether every score of `rows` queries from `q0` against `cols` keys from `k0` is kept: no
+/// additive mask, no padding and, when causal, every key at or before every query.
+pub(super) fn whole_tile(q0: &str, rows: usize, k0: &str, cols: usize) -> String {
+    format!(
+        "(p.flags & 1u32) == 0u32 && {q0} + {rows}u32 <= p.tq && {k0} + {cols}u32 <= p.tk && (p.causal == 0u32 || {k0} + {last}u32 <= {q0} + shift)",
+        last = cols - 1
+    )
+}
+
 pub(super) fn mask_term(t: &mut Text, var: &str, mask_at: &str, guard: &str) {
     t.line(format!(
         "if (p.flags & 1u32) == 1u32 {{
@@ -270,7 +279,10 @@ barrier()"
         },
     );
     t.line("barrier()");
-    t.line(format!("let tmax: f32 = {NEG}"));
+    t.line(format!(
+        "let tmax: f32 = {NEG}\nlet whole = select({}, 1u32, 0u32)",
+        whole_tile("q0 + wave * 16u32", 16, "j0", keys)
+    ));
     for kb in 0..WAVES {
         t.line(format!(
             "let s{kb}: frag<f32, 16, 16, acc> = frag_zero_acc()"
@@ -284,22 +296,32 @@ barrier()"
             t.line(format!("s{kb} = mma(fk{kb}_{c}, fq{c}, s{kb})"));
         }
         for i in 0..8 {
+            t.line(format!("let v{kb}_{i} = frag_get(s{kb}, {i}u32) * p.scale"));
+        }
+    }
+    t.line("if whole == 0u32 {");
+    for kb in 0..WAVES {
+        for i in 0..8 {
             t.line(format!(
-                "let key{kb}_{i} = j0 + {}u32 + 8u32 * hi + {i}u32
-let sc{kb}_{i} = frag_get(s{kb}, {i}u32) * p.scale",
+                "let key{kb}_{i} = j0 + {}u32 + 8u32 * hi + {i}u32",
                 kb * 16
             ));
             mask_term(
                 &mut t,
-                &format!("sc{kb}_{i}"),
+                &format!("v{kb}_{i}"),
                 &format!("qrow * p.tk + key{kb}_{i}"),
                 &format!("qrow < p.tq && key{kb}_{i} < p.tk"),
             );
             t.line(format!(
                 "let ok{kb}_{i} = key{kb}_{i} < p.tk && qrow < p.tq && (p.causal == 0u32 || key{kb}_{i} <= qrow + shift)
-let v{kb}_{i} = select(ok{kb}_{i}, sc{kb}_{i}, {NEG})
-tmax = max(tmax, v{kb}_{i})"
+v{kb}_{i} = select(ok{kb}_{i}, v{kb}_{i}, {NEG})"
             ));
+        }
+    }
+    t.line("}");
+    for kb in 0..WAVES {
+        for i in 0..8 {
+            t.line(format!("tmax = max(tmax, v{kb}_{i})"));
         }
     }
     t.line(
@@ -495,8 +517,20 @@ dp{kb} = mma(fv{kb}_{c}, fg{c}, dp{kb})",
         let mut vals = Vec::new();
         for i in 0..8 {
             t.line(format!(
-                "let key{kb}_{i} = j0 + {}u32 + 8u32 * hi + {i}u32
-let sc{kb}_{i} = frag_get(s{kb}, {i}u32) * p.scale",
+                "let sc{kb}_{i} = frag_get(s{kb}, {i}u32) * p.scale\nlet pj{kb}_{i}: f32 = 0.0"
+            ));
+        }
+        t.line(format!(
+            "if {} {{",
+            whole_tile("q0 + wave * 16u32", 16, &format!("j0 + {}u32", kb * 16), 16)
+        ));
+        for i in 0..8 {
+            t.line(format!("pj{kb}_{i} = exp(sc{kb}_{i} - lr)"));
+        }
+        t.line("} else {");
+        for i in 0..8 {
+            t.line(format!(
+                "let key{kb}_{i} = j0 + {}u32 + 8u32 * hi + {i}u32",
                 kb * 16
             ));
             mask_term(
@@ -507,8 +541,13 @@ let sc{kb}_{i} = frag_get(s{kb}, {i}u32) * p.scale",
             );
             t.line(format!(
                 "let ok{kb}_{i} = key{kb}_{i} < p.tk && qrow < p.tq && (p.causal == 0u32 || key{kb}_{i} <= qrow + shift)
-let pj{kb}_{i} = select(ok{kb}_{i}, exp(sc{kb}_{i} - lr), 0.0)
-let ds{kb}_{i} = pj{kb}_{i} * (frag_get(dp{kb}, {i}u32) - dl)"
+pj{kb}_{i} = select(ok{kb}_{i}, exp(sc{kb}_{i} - lr), 0.0)"
+            ));
+        }
+        t.line("}");
+        for i in 0..8 {
+            t.line(format!(
+                "let ds{kb}_{i} = pj{kb}_{i} * (frag_get(dp{kb}, {i}u32) - dl)"
             ));
             vals.push(format!("ds{kb}_{i}"));
         }
@@ -681,10 +720,21 @@ let da{qb}: frag<bf16, 16, 16, a> = frag_load_a(ks, 0u32, {pitch}u32)"
         for i in 0..8 {
             t.line(format!(
                 "let ql{qb}_{i} = {}u32 + 8u32 * hi + {i}u32
-let qi{qb}_{i} = q0 + ql{qb}_{i}
-let sc{qb}_{i} = frag_get(s{qb}, {i}u32) * p.scale",
+let sc{qb}_{i} = frag_get(s{qb}, {i}u32) * p.scale
+let pj{qb}_{i}: f32 = 0.0",
                 qb * 16
             ));
+        }
+        t.line(format!(
+            "if {} {{",
+            whole_tile(&format!("q0 + {}u32", qb * 16), 16, "k0 + wave * 16u32", 16)
+        ));
+        for i in 0..8 {
+            t.line(format!("pj{qb}_{i} = exp(sc{qb}_{i} - ls[ql{qb}_{i}])"));
+        }
+        t.line("} else {");
+        for i in 0..8 {
+            t.line(format!("let qi{qb}_{i} = q0 + ql{qb}_{i}"));
             mask_term(
                 &mut t,
                 &format!("sc{qb}_{i}"),
@@ -693,8 +743,13 @@ let sc{qb}_{i} = frag_get(s{qb}, {i}u32) * p.scale",
             );
             t.line(format!(
                 "let ok{qb}_{i} = key < p.tk && qi{qb}_{i} < p.tq && (p.causal == 0u32 || key <= qi{qb}_{i} + shift)
-let pj{qb}_{i} = select(ok{qb}_{i}, exp(sc{qb}_{i} - ls[ql{qb}_{i}]), 0.0)
-let ds{qb}_{i} = pj{qb}_{i} * (frag_get(dp{qb}, {i}u32) - dls[ql{qb}_{i}])"
+pj{qb}_{i} = select(ok{qb}_{i}, exp(sc{qb}_{i} - ls[ql{qb}_{i}]), 0.0)"
+            ));
+        }
+        t.line("}");
+        for i in 0..8 {
+            t.line(format!(
+                "let ds{qb}_{i} = pj{qb}_{i} * (frag_get(dp{qb}, {i}u32) - dls[ql{qb}_{i}])"
             ));
             pv.push(format!("pj{qb}_{i}"));
             dv.push(format!("ds{qb}_{i}"));
