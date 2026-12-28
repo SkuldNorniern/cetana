@@ -33,7 +33,7 @@ impl Default for ScalerConfig {
 ///
 /// A step is [`scale`](GradScaler::scale) on the loss, the gradient,
 /// [`unscale`](GradScaler::unscale) on the gradient tree, an optimizer's
-/// [`update_unless_inf`](super::Optimizer::update_unless_inf) with the returned flag and
+/// [`update`](super::Optimizer::update) with the returned flag and
 /// [`update`](GradScaler::update). The scale and the growth counter are one-element `f32`
 /// tensors in [`ScalerState`] on the device of the gradients, and nothing is read back.
 ///
@@ -222,7 +222,7 @@ mod tests {
                     #[cfg(feature = "gpu")]
                     let reads = downloads();
                     let (grads, found_inf) = scaler.unscale(&scaler_state, &make(&scaled)).unwrap();
-                    adam.update_unless_inf(&mut state, &mut w, &grads, &lr, &found_inf)
+                    adam.update(&mut state, &mut w, &grads, &lr, Some(&found_inf))
                         .unwrap();
                     scaler.update(&mut scaler_state, &found_inf).unwrap();
                     #[cfg(feature = "gpu")]
@@ -234,7 +234,7 @@ mod tests {
                         scale *= 0.5;
                         clean = 0;
                     } else {
-                        adam.update(&mut reference, &mut plain, &make(&g), &lr)
+                        adam.update(&mut reference, &mut plain, &make(&g), &lr, None)
                             .unwrap();
                         clean += 1;
                         if clean == 3 {

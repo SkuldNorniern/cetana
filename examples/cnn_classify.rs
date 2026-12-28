@@ -242,7 +242,7 @@ fn run() -> Result<(), Failure> {
             let [x, y] = b?.into_array()?;
             let batch = (x, y, stats);
             let ((loss, (logits, moved)), grads) = step(&net, &batch)?;
-            adam.update(&mut state, &mut net, &grads, &lr)?;
+            adam.update(&mut state, &mut net, &grads, &lr, None)?;
             stats = moved;
             results.push((loss, logits, batch.1));
         }

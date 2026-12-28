@@ -191,19 +191,9 @@ impl Optimizer for Sgd {
         params: &mut P,
         grads: &P,
         lr: &Tensor,
+        found_inf: Option<&Tensor>,
     ) -> OptimResult<()> {
-        self.run(state, params, grads, lr, None)
-    }
-
-    fn update_unless_inf<P: Tree>(
-        &self,
-        state: &mut SgdState,
-        params: &mut P,
-        grads: &P,
-        lr: &Tensor,
-        found_inf: &Tensor,
-    ) -> OptimResult<()> {
-        self.run(state, params, grads, lr, Some(found_inf))
+        self.run(state, params, grads, lr, found_inf)
     }
 }
 
@@ -242,7 +232,8 @@ mod tests {
 
     fn step_once(sgd: &Sgd, state: &mut SgdState, w: &mut Tensor, lr: f64) {
         let g = vector(&[0.5, -1.0], w.dtype(), &w.device());
-        sgd.update(state, w, &g, &lr_tensor(lr).unwrap()).unwrap();
+        sgd.update(state, w, &g, &lr_tensor(lr).unwrap(), None)
+            .unwrap();
     }
 
     #[test]
@@ -287,8 +278,14 @@ mod tests {
         let grads: Vec<Tensor> = (0..4)
             .map(|_| vector(&[0.5, -1.0], DType::F32, &cpu))
             .collect();
-        sgd.update(&mut state, &mut params, &grads, &lr_tensor(0.1).unwrap())
-            .unwrap();
+        sgd.update(
+            &mut state,
+            &mut params,
+            &grads,
+            &lr_tensor(0.1).unwrap(),
+            None,
+        )
+        .unwrap();
         close(&read(&params[0]), &[0.94, 2.08], 1e-6);
         close(&read(&params[1]), &[0.95, 2.1], 1e-6);
         close(&read(&params[2]), &[0.975, 2.05], 1e-6);
@@ -363,7 +360,7 @@ mod tests {
             let g = vector(&[0.5, -1.0], DType::F32, &device);
             for flag in [1.0f32, 0.0, 1.0] {
                 let flag = vector(&[flag], DType::F32, &device);
-                sgd.update_unless_inf(&mut state, &mut w, &g, &lr, &flag)
+                sgd.update(&mut state, &mut w, &g, &lr, Some(&flag))
                     .unwrap();
             }
             close(&read(&w), &[0.95, 2.1], 1e-6);
@@ -404,7 +401,7 @@ mod tests {
                             .collect();
                         let g = vector(&g, dtype, &device);
                         let before = w.storage_key();
-                        sgd.update(&mut state, &mut w, &g, &lr).unwrap();
+                        sgd.update(&mut state, &mut w, &g, &lr, None).unwrap();
                         kept.push(w.storage_key() == before);
                     }
                     let fused = !on_device && !device.is_cpu();

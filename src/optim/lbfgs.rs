@@ -120,10 +120,10 @@ impl Lbfgs {
         mut evaluate: impl FnMut(&P) -> Result<(Tensor, P), E>,
     ) -> Result<Tensor, E> {
         let (first, grads) = evaluate(params)?;
-        self.update(state, params, &grads, lr)?;
+        self.update(state, params, &grads, lr, None)?;
         for _ in 1..self.config.max_iter {
             let (_, grads) = evaluate(params)?;
-            self.update(state, params, &grads, lr)?;
+            self.update(state, params, &grads, lr, None)?;
         }
         Ok(first)
     }
@@ -272,19 +272,9 @@ impl Optimizer for Lbfgs {
         params: &mut P,
         grads: &P,
         lr: &Tensor,
+        found_inf: Option<&Tensor>,
     ) -> OptimResult<()> {
-        self.run(state, params, grads, lr, None)
-    }
-
-    fn update_unless_inf<P: Tree>(
-        &self,
-        state: &mut LbfgsState,
-        params: &mut P,
-        grads: &P,
-        lr: &Tensor,
-        found_inf: &Tensor,
-    ) -> OptimResult<()> {
-        self.run(state, params, grads, lr, Some(found_inf))
+        self.run(state, params, grads, lr, found_inf)
     }
 }
 
@@ -389,7 +379,9 @@ mod tests {
                 let lr = lr_tensor(0.5).unwrap();
                 for want in reference(history, 7, 0.5) {
                     let grads = split_gradient(&params);
-                    lbfgs.update(&mut state, &mut params, &grads, &lr).unwrap();
+                    lbfgs
+                        .update(&mut state, &mut params, &grads, &lr, None)
+                        .unwrap();
                     let got = [host(&params.0), host(&params.1)].concat();
                     for (g, w) in got.iter().zip(want) {
                         assert!(
@@ -430,7 +422,7 @@ mod tests {
         let found = Tensor::ones(&[1], DType::F32, &cpu).unwrap();
         let grads = zeros(&cpu);
         lbfgs
-            .update_unless_inf(&mut state, &mut params, &grads, &lr, &found)
+            .update(&mut state, &mut params, &grads, &lr, Some(&found))
             .unwrap();
         assert_eq!(host(&params.0), before);
         assert_eq!(host(state.step()), [20.0]);
@@ -443,7 +435,9 @@ mod tests {
             })
             .unwrap();
         let grads = split_gradient(&params);
-        lbfgs.update(&mut state, &mut params, &grads, &lr).unwrap();
+        lbfgs
+            .update(&mut state, &mut params, &grads, &lr, None)
+            .unwrap();
         assert_eq!(host(&params.1), [0.0]);
         assert_ne!(host(&params.0), [0.0, 0.0]);
     }
@@ -458,7 +452,7 @@ mod tests {
         type Args = (Split, LbfgsState, Split, Tensor);
         let compiled = jit(move |(params, state, grads, lr): &Args| {
             let (mut params, mut state) = (params.clone(), state.clone());
-            lbfgs.update(&mut state, &mut params, grads, lr)?;
+            lbfgs.update(&mut state, &mut params, grads, lr, None)?;
             OptimResult::Ok((params, state))
         });
         let mut params = zeros(&Device::cpu());

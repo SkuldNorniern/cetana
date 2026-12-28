@@ -346,19 +346,9 @@ impl<R: UpdateRule> Optimizer for RuleOptimizer<R> {
         params: &mut P,
         grads: &P,
         lr: &Tensor,
+        found_inf: Option<&Tensor>,
     ) -> OptimResult<()> {
-        self.run(state, params, grads, lr, None)
-    }
-
-    fn update_unless_inf<P: Tree>(
-        &self,
-        state: &mut RuleState,
-        params: &mut P,
-        grads: &P,
-        lr: &Tensor,
-        found_inf: &Tensor,
-    ) -> OptimResult<()> {
-        self.run(state, params, grads, lr, Some(found_inf))
+        self.run(state, params, grads, lr, found_inf)
     }
 }
 
@@ -450,7 +440,7 @@ mod tests {
         let lr = lr_tensor(lr).unwrap();
         for step in 0..steps {
             let g = grad_like(&w, step);
-            optimizer.update(&mut state, &mut w, &g, &lr).unwrap();
+            optimizer.update(&mut state, &mut w, &g, &lr, None).unwrap();
         }
         read(&w)
     }
@@ -606,7 +596,7 @@ mod tests {
         let mut state = muon.init(&w).unwrap();
         let g = grad_like(&w, 0);
         assert!(matches!(
-            muon.update(&mut state, &mut w, &g, &lr),
+            muon.update(&mut state, &mut w, &g, &lr, None),
             Err(OptimError::ParamRank { .. })
         ));
 
@@ -621,7 +611,7 @@ mod tests {
             let mut w = Tensor::ones(&[n, 1], DType::BF16, &cpu).unwrap();
             let mut state = optimizer.init(&w).unwrap();
             let g = Tensor::ones(&[n, 1], DType::BF16, &cpu).unwrap();
-            optimizer.update(&mut state, &mut w, &g, &lr).unwrap();
+            optimizer.update(&mut state, &mut w, &g, &lr, None).unwrap();
             let after = read(&w);
             1.0 - after.iter().map(|&v| f64::from(v)).sum::<f64>() / n as f64
         };
@@ -639,7 +629,7 @@ mod tests {
         let mut a_state = factor.init(&a).unwrap();
         for step in 0..2 {
             let g = tree::map(&a, |w| -> OptimResult<Tensor> { Ok(grad_like(w, step)) }).unwrap();
-            factor.update(&mut a_state, &mut a, &g, &lr).unwrap();
+            factor.update(&mut a_state, &mut a, &g, &lr, None).unwrap();
         }
         let state = named_leaves(&a_state);
         assert_eq!(
@@ -657,8 +647,8 @@ mod tests {
             .collect();
         let mut b_state = tree::from_leaves(&fresh, leaves).unwrap();
         let g = tree::map(&a, |w| -> OptimResult<Tensor> { Ok(grad_like(w, 2)) }).unwrap();
-        factor.update(&mut a_state, &mut a, &g, &lr).unwrap();
-        factor.update(&mut b_state, &mut b, &g, &lr).unwrap();
+        factor.update(&mut a_state, &mut a, &g, &lr, None).unwrap();
+        factor.update(&mut b_state, &mut b, &g, &lr, None).unwrap();
         assert_eq!(read(&a["w"]), read(&b["w"]));
         assert!(
             RmsProp::new(RmsPropConfig {
@@ -692,7 +682,7 @@ mod tests {
                 }
                 for step in 0..5 {
                     let g = grad_like(&w, step);
-                    optimizer.update(&mut state, &mut w, &g, &lr).unwrap();
+                    optimizer.update(&mut state, &mut w, &g, &lr, None).unwrap();
                 }
                 results.push(read(&w));
             }
@@ -732,7 +722,7 @@ mod tests {
         type Args = ((Tensor, RuleState), (Tensor, Tensor, Tensor));
         let step = move |((w, state), (g, lr, flag)): &Args| -> OptimResult<(Tensor, RuleState)> {
             let (mut w, mut state) = (w.clone(), state.clone());
-            optimizer.update_unless_inf(&mut state, &mut w, g, lr, flag)?;
+            optimizer.update(&mut state, &mut w, g, lr, Some(flag))?;
             Ok((w, state))
         };
         let compiled = jit(step);

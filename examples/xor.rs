@@ -82,7 +82,7 @@ fn run() -> Result<(), Failure> {
             println!("step {step:4}  loss {:.5}", loss.item::<f32>()?);
         }
         if step < steps {
-            adam.update(&mut state, &mut net, &grads, &lr)?;
+            adam.update(&mut state, &mut net, &grads, &lr, None)?;
         }
     }
 

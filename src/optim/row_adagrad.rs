@@ -214,7 +214,7 @@ mod tests {
                     .unwrap();
                     let summed = tensor(&summed, &[ROWS, DIM]);
                     optimizer
-                        .update(&mut dense_state, &mut dense, &summed, &lr)
+                        .update(&mut dense_state, &mut dense, &summed, &lr, None)
                         .unwrap();
                     optimizer
                         .update_rows(&mut sparse_state, &mut sparse, &grad, &lr)

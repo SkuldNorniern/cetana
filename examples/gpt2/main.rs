@@ -485,14 +485,15 @@ impl<O: Optimizer> Trainer<O> {
                 let (grads, found_inf) = scaler.unscale(scaled, &grads)?;
                 let mut scaled = scaled.clone();
                 self.optimizer
-                    .update_unless_inf(&mut state, &mut model, &grads, lr, &found_inf)?;
+                    .update(&mut state, &mut model, &grads, lr, Some(&found_inf))?;
                 scaler.update(&mut scaled, &found_inf)?;
                 Ok(((model, state, Some(scaled)), loss))
             }
             _ => {
                 let loss = |m: &M, (ids, targets): &(Tensor, Tensor)| m.loss(ids, targets);
                 let (loss, grads) = value_and_grad(loss)(&model, &batch)?;
-                self.optimizer.update(&mut state, &mut model, &grads, lr)?;
+                self.optimizer
+                    .update(&mut state, &mut model, &grads, lr, None)?;
                 Ok(((model, state, None), loss))
             }
         }

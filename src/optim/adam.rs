@@ -525,19 +525,9 @@ impl Optimizer for Adam {
         params: &mut P,
         grads: &P,
         lr: &Tensor,
+        found_inf: Option<&Tensor>,
     ) -> OptimResult<()> {
-        self.run(state, params, grads, lr, None)
-    }
-
-    fn update_unless_inf<P: Tree>(
-        &self,
-        state: &mut AdamState,
-        params: &mut P,
-        grads: &P,
-        lr: &Tensor,
-        found_inf: &Tensor,
-    ) -> OptimResult<()> {
-        self.run(state, params, grads, lr, Some(found_inf))
+        self.run(state, params, grads, lr, found_inf)
     }
 }
 
@@ -610,7 +600,7 @@ mod tests {
             let mut w = vector(&[1.0, 2.0], &cpu);
             let mut state = adam.init(&w).unwrap();
             for g in &grads {
-                adam.update(&mut state, &mut w, &vector(g, &cpu), &lr)
+                adam.update(&mut state, &mut w, &vector(g, &cpu), &lr, None)
                     .unwrap();
             }
             let got = host(&w);
@@ -638,7 +628,7 @@ mod tests {
             let adam = Adam::new(config).unwrap();
             let mut w = vector(&[1.0, 2.0], &cpu);
             let mut state = adam.init(&w).unwrap();
-            adam.update(&mut state, &mut w, &vector(&[0.5, -1.0], &cpu), &lr)
+            adam.update(&mut state, &mut w, &vector(&[0.5, -1.0], &cpu), &lr, None)
                 .unwrap();
             let got = host(&w);
             assert!((f64::from(got[0]) - want[0]).abs() < 1e-6);
@@ -678,7 +668,7 @@ mod tests {
                     })
                     .collect();
                 let flag = vector(&[*flag], device);
-                adam.update_unless_inf(&mut state, &mut params, &grads, &lr, &flag)
+                adam.update(&mut state, &mut params, &grads, &lr, Some(&flag))
                     .unwrap();
             }
             let counts = (host(state.step())[0], host(state.skipped())[0]);
@@ -703,14 +693,14 @@ mod tests {
         let lr = lr_tensor(1e-3).unwrap();
         let mut w = vector(&[1.0, 2.0], &cpu);
         let mut state = adam.init(&w).unwrap();
-        adam.update(&mut state, &mut w, &vector(&[0.5, -0.5], &cpu), &lr)
+        adam.update(&mut state, &mut w, &vector(&[0.5, -0.5], &cpu), &lr, None)
             .unwrap();
         let bad = vector(&[1.0, 2.0, 3.0], &cpu);
-        assert!(adam.update(&mut state, &mut w, &bad, &lr).is_err());
+        assert!(adam.update(&mut state, &mut w, &bad, &lr, None).is_err());
         assert_eq!(host(state.step()), [1.0]);
         let wide = Tensor::zeros(&[2], DType::F32, &cpu).unwrap();
         assert!(matches!(
-            adam.update(&mut state, &mut w, &bad, &wide),
+            adam.update(&mut state, &mut w, &bad, &wide, None),
             Err(OptimError::NotScalar { .. })
         ));
     }
@@ -747,7 +737,8 @@ mod tests {
                 assert!(!named_leaves(&state).contains_key("exp_avg.3"));
                 for g in &grads {
                     let grads: Vec<Tensor> = params.iter().map(|_| vector(g, device)).collect();
-                    adam.update(&mut state, &mut params, &grads, &lr).unwrap();
+                    adam.update(&mut state, &mut params, &grads, &lr, None)
+                        .unwrap();
                 }
                 assert_eq!(host(&params[3]), starts[3]);
                 for index in 0..3 {
@@ -847,7 +838,8 @@ mod tests {
                             })
                             .collect();
                         let before = params[0].storage_key();
-                        adam.update(&mut state, &mut params, &grads, &lr).unwrap();
+                        adam.update(&mut state, &mut params, &grads, &lr, None)
+                            .unwrap();
                         stored.push(params[0].storage_key() == before);
                     }
                     let fused = !on_device && !device.is_cpu();
@@ -918,16 +910,11 @@ mod tests {
                                 let before = params[0].storage_key();
                                 if flagged {
                                     let found = vector(&[f32::from(step == 1)], device);
-                                    adam.update_unless_inf(
-                                        &mut state,
-                                        &mut params,
-                                        &grads,
-                                        &lr,
-                                        &found,
-                                    )
-                                    .unwrap();
+                                    adam.update(&mut state, &mut params, &grads, &lr, Some(&found))
+                                        .unwrap();
                                 } else {
-                                    adam.update(&mut state, &mut params, &grads, &lr).unwrap();
+                                    adam.update(&mut state, &mut params, &grads, &lr, None)
+                                        .unwrap();
                                 }
                                 let kept = !device.is_cpu() || (flagged && step == 1);
                                 assert_eq!(params[0].storage_key() == before, kept);
@@ -971,7 +958,7 @@ mod tests {
             type Args = (Vec<Tensor>, AdamState, Vec<Tensor>, Tensor);
             let compiled = jit(move |(params, state, grads, lr): &Args| {
                 let (mut params, mut state) = (params.clone(), state.clone());
-                adam.update(&mut state, &mut params, grads, lr)?;
+                adam.update(&mut state, &mut params, grads, lr, None)?;
                 OptimResult::Ok((params, state))
             });
             let make = |shift: f32| -> Vec<Tensor> {
@@ -998,6 +985,7 @@ mod tests {
                     &mut eager,
                     &grads,
                     &lr_tensor(rate).unwrap(),
+                    None,
                 )
                 .unwrap();
                 let lr = lr_tensor(rate).unwrap().to(device).unwrap();
@@ -1044,7 +1032,8 @@ mod tests {
                 let mut w = bf16(&start);
                 let mut state = adam.init(&w).unwrap();
                 for _ in 0..100 {
-                    adam.update(&mut state, &mut w, &bf16(&grads), &lr).unwrap();
+                    adam.update(&mut state, &mut w, &bf16(&grads), &lr, None)
+                        .unwrap();
                 }
                 (w, named_leaves(&state))
             };
@@ -1093,7 +1082,7 @@ mod tests {
             let mut a = params(&[1.0, -2.0, 0.5]);
             let mut a_state = adam.init(&a).unwrap();
             for round in 0..3 {
-                adam.update(&mut a_state, &mut a, &feed(round), &lr)
+                adam.update(&mut a_state, &mut a, &feed(round), &lr, None)
                     .unwrap();
             }
             let saved = named_leaves(&a_state);
@@ -1118,16 +1107,18 @@ mod tests {
             let mut b_state = from_leaves(&fresh, copies).unwrap();
             drop(saved);
             for round in 3..6 {
-                adam.update(&mut a_state, &mut a, &feed(round), &lr)
+                adam.update(&mut a_state, &mut a, &feed(round), &lr, None)
                     .unwrap();
-                adam.update(&mut b_state, &mut b, &feed(round), &lr)
+                adam.update(&mut b_state, &mut b, &feed(round), &lr, None)
                     .unwrap();
                 assert_eq!(host(&a.0), host(&b.0));
             }
             let mut c = tree::map(&a, |t| -> OptimResult<Tensor> { Ok(t.copy()?) }).unwrap();
             let mut c_state = adam.init(&c).unwrap();
-            adam.update(&mut a_state, &mut a, &feed(6), &lr).unwrap();
-            adam.update(&mut c_state, &mut c, &feed(6), &lr).unwrap();
+            adam.update(&mut a_state, &mut a, &feed(6), &lr, None)
+                .unwrap();
+            adam.update(&mut c_state, &mut c, &feed(6), &lr, None)
+                .unwrap();
             assert_ne!(host(&a.0), host(&c.0));
             assert!(from_leaves(&fresh, Vec::new()).is_err());
         }

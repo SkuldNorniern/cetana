@@ -343,7 +343,7 @@ pub fn train(
         let rate = schedule.lr(step);
         let [ids, targets] = batches.next().ok_or(Gpt2Error::DataRanOut)??.into_array()?;
         let (loss, grads) = train_step(&stage, &ids, &targets)?;
-        optimizer.update(&mut opt_state, &mut stage, &grads, &lr_tensor(rate)?)?;
+        optimizer.update(&mut opt_state, &mut stage, &grads, &lr_tensor(rate)?, None)?;
 
         let logging = (step + 1) % log_every == 0 || step == 0;
         if logging || step + 1 == warm || step + 1 == steps {

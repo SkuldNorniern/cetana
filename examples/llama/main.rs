@@ -158,7 +158,7 @@ fn finetune(model: &Llama, tokenizer: &Tokenizer, path: &str) -> Result<Llama, F
         );
         let (loss, grads) = step_fn(&adapters, &batch)?;
         let (grads, _) = clip_grad_norm(&grads, 1.0)?;
-        adam.update(&mut state, &mut adapters, &grads, &lr)?;
+        adam.update(&mut state, &mut adapters, &grads, &lr, None)?;
         if step % 10 == 0 || step + 1 == steps {
             println!("step {step:4}  loss {:.4}", loss.item::<f32>()?);
         }

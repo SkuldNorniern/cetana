@@ -195,7 +195,7 @@ mod tests {
                     let (grads, found_inf) = scaler.unscale(scaled, &grads).unwrap();
                     let lr = schedule.lr_tensor(self.progress.step as usize).unwrap();
                     self.adam
-                        .update_unless_inf(opt, net, &grads, &lr, &found_inf)
+                        .update(opt, net, &grads, &lr, Some(&found_inf))
                         .unwrap();
                     scaler.update(scaled, &found_inf).unwrap();
                     Ema { decay: 0.9 }.update(ema, net).unwrap();

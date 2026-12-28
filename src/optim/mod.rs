@@ -92,26 +92,19 @@ pub trait Optimizer {
     ) -> OptimResult<Self::State>;
 
     /// One step of `params` and `state` from `grads` at the one-element `f32` rate `lr`.
+    ///
+    /// With `found_inf`, a one-element `f32` as from [`GradScaler::unscale`], the step
+    /// changes nothing when it is not zero. Adam still counts the step and keeps bias
+    /// correction on the applied ones, reading the flag on the device. The others read a
+    /// device flag on the host outside a trace, as their fused kernels take no flag;
+    /// composed, every optimizer selects on the device.
     fn update<P: Tree>(
         &self,
         state: &mut Self::State,
         params: &mut P,
         grads: &P,
         lr: &Tensor,
-    ) -> OptimResult<()>;
-
-    /// Like [`update`](Optimizer::update) but changing nothing when the one-element `f32`
-    /// `found_inf` is not zero, as from [`GradScaler::unscale`]. Adam still counts the step
-    /// and keeps bias correction on the applied ones, reading the flag on the device. The
-    /// others read a device flag on the host outside a trace, as their fused kernels take
-    /// no flag; composed, every optimizer selects on the device.
-    fn update_unless_inf<P: Tree>(
-        &self,
-        state: &mut Self::State,
-        params: &mut P,
-        grads: &P,
-        lr: &Tensor,
-        found_inf: &Tensor,
+        found_inf: Option<&Tensor>,
     ) -> OptimResult<()>;
 }
 
@@ -180,7 +173,8 @@ mod tests {
             let (_, grads) = step(&params, &data).unwrap();
             let (grads, _) = clip_grad_norm(&grads, 5.0).unwrap();
             let lr = schedule.lr_tensor(k).unwrap();
-            adam.update(&mut state, &mut params, &grads, &lr).unwrap();
+            adam.update(&mut state, &mut params, &grads, &lr, None)
+                .unwrap();
         }
         let last = loss(&params, &data).unwrap().item::<f32>().unwrap();
         println!("xor on {device:?}: loss {first:.4} -> {last:.5}");
@@ -214,7 +208,7 @@ mod tests {
             type Args = (Mlp, AdamState, Mlp, (Tensor, Tensor));
             let step = move |(params, state, grads, (lr, found)): &Args| {
                 let (mut params, mut state) = (params.clone(), state.clone());
-                adam.update_unless_inf(&mut state, &mut params, grads, lr, found)?;
+                adam.update(&mut state, &mut params, grads, lr, Some(found))?;
                 OptimResult::Ok((params, state))
             };
             let compiled = jit(step);
@@ -240,7 +234,7 @@ mod tests {
                     .call(&(params, state, grads.clone(), (lr.clone(), found.clone())))
                     .unwrap();
                 let (mut p, mut s) = eager;
-                adam.update_unless_inf(&mut s, &mut p, &grads, &lr, &found)
+                adam.update(&mut s, &mut p, &grads, &lr, Some(&found))
                     .unwrap();
                 eager = (p, s);
             }
@@ -269,14 +263,14 @@ mod tests {
         let mut state = optimizer.init(&params).unwrap();
         let lr = lr_tensor(0.1).unwrap();
         optimizer
-            .update(&mut state, &mut params, &grads, &lr)
+            .update(&mut state, &mut params, &grads, &lr, None)
             .unwrap();
         let keys: Vec<usize> = tree::leaves(&params)
             .iter()
             .map(|t| t.storage_key())
             .collect();
         optimizer
-            .update(&mut state, &mut params, &grads, &lr)
+            .update(&mut state, &mut params, &grads, &lr, None)
             .unwrap();
         let after: Vec<usize> = tree::leaves(&params)
             .iter()
@@ -287,7 +281,7 @@ mod tests {
         let before: Vec<Vec<f32>> = tree::leaves(&old).iter().map(host).collect();
         let state_before: Vec<Vec<f32>> = tree::leaves(&old_state).iter().map(host).collect();
         optimizer
-            .update(&mut state, &mut params, &grads, &lr)
+            .update(&mut state, &mut params, &grads, &lr, None)
             .unwrap();
         let kept: Vec<Vec<f32>> = tree::leaves(&old).iter().map(host).collect();
         let state_kept: Vec<Vec<f32>> = tree::leaves(&old_state).iter().map(host).collect();

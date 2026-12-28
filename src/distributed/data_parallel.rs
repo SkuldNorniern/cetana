@@ -137,7 +137,7 @@ impl<S: Tree> Tree for DpState<S> {
 ///     Ok::<_, DistributedError>(h[0].mean_all()?)
 /// };
 /// let (_, grads) = value_and_grad(loss)(&units, &local_batch)?;
-/// dp.update(&mut state, &mut units, &grads, &lr)?;
+/// dp.update(&mut state, &mut units, &grads, &lr, None)?;
 /// ```
 ///
 /// A plain model works with `Shard::Replicated` and `Shard::Optimizer` after
@@ -288,9 +288,8 @@ impl<O: Optimizer> DataParallel<O> {
         Ok(tree::from_leaves(grads, leaves)?)
     }
 
-    /// [`update`](Optimizer::update) from this rank's own gradients, skipped like
-    /// [`update_unless_inf`](Optimizer::update_unless_inf) when `found_inf` on any rank is
-    /// not zero. Returns the gradient norm over all ranks before clipping when clipping is on.
+    /// [`update`](Optimizer::update) from this rank's own gradients, skipped when
+    /// `found_inf` on any rank is not zero. Returns the gradient norm over all ranks before clipping when clipping is on.
     pub fn step<P: Tree>(
         &self,
         state: &mut DpState<O::State>,
@@ -324,13 +323,8 @@ impl<O: Optimizer> DataParallel<O> {
                 }
             }
         };
-        match &found_inf {
-            Some(flag) => {
-                self.inner
-                    .update_unless_inf(&mut state.inner, params, &grads, lr, flag)?
-            }
-            None => self.inner.update(&mut state.inner, params, &grads, lr)?,
-        }
+        self.inner
+            .update(&mut state.inner, params, &grads, lr, found_inf.as_ref())?;
         Ok(norm)
     }
 
@@ -361,15 +355,8 @@ impl<O: Optimizer> DataParallel<O> {
             None => None,
         };
         let mut shards = state.shards.clone();
-        match found_inf {
-            Some(flag) => {
-                self.inner
-                    .update_unless_inf(&mut state.inner, &mut shards, &slices, lr, flag)?
-            }
-            None => self
-                .inner
-                .update(&mut state.inner, &mut shards, &slices, lr)?,
-        }
+        self.inner
+            .update(&mut state.inner, &mut shards, &slices, lr, found_inf)?;
         let full = gather_buckets(&self.group, layout, &shards)?;
         let mut leaves = tree::leaves(params);
         if leaves.len() != layout.leaves {
@@ -537,20 +524,9 @@ impl<O: Optimizer> Optimizer for DataParallel<O> {
         params: &mut P,
         grads: &P,
         lr: &Tensor,
+        found_inf: Option<&Tensor>,
     ) -> OptimResult<()> {
-        self.step(state, params, grads, lr, None).map(drop)
-    }
-
-    fn update_unless_inf<P: Tree>(
-        &self,
-        state: &mut Self::State,
-        params: &mut P,
-        grads: &P,
-        lr: &Tensor,
-        found_inf: &Tensor,
-    ) -> OptimResult<()> {
-        self.step(state, params, grads, lr, Some(found_inf))
-            .map(drop)
+        self.step(state, params, grads, lr, found_inf).map(drop)
     }
 }
 
@@ -729,7 +705,7 @@ mod tests {
             let data = batch(step, 0..BATCH, &cpu);
             let (_, grads) = value_and_grad(loss)(&net, &data).unwrap();
             let (grads, _) = clip_grad_norm(&grads, CLIP).unwrap();
-            sgd.update(&mut state, &mut net, &grads, &lr).unwrap();
+            sgd.update(&mut state, &mut net, &grads, &lr, None).unwrap();
         }
         weights(&net)
     }
@@ -783,7 +759,8 @@ mod tests {
             let data = batch(step, rows(&group), &device);
             let f = |units: &Units, data: &(Tensor, Tensor)| loss(&dp, units, data);
             let (_, grads) = value_and_grad(f)(&units, &data).unwrap();
-            dp.update(&mut state, &mut units, &grads, &lr).unwrap();
+            dp.update(&mut state, &mut units, &grads, &lr, None)
+                .unwrap();
         }
         let full: Blocks = units.iter().map(|u| u.full().unwrap()).collect();
         weights(&full)
@@ -847,7 +824,7 @@ mod tests {
                         tree::from_leaves(units, tree::leaves(units))?,
                         state.clone(),
                     );
-                    traced.update(&mut state, &mut units, &grads, lr)?;
+                    traced.update(&mut state, &mut units, &grads, lr, None)?;
                     Ok::<_, DistributedError>((units, state, loss))
                 });
                 let lr = lr_tensor(0.05).unwrap();
@@ -859,7 +836,8 @@ mod tests {
                     let data = batch(k, rows(&group), &cpu);
                     let f = |units: &Units, data: &(Tensor, Tensor)| loss(&dp, units, data);
                     let (want_loss, grads) = value_and_grad(f)(&units, &data).unwrap();
-                    dp.update(&mut state, &mut units, &grads, &lr).unwrap();
+                    dp.update(&mut state, &mut units, &grads, &lr, None)
+                        .unwrap();
                     let (u, s, got_loss) = step.call(&(copy.0, copy.1, data, lr.clone())).unwrap();
                     copy = (u, s);
                     close(&weights(&got_loss), &weights(&want_loss), 1e-5);

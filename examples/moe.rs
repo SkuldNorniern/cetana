@@ -125,7 +125,7 @@ fn run() -> Result<(), Failure> {
     let start = Instant::now();
     for step in 0..=steps {
         let (loss, grads) = step_fn(&params, &batch)?;
-        adam.update(&mut state, &mut params, &grads, &lr)?;
+        adam.update(&mut state, &mut params, &grads, &lr, None)?;
         if step % (steps / 10).max(1) == 0 {
             println!("step {step:4}  loss {:.5}", loss.item::<f32>()?);
         }

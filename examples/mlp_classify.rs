@@ -125,7 +125,7 @@ fn run() -> Result<(), Failure> {
             );
         }
         if step < steps {
-            adam.update(&mut state, &mut net, &grads, &lr)?;
+            adam.update(&mut state, &mut net, &grads, &lr, None)?;
         }
     }
 
