@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use zengpu::{BufferDesc, BufferUsage, MemoryUsage};
+use zengpu::hal::{BufferDesc, BufferHandle, BufferUsage, MemoryUsage};
 
 use super::Gpu;
 
@@ -96,7 +96,7 @@ impl Gpu {
 
     /// Take a pooled `byte_size` buffer or create one. Callers must return it
     /// with [`Self::recycle`] instead of destroying it.
-    pub(crate) fn alloc(&self, byte_size: usize) -> zengpu::Result<zengpu::BufferHandle> {
+    pub(crate) fn alloc(&self, byte_size: usize) -> zengpu::Result<BufferHandle> {
         let buf = match self.reuse_held(byte_size) {
             Some(buf) => buf,
             None => {
@@ -110,7 +110,7 @@ impl Gpu {
     }
 
     /// A buffer for `byte_size` bytes and its own size.
-    fn take_or_create(&self, byte_size: usize) -> zengpu::Result<(zengpu::BufferHandle, usize)> {
+    fn take_or_create(&self, byte_size: usize) -> zengpu::Result<(BufferHandle, usize)> {
         {
             let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(buf) = pool.get_mut(&byte_size).and_then(Vec::pop) {
@@ -154,14 +154,14 @@ impl Gpu {
 
     /// Return `buf` to the pool, or keep it aside, still counted as allocated, while a
     /// recording binds it.
-    pub(crate) fn recycle(&self, buf: zengpu::BufferHandle, byte_size: usize) {
+    pub(crate) fn recycle(&self, buf: BufferHandle, byte_size: usize) {
         if self.keep_held(buf, byte_size) {
             return;
         }
         self.pool_buffer(buf, byte_size);
     }
 
-    pub(super) fn pool_buffer(&self, buf: zengpu::BufferHandle, requested: usize) {
+    pub(super) fn pool_buffer(&self, buf: BufferHandle, requested: usize) {
         let byte_size = self
             .stats
             .lent

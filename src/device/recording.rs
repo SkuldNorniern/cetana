@@ -6,7 +6,7 @@ use std::mem::take;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use zengpu::BufferHandle;
+use zengpu::hal::BufferHandle;
 
 use super::Gpu;
 use super::error::{DeviceError, DeviceResult};

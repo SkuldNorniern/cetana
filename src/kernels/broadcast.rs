@@ -1,7 +1,7 @@
 use numina::DType;
 use numina::cpu::BinaryOp;
 use std::slice;
-use zengpu::Scalar;
+use zengpu::hal::Scalar;
 
 use super::element::compute_buffer;
 use super::walk::{Operand, Walk, walk_source};

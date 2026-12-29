@@ -1,5 +1,5 @@
 use numina::DType;
-use zengpu::{Bindings, Scalar};
+use zengpu::hal::{Bindings, Scalar};
 
 use super::element::{compute_buffer, computed, stored, typed};
 use super::walk::float_buffer;

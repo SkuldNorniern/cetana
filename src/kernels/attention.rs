@@ -1,4 +1,5 @@
-use zengpu::{BackendPreference, Bindings, Scalar};
+use zengpu::BackendPreference;
+use zengpu::hal::{Bindings, Scalar};
 
 use super::decode::{DecodeInputs, DecodeVariant};
 use super::launch::{count, groups_for};

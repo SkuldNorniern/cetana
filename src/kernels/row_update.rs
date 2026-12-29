@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use numina::DType;
-use zengpu::Scalar;
+use zengpu::hal::Scalar;
 
 use super::launch::{count, groups_for};
 use super::random::philox_rounds;

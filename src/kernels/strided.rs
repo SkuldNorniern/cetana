@@ -1,6 +1,6 @@
 use numina::DType;
 
-use zengpu::{Bindings, Scalar};
+use zengpu::hal::{Bindings, Scalar};
 
 use super::launch::count;
 use super::walk::{Operand, Tiled, Walk, walk_source};

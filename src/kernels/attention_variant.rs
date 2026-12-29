@@ -1,4 +1,4 @@
-use zengpu::Scalar;
+use zengpu::hal::Scalar;
 
 use super::attention::{
     AttentionShape, AttentionView, MAX_GROUPS_Y, MAX_HEAD_DIM, NEG, PROLOGUE, delta_source,

@@ -204,7 +204,7 @@ impl Replays {
 
 #[cfg(feature = "gpu")]
 mod device {
-    use zengpu::BufferHandle;
+    use zengpu::hal::BufferHandle;
 
     use crate::device::{DeviceBuffer, Recording};
     use crate::tensor::{Tensor, TensorError};

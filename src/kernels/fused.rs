@@ -3,7 +3,7 @@ use std::fmt::Write;
 use std::hash::{Hash, Hasher};
 
 use numina::DType;
-use zengpu::Scalar;
+use zengpu::hal::Scalar;
 
 use super::broadcast::expression as binary_expression;
 use super::compare::symbol;

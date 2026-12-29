@@ -3,7 +3,7 @@ use std::sync::{Arc, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use zengpu::PeerCopyOp;
+use zengpu::hal::PeerCopyOp;
 
 use super::recording::CaptureFault;
 use super::{Device, DeviceBuffer, DeviceError, DeviceResult, Gpu};

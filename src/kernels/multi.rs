@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use zengpu::Scalar;
+use zengpu::hal::Scalar;
 
 use super::launch::count;
 use super::update::AdamScalars;

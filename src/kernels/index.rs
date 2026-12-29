@@ -1,5 +1,5 @@
 use numina::DType;
-use zengpu::Scalar;
+use zengpu::hal::Scalar;
 
 use super::launch::count;
 use super::walk::{Operand, Walk, float_buffer, walk_source};

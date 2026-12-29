@@ -1,5 +1,5 @@
+use zengpu::hal::{Bindings, Scalar};
 use zengpu::shader::{ZslShader, zsl_shader};
-use zengpu::{Bindings, Scalar};
 
 use super::element::{compute_buffer, typed};
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};

@@ -1,4 +1,4 @@
-use zengpu::{Bindings, Scalar};
+use zengpu::hal::{Bindings, Scalar};
 
 use crate::device::{
     DeviceBuffer, DeviceError, DeviceResult, Gpu, Inline, Kernel, MAX_BINDINGS, Source,

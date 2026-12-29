@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use numina::DType;
-use zengpu::{Bindings, Scalar};
+use zengpu::hal::{Bindings, Scalar};
 
 use super::launch::{count, groups_for};
 use crate::device::{

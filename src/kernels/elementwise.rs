@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use zengpu::Scalar;
+use zengpu::hal::Scalar;
 use zengpu::shader::{ZslShader, zsl_shader};
 
 use super::element::{compute_buffer, stored, typed};

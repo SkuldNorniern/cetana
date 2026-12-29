@@ -2,7 +2,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, PoisonError};
 
 use numina::DType;
-use zengpu::{HostBuffer, HostTransfer};
+use zengpu::hal::{HostBuffer, HostTransfer};
 
 use super::buffer::elem_bytes;
 use super::error::{DeviceError, DeviceResult};

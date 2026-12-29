@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use numina::DeviceApi;
-use zengpu::{BackendPreference, Instance};
+use zengpu::{BackendPreference, DeviceRef, Instance};
 
 use super::DeviceInfo;
 use super::Gpu;
@@ -33,7 +33,7 @@ impl Gpu {
             found: adapters.len(),
         })?;
         let device_name = adapter.info().name.clone();
-        let device = Arc::new(adapter.open(zengpu::DeviceRequest::default())?);
+        let device = Arc::clone(adapter.open_default()?.shared());
         let api = api_of(backend)?;
         let compute_units = device.limits().compute_units;
         Ok(Arc::new_cyclic(|me| Self {

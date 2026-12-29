@@ -1,4 +1,4 @@
-use zengpu::Scalar;
+use zengpu::hal::Scalar;
 
 use super::walk::float_buffer;
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};

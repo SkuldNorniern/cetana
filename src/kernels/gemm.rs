@@ -1,5 +1,6 @@
 use numina::DType;
-use zengpu::{BackendPreference, Bindings, Scalar};
+use zengpu::BackendPreference;
+use zengpu::hal::{Bindings, Scalar};
 
 use super::element::compute_buffer;
 use super::gradient::gelu_slope;

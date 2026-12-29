@@ -4,8 +4,9 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::sync::PoisonError;
 use std::time::Duration;
 
+use zengpu::hal::{Bindings, DispatchOp, Op, PipelineHandle, Scalar};
 use zengpu::shader::{ZslVariant, create_zsl_pipeline};
-use zengpu::{BackendPreference, Bindings, DispatchOp, Op, PipelineHandle, Queue, Scalar};
+use zengpu::{BackendPreference, Queue};
 
 use super::Gpu;
 use super::error::{DeviceError, DeviceResult};
@@ -99,7 +100,7 @@ impl Gpu {
         if let Some(pipeline) = self.cached_pipeline(key) {
             return Ok(pipeline);
         }
-        let device = self.device.as_dyn();
+        let device = &*self.device;
         let pipeline = match source()?.into() {
             Source::Text(text) => create_zsl_pipeline(device, &text)?,
             Source::Variant(variant) => variant.compute_pipeline(device)?,
@@ -166,7 +167,7 @@ impl Gpu {
 
     pub(crate) fn dispatch_profiled(
         &self,
-        pipeline: zengpu::PipelineHandle,
+        pipeline: PipelineHandle,
         bindings: Bindings<'_>,
         grid: [u32; 3],
     ) -> DeviceResult<()> {

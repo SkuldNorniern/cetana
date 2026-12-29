@@ -1,5 +1,5 @@
 use numina::DType;
-use zengpu::{Bindings, Scalar};
+use zengpu::hal::{Bindings, Scalar};
 
 use super::gemm::{Gemm, GemmBias};
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};

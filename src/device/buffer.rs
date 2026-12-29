@@ -4,7 +4,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use numina::{DType, as_bytes};
-use zengpu::SubmissionStatus;
+use zengpu::hal::{BufferHandle, SubmissionStatus};
 
 use super::Gpu;
 use super::error::{DeviceError, DeviceResult};
@@ -38,7 +38,7 @@ pub(crate) fn elem_bytes(dtype: DType) -> DeviceResult<usize> {
 /// An owned device-resident buffer. Dropping it returns the allocation to the pool of
 /// the [`Gpu`] it was allocated on.
 pub struct DeviceBuffer {
-    pub(crate) buf: zengpu::BufferHandle,
+    pub(crate) buf: BufferHandle,
     pub(crate) len: usize,
     pub(crate) dtype: DType,
     pub(crate) byte_size: usize,
@@ -88,7 +88,7 @@ impl Drop for DeviceBuffer {
 impl Gpu {
     /// Copy `bytes` into `buf` for launches recorded later. HIP and CUDA stage them in pinned
     /// memory and queue the copy without a host wait; other backends copy before returning.
-    fn write_host(&self, buf: zengpu::BufferHandle, bytes: &[u8]) -> zengpu::Result<()> {
+    fn write_host(&self, buf: BufferHandle, bytes: &[u8]) -> zengpu::Result<()> {
         if !self.orders_host_access() {
             return self.device.write_buffer(buf, 0, bytes);
         }
@@ -163,7 +163,7 @@ impl Gpu {
     pub(crate) fn meta_buffer(
         &self,
         values: &[i32],
-    ) -> DeviceResult<(zengpu::BufferHandle, Option<DeviceBuffer>)> {
+    ) -> DeviceResult<(BufferHandle, Option<DeviceBuffer>)> {
         let mut metas = self.metas.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(&buf) = metas.get(values) {
             return Ok((buf, None));
@@ -187,7 +187,7 @@ impl Gpu {
 
     /// Tile counts for split gemms, one per block of a split grid: those stay under two blocks
     /// per compute unit.
-    pub(crate) fn split_counts(&self) -> DeviceResult<zengpu::BufferHandle> {
+    pub(crate) fn split_counts(&self) -> DeviceResult<BufferHandle> {
         let mut counts = self
             .split_counts
             .lock()

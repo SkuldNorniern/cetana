@@ -1,5 +1,5 @@
 use numina::DType;
-use zengpu::Scalar;
+use zengpu::hal::Scalar;
 
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel, expect_dtype};
 

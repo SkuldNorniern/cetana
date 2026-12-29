@@ -1,5 +1,6 @@
 use numina::DType;
-use zengpu::{BackendPreference, Bindings, Scalar};
+use zengpu::BackendPreference;
+use zengpu::hal::{Bindings, Scalar};
 
 use super::launch::count;
 use super::walk::float_buffer;
