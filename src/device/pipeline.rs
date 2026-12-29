@@ -300,7 +300,9 @@ impl Gpu {
     /// it still runs.
     fn wait_submitted(&self) -> zengpu::Result<()> {
         let mut writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
-        let written = writes.drain(..).try_for_each(|w| w.wait(Duration::MAX));
+        let written = writes
+            .drain(..)
+            .try_for_each(|w| self.device.wait(w, Duration::MAX));
         drop(writes);
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         let last = pending.last().copied().unwrap_or_default();

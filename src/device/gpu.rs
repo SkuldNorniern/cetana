@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use numina::DeviceApi;
-use zengpu::hal::{BufferHandle, GpuDevice, HostBuffer, PipelineHandle, Submission};
+use zengpu::hal::{BufferHandle, GpuDevice, HostBuffer, PipelineHandle};
 use zengpu::{BackendPreference, Instance};
 
 use super::error::{DeviceError, DeviceResult};
@@ -43,8 +43,8 @@ pub struct Gpu {
     pub(super) split_counts: Mutex<Option<BufferHandle>>,
     /// Ends of launches not yet known to be finished. Waiting on the last one covers all of them.
     pub(super) pending: Mutex<Vec<zengpu::Point>>,
-    /// Host-to-device writes still in flight, each holding its staging memory.
-    pub(super) writes: Mutex<Vec<Submission>>,
+    /// Ends of host-to-device writes still in flight.
+    pub(super) writes: Mutex<Vec<zengpu::Point>>,
     /// Launches recorded but not yet handed to the device, submitted together.
     pub(super) queue: Mutex<Vec<Queued>>,
     /// Batches the profiler timed on the device, not yet read back.

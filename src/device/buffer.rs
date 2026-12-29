@@ -4,7 +4,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use numina::{DType, as_bytes};
-use zengpu::hal::{BufferHandle, SubmissionStatus};
+use zengpu::hal::BufferHandle;
 
 use super::Gpu;
 use super::error::{DeviceError, DeviceResult};
@@ -92,17 +92,17 @@ impl Gpu {
         if !self.orders_host_access() {
             return self.device.write_buffer(buf, 0, bytes);
         }
-        let submission = self.device.submit_write_buffer(buf, 0, bytes)?;
+        let written = self.device.submit_write_buffer(buf, 0, bytes)?;
         let mut writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
         let done = writes
             .iter()
-            .take_while(|w| matches!(w.poll(), Ok(SubmissionStatus::Complete)))
+            .take_while(|&&w| matches!(self.device.is_done(w), Ok(true)))
             .count();
         writes.drain(..done);
         if writes.len() >= MAX_WRITES {
-            writes.remove(0).wait(Duration::MAX)?;
+            self.device.wait(writes.remove(0), Duration::MAX)?;
         }
-        writes.push(submission);
+        writes.push(written);
         Ok(())
     }
 
