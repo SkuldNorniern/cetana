@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use zengpu::Scalar;
-use zengpu::shader::{ZslShader, zsl};
+use zengpu::shader::{ZslShader, zsl_shader};
 
 use super::element::{compute_buffer, stored, typed};
 use super::launch::{count, groups_for};
@@ -9,7 +9,7 @@ use super::multi::Span;
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 use numina::DType;
 
-const FILL: ZslShader = zsl!(
+const FILL: ZslShader = zsl_shader!(
     type T = f32
     type ACC = f32
     push P { n: u32, v: f32 }
@@ -20,7 +20,7 @@ const FILL: ZslShader = zsl!(
 );
 
 /// [`FILL`] with a value `f32` cannot hold, read from a buffer.
-const FILL_FROM: ZslShader = zsl!(
+const FILL_FROM: ZslShader = zsl_shader!(
     type T = f64
     push P { n: u32 }
     @workgroup_size(256)

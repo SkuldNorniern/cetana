@@ -1,7 +1,7 @@
-use zengpu::shader::{ZslShader, zsl};
+use zengpu::shader::{ZslShader, zsl_shader};
 
 /// One value per row, or per `chunk` of a row split over `splits` groups.
-pub(super) const ROWS: ZslShader = zsl!(
+pub(super) const ROWS: ZslShader = zsl_shader!(
     // A `ReduceKind`: sum 0, mean 1, max 2, min 3.
     const KIND: u32 = 0
     // 0 where another pass adds the splits up, which then divides for the mean.
@@ -47,7 +47,7 @@ pub(super) const ROWS: ZslShader = zsl!(
 );
 
 /// One thread per row, for short rows.
-pub(super) const SMALL: ZslShader = zsl!(
+pub(super) const SMALL: ZslShader = zsl_shader!(
     const KIND: u32 = 0
     type T = f32
     type ACC = f32
@@ -77,7 +77,7 @@ pub(super) const SMALL: ZslShader = zsl!(
 
 /// One value per column. A group covers 32 of them, each with [`LANES`](super::OUTER_LANES)
 /// threads taking turns at the rows.
-pub(super) const OUTER: ZslShader = zsl!(
+pub(super) const OUTER: ZslShader = zsl_shader!(
     const KIND: u32 = 0
     const LANES: u32 = 16
     const THREADS: u32 = LANES * 32
@@ -125,7 +125,7 @@ pub(super) const OUTER: ZslShader = zsl!(
 );
 
 /// Index of the first extreme of each row, or of its first NaN, as the low word of an `i64`.
-pub(super) const ARG_ROWS: ZslShader = zsl!(
+pub(super) const ARG_ROWS: ZslShader = zsl_shader!(
     const LARGEST: u32 = 1
     type T = f32
     push P { rows: u32, n: u32, base: u32, splits: u32, chunk: u32, count: u32 }

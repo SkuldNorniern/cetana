@@ -1,10 +1,10 @@
 use numina::DType;
-use zengpu::shader::{ZslShader, ZslVariant, zsl};
+use zengpu::shader::{ZslShader, ZslVariant, zsl_shader};
 
 use super::Gemm;
 use crate::kernels::element::typed;
 
-const KERNEL: ZslShader = zsl!(
+const KERNEL: ZslShader = zsl_shader!(
     // Square tile one workgroup covers.
     const TILE: u32 = 64
     // 1 where the operand is stored transposed.

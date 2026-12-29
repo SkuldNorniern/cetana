@@ -1,10 +1,10 @@
-use zengpu::shader::{ZslShader, zsl};
+use zengpu::shader::{ZslShader, zsl_shader};
 use zengpu::{Bindings, Scalar};
 
 use super::element::{compute_buffer, typed};
 use crate::device::{DeviceBuffer, DeviceError, DeviceResult, Gpu, Kernel};
 
-const ROWS: ZslShader = zsl!(
+const ROWS: ZslShader = zsl_shader!(
     const LOG: u32 = 0
     type T = f32
     type ACC = f32
