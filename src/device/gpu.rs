@@ -40,9 +40,8 @@ pub struct Gpu {
     /// Zeroed `u32` tile counts of split gemms, made on first use. Each gemm sets the counts it
     /// used back to zero.
     pub(super) split_counts: Mutex<Option<zengpu::BufferHandle>>,
-    /// Launches not yet known to be finished. A stream runs them in order, so waiting on
-    /// the last one covers all of them.
-    pub(super) pending: Mutex<Vec<zengpu::Submission>>,
+    /// Ends of launches not yet known to be finished. Waiting on the last one covers all of them.
+    pub(super) pending: Mutex<Vec<zengpu::Point>>,
     /// Host-to-device writes still in flight, each holding its staging memory.
     pub(super) writes: Mutex<Vec<zengpu::Submission>>,
     /// Launches recorded but not yet handed to the device, submitted together.

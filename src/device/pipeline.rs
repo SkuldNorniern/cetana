@@ -5,7 +5,7 @@ use std::sync::PoisonError;
 use std::time::Duration;
 
 use zengpu::shader::{ZslVariant, create_zsl_pipeline};
-use zengpu::{BackendPreference, Bindings, DispatchOp, PipelineHandle, Scalar, Submission};
+use zengpu::{BackendPreference, Bindings, DispatchOp, Op, PipelineHandle, Queue, Scalar};
 
 use super::Gpu;
 use super::error::{DeviceError, DeviceResult};
@@ -204,28 +204,34 @@ impl Gpu {
         if queued.is_empty() {
             return Ok(());
         }
-        let ops: Vec<DispatchOp<'_>> = queued
+        let ops: Vec<Op<'_>> = queued
             .iter()
-            .map(|q| DispatchOp {
-                pipeline: q.pipeline,
-                bindings: Bindings {
-                    buffers: q.buffers.as_slice(),
-                    textures: &[],
-                    images: &[],
-                    scalars: q.scalars.as_slice(),
-                },
-                grid: q.grid,
+            .map(|q| {
+                Op::Dispatch(DispatchOp {
+                    pipeline: q.pipeline,
+                    bindings: Bindings {
+                        buffers: q.buffers.as_slice(),
+                        textures: &[],
+                        images: &[],
+                        scalars: q.scalars.as_slice(),
+                    },
+                    grid: q.grid,
+                })
             })
             .collect();
-        let submission = if self.times_launches() {
+        let done = if self.times_launches() {
             self.submit_timed(queued, &ops)?
         } else {
-            self.device.submit_batch(&ops)?
+            self.device.submit(Queue::Main, &ops, &[])?
         };
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        pending.push(submission);
+        pending.push(done);
         if pending.len() >= MAX_PENDING {
-            return retire_oldest(&mut pending, MAX_PENDING / 2);
+            // half stay queued, so the device has work while the host waits
+            let retired = pending.len() - MAX_PENDING / 2;
+            let last = pending[retired - 1];
+            pending.drain(..retired);
+            return self.device.wait(last, Duration::MAX);
         }
         Ok(())
     }
@@ -268,9 +274,7 @@ impl Gpu {
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         self.submit_queue(&mut queue)?;
         if !self.orders_host_access() {
-            let writes = wait_all(&mut self.writes.lock().unwrap_or_else(PoisonError::into_inner));
-            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            writes.and(wait_all(&mut pending))?;
+            self.wait_submitted()?;
         }
         Ok(read())
     }
@@ -288,9 +292,19 @@ impl Gpu {
 
     fn wait_pending(&self) -> zengpu::Result<()> {
         self.flush()?;
-        let writes = wait_all(&mut self.writes.lock().unwrap_or_else(PoisonError::into_inner));
+        self.wait_submitted()
+    }
+
+    /// Each lock stays held over its wait, so another thread cannot see the work as gone while
+    /// it still runs.
+    fn wait_submitted(&self) -> zengpu::Result<()> {
+        let mut writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        let written = writes.drain(..).try_for_each(|w| w.wait(Duration::MAX));
+        drop(writes);
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        writes.and(wait_all(&mut pending))
+        let last = pending.last().copied().unwrap_or_default();
+        pending.clear();
+        written.and(self.device.wait(last, Duration::MAX))
     }
 }
 
@@ -322,21 +336,3 @@ pub(super) struct Queued {
 
 const MAX_QUEUED: usize = 64;
 const MAX_PENDING: usize = 32;
-
-/// Waits until at most `keep` submissions are pending, so the device still has the newest
-/// queued while the host waits.
-fn retire_oldest(pending: &mut Vec<Submission>, keep: usize) -> zengpu::Result<()> {
-    let done = pending.len().saturating_sub(keep);
-    let Some(last) = done.checked_sub(1) else {
-        return Ok(());
-    };
-    let result = pending[last].wait(Duration::MAX);
-    let rest: zengpu::Result<()> = pending
-        .drain(..done)
-        .try_for_each(|s| s.wait(Duration::MAX));
-    result.and(rest)
-}
-
-fn wait_all(pending: &mut Vec<Submission>) -> zengpu::Result<()> {
-    retire_oldest(pending, 0)
-}

@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ptr;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use zengpu::{ComputeOp, DispatchOp, QueryPoolHandle};
+use zengpu::{Op, Point, QueryPoolHandle, Queue};
 
 use super::Gpu;
 use super::pipeline::Queued;
@@ -65,8 +65,8 @@ impl Gpu {
     pub(super) fn submit_timed(
         &self,
         queued: &[Queued],
-        dispatches: &[DispatchOp<'_>],
-    ) -> zengpu::Result<zengpu::Submission> {
+        dispatches: &[Op<'_>],
+    ) -> zengpu::Result<Point> {
         let count = (queued.len() + 1) as u32;
         let pool = {
             let mut times = self.times.lock().unwrap_or_else(PoisonError::into_inner);
@@ -78,17 +78,17 @@ impl Gpu {
         };
         let mut ops = Vec::with_capacity(dispatches.len() * 2 + 1);
         for (index, dispatch) in dispatches.iter().enumerate() {
-            ops.push(ComputeOp::Timestamp {
+            ops.push(Op::Timestamp {
                 pool,
                 index: index as u32,
             });
-            ops.push(ComputeOp::Dispatch(*dispatch));
+            ops.push(*dispatch);
         }
-        ops.push(ComputeOp::Timestamp {
+        ops.push(Op::Timestamp {
             pool,
             index: dispatches.len() as u32,
         });
-        let submission = self.device.submit_compute_ops(&ops)?;
+        let done = self.device.submit(Queue::Main, &ops, &[])?;
         let launches = queued
             .iter()
             .map(|q| (q.trace, self.pipeline_name(q.pipeline)))
@@ -106,7 +106,7 @@ impl Gpu {
         }
         drop(devices);
         self.read_gpu_times();
-        Ok(submission)
+        Ok(done)
     }
 
     /// Takes every finished batch at the front, in submission order. Never waits.

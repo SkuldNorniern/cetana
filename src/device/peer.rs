@@ -1,6 +1,9 @@
 use std::sync::mpsc::channel;
 use std::sync::{Arc, PoisonError};
 use std::thread;
+use std::time::Duration;
+
+use zengpu::PeerCopyOp;
 
 use super::recording::CaptureFault;
 use super::{Device, DeviceBuffer, DeviceError, DeviceResult, Gpu};
@@ -28,14 +31,11 @@ impl Gpu {
         self.host_barrier()?;
         src.gpu().host_exclusive(|| {
             if self.can_peer(src.gpu()) {
-                self.device
-                    .copy_from_peer(
-                        dst.buf,
-                        src.gpu().device_ref(),
-                        src.buf,
-                        src.byte_size as u64,
-                    )
-                    .map_err(DeviceError::from)
+                let copy = PeerCopyOp::new(src.buf, dst.buf, src.byte_size as u64);
+                let done = self
+                    .device
+                    .copy_from_peer(copy, src.gpu().device_ref(), &[])?;
+                Ok(self.device.wait(done, Duration::MAX)?)
             } else {
                 self.staged_copy(&dst, src)
             }
