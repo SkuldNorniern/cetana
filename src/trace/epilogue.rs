@@ -159,6 +159,7 @@ mod tests {
     use crate::profiler::launches;
     use crate::trace::check::{assert_close, gpu, rand};
     use crate::trace::{TraceResult, trace};
+    use numina::{DeviceApi, Location};
 
     fn block(v: &[Tensor]) -> TraceResult<Vec<Tensor>> {
         let (x, w1, b1, w2, dy) = (&v[0], &v[1], &v[2], &v[3], &v[4]);
@@ -209,8 +210,17 @@ mod tests {
             let separate = launches() - before;
             let before = launches();
             let got = fused.run(&fresh).unwrap();
-            if device != Device::cpu() {
-                assert_eq!(launches() - before + 4, separate);
+            let saved = match device.location() {
+                Location::Host => None,
+                // its products store whole quads, which take no epilogue
+                Location::Device {
+                    api: DeviceApi::Cuda,
+                    ..
+                } => Some(0),
+                _ => Some(4),
+            };
+            if let Some(saved) = saved {
+                assert_eq!(launches() - before + saved, separate);
             }
             assert_close(&got, &want, 0.0);
         }
