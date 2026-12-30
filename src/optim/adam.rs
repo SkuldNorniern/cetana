@@ -15,7 +15,9 @@ use crate::tensor::{
 };
 use crate::trace::{TraceResult, host_op, recording};
 use crate::tree::{Tree, TreeError, from_leaves};
+use host::{Decay, HostLeaf, HostStep, host_float, step_leaves};
 
+mod host;
 mod state;
 
 pub use state::AdamState;
@@ -70,6 +72,28 @@ struct Clock<'a> {
     flag: Option<&'a Tensor>,
     /// The clipping factor of the gradients, one `f32`.
     grad_scale: Option<&'a Tensor>,
+}
+
+/// True when the host step can update `w` in place from `grad` and the `f32` `slots`:
+/// dense host storage held by nothing but the parameter tree and the optimizer state.
+fn host_fusable<'a>(
+    w: &Tensor,
+    grad: &Tensor,
+    slots: impl IntoIterator<Item = &'a Tensor>,
+) -> bool {
+    w.host_in_place()
+        && w.storage_holders() == 2
+        && host_float(w.dtype())
+        && host_float(grad.dtype())
+        && on_host(grad)
+        && grad.is_contiguous()
+        && grad.dims() == w.dims()
+        && slots.into_iter().all(|t| {
+            t.host_in_place()
+                && t.storage_holders() == 1
+                && t.dtype() == DType::F32
+                && t.dims() == w.dims()
+        })
 }
 
 fn is_half(dtype: DType) -> bool {
@@ -155,6 +179,18 @@ impl Adam {
                     && fusable(&ws[i], &gs[i], slots.into_iter().flatten())
             })
             .collect();
+        let host_clock =
+            eager && flag.is_none() && on_host(&skipped) && grad_scale.as_ref().is_none_or(on_host);
+        let host: Vec<bool> = (0..n)
+            .map(|i| {
+                let slots = [&state.exp_avg[i], &state.exp_avg_sq[i], &state.master[i]];
+                host_clock
+                    && !fused[i]
+                    && !state.hyper[i].frozen
+                    && ws[i].numel() > 0
+                    && host_fusable(&ws[i], &gs[i], slots.into_iter().flatten())
+            })
+            .collect();
         let mut next_ws = ws.clone();
         let (mut next_m, mut next_v, mut next_master) = (
             state.exp_avg.clone(),
@@ -162,7 +198,7 @@ impl Adam {
             state.master.clone(),
         );
         let composed: Vec<usize> = (0..n)
-            .filter(|&i| !fused[i] && !state.hyper[i].frozen && ws[i].numel() > 0)
+            .filter(|&i| !fused[i] && !host[i] && !state.hyper[i].frozen && ws[i].numel() > 0)
             .collect();
         let mut grads: Vec<Tensor> = composed.iter().map(|&i| gs[i].clone()).collect();
         if let Some(scale) = &grad_scale {
@@ -180,13 +216,99 @@ impl Adam {
         if fused.iter().any(|&f| f) {
             self.fused(state, &ws, &gs, &fused, &clock)?;
         }
-        *params = from_leaves(params, next_ws)?;
+        drop(ws);
         state.exp_avg = next_m;
         state.exp_avg_sq = next_v;
         state.master = next_master;
+        if host.iter().any(|&h| h) {
+            let steps = self.host_steps(state, &clock)?;
+            let held: Vec<Tensor> = (0..n)
+                .map(|i| if host[i] { &gs[i] } else { &next_ws[i] }.clone())
+                .collect();
+            *params = from_leaves(params, held)?;
+            let stepped = self.host(state, &mut next_ws, &gs, &host, &steps);
+            *params = from_leaves(params, next_ws)?;
+            stepped?;
+        } else {
+            *params = from_leaves(params, next_ws)?;
+        }
         state.step = step;
         state.skipped = skipped;
         Ok(())
+    }
+
+    /// The constants of each leaf's host step, rounded to `f32` as the composed ops round
+    /// them.
+    fn host_steps(&self, state: &AdamState, clock: &Clock<'_>) -> OptimResult<Vec<HostStep>> {
+        let c = self.config;
+        let lr = read(clock.lr)? as f32;
+        let t = read(clock.step)? as f32 - read(clock.skipped)? as f32;
+        let bias = |beta: f64| -(f64::from(t * beta.ln() as f32).exp_m1() as f32);
+        let scale = match clock.grad_scale {
+            Some(s) => Some(read(s)? as f32),
+            None => None,
+        };
+        Ok(state
+            .hyper
+            .iter()
+            .map(|hyper| {
+                let lr = lr * hyper.lr_scale as f32;
+                let wd = hyper.weight_decay;
+                let decay = if wd == 0.0 {
+                    Decay::None
+                } else if c.decoupled_weight_decay {
+                    Decay::Keep(lr * -wd as f32 + 1.0)
+                } else {
+                    Decay::L2(wd as f32)
+                };
+                HostStep {
+                    lr,
+                    beta1: c.beta1 as f32,
+                    rest1: (1.0 - c.beta1) as f32,
+                    beta2: c.beta2 as f32,
+                    rest2: (1.0 - c.beta2) as f32,
+                    eps: c.eps as f32,
+                    bias1: bias(c.beta1),
+                    bias2: bias(c.beta2),
+                    decay,
+                    scale,
+                }
+            })
+            .collect())
+    }
+
+    /// Update the `host` leaves of `ws` and their state in place on the host.
+    fn host(
+        &self,
+        state: &mut AdamState,
+        ws: &mut [Tensor],
+        gs: &[Tensor],
+        host: &[bool],
+        steps: &[HostStep],
+    ) -> OptimResult<()> {
+        let mut leaves = Vec::new();
+        let slots = state
+            .exp_avg
+            .iter_mut()
+            .zip(state.exp_avg_sq.iter_mut())
+            .zip(state.master.iter_mut());
+        for (i, (w, ((m, v), master))) in ws.iter_mut().zip(slots).enumerate() {
+            if !host[i] {
+                continue;
+            }
+            let (Some(m), Some(v)) = (m.as_mut(), v.as_mut()) else {
+                return Err(OptimError::SlotMissing { slot: "exp_avg" });
+            };
+            leaves.push(HostLeaf {
+                weight: w,
+                grad: &gs[i],
+                m,
+                v,
+                master: master.as_mut(),
+                step: steps[i],
+            });
+        }
+        Ok(step_leaves(leaves)?)
     }
 
     /// The device every trained leaf lives on when a trace is recording and all of them
@@ -842,7 +964,7 @@ mod tests {
                             .unwrap();
                         stored.push(params[0].storage_key() == before);
                     }
-                    let fused = !on_device && !device.is_cpu();
+                    let fused = !on_device;
                     assert!(stored.iter().all(|&same| same == fused));
                     runs.push(params.iter().map(host).collect::<Vec<_>>());
                 }
@@ -916,8 +1038,7 @@ mod tests {
                                     adam.update(&mut state, &mut params, &grads, &lr, None)
                                         .unwrap();
                                 }
-                                let kept = !device.is_cpu() || (flagged && step == 1);
-                                assert_eq!(params[0].storage_key() == before, kept);
+                                assert_eq!(params[0].storage_key(), before);
                             }
                             let mut out: Vec<Vec<f32>> = params.iter().map(host).collect();
                             out.extend(named_leaves(&state).values().map(host));
