@@ -389,6 +389,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shared_momentum_fails_only_when_in_place_is_required() {
+        let Some(gpu) = gpu_device() else { return };
+        let lr = lr_tensor(0.05).unwrap();
+        let run = |require_in_place: bool, hold: bool| {
+            let sgd = Sgd::new(SgdConfig {
+                momentum: 0.9,
+                require_in_place,
+                ..SgdConfig::default()
+            })
+            .unwrap();
+            let mut w = vector(&[0.5, -1.0, 2.0], DType::F32, &gpu);
+            let g = vector(&[0.1, 0.2, -0.3], DType::F32, &gpu);
+            let mut state = sgd.init(&w).unwrap();
+            let held = hold.then(|| state.clone());
+            let stepped = sgd.update(&mut state, &mut w, &g, &lr, None);
+            drop(held);
+            stepped.map(|()| read(&w))
+        };
+        assert!(matches!(
+            run(true, true),
+            Err(OptimError::SharedStorage {
+                param: 0,
+                state: true
+            })
+        ));
+        let want = run(true, false).unwrap();
+        close(&run(false, true).unwrap(), &want, 1e-6);
+    }
+
     /// The fused kernel, the composed update on the device and on the host agree.
     #[test]
     fn fused_composed_and_host_updates_agree() {
