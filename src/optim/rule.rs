@@ -376,7 +376,7 @@ mod tests {
     use crate::nn::gpu_device;
     use crate::optim::{
         Adafactor, AdafactorConfig, Adagrad, AdagradConfig, LionConfig, Muon, MuonConfig, MuonLr,
-        RmsProp, RmsPropConfig, RowAdagrad, RowAdagradConfig, lr_tensor,
+        NorMuon, NorMuonConfig, RmsProp, RmsPropConfig, RowAdagrad, RowAdagradConfig, lr_tensor,
     };
     use crate::trace::jit;
     use crate::tree::{self, named_leaves};
@@ -587,6 +587,61 @@ mod tests {
         close(&got, &w, 1e-4);
     }
 
+    fn host_orthogonalize(u: &[f64], m: usize, n: usize, (a, b, c): (f64, f64, f64)) -> Vec<f64> {
+        let tall = m > n;
+        let (r, k) = if tall { (n, m) } else { (m, n) };
+        let mut x = if tall { transpose(u, m, n) } else { u.to_vec() };
+        let norm = x.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-7);
+        x.iter_mut().for_each(|v| *v /= norm);
+        for _ in 0..5 {
+            let gram = matmul(&x, &transpose(&x, r, k), r, k, r);
+            let sq = matmul(&gram, &gram, r, r, r);
+            let poly: Vec<f64> = (0..r * r).map(|i| b * gram[i] + c * sq[i]).collect();
+            let px = matmul(&poly, &x, r, r, k);
+            x = (0..r * k).map(|i| a * x[i] + px[i]).collect();
+        }
+        if tall { transpose(&x, n, m) } else { x }
+    }
+
+    #[test]
+    fn normuon_matches_host_oracle_on_tall_and_wide_matrices() {
+        let config = NorMuonConfig::default();
+        for (m, n) in [(4, 3), (2, 5)] {
+            let len = m * n;
+            let w0: Vec<f32> = (0..len).map(|i| (i as f32 * 0.9).cos()).collect();
+            let optimizer = NorMuon::new(config).unwrap();
+            let mut got = make(&w0, &[m, n], &Device::cpu());
+            let mut state = optimizer.init_with(&got, |_, _| Hyper::decay(0.1)).unwrap();
+            let lr = lr_tensor(0.02).unwrap();
+            let mut w: Vec<f64> = w0.iter().map(|&v| f64::from(v)).collect();
+            let (mut buf, mut v) = (vec![0.0; len], vec![0.0; m]);
+            for t in 0..3 {
+                let g = grad_like(&got, t);
+                optimizer
+                    .update(&mut state, &mut got, &g, &lr, None)
+                    .unwrap();
+                let g: Vec<f64> = grad_at(t, len).into_iter().map(f64::from).collect();
+                for k in 0..len {
+                    buf[k] = 0.95 * buf[k] + 0.05 * g[k];
+                }
+                let d: Vec<f64> = (0..len).map(|k| 0.05 * g[k] + 0.95 * buf[k]).collect();
+                let o = host_orthogonalize(&d, m, n, config.muon.ns_coefficients);
+                for r in 0..m {
+                    let mean = (0..n).map(|c| o[r * n + c].powi(2)).sum::<f64>() / n as f64;
+                    v[r] = 0.95 * v[r] + 0.05 * mean;
+                }
+                let u: Vec<f64> = (0..len).map(|k| o[k] / (v[k / n].sqrt() + 1e-8)).collect();
+                let norm = u.iter().map(|x| x * x).sum::<f64>().sqrt();
+                let rate = 0.02 * 0.2 * (len as f64).sqrt() / norm;
+                for k in 0..len {
+                    w[k] = w[k] * (1.0 - 0.02 * 0.1) - rate * u[k];
+                }
+            }
+            close(&read(&got), &w, 1e-4);
+            assert_eq!(named_leaves(&state)["exp_avg_sq_row"].dims(), [m]);
+        }
+    }
+
     #[test]
     fn muon_rejects_vectors_and_row_adagrad_rounds_bf16_stochastically() {
         let cpu = Device::cpu();
@@ -716,6 +771,7 @@ mod tests {
             check(plain, decay, &gpu, &values, &[4, 6]);
             check(RowAdagradConfig::default(), decay, &gpu, &values, &[4, 6]);
             check(MuonConfig::default(), decay, &gpu, &values, &[4, 6]);
+            check(NorMuonConfig::default(), decay, &gpu, &values, &[4, 6]);
         }
     }
 
