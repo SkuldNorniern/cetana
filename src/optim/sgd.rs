@@ -4,8 +4,8 @@ use super::Optimizer;
 use super::error::{OptimError, OptimResult, require};
 use super::hyper::Hyper;
 use super::state::{
-    Params, check_scalar, eager, fusable, guard, host_skip, leaves_of, next_step, read, scalar_on,
-    unshared, zero_step,
+    Params, check_scalar, eager, fusable, guard, host_skip, leaves_of, next_step, read,
+    report_shared, scalar_on, sharer, zero_step,
 };
 use crate::tensor::{SgdUpdate, Tensor};
 use crate::tree::{Tree, from_leaves};
@@ -21,6 +21,10 @@ pub struct SgdConfig {
     pub nesterov: bool,
     /// L2 penalty added to the gradient.
     pub weight_decay: f64,
+    /// Fail with [`OptimError::SharedStorage`] instead of stepping a parameter through
+    /// fresh copies when a live clone of it or of its momentum is all that keeps it from
+    /// updating in place. Off, such a step logs one warning per state.
+    pub require_in_place: bool,
 }
 
 impl Default for SgdConfig {
@@ -29,6 +33,7 @@ impl Default for SgdConfig {
             momentum: 0.0,
             nesterov: false,
             weight_decay: 0.0,
+            require_in_place: false,
         }
     }
 }
@@ -83,11 +88,26 @@ impl Sgd {
             }
         }
         let c = self.config;
-        let owned: Vec<bool> = (0..ws.len())
-            .map(|i| {
-                eager && !state.hyper[i].frozen && unshared(&ws, i, state.momentum_buffer[i].iter())
-            })
-            .collect();
+        let mut owned = Vec::with_capacity(ws.len());
+        let mut blocked = Vec::new();
+        for i in 0..ws.len() {
+            let shared = sharer(&ws, i, state.momentum_buffer[i].iter());
+            let able = eager
+                && !state.hyper[i].frozen
+                && state.momentum_buffer[i]
+                    .as_ref()
+                    .is_some_and(|buf| fusable(&ws[i], &gs[i], [buf]));
+            if let Some(shared) = shared.filter(|_| able) {
+                blocked.push((i, shared));
+            }
+            owned.push(able && shared.is_none());
+        }
+        report_shared(
+            "sgd",
+            &blocked,
+            c.require_in_place,
+            &mut state.warned_shared,
+        )?;
         let mut next_ws = ws.clone();
         let mut buffers = state.momentum_buffer.clone();
         let mut in_place = Vec::new();
@@ -182,6 +202,7 @@ impl Optimizer for Sgd {
             step: zero_step()?,
             names: names.into(),
             hyper: hyper.into(),
+            warned_shared: false,
         })
     }
 
@@ -379,6 +400,7 @@ mod tests {
                     momentum: 0.9,
                     nesterov,
                     weight_decay: 0.1,
+                    ..SgdConfig::default()
                 })
                 .unwrap();
                 let mut runs = Vec::new();

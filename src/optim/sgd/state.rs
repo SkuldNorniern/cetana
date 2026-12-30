@@ -15,6 +15,7 @@ pub struct SgdState {
     pub(super) step: Tensor,
     pub(super) names: Arc<[String]>,
     pub(super) hyper: Arc<[Hyper]>,
+    pub(super) warned_shared: bool,
 }
 
 impl SgdState {
@@ -42,6 +43,7 @@ impl Tree for SgdState {
             step: m.field("step", &self.step)?,
             names: self.names.clone(),
             hyper: self.hyper.clone(),
+            warned_shared: self.warned_shared,
         })
     }
 
