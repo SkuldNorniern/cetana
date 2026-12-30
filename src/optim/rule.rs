@@ -845,6 +845,66 @@ mod tests {
     }
 
     #[test]
+    fn host_in_place_step_matches_composed_ops_bit_for_bit() {
+        fn check<R: UpdateRule>(rule: R, dtype: DType) {
+            let optimizer = RuleOptimizer::new(rule).unwrap();
+            let cpu = Device::cpu();
+            let sizes = [70_000usize, 1, 300];
+            let lr = lr_tensor(1e-2).unwrap();
+            let hyper = |name: &str, _: &Tensor| Hyper {
+                lr_scale: if name == "1" { 0.7 } else { 1.0 },
+                ..Hyper::decay(0.1)
+            };
+            let run = |composed: bool| {
+                let mut params: Vec<Tensor> = sizes
+                    .iter()
+                    .map(|&n| {
+                        let w: Vec<f32> = (0..n).map(|i| (i as f32 * 0.37).sin()).collect();
+                        make(&w, &[n], &cpu).to_dtype(dtype).unwrap()
+                    })
+                    .collect();
+                let mut state = optimizer.init_with(&params, hyper).unwrap();
+                for step in 0..4 {
+                    let grads: Vec<Tensor> = params
+                        .iter()
+                        .map(|w| grad_like(w, step).to_dtype(dtype).unwrap())
+                        .collect();
+                    let held = composed.then(|| params.clone());
+                    let before = params[0].storage_key();
+                    optimizer
+                        .update(&mut state, &mut params, &grads, &lr, None)
+                        .unwrap();
+                    assert_eq!(params[0].storage_key() == before, !composed);
+                    drop(held);
+                }
+                let mut out: Vec<Vec<f32>> = params.iter().map(read).collect();
+                out.extend(named_leaves(&state).values().map(read));
+                out.into_iter()
+                    .flatten()
+                    .map(f32::to_bits)
+                    .collect::<Vec<u32>>()
+            };
+            assert!(run(false) == run(true), "{dtype:?}");
+        }
+        for dtype in [DType::F32, DType::BF16] {
+            check(RmsPropConfig::default(), dtype);
+            let rms = RmsPropConfig {
+                momentum: 0.5,
+                centered: true,
+                ..RmsPropConfig::default()
+            };
+            check(rms, dtype);
+            let ada = AdagradConfig {
+                lr_decay: 0.1,
+                initial_accumulator: 0.2,
+                ..AdagradConfig::default()
+            };
+            check(ada, dtype);
+            check(LionConfig::default(), dtype);
+        }
+    }
+
+    #[test]
     fn traced_flag_skips_the_step() {
         let cpu = Device::cpu();
         let optimizer = Adagrad::new(AdagradConfig::default()).unwrap();
