@@ -61,6 +61,25 @@ impl MuonConfig {
         }
     }
 
+    /// Updates the momentum in `state[0]` and returns the direction to orthogonalize.
+    fn momentum_direction(
+        &self,
+        grad: &Tensor,
+        state: &mut [Option<Tensor>],
+    ) -> OptimResult<Tensor> {
+        let buf = slot(state, 0, SLOTS[0])?
+            .mul_scalar(self.momentum)?
+            .add(&grad.mul_scalar(1.0 - self.momentum)?)?;
+        let direction = if self.nesterov {
+            grad.mul_scalar(1.0 - self.momentum)?
+                .add(&buf.mul_scalar(self.momentum)?)?
+        } else {
+            buf.clone()
+        };
+        state[0] = Some(buf);
+        Ok(direction)
+    }
+
     /// Nearest semi-orthogonal matrix to `g` by `ns_steps` Newton–Schulz iterations.
     fn orthogonalize(&self, g: &Tensor) -> OptimResult<Tensor> {
         let (a, b, c) = self.ns_coefficients;
@@ -86,6 +105,17 @@ impl MuonConfig {
             x = x.transpose(0, 1)?.contiguous()?;
         }
         Ok(x.to_dtype(DType::F32)?)
+    }
+}
+
+fn matrix_dims(w: &Tensor, optimizer: &'static str) -> OptimResult<(usize, usize)> {
+    match *w.dims() {
+        [a, b] => Ok((a, b)),
+        _ => Err(OptimError::ParamRank {
+            optimizer,
+            rank: 2,
+            dims: w.dims().to_vec(),
+        }),
     }
 }
 
@@ -121,24 +151,8 @@ impl UpdateRule for MuonConfig {
         state: &mut [Option<Tensor>],
         hyper: &StepHyper,
     ) -> OptimResult<Tensor> {
-        let &[a, b] = w.dims() else {
-            return Err(OptimError::ParamRank {
-                optimizer: "Muon",
-                rank: 2,
-                dims: w.dims().to_vec(),
-            });
-        };
-        let buf = slot(state, 0, SLOTS[0])?
-            .mul_scalar(self.momentum)?
-            .add(&grad.mul_scalar(1.0 - self.momentum)?)?;
-        let update = if self.nesterov {
-            grad.mul_scalar(1.0 - self.momentum)?
-                .add(&buf.mul_scalar(self.momentum)?)?
-        } else {
-            buf.clone()
-        };
-        state[0] = Some(buf);
-        let update = self.orthogonalize(&update)?;
+        let (a, b) = matrix_dims(w, "Muon")?;
+        let update = self.orthogonalize(&self.momentum_direction(grad, state)?)?;
         let decayed = w.mul(&decay_keep(hyper)?)?;
         let rate = hyper.lr.mul_scalar(self.lr_factor(a, b))?;
         Ok(decayed.sub(&update.mul(&rate)?)?)
