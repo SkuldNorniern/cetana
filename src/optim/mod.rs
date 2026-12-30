@@ -62,7 +62,7 @@ pub use normuon::{NorMuon, NorMuonConfig};
 pub use rmsprop::{RmsProp, RmsPropConfig};
 pub use row_adagrad::{RowAdagrad, RowAdagradConfig};
 pub use row_grad::RowGrad;
-pub use rule::{HostStep, RuleOptimizer, RuleState, StepHyper, UpdateRule};
+pub use rule::{HostRule, HostStep, RuleOptimizer, RuleState, StepHyper, UpdateRule};
 pub use scaler::{GradScaler, ScalerConfig, ScalerState};
 pub use schedule::{
     Constant, Cosine, CosineWarmRestarts, LinearWarmup, LrSchedule, OneCycle, Polynomial, StepDecay,

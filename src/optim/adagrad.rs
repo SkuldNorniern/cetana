@@ -1,7 +1,7 @@
 use numina::DType;
 
 use super::error::{OptimResult, require};
-use super::rule::{HostStep, RuleOptimizer, StepHyper, UpdateRule, slot};
+use super::rule::{ElementRule, HostRule, HostStep, RuleOptimizer, StepHyper, UpdateRule, slot};
 use crate::device::Device;
 use crate::tensor::{RuleUpdate, Tensor};
 
@@ -95,5 +95,14 @@ impl UpdateRule for AdagradConfig {
         };
         w.rule_update_(grad, &[&sum], &update)?;
         Ok(true)
+    }
+
+    fn host_rule(&self, hyper: &HostStep) -> Option<HostRule> {
+        let slowdown = (hyper.step as f32 + -1.0) * self.lr_decay as f32 + 1.0;
+        Some(HostRule(ElementRule::Adagrad {
+            rate: hyper.lr as f32 / slowdown,
+            l2: (hyper.weight_decay != 0.0).then_some(hyper.weight_decay as f32),
+            eps: self.eps as f32,
+        }))
     }
 }

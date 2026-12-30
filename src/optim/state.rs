@@ -139,15 +139,6 @@ pub(super) fn sharer<'a>(
     Some(sharer)
 }
 
-/// True when [`sharer`] finds nothing shared.
-pub(super) fn unshared<'a>(
-    ws: &[Tensor],
-    i: usize,
-    slots: impl IntoIterator<Item = &'a Tensor>,
-) -> bool {
-    sharer(ws, i, slots).is_none()
-}
-
 /// Handles the leaves in `blocked` that could update in place but for shared storage:
 /// with `strict` fails on the first, otherwise warns once while `warned` is unset.
 pub(super) fn report_shared(

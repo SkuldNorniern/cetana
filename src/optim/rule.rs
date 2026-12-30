@@ -5,15 +5,21 @@ use numina::DType;
 
 use super::Optimizer;
 use super::error::{OptimError, OptimResult};
+use super::host::{HostLeaf, host_fusable, step_leaves};
 use super::hyper::{Hyper, feed_hyper};
 use super::row_grad::RowGrad;
 use super::state::{
-    Params, check_scalar, eager, fusable, guard, host_skip, leaves_of, map_slot, next_step, read,
-    scalar_on, unshared, zero_step,
+    Params, Sharer, check_scalar, eager, fusable, guard, host_skip, leaves_of, map_slot, next_step,
+    read, report_shared, scalar_on, sharer, zero_step,
 };
 use crate::device::Device;
 use crate::tensor::Tensor;
 use crate::tree::{Mapper, Tree, TreeError, TreeResult, from_leaves};
+
+mod host;
+
+pub(crate) use host::ElementRule;
+pub use host::HostRule;
 
 /// What one step does to one parameter: a per-parameter update in `f32` over tensors of the
 /// parameter's device, with state slots the optimizer creates at `init` and keeps in its
@@ -66,6 +72,13 @@ pub trait UpdateRule {
         Ok(false)
     }
 
+    /// This rule's step as element-wise arithmetic that runs in place on host memory, or
+    /// `None` when it is not element-wise. `hyper.lr` holds the `f32` rate of the composed
+    /// update exactly, so the host step can round like it.
+    fn host_rule(&self, _hyper: &HostStep) -> Option<HostRule> {
+        None
+    }
+
     /// Step only the rows a row-list `grad` names, writing `w` and `state` in place; `w`
     /// may be swapped for an owned copy when its storage is shared. Returns `false` when
     /// the rule has no such step.
@@ -116,6 +129,7 @@ pub struct RuleState {
     step: Tensor,
     names: Arc<[String]>,
     hyper: Arc<[Hyper]>,
+    warned_shared: bool,
 }
 
 impl RuleState {
@@ -150,6 +164,7 @@ impl Tree for RuleState {
             step: m.field("step", &self.step)?,
             names: self.names.clone(),
             hyper: self.hyper.clone(),
+            warned_shared: self.warned_shared,
         })
     }
 
@@ -244,22 +259,52 @@ impl<R: UpdateRule> RuleOptimizer<R> {
             (0.0, None)
         };
         let step = state.step.add_scalar(1.0)?;
-        let owned: Vec<bool> = (0..ws.len())
+        let n = ws.len();
+        let live = |i: usize| eager && !state.hyper[i].frozen;
+        let rules: Vec<Option<HostRule>> = (0..n)
             .map(|i| {
-                eager && !state.hyper[i].frozen && unshared(&ws, i, state.slots[i].iter().flatten())
+                let h = state.hyper[i];
+                let count = host_step.filter(|_| live(i))?;
+                self.rule.host_rule(&HostStep {
+                    lr: f64::from(host_lr as f32 * h.lr_scale as f32),
+                    weight_decay: h.weight_decay,
+                    step: count,
+                    param: i,
+                })
             })
+            .collect();
+        let slots_of = |i: usize| state.slots[i].iter().flatten();
+        let shared: Vec<Option<Sharer>> = (0..n)
+            .map(|i| live(i).then(|| sharer(&ws, i, slots_of(i))).flatten())
+            .collect();
+        let device_ok = |i: usize| fusable(&ws[i], &gs[i], slots_of(i));
+        let host_ok = |i: usize| {
+            rules[i].is_some_and(|r| r.slots() == slots_of(i).count())
+                && ws[i].numel() > 0
+                && host_fusable(&ws[i], &gs[i], slots_of(i))
+        };
+        let blocked: Vec<(usize, Sharer)> = (0..n)
+            .filter(|&i| rules[i].is_some() && (device_ok(i) || host_ok(i)))
+            .filter_map(|i| shared[i].map(|s| (i, s)))
+            .collect();
+        if let Some(rule) = blocked.first().and_then(|&(i, _)| rules[i]) {
+            report_shared(rule.name(), &blocked, false, &mut state.warned_shared)?;
+        }
+        let owned = |i: usize| live(i) && shared[i].is_none();
+        let host: Vec<bool> = (0..n)
+            .map(|i| owned(i) && ws[i].storage_holders() == 2 && host_ok(i))
             .collect();
         let mut next_ws = ws.clone();
         let mut next_slots = state.slots.clone();
-        for i in 0..ws.len() {
+        for i in 0..n {
             let h = state.hyper[i];
-            if h.frozen {
+            if h.frozen || host[i] {
                 continue;
             }
             let (w, grad, slots) = (&ws[i], &gs[i], &state.slots[i]);
             if let Some(count) = host_step
-                && owned[i]
-                && fusable(w, grad, slots.iter().flatten())
+                && owned(i)
+                && device_ok(i)
             {
                 let host = HostStep {
                     lr: host_lr * h.lr_scale,
@@ -293,8 +338,31 @@ impl<R: UpdateRule> RuleOptimizer<R> {
             let next = guard(flag, &w32, next)?;
             next_ws[i] = self.rule.store(&next, w.dtype(), &hyper)?;
         }
-        *params = from_leaves(params, next_ws)?;
+        drop(ws);
         state.slots = next_slots;
+        if host.iter().any(|&h| h) {
+            let held: Vec<Tensor> = (0..n)
+                .map(|i| if host[i] { &gs[i] } else { &next_ws[i] }.clone())
+                .collect();
+            *params = from_leaves(params, held)?;
+            let mut leaves = Vec::new();
+            let slots = next_ws.iter_mut().zip(state.slots.iter_mut());
+            for (i, (w, slots)) in slots.enumerate().filter(|(i, _)| host[*i]) {
+                if let Some(kernel) = rules[i] {
+                    leaves.push(HostLeaf {
+                        weight: w,
+                        grad: &gs[i],
+                        slots: slots.iter_mut().flatten().collect(),
+                        kernel,
+                    });
+                }
+            }
+            let stepped = step_leaves(leaves);
+            *params = from_leaves(params, next_ws)?;
+            stepped?;
+        } else {
+            *params = from_leaves(params, next_ws)?;
+        }
         state.step = next_step(&state.step, flag)?;
         Ok(())
     }
@@ -337,6 +405,7 @@ impl<R: UpdateRule> Optimizer for RuleOptimizer<R> {
             step: zero_step()?,
             names: names.into(),
             hyper: hyper.into(),
+            warned_shared: false,
         })
     }
 

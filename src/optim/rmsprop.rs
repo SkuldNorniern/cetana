@@ -1,5 +1,5 @@
 use super::error::{OptimResult, require};
-use super::rule::{HostStep, RuleOptimizer, StepHyper, UpdateRule, slot};
+use super::rule::{ElementRule, HostRule, HostStep, RuleOptimizer, StepHyper, UpdateRule, slot};
 use crate::tensor::{RuleUpdate, Tensor};
 
 /// Hyperparameters for [`RmsProp`].
@@ -103,5 +103,17 @@ impl UpdateRule for RmsPropConfig {
         };
         w.rule_update_(grad, &refs, &update)?;
         Ok(true)
+    }
+
+    fn host_rule(&self, hyper: &HostStep) -> Option<HostRule> {
+        Some(HostRule(ElementRule::RmsProp {
+            lr: hyper.lr as f32,
+            l2: (hyper.weight_decay != 0.0).then_some(hyper.weight_decay as f32),
+            alpha: self.alpha as f32,
+            rest: (1.0 - self.alpha) as f32,
+            eps: self.eps as f32,
+            centered: self.centered,
+            momentum: (self.momentum > 0.0).then_some(self.momentum as f32),
+        }))
     }
 }

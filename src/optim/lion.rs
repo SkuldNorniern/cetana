@@ -1,5 +1,7 @@
 use super::error::{OptimResult, require};
-use super::rule::{HostStep, RuleOptimizer, StepHyper, UpdateRule, decay_keep, slot};
+use super::rule::{
+    ElementRule, HostRule, HostStep, RuleOptimizer, StepHyper, UpdateRule, decay_keep, slot,
+};
 use crate::tensor::{RuleUpdate, Tensor};
 
 /// Hyperparameters for [`Lion`].
@@ -78,5 +80,17 @@ impl UpdateRule for LionConfig {
         };
         w.rule_update_(grad, &[&momentum], &update)?;
         Ok(true)
+    }
+
+    fn host_rule(&self, hyper: &HostStep) -> Option<HostRule> {
+        let lr = hyper.lr as f32;
+        Some(HostRule(ElementRule::Lion {
+            lr,
+            keep: lr * -hyper.weight_decay as f32 + 1.0,
+            beta1: self.beta1 as f32,
+            rest1: (1.0 - self.beta1) as f32,
+            beta2: self.beta2 as f32,
+            rest2: (1.0 - self.beta2) as f32,
+        }))
     }
 }
