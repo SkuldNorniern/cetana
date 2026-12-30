@@ -32,6 +32,7 @@ mod adam;
 mod clip;
 mod ema;
 mod error;
+mod host;
 mod hyper;
 mod lbfgs;
 mod lion;

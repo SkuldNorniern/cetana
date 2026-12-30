@@ -3,6 +3,7 @@ use numina::DType;
 use super::Optimizer;
 use super::clip::{CLIP_EPS, clip_scale, joint_sum_of_squares, scale_all};
 use super::error::{OptimError, OptimResult, require};
+use super::host::{HostLeaf, host_fusable, step_leaves};
 use super::hyper::Hyper;
 use super::state::{
     Params, Sharer, check_scalar, eager, fusable, guard, hit, leaves_of, on_host, read,
@@ -15,7 +16,7 @@ use crate::tensor::{
 };
 use crate::trace::{TraceResult, host_op, recording};
 use crate::tree::{Tree, TreeError, from_leaves};
-use host::{Decay, HostLeaf, HostStep, host_float, step_leaves};
+use host::{Decay, HostStep};
 
 mod host;
 mod state;
@@ -77,24 +78,6 @@ struct Clock<'a> {
     flag: Option<&'a Tensor>,
     /// The clipping factor of the gradients, one `f32`.
     grad_scale: Option<&'a Tensor>,
-}
-
-/// True when the host step can update `w` in place from `grad` and the `f32` `slots`
-/// once nothing else holds their storage: dense host tensors of matching shape.
-fn host_fusable<'a>(
-    w: &Tensor,
-    grad: &Tensor,
-    slots: impl IntoIterator<Item = &'a Tensor>,
-) -> bool {
-    w.host_in_place()
-        && host_float(w.dtype())
-        && host_float(grad.dtype())
-        && on_host(grad)
-        && grad.is_contiguous()
-        && grad.dims() == w.dims()
-        && slots
-            .into_iter()
-            .all(|t| t.host_in_place() && t.dtype() == DType::F32 && t.dims() == w.dims())
 }
 
 fn is_half(dtype: DType) -> bool {
@@ -319,10 +302,8 @@ impl Adam {
             leaves.push(HostLeaf {
                 weight: w,
                 grad: &gs[i],
-                m,
-                v,
-                master: master.as_mut(),
-                step: steps[i],
+                slots: [m, v].into_iter().chain(master.as_mut()).collect(),
+                kernel: steps[i],
             });
         }
         Ok(step_leaves(leaves)?)
