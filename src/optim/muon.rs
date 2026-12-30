@@ -62,7 +62,7 @@ impl MuonConfig {
     }
 
     /// Updates the momentum in `state[0]` and returns the direction to orthogonalize.
-    fn momentum_direction(
+    pub(super) fn momentum_direction(
         &self,
         grad: &Tensor,
         state: &mut [Option<Tensor>],
@@ -81,7 +81,7 @@ impl MuonConfig {
     }
 
     /// Nearest semi-orthogonal matrix to `g` by `ns_steps` Newton–Schulz iterations.
-    fn orthogonalize(&self, g: &Tensor) -> OptimResult<Tensor> {
+    pub(super) fn orthogonalize(&self, g: &Tensor) -> OptimResult<Tensor> {
         let (a, b, c) = self.ns_coefficients;
         let tall = g.dims()[0] > g.dims()[1];
         let mut x = g.to_dtype(self.ns_dtype)?;
@@ -108,7 +108,7 @@ impl MuonConfig {
     }
 }
 
-fn matrix_dims(w: &Tensor, optimizer: &'static str) -> OptimResult<(usize, usize)> {
+pub(super) fn matrix_dims(w: &Tensor, optimizer: &'static str) -> OptimResult<(usize, usize)> {
     match *w.dims() {
         [a, b] => Ok((a, b)),
         _ => Err(OptimError::ParamRank {
