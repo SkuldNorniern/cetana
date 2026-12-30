@@ -41,6 +41,13 @@ pub enum OptimError {
     StepNotOnHost {
         optimizer: &'static str,
     },
+    /// Parameter `param` could update in place but its storage, or with `state` that of one
+    /// of its optimizer state tensors, is held by a live clone, and the optimizer was told
+    /// not to copy.
+    SharedStorage {
+        param: usize,
+        state: bool,
+    },
     /// The optimizer only steps parameters of `rank` dimensions.
     ParamRank {
         optimizer: &'static str,
@@ -73,6 +80,11 @@ impl Display for OptimError {
             OptimError::StepNotOnHost { optimizer } => write!(
                 f,
                 "{optimizer} rounds stochastically and needs the step count on the host"
+            ),
+            OptimError::SharedStorage { param, state } => write!(
+                f,
+                "parameter {param} cannot update in place: its {} storage is shared",
+                if *state { "optimizer state" } else { "weight" }
             ),
             OptimError::ParamRank {
                 optimizer,

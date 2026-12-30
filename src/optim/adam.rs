@@ -5,8 +5,8 @@ use super::clip::{CLIP_EPS, clip_scale, joint_sum_of_squares, scale_all};
 use super::error::{OptimError, OptimResult, require};
 use super::hyper::Hyper;
 use super::state::{
-    Params, check_scalar, eager, fusable, guard, hit, leaves_of, on_host, read, scalar_on,
-    unshared, zero_step,
+    Params, Sharer, check_scalar, eager, fusable, guard, hit, leaves_of, on_host, read,
+    report_shared, scalar_on, sharer, zero_step,
 };
 use crate::device::Device;
 use crate::tensor::{
@@ -41,6 +41,10 @@ pub struct AdamConfig {
     /// gradient copies. The norm covers the gradients of this step only, so leave it `None`
     /// under `DataParallel`, which clips itself.
     pub max_grad_norm: Option<f64>,
+    /// Fail with [`OptimError::SharedStorage`] instead of stepping a parameter through
+    /// fresh copies when a live clone of it or of its state is all that keeps it from
+    /// updating in place. Off, such a step logs one warning per state.
+    pub require_in_place: bool,
 }
 
 impl Default for AdamConfig {
@@ -53,6 +57,7 @@ impl Default for AdamConfig {
             decoupled_weight_decay: false,
             master_weights: false,
             max_grad_norm: None,
+            require_in_place: false,
         }
     }
 }
@@ -74,26 +79,22 @@ struct Clock<'a> {
     grad_scale: Option<&'a Tensor>,
 }
 
-/// True when the host step can update `w` in place from `grad` and the `f32` `slots`:
-/// dense host storage held by nothing but the parameter tree and the optimizer state.
+/// True when the host step can update `w` in place from `grad` and the `f32` `slots`
+/// once nothing else holds their storage: dense host tensors of matching shape.
 fn host_fusable<'a>(
     w: &Tensor,
     grad: &Tensor,
     slots: impl IntoIterator<Item = &'a Tensor>,
 ) -> bool {
     w.host_in_place()
-        && w.storage_holders() == 2
         && host_float(w.dtype())
         && host_float(grad.dtype())
         && on_host(grad)
         && grad.is_contiguous()
         && grad.dims() == w.dims()
-        && slots.into_iter().all(|t| {
-            t.host_in_place()
-                && t.storage_holders() == 1
-                && t.dtype() == DType::F32
-                && t.dims() == w.dims()
-        })
+        && slots
+            .into_iter()
+            .all(|t| t.host_in_place() && t.dtype() == DType::F32 && t.dims() == w.dims())
 }
 
 fn is_half(dtype: DType) -> bool {
@@ -167,28 +168,44 @@ impl Adam {
             grad_scale: grad_scale.as_ref(),
         };
         let n = ws.len();
-        let fused: Vec<bool> = (0..n)
-            .map(|i| {
-                let slots = [&state.exp_avg[i], &state.exp_avg_sq[i], &state.master[i]];
-                eager
-                    && !state.hyper[i].frozen
-                    && unshared(&ws, i, slots.into_iter().flatten())
-                    && grad_scale
-                        .as_ref()
-                        .is_none_or(|s| s.device() == ws[i].device())
-                    && fusable(&ws[i], &gs[i], slots.into_iter().flatten())
-            })
-            .collect();
+        let slots = |i: usize| {
+            [&state.exp_avg[i], &state.exp_avg_sq[i], &state.master[i]]
+                .into_iter()
+                .flatten()
+        };
+        let shared: Vec<Option<Sharer>> = (0..n).map(|i| sharer(&ws, i, slots(i))).collect();
+        let device_ok = |i: usize| {
+            eager
+                && grad_scale
+                    .as_ref()
+                    .is_none_or(|s| s.device() == ws[i].device())
+                && fusable(&ws[i], &gs[i], slots(i))
+        };
         let host_clock =
             eager && flag.is_none() && on_host(&skipped) && grad_scale.as_ref().is_none_or(on_host);
+        let host_ok =
+            |i: usize| host_clock && ws[i].numel() > 0 && host_fusable(&ws[i], &gs[i], slots(i));
+        let live = |i: usize| !state.hyper[i].frozen;
+        let blocked: Vec<(usize, Sharer)> = (0..n)
+            .filter(|&i| live(i) && ws[i].numel() > 0 && (device_ok(i) || host_ok(i)))
+            .filter_map(|i| shared[i].map(|s| (i, s)))
+            .collect();
+        report_shared(
+            "adam",
+            &blocked,
+            self.config.require_in_place,
+            &mut state.warned_shared,
+        )?;
+        let fused: Vec<bool> = (0..n)
+            .map(|i| live(i) && shared[i].is_none() && device_ok(i))
+            .collect();
         let host: Vec<bool> = (0..n)
             .map(|i| {
-                let slots = [&state.exp_avg[i], &state.exp_avg_sq[i], &state.master[i]];
-                host_clock
+                live(i)
                     && !fused[i]
-                    && !state.hyper[i].frozen
-                    && ws[i].numel() > 0
-                    && host_fusable(&ws[i], &gs[i], slots.into_iter().flatten())
+                    && shared[i].is_none()
+                    && ws[i].storage_holders() == 2
+                    && host_ok(i)
             })
             .collect();
         let mut next_ws = ws.clone();
@@ -638,6 +655,7 @@ impl Optimizer for Adam {
             skipped: zero_step()?,
             names: names.into(),
             hyper: hyper.into(),
+            warned_shared: false,
         })
     }
 

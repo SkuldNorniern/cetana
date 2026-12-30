@@ -18,6 +18,7 @@ pub struct AdamState {
     pub(super) skipped: Tensor,
     pub(super) names: Arc<[String]>,
     pub(super) hyper: Arc<[Hyper]>,
+    pub(super) warned_shared: bool,
 }
 
 impl AdamState {
@@ -60,6 +61,7 @@ impl Tree for AdamState {
             skipped: m.field("skipped", &self.skipped)?,
             names: self.names.clone(),
             hyper: self.hyper.clone(),
+            warned_shared: self.warned_shared,
         })
     }
 

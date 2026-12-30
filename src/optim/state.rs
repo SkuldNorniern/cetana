@@ -103,28 +103,78 @@ pub(super) fn leaves_of<P: Tree>(
     Ok((ws, gs))
 }
 
-/// True when nothing but the parameter tree whose leaves are `ws` holds the storage of
+/// What holds a parameter's storage beyond the parameter tree and the optimizer state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sharer {
+    /// A live clone of the parameter outside the tree.
+    Param,
+    /// A live clone of one of its optimizer state tensors.
+    State,
+}
+
+/// `None` when nothing but the parameter tree whose leaves are `ws` holds the storage of
 /// `ws[i]`, and nothing but the optimizer state holds `slots`, so writing them in place
-/// changes no clone. Call it before the update clones either. Logs at debug level when a
-/// device leaf misses the fused update this way.
+/// changes no clone; otherwise which of them is shared. Call it before the update clones
+/// either. Logs at debug level when a device leaf misses the fused update this way.
+pub(super) fn sharer<'a>(
+    ws: &[Tensor],
+    i: usize,
+    slots: impl IntoIterator<Item = &'a Tensor>,
+) -> Option<Sharer> {
+    let w = &ws[i];
+    let held = ws.iter().filter(|t| t.shares_storage(w)).count();
+    let (sharer, reason) = if w.storage_holders() != 2 * held {
+        (
+            Sharer::Param,
+            "the parameter has a live clone outside the tree",
+        )
+    } else if !slots.into_iter().all(|t| t.storage_holders() == 1) {
+        (Sharer::State, "optimizer state has a live clone")
+    } else {
+        return None;
+    };
+    if w.updates_in_place() {
+        log::debug!("optimizer leaf {i} takes the unfused update: {reason}");
+    }
+    Some(sharer)
+}
+
+/// True when [`sharer`] finds nothing shared.
 pub(super) fn unshared<'a>(
     ws: &[Tensor],
     i: usize,
     slots: impl IntoIterator<Item = &'a Tensor>,
 ) -> bool {
-    let w = &ws[i];
-    let held = ws.iter().filter(|t| t.shares_storage(w)).count();
-    let reason = if w.storage_holders() != 2 * held {
-        "the parameter has a live clone outside the tree"
-    } else if !slots.into_iter().all(|t| t.storage_holders() == 1) {
-        "optimizer state has a live clone"
-    } else {
-        return true;
+    sharer(ws, i, slots).is_none()
+}
+
+/// Handles the leaves in `blocked` that could update in place but for shared storage:
+/// with `strict` fails on the first, otherwise warns once while `warned` is unset.
+pub(super) fn report_shared(
+    optimizer: &'static str,
+    blocked: &[(usize, Sharer)],
+    strict: bool,
+    warned: &mut bool,
+) -> OptimResult<()> {
+    let Some(&(param, sharer)) = blocked.first() else {
+        return Ok(());
     };
-    if w.updates_in_place() {
-        log::debug!("optimizer leaf {i} takes the unfused update: {reason}");
+    if strict {
+        return Err(OptimError::SharedStorage {
+            param,
+            state: sharer == Sharer::State,
+        });
     }
-    false
+    if !*warned {
+        *warned = true;
+        log::warn!(
+            "{optimizer}: {} parameters share storage with live clones and update through \
+             fresh copies of their weights and state every step; drop the clones to update \
+             in place",
+            blocked.len()
+        );
+    }
+    Ok(())
 }
 
 /// True when a fused kernel can update `w` in place from `grad` and `state`.
