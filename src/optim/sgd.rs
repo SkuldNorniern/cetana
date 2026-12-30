@@ -2,14 +2,17 @@ use numina::DType;
 
 use super::Optimizer;
 use super::error::{OptimError, OptimResult, require};
+use super::host::{HostLeaf, host_fusable, step_leaves};
 use super::hyper::Hyper;
 use super::state::{
-    Params, check_scalar, eager, fusable, guard, host_skip, leaves_of, next_step, read,
+    Params, Sharer, check_scalar, eager, fusable, guard, host_skip, leaves_of, next_step, read,
     report_shared, scalar_on, sharer, zero_step,
 };
 use crate::tensor::{SgdUpdate, Tensor};
 use crate::tree::{Tree, from_leaves};
+use host::SgdStep;
 
+mod host;
 mod state;
 
 pub use state::SgdState;
@@ -88,43 +91,47 @@ impl Sgd {
             }
         }
         let c = self.config;
-        let mut owned = Vec::with_capacity(ws.len());
-        let mut blocked = Vec::new();
-        for i in 0..ws.len() {
-            let shared = sharer(&ws, i, state.momentum_buffer[i].iter());
-            let able = eager
-                && !state.hyper[i].frozen
-                && state.momentum_buffer[i]
-                    .as_ref()
-                    .is_some_and(|buf| fusable(&ws[i], &gs[i], [buf]));
-            if let Some(shared) = shared.filter(|_| able) {
-                blocked.push((i, shared));
-            }
-            owned.push(able && shared.is_none());
-        }
+        let n = ws.len();
+        let live = |i: usize| eager && !state.hyper[i].frozen;
+        let shared: Vec<Option<Sharer>> = (0..n)
+            .map(|i| sharer(&ws, i, state.momentum_buffer[i].iter()))
+            .collect();
+        let device_ok = |i: usize| {
+            state.momentum_buffer[i]
+                .as_ref()
+                .is_some_and(|buf| fusable(&ws[i], &gs[i], [buf]))
+        };
+        let host_ok = |i: usize| {
+            ws[i].numel() > 0
+                && (c.momentum == 0.0) == state.momentum_buffer[i].is_none()
+                && host_fusable(&ws[i], &gs[i], state.momentum_buffer[i].iter())
+        };
+        let able: Vec<bool> = (0..n)
+            .map(|i| live(i) && (device_ok(i) || host_ok(i)))
+            .collect();
+        let blocked: Vec<(usize, Sharer)> = (0..n)
+            .filter(|&i| able[i])
+            .filter_map(|i| shared[i].map(|s| (i, s)))
+            .collect();
         report_shared(
             "sgd",
             &blocked,
             c.require_in_place,
             &mut state.warned_shared,
         )?;
+        let owned = |i: usize| able[i] && shared[i].is_none();
+        let fused: Vec<bool> = (0..n).map(|i| owned(i) && device_ok(i)).collect();
+        let host: Vec<bool> = (0..n)
+            .map(|i| owned(i) && !fused[i] && ws[i].storage_holders() == 2 && host_ok(i))
+            .collect();
         let mut next_ws = ws.clone();
         let mut buffers = state.momentum_buffer.clone();
-        let mut in_place = Vec::new();
-        for i in 0..ws.len() {
+        for i in 0..n {
             let hyper = state.hyper[i];
-            if hyper.frozen {
+            if hyper.frozen || fused[i] || host[i] {
                 continue;
             }
             let (w, grad) = (&ws[i], &gs[i]);
-            if let Some(buf) = &buffers[i]
-                && eager
-                && owned[i]
-                && fusable(w, grad, [buf])
-            {
-                in_place.push(i);
-                continue;
-            }
             let device = w.device();
             let lr = scalar_on(lr, &device)?.mul_scalar(hyper.lr_scale)?;
             let w32 = w.to_dtype(DType::F32)?;
@@ -147,9 +154,9 @@ impl Sgd {
             let next = guard(flag, &w32, w32.sub(&g.mul(&lr)?)?)?;
             next_ws[i] = next.to_dtype(w.dtype())?;
         }
-        if !in_place.is_empty() {
+        if fused.iter().any(|&f| f) {
             let lr = read(lr)?;
-            for i in in_place {
+            for i in (0..n).filter(|&i| fused[i]) {
                 if let Some(buf) = &buffers[i] {
                     let update = SgdUpdate {
                         lr: lr * state.hyper[i].lr_scale,
@@ -162,8 +169,36 @@ impl Sgd {
                 }
             }
         }
-        *params = from_leaves(params, next_ws)?;
+        drop(ws);
         state.momentum_buffer = buffers;
+        if host.iter().any(|&h| h) {
+            let lr = read(lr)? as f32;
+            let held: Vec<Tensor> = (0..n)
+                .map(|i| if host[i] { &gs[i] } else { &next_ws[i] }.clone())
+                .collect();
+            *params = from_leaves(params, held)?;
+            let mut leaves = Vec::new();
+            let slots = next_ws.iter_mut().zip(state.momentum_buffer.iter_mut());
+            for (i, (w, buf)) in slots.enumerate().filter(|(i, _)| host[*i]) {
+                let hyper = state.hyper[i];
+                leaves.push(HostLeaf {
+                    weight: w,
+                    grad: &gs[i],
+                    slots: buf.as_mut().into_iter().collect(),
+                    kernel: SgdStep {
+                        lr: lr * hyper.lr_scale as f32,
+                        l2: (hyper.weight_decay != 0.0).then_some(hyper.weight_decay as f32),
+                        momentum: (c.momentum != 0.0).then_some(c.momentum as f32),
+                        nesterov: c.nesterov,
+                    },
+                });
+            }
+            let stepped = step_leaves(leaves);
+            *params = from_leaves(params, next_ws)?;
+            stepped?;
+        } else {
+            *params = from_leaves(params, next_ws)?;
+        }
         state.step = next_step(&state.step, flag)?;
         Ok(())
     }
@@ -456,8 +491,7 @@ mod tests {
                         sgd.update(&mut state, &mut w, &g, &lr, None).unwrap();
                         kept.push(w.storage_key() == before);
                     }
-                    let fused = !on_device && !device.is_cpu();
-                    assert!(kept.iter().all(|&same| same == fused));
+                    assert!(kept.iter().all(|&same| same == !on_device));
                     runs.push(read(&w));
                 }
                 let tol = if dtype == DType::F32 { 1e-5 } else { 2e-2 };
