@@ -54,33 +54,78 @@ fn planned_life(
     (life_of.end.is_some() && !life_of.host_written).then_some(life)
 }
 
-/// Buffer sizes for allocations living over the inclusive launch ranges `spans` of
-/// `(first, last, bytes)`, and the buffer each allocation takes. Largest first, each goes
-/// to the smallest buffer free over its whole range, so later small allocations cannot
-/// split up the room a large one needs.
-fn place(spans: &[(usize, usize, usize)]) -> (Vec<usize>, Vec<usize>) {
+/// For each launch, the earlier ones it has to wait for, as bit sets.
+#[derive(Default)]
+struct Waits(Vec<Vec<u64>>);
+
+impl Waits {
+    /// Adds a launch that waits for `launches`.
+    fn push(&mut self, launches: impl Iterator<Item = usize>) {
+        let mut before = vec![0; self.0.len().div_ceil(64)];
+        for at in launches {
+            before[at / 64] |= 1 << (at % 64);
+            for (mine, theirs) in before.iter_mut().zip(&self.0[at]) {
+                *mine |= theirs;
+            }
+        }
+        self.0.push(before);
+    }
+
+    fn has(&self, at: usize, earlier: usize) -> bool {
+        self.0[at]
+            .get(earlier / 64)
+            .is_some_and(|word| word >> (earlier % 64) & 1 == 1)
+    }
+}
+
+/// The launches binding one allocation, in order, and its size. The first one fills it.
+struct Span {
+    launches: Vec<usize>,
+    bytes: usize,
+}
+
+impl Span {
+    fn first(&self) -> usize {
+        self.launches[0]
+    }
+
+    /// Whether `next` can take over the buffer without a launch waiting for more than it
+    /// already does.
+    fn clears(&self, next: &Span, waits: &Waits) -> bool {
+        self.launches.iter().all(|&at| waits.has(next.first(), at))
+    }
+}
+
+/// Buffer sizes for the allocations `spans`, and the buffer each takes. Largest first, each
+/// goes to the smallest buffer that fits it in without new waits, so later small allocations
+/// cannot split up the room a large one needs.
+fn place(spans: &[Span], waits: &Waits) -> (Vec<usize>, Vec<usize>) {
     let mut order: Vec<usize> = (0..spans.len()).collect();
-    order.sort_by_key(|&u| (Reverse(spans[u].2), spans[u].0));
+    order.sort_by_key(|&u| (Reverse(spans[u].bytes), spans[u].first()));
     let mut sizes: Vec<usize> = Vec::new();
-    let mut busy: Vec<Vec<(usize, usize)>> = Vec::new();
+    // by first launch
+    let mut busy: Vec<Vec<usize>> = Vec::new();
     let mut placed = vec![0; spans.len()];
     for u in order {
-        let (first, last, bytes) = spans[u];
-        let free = |ranges: &Vec<(usize, usize)>| {
-            let after = ranges.partition_point(|&(start, _)| start <= last);
-            after == 0 || ranges[after - 1].1 < first
+        let span = &spans[u];
+        let slot = |taken: &[usize]| taken.partition_point(|&v| spans[v].first() < span.first());
+        let free = |taken: &[usize]| {
+            let at = slot(taken);
+            taken[..at]
+                .last()
+                .is_none_or(|&v| spans[v].clears(span, waits))
+                && taken.get(at).is_none_or(|&v| span.clears(&spans[v], waits))
         };
         let pick = (0..sizes.len())
             .filter(|&at| free(&busy[at]))
             .min_by_key(|&at| sizes[at]);
         let at = pick.unwrap_or_else(|| {
-            sizes.push(bytes);
+            sizes.push(span.bytes);
             busy.push(Vec::new());
             sizes.len() - 1
         });
-        let ranges = &mut busy[at];
-        let slot = ranges.partition_point(|&(start, _)| start < first);
-        ranges.insert(slot, (first, last));
+        let before = slot(&busy[at]);
+        busy[at].insert(before, u);
         placed[u] = at;
     }
     (sizes, placed)
@@ -185,36 +230,41 @@ impl Gpu {
     }
 
     /// Give the buffers allocated and freed inside a region fresh storage shared by
-    /// allocations whose launches never overlap, laid out by [`place`]. Releases the buffers
+    /// allocations that already wait for each other, laid out by [`place`]. Releases the buffers
     /// no launch binds any more and returns them with the ones that took their place.
     fn plan(
         &self,
         ops: &mut [Queued],
         lives: &HashMap<u32, Vec<Life>, FastBuild>,
     ) -> DeviceResult<(Vec<u32>, Vec<u32>)> {
-        let mut uses: Vec<(u32, usize, usize, usize)> = Vec::new();
-        let mut spans: HashMap<(u32, usize), usize, FastBuild> = HashMap::default();
+        let mut spans: Vec<Span> = Vec::new();
+        let mut moved: Vec<u32> = Vec::new();
+        let mut seen: HashMap<(u32, usize), usize, FastBuild> = HashMap::default();
+        let mut waits = Waits::default();
         for (at, op) in ops.iter().enumerate() {
+            let mut filled = Vec::new();
             for &index in op.buffers.as_slice() {
                 let Some(life) = planned_life(lives, index, at) else {
                     continue;
                 };
-                let key = (index, life);
-                match spans.get(&key) {
-                    Some(&slot) => uses[slot].2 = at,
-                    None => {
-                        spans.insert(key, uses.len());
-                        uses.push((index, at, at, lives[&index][life].bytes));
-                    }
+                let slot = *seen.entry((index, life)).or_insert_with(|| {
+                    moved.push(index);
+                    spans.push(Span {
+                        launches: Vec::new(),
+                        bytes: lives[&index][life].bytes,
+                    });
+                    spans.len() - 1
+                });
+                let launches = &mut spans[slot].launches;
+                if launches.last() != Some(&at) {
+                    launches.push(at);
                 }
+                filled.extend(launches.first().filter(|&&first| first < at));
             }
+            waits.push(filled.into_iter());
         }
-        let ranges: Vec<(usize, usize, usize)> = uses
-            .iter()
-            .map(|&(_, first, last, bytes)| (first, last, bytes))
-            .collect();
-        let (fresh, placed) = place(&ranges);
-        let mut retired: Vec<u32> = uses.iter().map(|u| u.0).collect();
+        let (fresh, placed) = place(&spans, &waits);
+        let mut retired = moved;
         retired.sort_unstable();
         retired.dedup();
         retired.retain(|index| {
@@ -236,7 +286,7 @@ impl Gpu {
                 let Some(life) = planned_life(lives, index, at) else {
                     continue;
                 };
-                if let Some(&u) = spans.get(&(index, life)) {
+                if let Some(&u) = seen.get(&(index, life)) {
                     op.buffers.set(slot, handles[placed[u]]);
                 }
             }
@@ -490,38 +540,40 @@ impl Drop for Recording {
 
 #[cfg(test)]
 mod tests {
-    use super::place;
+    use super::{Span, Waits, place};
 
     #[test]
-    fn placed_ranges_never_share_a_buffer_while_both_live() {
-        let mut spans = Vec::new();
+    fn placed_allocations_share_a_buffer_only_behind_each_other() {
         let mut seed = 7u64;
-        for _ in 0..300 {
+        let mut draw = |below: usize| {
             seed = seed
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
-            let first = (seed >> 33) as usize % 500;
-            let len = (seed >> 13) as usize % 40;
-            let bytes = 1 + (seed >> 45) as usize % 4096;
-            spans.push((first, first + len, bytes));
+            (seed >> 33) as usize % below
+        };
+        // launch `at` fills allocation `at` from up to two earlier ones
+        let mut spans: Vec<Span> = Vec::new();
+        let mut waits = Waits::default();
+        for at in 0..300 {
+            let from: Vec<usize> = (0..at.min(2)).map(|_| at - 1 - draw(at.min(9))).collect();
+            for &source in &from {
+                if spans[source].launches.last() != Some(&at) {
+                    spans[source].launches.push(at);
+                }
+            }
+            waits.push(from.into_iter());
+            spans.push(Span {
+                launches: vec![at],
+                bytes: 1 + draw(4096),
+            });
         }
-        let (sizes, placed) = place(&spans);
-        for (u, &(first, last, bytes)) in spans.iter().enumerate() {
-            assert!(sizes[placed[u]] >= bytes);
-            for (v, &(f, l, _)) in spans.iter().enumerate().skip(u + 1) {
-                assert!(placed[u] != placed[v] || l < first || last < f);
+        let (sizes, placed) = place(&spans, &waits);
+        for (u, span) in spans.iter().enumerate() {
+            assert!(sizes[placed[u]] >= span.bytes);
+            for (v, later) in spans.iter().enumerate().skip(u + 1) {
+                assert!(placed[u] != placed[v] || span.clears(later, &waits));
             }
         }
-        let peak = (0..540)
-            .map(|at| {
-                spans
-                    .iter()
-                    .filter(|&&(f, l, _)| f <= at && at <= l)
-                    .map(|s| s.2)
-                    .sum::<usize>()
-            })
-            .max()
-            .unwrap();
-        assert!(sizes.iter().sum::<usize>() < 2 * peak);
+        assert!(sizes.len() < spans.len());
     }
 }
