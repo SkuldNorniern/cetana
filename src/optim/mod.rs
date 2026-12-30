@@ -10,10 +10,13 @@
 //!
 //! Outside a trace, with parameters on a device and the learning rate and step count in
 //! host memory, an update runs fused kernels that write the parameters and state in
-//! place. A leaf whose storage something else also holds, such as a clone, takes the
-//! composed update instead, so the clone keeps its values. Otherwise (host parameters, inside [`jit`](crate::trace::jit) or a gradient, or a
-//! learning rate on a device) it is composed of tensor ops that a trace records, and the
-//! changed leaves are replaced in the trees.
+//! place. Host parameters of [`Adam`], [`Sgd`], [`RmsProp`], [`Adagrad`] and [`Lion`]
+//! step in place on the host the same way, with the arithmetic of the composed update. A
+//! leaf whose storage something else also holds, such as a clone, takes the composed
+//! update instead, so the clone keeps its values. Otherwise (inside
+//! [`jit`](crate::trace::jit) or a gradient, or a learning rate on a device) it is
+//! composed of tensor ops that a trace records, and the changed leaves are replaced in the
+//! trees.
 //!
 //! A table trained from a row-list gradient ([`RowGrad`], built
 //! from the gathered rows' gradient) has its own state from `init(&table)` and steps with
