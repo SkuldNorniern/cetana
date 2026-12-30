@@ -2,7 +2,7 @@ use std::mem::take;
 use std::sync::Arc;
 use std::thread;
 
-use numina::{BFloat16, DType, Element, Float16, NdArray, NuminaError};
+use numina::{ArrayView, BFloat16, DType, Element, Float16, NdArray, NuminaError};
 
 use super::dense::Tensor;
 use super::error::{TensorError, TensorResult};
@@ -33,18 +33,33 @@ impl Tensor {
         if !matches!(*self.storage, Storage::Host(_)) {
             return Err(TensorError::NotHostAccessible);
         }
-        let whole = self.is_contiguous()
-            && self.layout.offset() == 0
-            && self.storage.layout().is_contiguous()
-            && self.storage.layout().offset() == 0
-            && self.storage.numel() == self.numel();
-        if !whole || Arc::get_mut(&mut self.storage).is_none() {
+        if !self.host_in_place() || Arc::get_mut(&mut self.storage).is_none() {
             *self = Tensor::from_array(self.to_host_array()?);
         }
         match Arc::get_mut(&mut self.storage) {
             Some(Storage::Host(array)) => Ok(array.as_mut_slice::<T>()?),
             _ => Err(TensorError::NotHostAccessible),
         }
+    }
+
+    /// Elements of this contiguous host tensor as a slice, without copying.
+    pub(crate) fn host_slice<T: Element>(&self) -> TensorResult<&[T]> {
+        let bytes = self
+            .storage
+            .host_bytes()
+            .ok_or(TensorError::NotHostAccessible)?;
+        Ok(ArrayView::new(self.dtype, self.layout.clone(), bytes)?.as_slice::<T>()?)
+    }
+
+    /// True when [`host_slice_mut`](Tensor::host_slice_mut) writes this tensor's own
+    /// storage rather than a copy.
+    pub(crate) fn host_in_place(&self) -> bool {
+        matches!(*self.storage, Storage::Host(_))
+            && self.is_contiguous()
+            && self.layout.offset() == 0
+            && self.storage.layout().is_contiguous()
+            && self.storage.layout().offset() == 0
+            && self.storage.numel() == self.numel()
     }
 
     /// Row-wise Adagrad on the rows of this `[rows, ..]` weight named by the `I32` `rows`,
