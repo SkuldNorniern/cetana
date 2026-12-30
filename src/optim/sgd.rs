@@ -426,32 +426,90 @@ mod tests {
 
     #[test]
     fn shared_momentum_fails_only_when_in_place_is_required() {
-        let Some(gpu) = gpu_device() else { return };
+        let mut devices = vec![Device::cpu()];
+        devices.extend(gpu_device());
         let lr = lr_tensor(0.05).unwrap();
-        let run = |require_in_place: bool, hold: bool| {
-            let sgd = Sgd::new(SgdConfig {
-                momentum: 0.9,
-                require_in_place,
-                ..SgdConfig::default()
-            })
-            .unwrap();
-            let mut w = vector(&[0.5, -1.0, 2.0], DType::F32, &gpu);
-            let g = vector(&[0.1, 0.2, -0.3], DType::F32, &gpu);
-            let mut state = sgd.init(&w).unwrap();
-            let held = hold.then(|| state.clone());
-            let stepped = sgd.update(&mut state, &mut w, &g, &lr, None);
-            drop(held);
-            stepped.map(|()| read(&w))
-        };
-        assert!(matches!(
-            run(true, true),
-            Err(OptimError::SharedStorage {
-                param: 0,
-                state: true
-            })
-        ));
-        let want = run(true, false).unwrap();
-        close(&run(false, true).unwrap(), &want, 1e-6);
+        for device in &devices {
+            let run = |require_in_place: bool, hold: bool| {
+                let sgd = Sgd::new(SgdConfig {
+                    momentum: 0.9,
+                    require_in_place,
+                    ..SgdConfig::default()
+                })
+                .unwrap();
+                let mut w = vector(&[0.5, -1.0, 2.0], DType::F32, device);
+                let g = vector(&[0.1, 0.2, -0.3], DType::F32, device);
+                let mut state = sgd.init(&w).unwrap();
+                let held = hold.then(|| state.clone());
+                let stepped = sgd.update(&mut state, &mut w, &g, &lr, None);
+                drop(held);
+                stepped.map(|()| read(&w))
+            };
+            assert!(matches!(
+                run(true, true),
+                Err(OptimError::SharedStorage {
+                    param: 0,
+                    state: true
+                })
+            ));
+            let want = run(true, false).unwrap();
+            close(&run(false, true).unwrap(), &want, 1e-6);
+        }
+    }
+
+    #[test]
+    fn host_in_place_step_matches_composed_ops_bit_for_bit() {
+        let cpu = Device::cpu();
+        let sizes = [70_000usize, 1, 300];
+        let lr = lr_tensor(0.05).unwrap();
+        for dtype in [DType::F32, DType::BF16] {
+            for (momentum, nesterov) in [(0.0, false), (0.9, false), (0.9, true)] {
+                let sgd = Sgd::new(SgdConfig {
+                    momentum,
+                    nesterov,
+                    weight_decay: 0.1,
+                    ..SgdConfig::default()
+                })
+                .unwrap();
+                let run = |composed: bool| {
+                    let mut params: Vec<Tensor> = sizes
+                        .iter()
+                        .map(|&n| {
+                            let w: Vec<f32> = (0..n).map(|i| (i as f32 * 0.37).sin()).collect();
+                            vector(&w, dtype, &cpu)
+                        })
+                        .collect();
+                    let mut state = sgd.init(&params).unwrap();
+                    for step in 0..4 {
+                        let grads: Vec<Tensor> = sizes
+                            .iter()
+                            .map(|&n| {
+                                let g: Vec<f32> = (0..n)
+                                    .map(|i| ((i + step) as f32 * 0.91).cos() * 0.5)
+                                    .collect();
+                                vector(&g, dtype, &cpu)
+                            })
+                            .collect();
+                        let held = composed.then(|| params.clone());
+                        let before = params[0].storage_key();
+                        sgd.update(&mut state, &mut params, &grads, &lr, None)
+                            .unwrap();
+                        assert_eq!(params[0].storage_key() == before, !composed);
+                        drop(held);
+                    }
+                    let mut out: Vec<Vec<f32>> = params.iter().map(read).collect();
+                    out.extend(named_leaves(&state).values().map(read));
+                    out.into_iter()
+                        .flatten()
+                        .map(f32::to_bits)
+                        .collect::<Vec<u32>>()
+                };
+                assert!(
+                    run(false) == run(true),
+                    "{dtype:?} momentum={momentum} nesterov={nesterov}"
+                );
+            }
+        }
     }
 
     /// The fused kernel, the composed update on the device and on the host agree.
