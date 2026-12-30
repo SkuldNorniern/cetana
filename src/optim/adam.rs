@@ -981,6 +981,66 @@ mod tests {
     }
 
     #[test]
+    fn host_in_place_step_matches_composed_ops_bit_for_bit() {
+        let cpu = Device::cpu();
+        let sizes = [70_000usize, 1, 300, 4096];
+        let lr = lr_tensor(0.05).unwrap();
+        for (dtype, master) in [(DType::F32, false), (DType::BF16, true)] {
+            for decoupled in [false, true] {
+                for max_grad_norm in [None, Some(1.0)] {
+                    let adam = Adam::new(AdamConfig {
+                        weight_decay: 0.1,
+                        decoupled_weight_decay: decoupled,
+                        master_weights: master,
+                        max_grad_norm,
+                        ..AdamConfig::default()
+                    })
+                    .unwrap();
+                    let run = |composed: bool| {
+                        let mut params: Vec<Tensor> = sizes
+                            .iter()
+                            .map(|&n| {
+                                let w: Vec<f32> = (0..n).map(|i| (i as f32 * 0.37).sin()).collect();
+                                vector(&w, &cpu).to_dtype(dtype).unwrap()
+                            })
+                            .collect();
+                        let mut state = adam.init(&params).unwrap();
+                        for step in 0..4 {
+                            let grads: Vec<Tensor> = sizes
+                                .iter()
+                                .map(|&n| {
+                                    let g: Vec<f32> = (0..n)
+                                        .map(|i| ((i + step) as f32 * 0.91).cos() * 0.5)
+                                        .collect();
+                                    vector(&g, &cpu).to_dtype(dtype).unwrap()
+                                })
+                                .collect();
+                            let found = vector(&[f32::from(step == 1)], &cpu);
+                            let held = composed.then(|| params.clone());
+                            let before = params[0].storage_key();
+                            adam.update(&mut state, &mut params, &grads, &lr, Some(&found))
+                                .unwrap();
+                            let kept = !composed || step == 1;
+                            assert_eq!(params[0].storage_key() == before, kept);
+                            drop(held);
+                        }
+                        let mut out: Vec<Vec<f32>> = params.iter().map(host).collect();
+                        out.extend(named_leaves(&state).values().map(host));
+                        out.into_iter()
+                            .flatten()
+                            .map(f32::to_bits)
+                            .collect::<Vec<u32>>()
+                    };
+                    assert!(
+                        run(false) == run(true),
+                        "{dtype:?} decoupled={decoupled} clip={max_grad_norm:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn clipping_inside_the_update_matches_clipping_before_it() {
         let mut devices = vec![Device::cpu()];
         devices.extend(gpu_device());
