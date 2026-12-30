@@ -1059,6 +1059,42 @@ mod tests {
     }
 
     #[test]
+    fn shared_storage_fails_only_when_in_place_is_required() {
+        let mut devices = vec![Device::cpu()];
+        devices.extend(gpu_device());
+        let lr = lr_tensor(0.05).unwrap();
+        for device in &devices {
+            let run = |require_in_place: bool, hold: bool| {
+                let adam = Adam::new(AdamConfig {
+                    require_in_place,
+                    ..AdamConfig::default()
+                })
+                .unwrap();
+                let mut params = vec![vector(&[0.5, -1.0, 2.0], device)];
+                let grads = vec![vector(&[0.1, 0.2, -0.3], device)];
+                let mut state = adam.init(&params).unwrap();
+                let held = hold.then(|| params.clone());
+                let stepped = adam.update(&mut state, &mut params, &grads, &lr, None);
+                drop(held);
+                stepped.map(|()| host(&params[0]))
+            };
+            assert!(matches!(
+                run(true, true),
+                Err(OptimError::SharedStorage {
+                    param: 0,
+                    state: false
+                })
+            ));
+            let want = run(true, false).unwrap();
+            let got = run(false, true).unwrap();
+            assert!(
+                got.iter().zip(&want).all(|(a, b)| (a - b).abs() <= 1e-5),
+                "{device:?}: {got:?} vs {want:?}"
+            );
+        }
+    }
+
+    #[test]
     fn clipping_inside_the_update_matches_clipping_before_it() {
         let mut devices = vec![Device::cpu()];
         devices.extend(gpu_device());
