@@ -39,6 +39,7 @@ mod slice_write;
 mod sort;
 mod statistics;
 mod storage;
+mod strided_copy;
 mod unfold;
 mod update;
 mod view;

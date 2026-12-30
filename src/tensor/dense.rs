@@ -7,6 +7,7 @@ use numina::{Array, ArrayView, DType, Element, Layout, Location, NdArray, Shape}
 use super::error::{TensorError, TensorResult};
 #[cfg(feature = "gpu")]
 use super::peer;
+use super::strided_copy;
 use crate::device::Device;
 use crate::tensor::Storage;
 use crate::trace::Tag;
@@ -185,7 +186,7 @@ impl Tensor {
     }
 
     pub(super) fn to_host_array(&self) -> TensorResult<Array> {
-        self.read(|view| view.to_owned())
+        self.read(|view| strided_copy::contiguous_copy(&view))
     }
 
     /// Copy to `device`, or share storage when already there. Between two GPUs the copy
@@ -216,7 +217,14 @@ impl Tensor {
     /// Elements in row-major order.
     pub fn to_vec<T: Element>(&self) -> TensorResult<Vec<T>> {
         forbid_read("to_vec", self)?;
-        self.read(|view| view.to_vec::<T>())
+        if self.is_contiguous() {
+            return self.read(|view| Ok(view.as_slice::<T>()?.to_vec()));
+        }
+        self.read(|view| {
+            Ok(strided_copy::contiguous_copy(&view)?
+                .as_slice::<T>()?
+                .to_vec())
+        })
     }
 
     /// The only element of a one-element tensor.
